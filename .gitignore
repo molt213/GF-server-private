@@ -46,6 +46,14 @@ server/*.snap_*.bak
 __pycache__/
 *.pyc
 
+# —— 调试残留（各种 _xxx / resp_xxx / nul）——
+server/_*
+server/*.bin
+server/nul
+server/resp_*.txt
+docs/_*
+docs/*.bak
+
 # —— 编辑器 ——
 .vscode/
 .idea/

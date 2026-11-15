@@ -69,8 +69,10 @@ eq("时段 13:59 在内", bool(handlers._bc_period_now(day + 13 * 3600 + 59 * 60
 eq("时段 14:00 在外（右开）", bool(handlers._bc_period_now(day + 14 * 3600)), False)
 eq("时段 18:00 在内", bool(handlers._bc_period_now(day + 18 * 3600)), True)
 eq("时段 23:59 在内", bool(handlers._bc_period_now(day + 23 * 3600 + 59 * 60)), True)
-eq("跨零点尾段（次日00:30）在内",
-   bool(handlers._bc_period_now(day + 24 * 3600 + 1800)), True)
+# 表值 dorm_build_coin_range_time = "10,11,12,13|18,...,24"（24 = 当天 24:00）：
+# 收取窗口不跨零点 → 次日 00:30 不在内（计划文档口径：10:00-13:59 / 18:00-23:59）。
+eq("跨零点尾段（次日00:30）不在内（表值 18..24 不跨零点）",
+   bool(handlers._bc_period_now(day + 24 * 3600 + 1800)), False)
 eq("次日 01:00 在外", bool(handlers._bc_period_now(day + 25 * 3600)), False)
 # flag 语义反转：旧口径 =「容器非空」，新口径 =「在时段内 且 本时段未收过」
 fake = {"dorm_build_coin": {"1": {"accrued": 999, "ts": day + 10 * 3600}}}
@@ -84,11 +86,13 @@ eq("flag：不在任何时段 → 不可收（与容器是否非空无关）",
 eq("flag：容器非空但不在时段 → 不可收（这就是「反转」）",
    handlers._bc_can_get({"dorm_build_coin": {"1": {"accrued": 800, "ts": 0}}},
                         "1", day + 16 * 3600), False)
-# _bc_hours / _bc_amount（契约点名要跑的两个纯函数）
-eq("_bc_hours 上午窗口 10:00→14:00 = 4h",
-   handlers._bc_hours(day + 10 * 3600, day + 14 * 3600), 4.0)
-eq("_bc_hours 窗口外 14:00→18:00 = 0h",
-   handlers._bc_hours(day + 14 * 3600, day + 18 * 3600), 0.0)
+# _bc_hours / _bc_amount（契约点名要跑的两个纯函数）。
+# _bc_hours 数的是**产出窗口**（BC_PRODUCE_PERIODS = [0,10)+[14,18)）：批次3-12
+# 计划口径（用户确认）＝收取窗口 10:00-13:59 / 18:00-23:59 内**不产出**。
+eq("_bc_hours 收取窗口内 10:00→14:00 = 0h（窗口内不产出）",
+   handlers._bc_hours(day + 10 * 3600, day + 14 * 3600), 0.0)
+eq("_bc_hours 产出窗口 14:00→18:00 = 4h",
+   handlers._bc_hours(day + 14 * 3600, day + 18 * 3600), 4.0)
 eq("_bc_hours 反向区间 (t1<=t0) = 0h",
    handlers._bc_hours(day + 14 * 3600, day + 10 * 3600), 0.0)
 _long = {"user_info": {"maxdorm": "10"}, "furniture_with_user_info": [],
@@ -104,15 +108,12 @@ eq("_bc_amount 刚收过 (ts=now, hours=0) → 原样返回 accrued",
 check("_bc_amount 永不超容器上限",
       handlers._bc_amount(_long, "1") <= handlers._bc_container_max(_long),
       handlers._bc_amount(_long, "1"))
-# 遗留缺陷（仅提示，不作为口径断言）：_bc_hours 的晚间窗口区间恒空
-_morning = handlers._bc_hours(day + 10 * 3600, day + 14 * 3600)
-_evening = handlers._bc_hours(day + 18 * 3600, day + 25 * 3600)
-_whole = handlers._bc_hours(day, day + 86400)
-print("  [NOTE] _bc_hours 窗口覆盖实测：上午 %.1fh（文档 4）、晚间 %.1fh"
-      "（BC_PERIODS/本函数 docstring/_bc_period_now 三处都说 7）、"
-      "整日 %.1fh（文档 11）——晚间窗口区间恒空，"
-      "契约 blocker① 未定案，本次未改；修复前不要依赖晚间产量"
-      % (_morning, _evening, _whole))
+# 产出窗口自洽：整日产出 = 收取窗口（4h+6h=10h）的补集 = 14h。
+# （旧 NOTE 里的「晚间窗口恒空 blocker①」已解除：_bc_hours 数的是产出窗口，
+#   晚间 18:00-23:59 是收取时段本就不产出；_bc_hours(18:00,次日01:00)=1.0h
+#   是次日 00:00-01:00 的正常产出，不是缺陷。）
+eq("_bc_hours 整日产出 = 14h（收取窗口 10h 的补集）",
+   handlers._bc_hours(day, day + 86400), 14.0)
 print()
 
 print("=" * 78)
@@ -123,8 +124,11 @@ print("=" * 78)
 _real_log_note = handlers.state.log_note
 handlers.state.log_note = lambda *a, **kw: None
 pool = handlers._adaptive_gun_pool()
-eq("池按 rank 分桶 = {2:33,3:98,4:125,5:202}",
-   {k: len(v) for k, v in sorted(pool.items())}, {2: 33, 3: 98, 4: 125, 5: 202})
+# 2026-10-17 定案（docs/ANDROID_SERVER_PREREQUISITES.md）：5005 col47
+# is_additional=1 的联动/合作角色不进优势人形池 → 基础池 458 → 418
+# （40 个 5★ 联动枪出局：202 → 162；2/3/4★ 不受影响）。
+eq("池按 rank 分桶 = {2:33,3:98,4:125,5:162}（剔除联动角色后共 418）",
+   {k: len(v) for k, v in sorted(pool.items())}, {2: 33, 3: 98, 4: 125, 5: 162})
 check("池里没有 6★/1★", 6 not in pool and 1 not in pool, sorted(pool))
 rnd = random.Random(handlers._explore_week()[0])
 guns = handlers._adaptive_pick_guns(rnd)
@@ -176,7 +180,24 @@ if LABELS.exists():
     bad = [i for i in handlers.DAILY_MAIL_POOL if i not in titled]
     check("奖池里每个 id 都带正确标题", not bad, bad)
 else:
-    check("语言表可读（gfport ui_labels.txt）", False, str(LABELS))
+    # ui_labels.txt 随 2026-10-19 `D:\claude\gf\port` 清空丢失（README_RESTORE.md
+    # 的重建清单没有语言表，盘上无副本）。148 池口径的定案证据改由两处承担：
+    # ① 计划文档明文区间 301-378、1011-1080（上面两条奖池断言已对照）；
+    # ② handlers.py DAILY_MAIL_POOL 注释记录了当时的抽取过程（awk 148 条命中）。
+    # 不再作为 FAIL；改用 prize_full 做替代核对：148 个 id 必须都有表行。
+    print("  [SKIP] 语言表 ui_labels.txt 不在盘（2026-10-19 port 清空，未随 "
+          "README_RESTORE 重建）：%s" % LABELS)
+    _pf = handlers.stc("prize_full")
+    _pf_rows = _pf if isinstance(_pf, list) else (_pf.get("rows") or [])
+    _pf_ids = set()
+    for _r in _pf_rows:
+        try:
+            _pf_ids.add(int(_r.get("id") or 0))
+        except (TypeError, ValueError):
+            continue
+    check("148 池 id 全部在 prize_full 表（语言表丢失后的替代核对）",
+          set(handlers.DAILY_MAIL_POOL) <= _pf_ids,
+          sorted(set(handlers.DAILY_MAIL_POOL) - _pf_ids)[:8])
 picks = [handlers._daily_mail_prize() for _ in range(200)]
 check("抽 200 次全部落在 148 池内",
       all(p in handlers.DAILY_MAIL_POOL for p in picks),
@@ -206,13 +227,25 @@ eq("三改：base id 查得到第 1 档料", cost1, {10: 15, 45: 200})
 eq("三改：MOD 变体 id 也能查到同一档（规范化生效）",
    handlers._mindupdate_cost(20029, 1), cost1)
 eq("三改：等级门槛 第3档 = 115", handlers._mindupdate_level_req(3)[0], 115)
+# G5/G8 扩展：妖精 type=2 / 融合势力 type=3 也是训练行（写入端 handlers.py
+# upgrade_act_info type=2/3，结算端 settle_gun_upgrade docstring：
+# 「type 1/2/3 都在这里结算，避免到点训练不落账」）→ 到点的 1/3 都结算。
 settle_src = {"upgrade_act_info": [
     {"type": "1", "upgrade_slot": "1", "gun_with_user_id": "1",
      "skill": "1", "to_level": "9", "end_time": "1"},
     {"type": "3", "upgrade_slot": "2", "gun_with_user_id": "1",
      "skill": "1", "to_level": "9", "end_time": "1"}]}
 n = handlers.settle_gun_upgrade(settle_src)
-eq("技能训练：到点结算只动 type==1 的行", (n, len(settle_src["upgrade_act_info"])), (1, 1))
+eq("技能训练：到点结算 type 1/3 都结算（G5/G8 扩展后 type=2/3 也是训练行）",
+   (n, len(settle_src["upgrade_act_info"])), (2, 0))
+settle_future = {"upgrade_act_info": [
+    {"type": "1", "upgrade_slot": "1", "gun_with_user_id": "1",
+     "skill": "1", "to_level": "9", "end_time": str(handlers.state.now() + 3600)},
+    {"type": "3", "upgrade_slot": "2", "gun_with_user_id": "1",
+     "skill": "1", "to_level": "9", "end_time": str(handlers.state.now() + 3600)}]}
+n_f = handlers.settle_gun_upgrade(settle_future)
+eq("技能训练：未到点的行原样保留（不提前结算）",
+   (n_f, len(settle_future["upgrade_act_info"])), (0, 2))
 check("技能训练：Gun/quickUpgrade 已注册且是明文 ack",
       "Gun/quickUpgrade" in handlers.HANDLERS
       and "Gun/quickUpgrade" in gfserver.PLAIN_ACK_ROUTES)
@@ -227,24 +260,34 @@ print("E. 批次2-6 装备强化 / 批次2-7 装备校准")
 print("=" * 78)
 # 2026-10-16 返修：5038 不在盘时改用 _EQUIP_RANK_FALLBACK（真表 496 项逐项拷入）
 # ——旧口径是「缺表就整单拒绝」，直连复验里这正是 Equip/eatEquip 的失败原因。
-eq("强化：5038 缺表时用回退表算（不再整单拒绝）",
+# 2026-10-16 返修（5038 缺表不再整单拒绝）+ factory_research.md §5.1 重写：
+# basic 不乘 equip_exp_rate、不乘 0.8；0.8 只乘食物自带 equip_exp（≥1 才加）；
+# 同种 ×same_equip_exp_rate(3)；胶囊单独 floor 后相加。
+eq("强化：3★ 食物异种 → 100（basic 不乘 0.8/rate；5038 缺表时走回退表同值）",
    handlers._equip_strengthen_exp(D, {"equip_id": "39"},
-                                  [{"equip_id": "14"}], 0), 80)
+                                  [{"equip_id": "14"}], 0), 100)
 eq("强化：回退 rank 表 496 项，抽查 14/274/66",
    (len(handlers._EQUIP_RANK_FALLBACK), handlers._EQUIP_RANK_FALLBACK.get(14),
     handlers._EQUIP_RANK_FALLBACK.get(274), handlers._EQUIP_RANK_FALLBACK.get(66)),
    (496, 3, 5, 5))
 real_stc = handlers.stc
-fake5038 = [[0] * 54, [0] * 54]
-fake5038[0][0], fake5038[0][3] = 65, 3      # 3★ 异种
+fake5038 = [[0] * 54, [0] * 54, [0] * 54]
+fake5038[0][0], fake5038[0][3] = 65, 3      # 3★ 食物
 fake5038[1][0], fake5038[1][3] = 90, 5      # 目标 5★
+fake5038[2][0], fake5038[2][3] = 91, 5      # 5★ 食物
 handlers.stc = lambda name: (fake5038 if name == "5038" else real_stc(name))
-eq("强化：3★ 异种 → ceil(100×1.0×1×0.8) = 80",
+eq("强化：3★ 异种 → 100（§5.1：basic 不乘 rate/0.8，0.8 只乘自带经验）",
    handlers._equip_strengthen_exp(D, {"equip_id": "90"},
-                                  [{"equip_id": "65"}], 0), 80)
-eq("强化：5★ 异种 → ceil(300×4×1×0.8) = 960",
+                                  [{"equip_id": "65"}], 0), 100)
+eq("强化：3★ 同种 → 100×same_equip_exp_rate(3) = 300",
+   handlers._equip_strengthen_exp(D, {"equip_id": "65"},
+                                  [{"equip_id": "65"}], 0), 300)
+eq("强化：3★ 异种+自带经验10 → 100+ceil(0.8×10) = 108",
    handlers._equip_strengthen_exp(D, {"equip_id": "90"},
-                                  [{"equip_id": "65"}], 0) is not None and 960, 960)
+                                  [{"equip_id": "65", "equip_exp": 10}], 0), 108)
+eq("强化：5★ 异种 → 300（basic_equip_exp[5]=300，不乘 rate/0.8）",
+   handlers._equip_strengthen_exp(D, {"equip_id": "90"},
+                                  [{"equip_id": "91"}], 0), 300)
 eq("强化：纯胶囊 5 个 → 5×100 = 500",
    handlers._equip_strengthen_exp(D, {"equip_id": "90"}, [], 5), 500)
 handlers.stc = real_stc
@@ -265,8 +308,10 @@ eq("妖精：special_fairy_quickinput = 10",
    handlers._fairy_quickinput(), 10)
 eq("妖精：新妖精行键集（19 键）",
    len(handlers._new_fairy_row({"user_info": {"id": "1"}}, 6)), 19)
-eq("妖精：制造池全部 < 1000（排除特殊妖精）",
-   all(0 < f < 1000 for f in handlers._fairy_pool(D)), True)
+# G10 纠偏：_fairy_pool 返回 (fairy_id, rank) 元组列表（旧版是裸 id 列表，
+# 只用已收集列表导致新妖精永远滚不出的闭环池，见 _fairy_pool docstring）。
+eq("妖精：制造池全部 < 1000（排除特殊妖精；池元素是 (id, rank) 元组）",
+   all(0 < fid < 1000 for fid, _rk in handlers._fairy_pool(D)), True)
 eq("妖精：默认天赋取自同 fairy_id 的 L1 行（6 → 910102）",
    handlers._fairy_default_passive_skill(D, 6), 910102)
 eq("妖精：info 行键集",
