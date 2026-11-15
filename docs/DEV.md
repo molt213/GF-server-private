@@ -1,0 +1,219 @@
+# gfserver —— 原安卓客户端 + 私服
+
+> **目标**：让停服前的国服手机客户端**原封不动**地连上我们自建的服务器，在手机上以
+> **官方原版的触屏 UI/交互/手感**玩《少女前线》。**客户端不重写**——只打补丁；
+> 工程大头在服务端。这是 2026-09-30 调研后用户拍板的主攻路线。
+
+## 一键启动（日常只用这两步）
+
+1. **先开模拟器**（MuMu，adb `127.0.0.1:16384`）。
+2. **双击 `start_server.bat`**。它会：起服务端（`GF_MANIFEST=ResConfigLocal` + `GF_DAILY=1`）→ 等 80 端口监听 → 自动调用 `device_prep.bat` 装好 hosts / CA / 占位视频 → 汇报 pid。
+
+其他：
+
+- `stop_server.bat`：杀掉 80/443 的监听进程（连同其 python 父进程），并等端口真正释放，可以立刻再启动。
+- `setup_device.bat`：等价于 `device_prep.bat --force`，只在想强制重装时手动用。
+- **模拟器每次重启都会丢 CA**（它挂载在 zygote 命名空间的 tmpfs 里），表现就是「获取服务器列表失败」。`start_server.bat` 已经自动处理；若手动起服，必须自己跑一次 `device_prep.bat`。
+- 端口被占用时 `start_server.bat` 会拒绝启动并提示先跑 `stop_server.bat`（两个实例会抢写 `l1.json`）。
+
+## 为什么是这条路
+
+杀戮尖塔/小丑牌的手机版"还原得好、交互棒"，机理只有一个：**跑的是原游戏的完整代码，
+人只重做了输入/呈现层**。对少前，"原代码"现成就有——停服前的国服手机客户端（`apk_cn\`），
+它生来就是触屏 UI。参照案例：Dragalia Lost → **Dawnshard**（社区服务端模拟器 +
+Dragalipatch 补丁器改原包重定向流量，原版客户端复活，公开在 GitHub）。
+
+## 地基（全部现成，位于 ..\gfport\）
+
+| 资产 | 位置 | 状态 |
+|---|---|---|
+| 登录链/网关协议 | `gfport\port\out\M3_report.md` | 实测复现过 |
+| outdatacode 信封（密钥=会话 sign） | `gfport\port\out\M4_report.md` | **已破**，与画面逐项一致 |
+| STC 静态表 38.5 万行 + CDN 公式 | `gfport\port\unity\GFPort\Assets\Resources\gfdata\stc_*.txt` | **全解**（M9，管线活着） |
+| 抓包原始文件 | `gfport\recon\captures\` | 三代 pcap/etl，92 个密文载荷 |
+| 手机端 metadata/类型表 | `gfport\port\meta\`、`port\out\M1*` | 已解 90%+ |
+| 原客户端 | `apk_cn\`（本目录） | 停服前国服手机客户端解包 |
+| 社区参照 | hoxy（GFL1 协议代理）、MaaGF1、Dawnshard | 公开可查 |
+
+## 里程碑
+
+| # | 里程碑 | 内容 | 验收 |
+|---|---|---|---|
+| M0 | 客户端体检 | APK/so 清单、登录入口（MicaSDK）、热更闸门、**反作弊残件（易盾/Tersus）定位** | 一页清单 |
+| M1 | 补丁器 | 地址重定向（本地 VPN/代理式优先，不改包）+ 版本闸门应答"已最新" | 客户端能起到登录页 |
+| M2 | 服务端最小闭环 | SDK 登录 → 服务器列表 → Index/index（outdatacode 信封）→ 主界面 | ✅ **已完成**（2026-10-01，见 docs/M2_final.md；队列协议/固定密钥信封/L1 可改全部定案） |
+| M3 | 面板数据化 + 资源层探明 | 19 个业务接口 handler（L1 + 51 张静态表驱动）、crashlog 全量落盘、资源清单闸门定案 | ✅ **已完成**（2026-10-01，见 docs/M3_final.md；登录链干净、面板数据可改） |
+| M4 | 资源追新 + 写操作接口 | PC→Android bundle 批量重打包 + 清单裁剪；finish/start 类端点 | 🟢 **主体完成**（2026-10-01，见 docs/M4_final.md：重打包 5,840 包/7.05GB 全通、SHA-1 校验机制定案、清单裁剪字节级自校验、Automission/developGun/establish_finish 落地；后勤/抽卡/商城/邮件/领奖端点待补） |
+| M5 | 玩法闭环 + 交付打包 | 遗留写端点（后勤/训练/装备/邮件/自律）+ 战斗主线/旁支；原版 APK + 服务端 + 设备配置打包 | 🟢 **交付侧已可打包**（2026-10-02，见 docs/M5_progress.md）：资源路线定案（全清单+客户端自下载 5.6GB）、装备制造三端点实机闭环、技能训练实机闭环、一键起停服脚本 + 冷启动演练通过；**战斗（Phase B）进行中**：schema 侦察见 docs/M5_battle_schema.md |
+
+## 风险登记
+
+| 风险 | 应对 |
+|---|---|
+| 反作弊客户端侧硬校验（**M1 第一颗雷**） | 先探后投：M1 阶段就真机实测，不行再评估脱钩成本 |
+| 内容停在 APK 冻结版本 | M5 重打包可追新；PC 端全量内容在本地（`gfport\play` 同机客户端） |
+| 法律灰区 | **仅限本机研究用途**；不分发改包、不公开服务端 |
+| 账号 | 私服的号 ≠ 官方号（官方进度在 PC 继承版）；不碰官方服务器 |
+
+## 约定（沿用全仓库）
+
+- 凭据只从环境变量/密钥服务读，源码不落字面量；出网仅 http/https、host 白名单、拒私网/环回。
+- 结论与坑随时写进本目录文档；里程碑完成即停下汇报。
+
+## 存档打包 exe（`打包存档.exe`）
+
+放私服根目录双击即用，把 `server/` 里的用户数据打成 `save-<uid>-<yyyymmdd>.gfsave.zip`，
+目标机器不需要装 Python。源码形态仍可用 `cd tools && python -m savepack.auto`。
+
+重建（在 `tools/` 下）：
+
+```
+python -m PyInstaller --onefile --console --name GFSavePack --paths . ^
+  --exclude-module tkinter --exclude-module unittest ^
+  --exclude-module pydoc --exclude-module email ^
+  pack_exe_entry.py
+```
+
+产物 `dist/GFSavePack.exe`，改名 `打包存档.exe` 放根目录即可（约 9.3 MB）。
+
+两个必须注意的点：
+
+- 入口 `tools/pack_exe_entry.py` 要调 `SetConsoleOutputCP(65001)`，否则中文在 cp936 控制台是乱码；
+  结尾 `input()` 停住，否则双击后窗口一闪就关。
+- `savepack/auto.py` 的 `project_root()` 必须区分 frozen：onefile 的 `__file__` 指向
+  `%TEMP%\_MEIxxxx` 临时解压目录，只有 `sys.executable` 才是 exe 的真实位置。
+
+## 官方账号导出 exe（`GF存档导出.exe`）
+
+把 Steam 账号的当前进度导成私服可导入的 gfsave.zip。**不需要旁边有私服目录**，可以单独发给别人。
+
+链路（除最后一步截获外全部实测过）：
+
+```
+pktmon 抓登录流量 → pcapng 里取 Index/getUidPC 表单（first_getuidpc_form）
+→ 改 req_id 重放（openid/sid/ticket → uid/sign，yundoudou 解）
+→ Index/index（uid + outdatacode，sign 解）→ 补私服专有 32 键 → normalize → validate → 打包
+```
+
+凭据来源：网关是**明文 HTTP**。用 Windows 自带的 `pktmon` 抓「登录那一段」的流量，
+`pktmon etl2pcap` 转 pcapng 后解析。
+
+完整链路：
+
+```
+pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
+→ pcapng 读取（SHB 字节序 / IDB linktype / EPB / SPB / 坏块重同步）
+→ 按 TCP 4 元组重组字节流（seq 排序 + 重叠去重）
+→ 在流里找 HTTP/1.x 消息（容忍跨段、容忍流从中间开始）
+→ 取 Index/getUidPC 的**响应**，yundoudou 解出 uid/sign
+→ 自己构造 Index/index 请求拉 83 键（失败则退回抓包里客户端自己收到的那份）
+→ 好友列表单独取 Friend/list（抓包里有就白拿，没有就用 sign 补拉一次）→ data/friends.json
+→ 补私服专有 32 键 → normalize → validate → 打包
+```
+
+**好友列表为什么要单独取**：`Index/index` 的 83 键里 `friend_with_user_info` 官方本来就是空表，
+好友只在 `Friend/list` 里（客户端打开好友页时才请求）。所以做两路：
+抓包里客户端自己拉过就直接解（零请求）；没拉过就用刚拿到的会话 sign 补拉一次（只读、只一次）。
+转换时只搬 `Friend/list` 本来就带的字段（uid/name/lv/头图/最后登录/收集数…），
+名片、梯队、妖精详情不在这个响应里，留空并标 `detail_known=false` —— 不拿 0 或配置去造合成数据。
+
+**官方 83 键之外的补充数据（2026-11-13 第二轮）**：私服 l1 比官方多 32 个键，分四种来源：
+
+1. **同名直搬**（3 个）：`Friend/dormInfo`（`furniture_data:true`）→ `furniture_with_user_info`；
+   `Battlepass/index` → `battlepass_with_user` / `battlepass_pt_item`。
+   依据是 handler 注释里写明「客户端宿舍全靠它」「样本 schema = gfport 真实响应」。
+2. **本地推算**（5 个，`official.derive_local`）：`_build_pending` ← `develop_act_info` 的
+   `build_slot`/`gun_id`；`_equip_build_pending` ← `develop_equip_act_info`；`_fairy_build_pending` ←
+   `develop_fairy_act_info`；`furniture_id_seq` = 家具实例 id 最大值；`squad_skill_slot` ←
+   `squad_skill_act_info`。这些私服内部索引的语义和官方 83 键一一对应，不需要额外请求。
+3. **结构转换**（6 个，`official.to_local_from_responses`）：`Chess/index` 的 `chess_info`/`team_list`
+   → `chess_ticket_daily`/`chess_gasha_acquired`/`chess_team`；`Sangvis/duplicateIndex` 的
+   `{"1"/"2"/"3": {win_counter}}` → `sangvis_duplicate_win`；`Friend/dormInfo.info.dorm_id` →
+   `dorm_build_coin_current_room`；`Dorm/spare_name_list` 数组 → `dorm_spare_info` 字典。
+4. **接不了**（7 个，保持模板）：`battlepass_pt_base`（私服基线配置）、`dorm_build_coin`（官方只给
+   当前房间可领量，不给按房间累积）、`equip_preset_info`（要按 352 个人形逐个查 `Equip/presetList`）、
+   `event_prize_got`（只给 `has_get_prize` 逗号串）、`sangvis_exchange_with_user` /
+   `sangvis_gasha_with_user`（没有读接口）、`sangvis_preset_info`（只有写接口）。
+
+`merge_extra` 只覆盖白名单里的同名键、空表不动；`derive_local` 在覆盖之后跑（要用官方家具算
+id 序列）。单条失败只跳过自己，不影响导出。
+
+**为什么不重放 getUidPC**：服务端按 `req_id` 去重，原样重放会被拒。旧方案「提取请求表单 →
+改 req_id 重放」是全链风险最高的一环；现在只读客户端自己收到的那份响应 —— ticket 和 req_id
+都是当时有效的。这条链在代理那轮实测过（成功解出 uid 2184747）。抓包文件出包后即删，
+不打印任何凭据值。
+
+**解析层的三个坑（2026-11-13 定案，这是 36 MB 抓包一个包都没匹配上的真因）**：
+
+1. **HTTP 头体经常跨 TCP 段**。老实现要求整个请求落在同一个段里、且段的第一字节就是
+   `POST`，于是第二段永远匹配不上、也永远找不回来。
+2. **pktmon 默认抓所有组件**，同一个包在 NDIS/TCPIP 等多层被重复记录，**每层帧格式还不一样**
+   （NDIS 层是 Ethernet 可能带 VLAN，TCPIP 层可能是裸 IP）。所以必须按 pcapng 的 IDB
+   linktype 解析；硬编码 14 字节 Ethernet 头会把裸 IP 帧全丢掉。
+3. **老的块遍历遇到异常长度直接 `return`**，一个坏块毁掉后面几万个包。现在按 4 字节重同步。
+
+**为什么不用「改 hosts + 本地代理」**（2026-11-13 换方案）：本机上那条路会被某个 WFP 过滤器
+按进程路径反复干扰 —— 同一个 exe 第一次能跑，第二次连 `127.0.0.1:80` 就被 RST，换文件名也只撑
+一次；而且改 hosts 还有「关窗口留下脏记录 → 游戏卡在请求版本号」的风险。抓包没有这些副作用，
+也不碰任何系统设置。
+
+代码：
+
+| 文件 | 作用 |
+|---|---|
+| `tools/savepack/envelope.py` | AC.AuthCode 信封（客户端侧，自包含；MD5 是协议要求，勿换） |
+| `tools/savepack/capture.py` | pktmon 抓包 + filter 管理 + etl2pcap；失败保留包 |
+| `tools/savepack/pcapng.py` | pcapng 读取：SHB 字节序、IDB/linktype、EPB/SPB、坏块重同步 |
+| `tools/savepack/tcpflow.py` | 链路层（Ethernet/VLAN/裸 IP/SLL）+ IP + TCP 重组 + HTTP 解析 |
+| `tools/savepack/live.py` | 三层提取（响应配对 → 响应盲试 → 原始字节正则）+ 好友列表提取 + 诊断 |
+| `tools/savepack/official.py` | 拉 Index/index、合并模板、写临时 server 目录 |
+| `tools/savepack/proxy.py` | hosts 守护 + 反向代理（**已停用**，只留 `--fix-hosts` 清理历史残留） |
+| `tools/official_entry.py` | 主流程与 exe 入口（`--selftest` 只查内置数据） |
+
+三个内置数据（打在 exe 里）：
+
+- `official_template.json` — 私服专有 **32 键**的默认值：家具 3205 / 每日地图 66 / 战线 31；
+  进度类（每日通关、领取记录、电池累积）已清零
+- `official_baseline.json` — 官方 **83 键**的类型骨架（validate 的缺键与类型漂移检查用）
+- `official_item_ids.json` — 3314 个 STC 道具 id（validate 的告警用）
+
+重建 exe（在 `tools/` 下，三个 `--add-data` 必须用绝对路径，否则会被解析到 spec 目录）：
+
+```
+python -m PyInstaller --onefile --console --uac-admin --name GFOfficialExport --paths . ^
+  --add-data "<repo>/tools/savepack/official_template.json;savepack" ^
+  --add-data "<repo>/tools/savepack/official_baseline.json;savepack" ^
+  --add-data "<repo>/tools/savepack/official_item_ids.json;savepack" ^
+  official_entry.py
+```
+
+注意：`--uac-admin` 必须保留（pktmon 抓包要管理员）；**不能** `--exclude-module email`
+（`http.client` 依赖它）。
+
+排障：
+
+```
+# 抓包失败会留下文件并打印诊断；之后离线复现（不需要管理员、不用重登游戏）
+GF存档导出.exe --from-pcap "C:\...\GF抓包-20261113-110000.pcapng"
+
+# 怀疑网关 IP 变了 / 抓不到包：去掉 pktmon 过滤器
+GF存档导出.exe --no-filter
+
+# 端到端自检（需要管理员）
+GF存档导出.exe --selftest --net
+```
+
+`--selftest --net` 是端到端的：发一个已知的 `Index/version` 请求、同时抓包、再用解析器把它
+解出来。这一步过了，实机再失败就只可能是外部原因（游戏没走这个 IP、登录没成功等），
+不用再猜「是解析器还是环境」。
+
+**失败时的诊断**会直接打出来：字节序、接口数、各 linktype 的包数、各种丢弃原因、TCP 流列表
+（两端 + 收发字节数）、`getUidPC` 命中次数。抓包会复制一份到 exe 旁边方便取出。
+
+**代理方案被排除的完整清单**（2026-11-13，供以后不要再试）：同一个 exe 绑 80 端口自连，
+第一次能跑、第二次就 RST，换文件名只撑一次、覆盖同名必失败。已逐一排除：防火墙加允许规则、
+`SO_REUSEADDR`（已关）、`http.sys`（未注册）、80 端口占用（netstat 空）、端口排除段、
+NTFS 备用数据流、TIME_WAIT、管理员完整性（同进程换端口 18080 正常）。机器上跑着
+`clash-core-service.exe`（Clash for Windows 服务模式，装 WFP 驱动），嫌疑最大但未坐实。
+
+
