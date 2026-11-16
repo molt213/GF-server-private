@@ -11683,20 +11683,44 @@ def _develop_duration(kind, ident):
     return 0
 
 
+def _is_additional_row(row):
+    """5005 col47 is_additional 真值判定。
+
+    两种数据形态都要识别：data/stc/5005.json 落盘是字符串 "0"/"1"，
+    port 导出（tables2/5005.json）是 JSON 布尔 true/false（实测各 59 行
+    真值）。布尔 True 的 str() 是 "True"，只按 "1" 比对会漏判。
+    """
+    try:
+        v = row[47]
+    except (IndexError, TypeError):
+        return False
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        return v
+    return str(v).strip() == "1"
+
+
 def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
              costs=None):
     """按公式池滚一个人形（5005 表）。
 
     第二轮：优先用 5068 的 preview 池（命中时）；未命中/解析失败回退旧口径：
     - 旧池：obtain_ids 含 1/2/3（只是建造来源近似，不是池标记）；
-    - 只从基础池滚（id<9000，MOD/换弹皮肤枪不可建造）；
-    - 同 (type, rank) 内均匀，枪种权重沿用 GUN_TYPE_WEIGHTS；
+    - 只从基础池滚（id<9000，MOD/换弹皮肤枪不可建造）；联动人形
+      （col47 is_additional）剔除，不得出池（用户口径 2026-11-16）；
+    - 同 (rank, type) 桶内均匀；枪种先在**当前公式池（flagged，5068 命中时
+      为 narrowed 池）实际存在的枪种集合**上按 GUN_TYPE_WEIGHTS 的相对比例
+      归一化后抽取——普通池（obtain=1）无 SG（type6），固定 6 枪种权重会让
+      SG 的 10% 落空、被桶回退摊给同星级全枪种；重型池 SG 按 10% 基准比例
+      参与归一化；
     - 星级概率：普通按总资源上升（旧口径），重型/特殊按 _formula_rank_weights。
     5005 列：r[9]=type r[10]=rank r[11]=建造秒 r[49]=obtain_ids。
     """
     req = {"input_level": input_level, "build_heavy": build_heavy}
     formula, lv, _special = _formula_of("gun", req, costs)
-    rows = [r for r in _stc_rows("5005") if r and int(r[0]) < 9000]
+    rows = [r for r in _stc_rows("5005")
+            if r and int(r[0]) < 9000 and not _is_additional_row(r)]
     total = max(0, int(mp or 0)) + int(ammo or 0) + int(mre or 0) + int(part or 0)
     flagged = [r for r in rows
                if str(formula["obtain"]) in _obtain_flags(r, 49)]
@@ -11717,14 +11741,32 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
     else:
         weights = _formula_rank_weights(formula)
     rank = _pick_rank(weights, total)
+    # 枪种在当前公式池实际存在的枪种集合上按 GUN_TYPE_WEIGHTS 相对比例
+    # 归一化后抽取（第三轮，用户口径 2026-11-16）：普通池无 SG，固定
+    # 6 枪种权重会让 SG 份额落空；重型池 SG 按 10% 基准比例参与。
+    types_in_pool = set()
+    for r in flagged:
+        try:
+            types_in_pool.add(int(r[9]))
+        except (IndexError, TypeError, ValueError):
+            continue
+    wsum = sum(w for t, w in GUN_TYPE_WEIGHTS.items()
+               if t in types_in_pool)
     tw = random.random()
     acc = 0.0
     gtype = 1
-    for t, w in GUN_TYPE_WEIGHTS.items():
-        acc += w
-        if tw < acc:
-            gtype = t
-            break
+    if wsum > 0:
+        last_t = 1
+        for t, w in GUN_TYPE_WEIGHTS.items():
+            if t not in types_in_pool:
+                continue
+            last_t = t
+            acc += w / wsum
+            if tw < acc:
+                gtype = t
+                break
+        else:
+            gtype = last_t   # 浮点尾差兜底：归到最后一个参与枪种
     pool = [r for r in flagged if int(r[10]) == rank and int(r[9]) == gtype]
     if not pool:
         pool = [r for r in flagged if int(r[10]) == rank]
@@ -16017,6 +16059,27 @@ def equip_develop_collect_list(uid, req):
     `get_Item("log_list")` 取到 null → `get_Count` 抛
     `InvalidOperationException: The JsonData instance has to be initialized
     first`（2026-10-19 22:18:21 实机 crashlog 实证，妖精制造页当场崩）。
+    L1 没有制造历史表；回合法空数组，客户端 Count=0 不崩、记录页为空。
+    """
+    return {"log_list": []}
+
+
+@handler("Gun/developCollectList")
+def gun_develop_collect_list(uid, req):
+    """工厂制造记录列表（人形制造页 / 制造记录页打开时请求）。
+
+    反汇编 `FactoryDevelopLogController::RequestGunCollectionListHandle`
+    (0x34354b4)：
+      · `json.get_Item("log_list")`（adrp 0x7b3a000 + ldr #0xa60 →
+        字面量 slot 0x7b3aa60，GF_META=memfix 解析为 'log_list'）后
+        `get_Count` 遍历；
+      · 每条 `get_Item(Int32)` 交给 `GunDevelopLog::.ctor`(0x242586c)，
+        与 Equip 版除日志类型外同构。
+    未注册时 gfserver 回 `{"gfserver_unhandled": ...}`，客户端
+    `get_Item("log_list")` 取到 null → `get_Count` 抛
+    `InvalidOperationException: FactoryDevelopLogController 解析未注册
+    端点 Gun/developCollectList 兜底响应`（2026-11-16 实机
+    requests.log 实证 `Gun/developCollectList [未注册兜底]`）。
     L1 没有制造历史表；回合法空数组，客户端 Count=0 不崩、记录页为空。
     """
     return {"log_list": []}
