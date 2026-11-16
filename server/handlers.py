@@ -11296,6 +11296,365 @@ def gun_develop_multi(uid, req):
 
 GUN_TYPE_WEIGHTS = {1: 0.28, 2: 0.18, 4: 0.18, 3: 0.16, 5: 0.10, 6: 0.10}
 
+# ------------------------------------------------- GFTool 骨架（2026-11-16 拍板）
+# 用户口径：三条链（普通人形 / 重型人形 / 装备）的骨架以社区模拟器 GFTool
+# 为准（iop.js，sha256 9d6f5244…de5ea），星级概率换成用户自定义表（非官方）。
+#
+# 枪种编号：iop.js 用 HG=1 SMG=2 AR=3 RF=4 MG=5 SG=6；5005 的 col9 是
+# HG=1 SMG=2 **RF=3 AR=4** MG=5 SG=6（AR/RF 互换）。已用枪名核对：
+#   id 65 "HK416" → col9=4（iop 里是 AR=3）；id 48 "WA2000" → col9=3
+#   （iop 里是 RF=4）。所以代码内部一律用 GFTool 口径（与下面门槛/乘数表
+#   同口径），只在筛 5005 行时用 GUN_TYPE_TO_COL9 换算，否则 HG/AR/RF 的
+#   门槛会套到错误枪种上。
+GUN_TYPE_TO_COL9 = {1: 1, 2: 2, 3: 4, 4: 3, 5: 5, 6: 6}
+GUN_COL9_TO_TYPE = dict((v, k) for k, v in GUN_TYPE_TO_COL9.items())
+
+# 人形普通建造星级（按四项总和，降序查档）。**自定义，非官方**：官方公示
+# 平均 3/10/27/60，用户要求「适当提高一些，没必要定这么死」，故中低档比
+# 官方略提。每档权重和 = 1.0，直接用标准轮盘（不再走 _pick_rank 的
+# 「余量归最高星」逻辑）。
+GUN_STAR_TIERS = (
+    (3000, {5: 0.10, 4: 0.21, 3: 0.33, 2: 0.36}),
+    (2000, {5: 0.08, 4: 0.18, 3: 0.32, 2: 0.42}),
+    (1200, {5: 0.06, 4: 0.15, 3: 0.30, 2: 0.49}),
+    (420, {5: 0.04, 4: 0.12, 3: 0.28, 2: 0.56}),
+    (200, {5: 0.02, 4: 0.08, 3: 0.25, 2: 0.65}),
+    (0, {5: 0.01, 4: 0.07, 3: 0.22, 2: 0.70}),
+)
+
+# 重型人形星级档（客户端可选三档）。**自定义，非官方**（官方 15/45/40、
+# 20/60/20、25/75/0）。
+HEAVY_STAR_TIERS = {
+    1: {5: 0.18, 4: 0.47, 3: 0.35},
+    2: {5: 0.23, 4: 0.57, 3: 0.20},
+    3: {5: 0.30, 4: 0.70, 3: 0.00},
+}
+# 三档未实现：客户端档位字段未解（取证员未给出 input_level→档 的结论，
+# 工作区里也找不到 extract.open 的档位说明），固定按 1 档 18/47/35 出。
+HEAVY_STAR_TIER_USED = 1
+
+# 装备星级（按四项总和，降序查档）。**自定义，非官方**：官方平均
+# 6.5/15/30/48.5。重型/特殊同用这张表（池里 5★ 25 件，远超 5 件门槛）。
+EQUIP_STAR_TIERS = (
+    (2000, {5: 0.14, 4: 0.25, 3: 0.33, 2: 0.28}),
+    (1200, {5: 0.11, 4: 0.21, 3: 0.32, 2: 0.36}),
+    (580, {5: 0.08, 4: 0.17, 3: 0.30, 2: 0.45}),
+    (360, {5: 0.05, 4: 0.13, 3: 0.27, 2: 0.55}),
+    (0, {5: 0.03, 4: 0.10, 3: 0.17, 2: 0.70}),
+)
+
+# 枪种进池门槛（iop.js makeTdoll 的 if 条件，普通池口径）。签名统一为
+# (mp, ammo, mre, part, total)，键用 GFTool 枪种号。
+# type6(SG) 普通池恒 False：SG 只在重型出现（5005 obtain=1 里本来也没有
+# SG 行，双重保险）。
+GUN_GATES = {
+    1: lambda mp, ammo, mre, part, total: total <= 920,
+    2: lambda mp, ammo, mre, part, total: True,
+    3: lambda mp, ammo, mre, part, total: total >= 800,
+    4: lambda mp, ammo, mre, part, total: mp >= 300 and mre >= 300,
+    5: lambda mp, ammo, mre, part, total: (mp >= 400 and ammo >= 600
+                                          and part >= 300),
+    6: lambda mp, ammo, mre, part, total: False,
+}
+# 重型池门槛（iop.js makeTdoll_Heavy 的 if 条件，:690-837）：SG 用 ENV 给的
+# 门槛；SMG/AR 恒进；RF 要 4141（人力/口粮各 4000）；MG 要 4614（人力
+# 4000、弹药 6000、零件 4000）。重型池没有 HG（5005 obtain=2 无 type1 行）。
+GUN_GATES_HEAVY = {
+    1: lambda mp, ammo, mre, part, total: False,
+    2: lambda mp, ammo, mre, part, total: True,
+    3: lambda mp, ammo, mre, part, total: True,
+    4: lambda mp, ammo, mre, part, total: mp >= 4000 and mre >= 4000,
+    5: lambda mp, ammo, mre, part, total: (mp >= 4000 and ammo >= 6000
+                                          and part >= 4000),
+    6: lambda mp, ammo, mre, part, total: (mp >= 4000 and ammo >= 1000
+                                          and mre >= 6000 and part >= 3000),
+}
+
+
+def _mul_hg(mp, ammo, mre, part, total):
+    """iop.js getMul_HG（:487）：820-919→0.37、420-819→1、220-419→0.7、其余 0.37。"""
+    if 820 <= total < 920:
+        return 0.37
+    if 420 <= total < 820:
+        return 1.0
+    if 220 <= total < 420:
+        return 0.7
+    return 0.37
+
+
+def _mul_smg(mp, ammo, mre, part, total):
+    """iop.js getMul_SMG（:499）：≥1800→0.9、1000-1799→1、600-999→0.6、其余 0.3。"""
+    if total >= 1800:
+        return 0.9
+    if total >= 1000:
+        return 1.0
+    if total >= 600:
+        return 0.6
+    return 0.3
+
+
+def _mul_ar(mp, ammo, mre, part, total):
+    """iop.js getMul_AR（:511）：≥1000→1 否则 0.8；再 ammo<400 ×0.9、mre<400 ×0.9。"""
+    m = 1.0 if total >= 1000 else 0.8
+    if ammo < 400:
+        m *= 0.9
+    if mre < 400:
+        m *= 0.9
+    return m
+
+
+def _mul_rf(mp, ammo, mre, part, total):
+    """iop.js getMul_RF（:525）：≥1100→1、800-1099→0.7、其余 0.5；
+    再 mp<400 ×0.8、mre<400 ×0.8。"""
+    if total >= 1100:
+        m = 1.0
+    elif total >= 800:
+        m = 0.7
+    else:
+        m = 0.5
+    if mp < 400:
+        m *= 0.8
+    if mre < 400:
+        m *= 0.8
+    return m
+
+
+def _mul_mg(mp, ammo, mre, part, total):
+    """iop.js getMul_MG（:541）：≥1700→1 否则 0.8。"""
+    return 1.0 if total >= 1700 else 0.8
+
+
+def _mul_sg(mp, ammo, mre, part, total):
+    """iop.js getMul_SG（:549）：≥18000→1、17000-17999→0.8、其余 0.6；
+    再 ammo≤3000 ×1、3000<ammo≤5000 ×0.9、其余 ×0.8。
+
+    注意 iop.js 的 SG 块有 bug：它调 getMul_SG 算完 mul_sg，但列表项却是用
+    creatTdollInfo_SMG 压进去的，实际乘的是 SMG 乘数。这里按正确语义实现
+    ——SG 用自己的乘数。
+    """
+    if total >= 18000:
+        m = 1.0
+    elif total >= 17000:
+        m = 0.8
+    else:
+        m = 0.6
+    if ammo <= 3000:
+        return m
+    if ammo <= 5000:
+        return m * 0.9
+    return m * 0.8
+
+
+def _mul_smg_h(mp, ammo, mre, part, total):
+    """iop.js getMul_SMG_H（:566）：基数 3，按资源段递减。"""
+    if total >= 22000:
+        return 3 * 0.2
+    if total >= 18000:
+        return 3 * 0.4
+    if total >= 10000:
+        return 3 * 0.6
+    if total >= 7000:
+        return 3 * 0.8
+    return 3.0
+
+
+def _mul_ar_h(mp, ammo, mre, part, total):
+    """iop.js getMul_AR_H（:581）：基数 3，按资源段递减。"""
+    if total >= 22000:
+        return 3 * 0.15
+    if total >= 18000:
+        return 3 * 0.2
+    if total >= 15000:
+        return 3 * 0.3
+    if total >= 12000:
+        return 3 * 0.4
+    if total >= 10000:
+        return 3 * 0.6
+    if total >= 7000:
+        return 3 * 0.8
+    return 3.0
+
+
+def _mul_rf_h(mp, ammo, mre, part, total):
+    """iop.js getMul_RF_H（:600）：基数 3，按资源段递减。"""
+    if total >= 22000:
+        return 3 * 0.25
+    if total >= 18000:
+        return 3 * 0.35
+    if total >= 14000:
+        return 3 * 0.5
+    if total >= 12000:
+        return 3 * 0.7
+    return 3.0
+
+
+def _mul_mg_h(mp, ammo, mre, part, total):
+    """iop.js getMul_MG_H（:615）：基数 3，17000-17999 是满值段，其余递减。"""
+    if total >= 22000:
+        return 3 * 0.4
+    if total >= 20000:
+        return 3 * 0.6
+    if total >= 18000:
+        return 3 * 0.8
+    if total >= 17000:
+        return 3.0
+    return 3 * 0.8
+
+
+# 枪种乘数（乘在个体权重上；分值是模拟器作者的拟合，不是官方）。
+GUN_TYPE_MUL = {1: _mul_hg, 2: _mul_smg, 3: _mul_ar,
+                4: _mul_rf, 5: _mul_mg, 6: _mul_sg}
+GUN_TYPE_MUL_H = {1: _mul_hg, 2: _mul_smg_h, 3: _mul_ar_h,
+                  4: _mul_rf_h, 5: _mul_mg_h, 6: _mul_sg}
+
+# GFTool 个体权重表（tools/iop_weights.json，按 5005 id 索引）。两个候选：
+#   · 本地仓库：BASE=…/gfserver/server → …/gfserver/tools/iop_weights.json；
+#   · 设备部署：BASE=…/files/gfserver（handlers.py 同级）→ 先试
+#     …/files/tools/，再试 …/files/gfserver/tools/。
+# 都不在时走中位数兜底，不抛（不会让制造整单失败）。
+_IOP_WEIGHTS_CANDIDATES = (
+    os.path.join(os.path.dirname(BASE), "tools", "iop_weights.json"),
+    os.path.join(BASE, "tools", "iop_weights.json"),
+)
+_IOP_WEIGHTS = {"loaded": False, "guns": {}, "med": {}}
+
+
+def _median(vals):
+    if not vals:
+        return None
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    return float(s[mid]) if n % 2 else (s[mid - 1] + s[mid]) / 2.0
+
+
+def _iop_weights():
+    """iop_weights.json → {5005_id: (GFTool 枪种, 个体权重 w, 星)}（模块级缓存）。
+
+    按 _IOP_WEIGHTS_CANDIDATES 顺序找第一个存在的文件。缺文件/坏 JSON 不抛，
+    返回空 dict（调用侧全部走中位数/100 兜底）。具名键（'HK416'、'汤姆森'
+    一类，112 个）无法映射成 5005 id，直接跳过。
+    """
+    if _IOP_WEIGHTS["loaded"]:
+        return _IOP_WEIGHTS["guns"]
+    guns = {}
+    used = ""
+    for path in _IOP_WEIGHTS_CANDIDATES:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            raw = data.get("guns") if isinstance(data, dict) else None
+            for k, v in (raw or {}).items():
+                try:
+                    gid = int(k)
+                    gtype = int(v.get("type") or 0)
+                    w = float(v.get("w") or 0)
+                    star = int(v.get("star") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if gid > 0 and w > 0:
+                    guns[gid] = (gtype, w, star)
+            used = path
+            break
+        except (OSError, ValueError) as exc:
+            print("[develop] iop_weights 解析失败（%s）：%s"
+                  % (path, exc), flush=True)
+    if not used:
+        print("[develop] iop_weights 缺失（试过 %s）-> 全部走中位数兜底"
+              % (list(_IOP_WEIGHTS_CANDIDATES),), flush=True)
+    by_rt, by_r = {}, {}
+    for gtype, w, star in guns.values():
+        by_rt.setdefault((star, gtype), []).append(w)
+        by_r.setdefault(star, []).append(w)
+    med = {}
+    for key, vals in by_rt.items():
+        m = _median(vals)
+        if m:
+            med[key] = m
+    for key, vals in by_r.items():
+        m = _median(vals)
+        if m:
+            med[("r", key)] = m
+    _IOP_WEIGHTS["guns"] = guns
+    _IOP_WEIGHTS["med"] = med
+    _IOP_WEIGHTS["loaded"] = True
+    print("[develop] iop_weights 载入 %d 个 id（%s）"
+          % (len(guns), used or "-"), flush=True)
+    return guns
+
+
+def _iop_gun_weight(gun_id, rank, gtype):
+    """个体权重：命中用 iop w；否则同 (星, 枪种) 中位数 → 同星中位数 → 100。"""
+    try:
+        rec = _iop_weights().get(int(gun_id))
+    except (TypeError, ValueError):
+        rec = None
+    if rec and rec[1] > 0:
+        return float(rec[1])
+    med = _IOP_WEIGHTS.get("med") or {}
+    for key in ((rank, gtype), ("r", rank)):
+        v = med.get(key)
+        if v:
+            return float(v)
+    return 100.0
+
+
+def _wheel(weights):
+    """标准加权轮盘（权重和不必为 1）；空表/全 0 → 0。"""
+    total = 0.0
+    for w in weights.values():
+        if w and w > 0:
+            total += w
+    if total <= 0:
+        return 0
+    x = random.random() * total
+    acc = 0.0
+    last = 0
+    for k in sorted(weights):
+        w = weights[k]
+        if not w or w <= 0:
+            continue
+        last = k
+        acc += w
+        if x < acc:
+            return k
+    return last
+
+
+def _tier_weights(tiers, total):
+    """按总资源查档（tiers 已按下限降序）→ 该档星级权重表。"""
+    for lo, table in tiers:
+        if total >= lo:
+            return table
+    return tiers[-1][1]
+
+
+def _pick_gun_rank(total):
+    """普通人形星级：按四项总和查 GUN_STAR_TIERS 后标准轮盘。"""
+    return _wheel(_tier_weights(GUN_STAR_TIERS, total))
+
+
+def _pick_heavy_rank(tier=None):
+    """重型人形星级：HEAVY_STAR_TIERS 档位轮盘（档位固定 1 档，见常量注释）。"""
+    table = HEAVY_STAR_TIERS.get(tier or HEAVY_STAR_TIER_USED)
+    if not table:
+        table = HEAVY_STAR_TIERS[HEAVY_STAR_TIER_USED]
+    return _wheel(table)
+
+
+def _cost_quad(costs):
+    """成本四元组 → (mp, ammo, mre, part, total)；非 dict / 缺键按 0。"""
+    vals = []
+    for k in ("mp", "ammo", "mre", "part"):
+        try:
+            vals.append(max(0, int((costs or {}).get(k) or 0)))
+        except (TypeError, ValueError):
+            vals.append(0)
+    return vals[0], vals[1], vals[2], vals[3], sum(vals)
+
+
 # ---------------------------------------------------------------- 制造公式池（G10）
 # 公式 id 只用于日志/后续 recommended_formula_id 接入，**不改变任何响应键**。
 # 第二轮起：真公式池优先取 5068（StcRecommended_formula，见下方
@@ -11312,6 +11671,29 @@ GUN_TYPE_WEIGHTS = {1: 0.28, 2: 0.18, 4: 0.18, 3: 0.16, 5: 0.10, 6: 0.10}
 # special_*_input 的 "1:3,20:5,50:10" = input_level 达到阈值时使用的特殊投入档；
 # special_*_resource_range = "500,5000" 是特殊制造的资源区间（仅参考，不据此
 # 拒绝请求——客户端本地已经算好并扣除，服务端只按请求值记账）。
+# ------------------------------------------------------------- 妖精门槛/权重
+# 5115 的 col5 是 **type**（资源门槛分类），不是星级 —— 2026-11-16 用户澄清
+# 「妖精没有星级之分」。type1-4 恒进池；type5 是人力型门槛、type6 是弹药型。
+#
+# 门槛原配置 game_config_info special_fairy_resource_least =
+# "2000,500,2000,1000;500,2000,2000,1000"（人力型 2000/500/2000/1000、
+# 弹药型 500/2000/2000/1000）。用户要求「适当放宽」，改成下面这组：
+#   type5: mp>=1500 ammo>=500  mre>=1500 part>=800
+#   type6: mp>=500  ammo>=1500 mre>=1500 part>=800
+# 权重：type5/6 = 2、type1-4 = 1（用户要求特殊妖精更容易出），池内加权轮盘，
+# 不再有任何星级权重。
+FAIRY_GATES = {
+    1: lambda mp, ammo, mre, part, total: True,
+    2: lambda mp, ammo, mre, part, total: True,
+    3: lambda mp, ammo, mre, part, total: True,
+    4: lambda mp, ammo, mre, part, total: True,
+    5: lambda mp, ammo, mre, part, total: (mp >= 1500 and ammo >= 500
+                                          and mre >= 1500 and part >= 800),
+    6: lambda mp, ammo, mre, part, total: (mp >= 500 and ammo >= 1500
+                                          and mre >= 1500 and part >= 800),
+}
+FAIRY_TYPE_WEIGHTS = {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0, 5: 2.0, 6: 2.0}
+
 DEVELOP_FORMULAS = {
     "gun_normal": {"kind": "gun", "obtain": 1, "ranks": (2, 3, 4, 5),
                    "id": 0},
@@ -11325,11 +11707,11 @@ DEVELOP_FORMULAS = {
                     "id": 21},
     "equip_special": {"kind": "equip", "obtain": 3, "ranks": (3, 4, 5),
                       "id": 22},
-    "fairy_normal": {"kind": "fairy", "obtain": 0, "ranks": (1, 2, 3, 4, 5),
+    "fairy_normal": {"kind": "fairy", "obtain": 0,
                      "id": 10},
-    "fairy_heavy": {"kind": "fairy", "obtain": 0, "ranks": (2, 3, 4, 5),
+    "fairy_heavy": {"kind": "fairy", "obtain": 0,
                     "id": 11},
-    "fairy_special": {"kind": "fairy", "obtain": 0, "ranks": (3, 4, 5),
+    "fairy_special": {"kind": "fairy", "obtain": 0,
                       "id": 12},
 }
 # 5115（StcFairy）不在盘时的回退：fairy_id → (rank, skill_id, develop_duration)。
@@ -11701,27 +12083,39 @@ def _is_additional_row(row):
     return str(v).strip() == "1"
 
 
+def _gun_row_type(row):
+    """5005 行 → GFTool 枪种号（col9 是 HG/SMG/RF/AR/MG/SG 编号，AR/RF 互换）。"""
+    try:
+        return GUN_COL9_TO_TYPE.get(int(row[9]))
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
 def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
              costs=None):
-    """按公式池滚一个人形（5005 表）。
+    """按 GFTool 骨架滚一个人形（5005 表）。
 
-    第二轮：优先用 5068 的 preview 池（命中时）；未命中/解析失败回退旧口径：
-    - 旧池：obtain_ids 含 1/2/3（只是建造来源近似，不是池标记）；
-    - 只从基础池滚（id<9000，MOD/换弹皮肤枪不可建造）；联动人形
-      （col47 is_additional）剔除，不得出池（用户口径 2026-11-16）；
-    - 同 (rank, type) 桶内均匀；枪种先在**当前公式池（flagged，5068 命中时
-      为 narrowed 池）实际存在的枪种集合**上按 GUN_TYPE_WEIGHTS 的相对比例
-      归一化后抽取——普通池（obtain=1）无 SG（type6），固定 6 枪种权重会让
-      SG 的 10% 落空、被桶回退摊给同星级全枪种；重型池 SG 按 10% 基准比例
-      参与归一化；
-    - 星级概率：普通按总资源上升（旧口径），重型/特殊按 _formula_rank_weights。
-    5005 列：r[9]=type r[10]=rank r[11]=建造秒 r[49]=obtain_ids。
+    2026-11-16 逻辑重写（用户拍板，骨架取自 iop.js）：
+    - 星级：普通/特殊按四项总和查 GUN_STAR_TIERS（自定义，非官方）后标准
+      轮盘；重型按 HEAVY_STAR_TIERS（当前固定 1 档，三档未实现）。
+    - 候选枪种：满足 GUN_GATES（重型用 GUN_GATES_HEAVY）的枪种集合。普通
+      池 type6(SG) 恒不进（SG 只在重型出），5005 obtain=1 本来也没有 SG 行。
+    - 池：flagged 里 rank 命中、枪种在候选集内、且非联动（col47）的行。
+    - 权重：_iop_gun_weight(id, rank, gtype) × GUN_TYPE_MUL[gtype](资源)。
+      个体权重来自 tools/iop_weights.json（GFTool 的 creatTdollInfo_* w），
+      缺文件/缺 id 时走同 (星,枪种) 中位数 → 同星中位数 → 100。
+    - 空池兜底（每次打日志）：先退到同 rank 任意枪种，再退到原 flagged 池。
+    - 保留 5068 narrowed 池与 _obtain_flags 过滤（未动）。
+    5005 列：r[9]=type(AR/RF 与 GFTool 互换) r[10]=rank r[11]=建造秒
+    r[49]=obtain_ids。
     """
     req = {"input_level": input_level, "build_heavy": build_heavy}
     formula, lv, _special = _formula_of("gun", req, costs)
     rows = [r for r in _stc_rows("5005")
             if r and int(r[0]) < 9000 and not _is_additional_row(r)]
-    total = max(0, int(mp or 0)) + int(ammo or 0) + int(mre or 0) + int(part or 0)
+    cmp_, ammo_, mre_, part_, total = _cost_quad(
+        {"mp": mp, "ammo": ammo, "mre": mre, "part": part})
+    heavy = bool(int(build_heavy or 0)) or formula["obtain"] == 2
     flagged = [r for r in rows
                if str(formula["obtain"]) in _obtain_flags(r, 49)]
     stc_row = formula.get("stc_5068")
@@ -11733,52 +12127,77 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
         else:
             print("[develop] 5068 row=%s preview 无有效 5005 id -> 回退旧池"
                   % stc_row.get("id"), flush=True)
-    if formula["obtain"] == 1:
-        p5 = min(0.12, max(0.0, (total - 5400) / 24000.0))
-        p4 = min(0.35, max(0.05, 0.05 + (total - 1200) / 9000.0))
-        p2 = max(0.0, 1.0 - p5 - p4 - 0.35)
-        weights = {2: p2, 3: 0.35, 4: p4, 5: p5}
+
+    # 星级
+    if heavy:
+        rank = _pick_heavy_rank()
     else:
-        weights = _formula_rank_weights(formula)
-    rank = _pick_rank(weights, total)
-    # 枪种在当前公式池实际存在的枪种集合上按 GUN_TYPE_WEIGHTS 相对比例
-    # 归一化后抽取（第三轮，用户口径 2026-11-16）：普通池无 SG，固定
-    # 6 枪种权重会让 SG 份额落空；重型池 SG 按 10% 基准比例参与。
-    types_in_pool = set()
-    for r in flagged:
+        rank = _pick_gun_rank(total)
+
+    # 候选枪种（门槛）+ 乘数
+    gates = GUN_GATES_HEAVY if heavy else GUN_GATES
+    muls = GUN_TYPE_MUL_H if heavy else GUN_TYPE_MUL
+    args = (cmp_, ammo_, mre_, part_, total)
+    cand = set()
+    for t, gate in gates.items():
         try:
-            types_in_pool.add(int(r[9]))
-        except (IndexError, TypeError, ValueError):
+            if gate(*args):
+                cand.add(t)
+        except (TypeError, ValueError):
             continue
-    wsum = sum(w for t, w in GUN_TYPE_WEIGHTS.items()
-               if t in types_in_pool)
-    tw = random.random()
-    acc = 0.0
-    gtype = 1
-    if wsum > 0:
-        last_t = 1
-        for t, w in GUN_TYPE_WEIGHTS.items():
-            if t not in types_in_pool:
+
+    def _weighted_pool(rows_in):
+        w = {}
+        for r in rows_in:
+            gtype = _gun_row_type(r)
+            if gtype not in cand:
                 continue
-            last_t = t
-            acc += w / wsum
-            if tw < acc:
-                gtype = t
-                break
-        else:
-            gtype = last_t   # 浮点尾差兜底：归到最后一个参与枪种
-    pool = [r for r in flagged if int(r[10]) == rank and int(r[9]) == gtype]
-    if not pool:
-        pool = [r for r in flagged if int(r[10]) == rank]
-    if not pool:
-        pool = flagged or [r for r in rows if int(r[10]) == rank] or rows
-    if not pool:
-        return 0
-    pick = random.choice(pool)
-    print("[develop] formula=%s lv=%s heavy=%s costs=%s -> gun=%s rank=%s "
-          "type=%s dur=%s" % (formula["id"], lv, build_heavy, costs,
-                              pick[0], pick[10], pick[9],
-                              _develop_duration("gun", pick[0])), flush=True)
+            try:
+                gid = int(r[0])
+            except (IndexError, TypeError, ValueError):
+                continue
+            base = _iop_gun_weight(gid, rank, gtype)
+            mul = muls.get(gtype)
+            try:
+                m = mul(*args) if mul else 1.0
+            except (TypeError, ValueError):
+                m = 1.0
+            w[gid] = base * m
+        return w
+
+    same_rank = [r for r in flagged if int(r[10]) == rank]
+    w = _weighted_pool(same_rank)
+    picked_id = _wheel(w) if w else 0
+    if not picked_id:
+        print("[develop] 空池兜底1：rank=%s 候选枪种=%s heavy=%s 资源=%s "
+              "-> 退到同 rank 任意枪种" % (rank, sorted(cand), heavy, args),
+              flush=True)
+        pool = same_rank
+        if not pool:
+            print("[develop] 空池兜底2：rank=%s 在 flagged(%d 行) 里没有 "
+                  "-> 退到原 flagged 池任意 rank"
+                  % (rank, len(flagged)), flush=True)
+            pool = flagged or [r for r in rows if int(r[10]) == rank] or rows
+        if not pool:
+            return 0
+        pick = random.choice(pool)
+    else:
+        pick = None
+        for r in same_rank:
+            try:
+                if int(r[0]) == picked_id:
+                    pick = r
+                    break
+            except (IndexError, TypeError, ValueError):
+                continue
+        if pick is None:
+            pick = random.choice(same_rank)
+    print("[develop] formula=%s lv=%s heavy=%s tier=%s costs=%s -> gun=%s "
+          "rank=%s type=%s(GFTool) col9=%s dur=%s"
+          % (formula["id"], lv, heavy,
+             HEAVY_STAR_TIER_USED if heavy else "-", costs, pick[0],
+             pick[10], _gun_row_type(pick), pick[9],
+             _develop_duration("gun", pick[0])), flush=True)
     return pick[0]
 
 
@@ -13631,52 +14050,74 @@ def _fairy_exp_value(row):
     return max(0, int(math.floor(base * ratio + 1e-9)))
 
 
-def _fairy_pool(d, ranks=(1, 2, 3, 4, 5)):
-    """妖精制造出货池 = 5115（StcFairy）的常规妖精全池（G10 纠偏）。
+def _fairy_pool(d=None):
+    """妖精制造出货池 = 5115（StcFairy）里 obtain_ids(col34) 含 '39' 的行。
 
-    旧实现先取 L1 fairy_collect_info（已收集的 39 个）——新妖精永远滚不出，
-    是闭环池。现在只用静态表：fairy_id < 1000（1000+ 是 offset_fairy_id=1000
-    的特殊妖精），再按公式的 rank 区间过滤；5115 不在盘时用
-    _FAIRY_TABLE_FALLBACK（54 行，逐行来自 stc_package.zip 的 5115.stc）。
+    2026-11-16 纠错（用户澄清「妖精没有星级之分」）：5115 的 col5 是
+    **type**（资源门槛分类），不是 rank。旧实现按 col5 当星级过滤 + 按
+    0<fid<1000 过滤，都是错的：
+      · 建造池 = obtain_ids 含 '39' 的 20 只（其余 5115,0 / 512,0 /
+        303,317 是活动或联动，空串是测试行）；
+      · 不再按 0<fid<1000 过滤（那是 offset_fairy_id 的误用）。
+    返回 [(fairy_id, type)]；5115 不在盘时返回空（调用侧回退）。
     """
     out = []
     ids = set()
     for r in _stc_rows("5115"):
         try:
-            fid, rank = int(r[0]), int(r[5])
+            fid, ftype = int(r[0]), int(r[5])
         except (IndexError, TypeError, ValueError):
             continue
-        if 0 < fid < 1000 and rank in ranks and fid not in ids:
+        if "39" not in _obtain_flags(r, 34):
+            continue
+        if fid not in ids:
             ids.add(fid)
-            out.append((fid, rank))
-    if not out:
-        for fid, info in _FAIRY_TABLE_FALLBACK.items():
-            if 0 < fid < 1000 and info[0] in ranks and fid not in ids:
-                ids.add(fid)
-                out.append((fid, info[0]))
+            out.append((fid, ftype))
     return out
 
 
 def roll_fairy_id(d, input_level=0, build_heavy=0, costs=None):
-    """妖精制造出货（G10）：5115 全池按公式 rank 过滤，不再依赖已收集列表。"""
+    """妖精制造出货（2026-11-16 重写）：obtain=39 池按 type 门槛加权。
+
+    · 池 = 5115 里 obtain_ids 含 '39' 的 20 只（无星级概念）；
+    · type1-4 恒进池；type5 需人力型门槛、type6 需弹药型门槛（FAIRY_GATES，
+      门槛已按用户要求放宽，见常量注释）；
+    · 权重：type5/6 = 2，type1-4 = 1（用户要求特殊妖精更容易出），池内
+      加权轮盘；不再有任何星级权重。
+    · _formula_of 仍保留，只为取 develop_duration 与日志，不影响选池。
+    """
     formula, lv, _special = _formula_of("fairy",
                                         {"input_level": input_level,
                                          "build_heavy": build_heavy}, costs)
-    ranks = formula.get("ranks") or (1, 2, 3, 4, 5)
-    pool = _fairy_pool(d, ranks)
+    pool = _fairy_pool(d)
     if not pool:
-        pool = _fairy_pool(d, (1, 2, 3, 4, 5))
-    if not pool:
+        print("[develop] 妖精池为空（5115 不在盘或 obtain=39 无行）", flush=True)
         return 1
-    weights = _formula_rank_weights(formula)
-    rank = _pick_rank(weights) if weights else 0
-    narrowed = [fid for fid, rk in pool if rk == rank]
-    if not narrowed:
-        narrowed = [fid for fid, _rk in pool]
-    fid = random.choice(narrowed)
-    print("[develop] formula=%s lv=%s heavy=%s costs=%s -> fairy=%s rank=%s "
+    mp, ammo, mre, part, total = _cost_quad(costs)
+    weights = {}
+    for fid, ftype in pool:
+        gate = FAIRY_GATES.get(ftype)
+        try:
+            if gate is not None and not gate(mp, ammo, mre, part, total):
+                continue
+        except (TypeError, ValueError):
+            continue
+        weights[fid] = FAIRY_TYPE_WEIGHTS.get(ftype, 1.0)
+    if not weights:
+        # 门槛把 20 只全挡掉（资源极低）→ 退到 type1-4（恒进池）并打日志
+        for fid, ftype in pool:
+            if ftype in (1, 2, 3, 4):
+                weights[fid] = 1.0
+        print("[develop] 妖精门槛全挡（资源=%s）-> 退到 type1-4 池 %d 只"
+              % ((mp, ammo, mre, part), len(weights)), flush=True)
+    if not weights:
+        weights = dict((fid, 1.0) for fid, _t in pool)
+    fid = _wheel(weights)
+    if not fid:
+        return 1
+    print("[develop] formula=%s lv=%s heavy=%s costs=%s -> fairy=%s type=%s "
           "dur=%s" % (formula["id"], lv, build_heavy, costs, fid,
-                      (_fairy_table_row(fid) or (0, "", 0))[0],
+                      dict(pool).get(fid),
                       _develop_duration("fairy", fid)), flush=True)
     return fid
 
@@ -15519,6 +15960,14 @@ def _equip_initial_raw(lo, hi):
                      / float(hi - lo)))
 
 
+def _equip_row_rank(row):
+    """5038 行 → 星级（col3）；解析失败返回 0。"""
+    try:
+        return int(row[3])
+    except (IndexError, TypeError, ValueError):
+        return 0
+
+
 def roll_equip_id(input_level=0, build_heavy=0, costs=None):
     """装备制造出货：只从 5038（StcEquip）滚。
 
@@ -15532,6 +15981,12 @@ def roll_equip_id(input_level=0, build_heavy=0, costs=None):
     formula, lv, _special = _formula_of("equip", {"input_level": input_level,
                                                   "build_heavy": build_heavy},
                                        costs)
+    # 星级统一走 EQUIP_STAR_TIERS（2026-11-16）。5068 命中时只把它的
+    # preview 当**候选池来源**，星级仍由新表决定并收窄该池——否则 5068
+    # 自带的星级权重会把新表整体架空（实测 150×4 时 5★ 出到 33%，断言
+    # 要求 5%-12%）。
+    _cmp, _ammo, _mre, _part, etotal = _cost_quad(costs)
+    rank = _wheel(_tier_weights(EQUIP_STAR_TIERS, etotal))
     stc_row = formula.get("stc_5068")
     if stc_row is not None:
         weights = _formula_5068_equip_pool(stc_row)
@@ -15541,27 +15996,25 @@ def roll_equip_id(input_level=0, build_heavy=0, costs=None):
                 by_id[int(r[0])] = r
             except (IndexError, TypeError, ValueError):
                 continue
-        pool = [(by_id[i], w) for i, w in weights.items() if i in by_id]
+        pool = [(by_id[i], w) for i, w in weights.items()
+                if i in by_id and _equip_row_rank(by_id[i]) == rank]
         if pool:
             pick = random.choices([r for r, _w in pool],
                                   weights=[w for _r, w in pool], k=1)[0]
-            print("[develop] formula=5068:%s lv=%s heavy=%s costs=%s -> "
+            print("[develop] formula=5068:%s lv=%s heavy=%s total=%s -> "
                   "equip=%s rank=%s category=%s dur=%s"
-                  % (stc_row.get("id"), lv, build_heavy, costs, pick[0],
+                  % (stc_row.get("id"), lv, build_heavy, etotal, pick[0],
                      pick[3], pick[4], _develop_duration("equip", pick[0])),
                   flush=True)
             return int(pick[0])
-        print("[develop] 5068 row=%s preview 无有效 5038 id -> 回退旧池"
-              % stc_row.get("id"), flush=True)
+        print("[develop] 5068 row=%s 在 rank=%s 下 preview 无有效 5038 id -> "
+              "回退 5038 obtain=3 池" % (stc_row.get("id"), rank), flush=True)
     rows = [r for r in _stc_rows("5038")
             if str(3) in _obtain_flags(r, 51)]
     if not rows:
         rows = [r for r in _stc_rows("5038") if int(r[0]) > 0]
-    ranks = formula.get("ranks") or (2, 3, 4, 5)
-    weights = _formula_rank_weights(formula)
-    if formula["obtain"] == 3 and ranks[0] == 2:
-        weights = {2: 0.50, 3: 0.35, 4: 0.12, 5: 0.03}
-    rank = _pick_rank(weights)
+    # 星级已在上方按 EQUIP_STAR_TIERS 定好（重型/特殊与普通同用这张表：
+    # 制造池 65 行里 5★ 有 25 件，远多于 5 件门槛，不会抽空）。
     pool = []
     for r in rows:
         try:
@@ -15573,14 +16026,17 @@ def roll_equip_id(input_level=0, build_heavy=0, costs=None):
         except (IndexError, TypeError, ValueError):
             continue
     if not pool:
-        pool = [r for r in rows if int(r[3]) in ranks]
+        # 空池兜底：该星在池里没有行 → 退到全池任意星级（打日志）
+        print("[develop] 装备空池兜底：rank=%s 在 obtain=3 池(%d 行) 里无行 "
+              "-> 退到全池" % (rank, len(rows)), flush=True)
+        pool = [r for r in rows if int(r[3]) in (2, 3, 4, 5)]
     if not pool:
         pool = rows
     if not pool:
         return 0
     pick = random.choice(pool)
-    print("[develop] formula=%s lv=%s heavy=%s costs=%s -> equip=%s rank=%s "
-          "category=%s dur=%s" % (formula["id"], lv, build_heavy, costs,
+    print("[develop] formula=%s lv=%s heavy=%s total=%s -> equip=%s rank=%s "
+          "category=%s dur=%s" % (formula["id"], lv, build_heavy, etotal,
                                   pick[0], pick[3], pick[4],
                                   _develop_duration("equip", pick[0])),
           flush=True)
