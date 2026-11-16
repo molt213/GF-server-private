@@ -54,6 +54,25 @@ server/resp_*.txt
 docs/_*
 docs/*.bak
 
+# —— tools 调试残留（按「只收代码与工具脚本」口径）——
+# _round2/_round3/_m33verify 等临时工作目录、_xxx.txt 调试输出、
+# 反编译产物(classes.dex/game_smali)、CA 证书私钥，一律不进库。
+tools/_*
+tools/*.txt
+tools/*.err
+tools/*.dex
+tools/*.pem
+tools/*.class
+tools/apex_work/
+tools/build/
+tools/*_smali/
+
+# —— 截图与玩家存档备份 ——
+docs/shots_*/
+docs/l1_*.json
+docs/l1.*.json
+docs/battle_state_*.json
+
 # —— 编辑器 ——
 .vscode/
 .idea/
