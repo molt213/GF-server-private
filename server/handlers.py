@@ -12444,14 +12444,36 @@ def develop_multi_gun(uid, req):
     elif quick:
         for s, grow in res.get("qrows") or []:
             gid = int(grow.get("gun_id") or 0)
+            # 两个字段都必须是 **JSON 字符串**：94913 0x27dd81c/0x27dd880 对
+            # `gun_with_user_id` 与 `gun_id` 都调 JsonData::op_Explicit（string
+            # 重载，随后 Convert::ToInt64 / ToInt32）。给 int 会抛
+            # `InvalidCastException: Instance of JsonData doesn't hold a string`
+            # （2026-11-17 实机 crashlog 证）。口径同 _gun_develop_resp:11024。
             gun_ids.append({
                 "id": gid, "slot": int(s),
                 "gun_with_user_add": {"gun_with_user_id": str(grow.get("id")),
-                                      "gun_id": gid}})
+                                      "gun_id": str(gid)}})
     else:
         for s, gid in res.get("built") or []:
             gun_ids.append({"id": int(gid), "slot": int(s)})
     d = state.load()
+    if quick:
+        # 快速分支响应根 = **数组**（94913 0x27dd478：isQuick==1 时先把响应根
+        # 当数组取 Count，再逐项读 json[i]["gun_with_user_add"]["gun_with_user_id"]
+        # 与 ["gun_id"]；根若是对象，json[0] 取到的是 gun_ids 数组 →
+        # LitJson EnsureDictionary 抛 InvalidOperationException → 界面不刷新）。
+        # 长度必须 = developNum；未落账项给 gun_with_user_id "0" / gun_id 0
+        # （与下方非快速兜底的 id=0 同口径：表示本单未扣款未出枪）。
+        qlist = []
+        for row in gun_ids:
+            gwa = row.get("gun_with_user_add")
+            if not isinstance(gwa, dict):
+                gwa = {"gun_with_user_id": "0", "gun_id": "0"}
+            qlist.append({"gun_with_user_add": gwa})
+        while len(qlist) < num:
+            qlist.append({"gun_with_user_add": {"gun_with_user_id": "0",
+                                                "gun_id": "0"}})
+        return qlist
     return {"gun_ids": gun_ids,
             "develop_act_info": d.get("develop_act_info", []),
             "outhouse_establish_info": d.get("outhouse_establish_info", []),
