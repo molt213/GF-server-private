@@ -275,9 +275,20 @@ id 序列）。单条失败只跳过自己，不影响导出。
 重建 exe（在 `tools/` 下）：
 
 ```
-python -m PyInstaller --onefile --console --uac-admin --name GFOfficialExport --paths . ^
-  GFOfficialExport.spec
+python -m PyInstaller --clean --noconfirm GFOfficialExport.spec
 ```
+
+产物落在 `tools/dist/GFOfficialExport.exe`。**它只是构建产物，不是分发副本** ——
+用户实际运行的是仓库根目录的 `GF存档导出.exe`（`*.exe` 在 `.gitignore` 里，
+不入库）。**每次重打后必须覆盖过去**，否则用户跑的还是旧版：
+
+```powershell
+cp -f tools/dist/GFOfficialExport.exe "GF存档导出.exe"
+```
+
+核对方式：两边 sha256 必须相同，再跑一次 `.\GF存档导出.exe --selftest`
+（应输出「模板 32 键 / baseline 83 项 / item_ids 3314 项 / 自检通过」）。
+2026-11-18 就因为只重打了 `tools/dist/` 而没同步根目录，用户手上一直是 11/13 的旧版。
 
 三个数据文件由 `GFOfficialExport.spec` 的 `datas` 提供，路径基于 spec 里的
 `SPECPATH` 拼（`os.path.join(SPECPATH, 'savepack', 'official_template.json')` 这类），
