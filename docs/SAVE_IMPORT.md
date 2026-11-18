@@ -278,8 +278,8 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 
 | # | 键 | 处置值 | 理由 |
 |---|---|---|---|
-| 1 | `furniture_with_user_info` | 按目标号 `furniture_collect_info` 重建 N 行 | 不能留空，见 5.2 |
-| 2 | `furniture_id_seq` | `N`（= collect 行数） | 家具实例 id 序列，跟 1 走 |
+| 1 | `furniture_with_user_info` | **原样保留**（每一件实例 + `dorm`/`x`/`y` 摆放） | 要继承的东西，见 5.2 |
+| 2 | `furniture_id_seq` | `max(源 seq, max(行 id))` | 家具实例 id 序列，跟 1 走 |
 | 3 | `equip_preset_info` | `[]` | 内含 `gun_with_user_id`（模板原值 419284751 / 450429007）、`equips.equipN` 实例 id |
 | 4 | `sangvis_preset_info` | `[]` | 内含 `sangvis_with_user_id`（模板原值 11808446） |
 | 5 | `squad_skill_slot` | `{}` | 死键（服务端无消费点），但也带实例 id |
@@ -322,20 +322,32 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 > `normalize.py` 只改行级 `user_id`（第 4 节），**碰不到**上面这些嵌套实例 id ——
 > 所以必须由 sanitize 单独处理，不能指望 normalize。
 
-### 5.2 家具为什么不能留空
+### 5.2 家具为什么不重建、但要防「空表」
 
-`furniture_with_user_info` 为空会触发 `handlers._ensure_furniture`（`handlers.py:541-586`）
-生成 2544 行默认家具，并**覆盖** `furniture_collect_info` / `dorm_score_info` ——
-目标号真实的家具收藏会被冲掉。所以按目标号自己的 `furniture_collect_info`
-（Index/index 的 83 键之一、真实数据，行结构只有 `{"furniture_id": "<id>"}`）重建：
+两张表的语义**不是**一回事：
 
-```
-每行 {"dorm":"0","furniture_id":<collect 的 id>,"id":str(1..N),"x":-1,"y":-1}
-furniture_id_seq = N   （N = collect 行数）
-```
+| 键 | 是什么 | 实测规模（某号） |
+|---|---|---|
+| `furniture_collect_info` | **种类图鉴**：每种 1 行，只有 `furniture_id` | 889 种 |
+| `furniture_with_user_info` | **每一件实例**：同款可多件，每行带 `id` / `dorm` / `x` / `y` | 2980 件 |
 
-`dorm 0` / `x,y = -1` 是收纳库口径（未摆放），与 `_ensure_furniture` 同一约定。
-**只有 collect 本身为空**（目标号真没家具）才留空，让服务端按新号初始化。
+同一号里 401 个种类有多件（单款最多 48 件），其中 **560 件已摆放在 16 个房间**
+（1–10 号 + 101–106 号），坐标是真实的（例如
+`{"dorm":"7","furniture_id":"201","id":"14224052","x":"14","y":"4"}`）。
+
+所以**不能**按 collect 每种造一行 —— 那会把 2980 件砍成 889 件，并把 560 行摆放
+全抹成收纳库。正确做法是**原样保留**实例与摆放，只校准
+`furniture_id_seq = max(源 seq, max(行 id))`。
+
+**唯一要防的是「源家具为空」**：空表会触发 `handlers._ensure_furniture`
+（`handlers.py:541-586`）生成 2544 行默认家具，并**覆盖**
+`furniture_collect_info` / `dorm_score_info`。所以源为空时才按 collect 每种一行兜底
+（收纳库口径 `dorm=0` / `x=y=-1`）。反过来说，`_ensure_furniture` 的早退条件正是
+`furniture_with_user_info` 非空，所以保留原样不会触发它。
+
+实测（`save-2184747-20261118`）：sanitize 前后家具 **2980 件 / 560 行摆放 /
+seq 44120093 逐字节不变**，洗掉的是 19 个其它键（战令 / 兵棋 / 灰域 / 预设 /
+宿舍 / 凭据），审计 high 从 29 降到 0。
 
 ### 5.3 灰域进度必然归零（协议限制，不是取舍）
 

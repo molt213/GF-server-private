@@ -8,12 +8,13 @@
 四类检查
 --------
 1. 账号私有键：按 PRIVATE_KEYS（32 键）逐键看值。空（{} / [] / 0 / ""）算干净。
-   两个按真实语义判定的例外（不是「留空」，而是「换成本号的」）：
+   两个例外（不是「留空」，而是「必须有且自洽」）：
      * `dorm_build_coin_current_room` —— "1"（默认宿舍房号）算干净；
-     * `furniture_with_user_info` / `furniture_id_seq` —— 干净标准是
-       「与本号 furniture_collect_info 的重建结果一致」，见 check_private_keys。
-       它们**本来就不该为空**：空表会让 handlers._ensure_furniture 生成
-       2544 行默认家具并覆盖 collect / dorm_score（handlers.py:541-586）。
+     * `furniture_with_user_info` / `furniture_id_seq` —— **不清**（要继承
+       导出者的家具与摆放），判的是结构自洽：非空、seq == max(行 id)、
+       每行 furniture_id 都在本号 collect 图鉴里，见 check_furniture。
+       它们也不能为空：空表会让 handlers._ensure_furniture 生成 2544 行
+       默认家具并覆盖 collect / dorm_score（handlers.py:541-586）。
 2. 实例 id 引用：递归扫 l1，报出 gun_with_user_id / sangvis_with_user_id /
    squad_with_user_id、equips.equip1|2|3、squad_skill_slot.*.id 的出现位置与值。
    **排除** furniture_with_user_info 行内的 id / furniture_id —— 那是家具实例，
@@ -200,25 +201,6 @@ def _render_path(segs) -> str:
 
 
 # ------------------------------------------------------------------ 1) 私有键
-def rebuild_furniture(l1: dict) -> list:
-    """按本号 furniture_collect_info 重建家具行（口径同 official.py:496-524）。
-
-    每行 {"dorm":"0","furniture_id":<collect 的 id>,"id":str(1..N),"x":-1,"y":-1}。
-    """
-    collect = l1.get("furniture_collect_info")
-    rows = []
-    if isinstance(collect, list):
-        for row in collect:
-            if not isinstance(row, dict):
-                continue
-            fid = row.get("furniture_id")
-            if fid is None or str(fid) == "":
-                continue
-            rows.append({"dorm": "0", "furniture_id": str(fid),
-                         "id": str(len(rows) + 1), "x": -1, "y": -1})
-    return rows
-
-
 def _as_int(value):
     """尽量取整数；取不到返回 None（0 与 None 要区分开）。"""
     if isinstance(value, bool):
@@ -235,67 +217,85 @@ def _as_int(value):
 
 
 def check_furniture(l1: dict) -> list:
-    """家具两键：必须等于「本号 collect 重建」的结果，而不是必须为空。"""
+    """家具两键：**不清**（要继承），判的是「结构自洽」。
+
+    2026-11-18 定案（真实包实测）：`furniture_collect_info` 是**种类图鉴**
+    （每种 1 行、只有 furniture_id，某号 889 种），`furniture_with_user_info`
+    是**每一件实例**（同款可多件、每行带 dorm/x/y，同一号 2980 件、单款最多
+    48 件、560 件已摆放）。所以「必须等于 collect 重建结果」是错的判据 ——
+    按那种口径重建会把 2980 件砍成 889 件、并把摆放全抹成收纳库。
+
+    现在判四件事：
+      1. 存在且是 list；
+      2. 非空（空表会让服务端 `_ensure_furniture` 生成 2544 行默认家具并覆盖
+         collect / dorm_score；只有本号 collect 也为空才允许空）；
+      3. `furniture_id_seq` == max(行 id)（服务端按它续编新实例，不匹配会撞 id）；
+      4. 每行的 furniture_id 都能在本号 collect 图鉴里找到。
+    """
     findings = []
     collect = l1.get("furniture_collect_info")
-    collect_rows = collect if isinstance(collect, list) else []
-    expect = rebuild_furniture(l1)
-    expect_seq = len(expect)
+    collect_ids = set()
+    if isinstance(collect, list):
+        for row in collect:
+            if isinstance(row, dict) and row.get("furniture_id") is not None:
+                collect_ids.add(str(row["furniture_id"]))
 
-    # --- furniture_with_user_info
+    rows = l1.get(FURNITURE_ROOT)
+    max_id = 0
+    unknown = []
     if FURNITURE_ROOT not in l1:
         findings.append(_finding(
             "info", "private_key", "l1#%s" % FURNITURE_ROOT, None,
-            "键缺失（无法判断是否为本号重建结果）"))
-    else:
-        rows = l1[FURNITURE_ROOT]
-        if not isinstance(rows, list):
+            "键缺失（无法判断结构是否自洽）"))
+    elif not isinstance(rows, list):
+        findings.append(_finding(
+            "high", "private_key", "l1#%s" % FURNITURE_ROOT, rows,
+            "类型不是 list"))
+    elif not rows:
+        if collect_ids:
             findings.append(_finding(
                 "high", "private_key", "l1#%s" % FURNITURE_ROOT, rows,
-                "类型不是 list"))
-        elif not rows:
-            # 只有目标号确实没有家具时才允许空；否则空表会让服务端
-            # _ensure_furniture 生成 2544 行默认家具并覆盖 collect。
-            if expect:
-                findings.append(_finding(
-                    "high", "private_key", "l1#%s" % FURNITURE_ROOT, rows,
-                    "空表但本号 collect 有 %d 行：服务端会生成默认家具并覆盖 "
-                    "furniture_collect_info / dorm_score_info"
-                    % expect_seq))
-            else:
-                findings.append(_finding(
-                    "info", "private_key", "l1#%s" % FURNITURE_ROOT, rows,
-                    "空表且本号 collect 也为空：允许（服务端按新号初始化）"))
-        elif rows == expect:
-            pass                      # 与本号重建结果逐行一致 → 干净
+                "空表但本号 collect 有 %d 种：服务端会生成 2544 行默认家具并"
+                "覆盖 furniture_collect_info / dorm_score_info"
+                % len(collect_ids)))
         else:
-            extra = len(rows) - expect_seq
-            detail = ("与本号 collect 重建结果不一致（实际 %d 行 / 期望 %d 行"
-                      % (len(rows), expect_seq))
-            if extra > 0:
-                detail += "，多出 %d 行" % extra
-            detail += "）：疑似导出者自己的家具"
+            findings.append(_finding(
+                "info", "private_key", "l1#%s" % FURNITURE_ROOT, rows,
+                "空表且本号 collect 也为空：允许（服务端按新号初始化）"))
+    else:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            n = _as_int(row.get("id"))
+            if n is not None:
+                max_id = max(max_id, n)
+            fid = row.get("furniture_id")
+            if collect_ids and fid is not None and str(fid) not in collect_ids:
+                unknown.append(str(fid))
+        if unknown:
+            uniq = sorted(set(unknown))
             findings.append(_finding(
                 "high", "private_key", "l1#%s" % FURNITURE_ROOT,
-                "list %d 项（期望 %d 项）" % (len(rows), expect_seq), detail))
+                "list %d 项" % len(rows),
+                "有 %d 件的 furniture_id 不在本号 collect 图鉴里：%s"
+                % (len(uniq), ", ".join(uniq[:8]))))
 
-    # --- furniture_id_seq
     if "furniture_id_seq" not in l1:
         findings.append(_finding(
             "info", "private_key", "l1#furniture_id_seq", None,
-            "键缺失（无法判断是否为本号重建结果）"))
+            "键缺失（无法判断是否与 max(id) 自洽）"))
     else:
         seq = l1["furniture_id_seq"]
         seq_num = _as_int(seq)
         if seq_num is None:
             findings.append(_finding(
                 "high", "private_key", "l1#furniture_id_seq", seq,
-                "不是整数（应为本号 collect 行数）"))
-        elif seq_num != expect_seq:
+                "不是整数（应为 max(家具行 id)）"))
+        elif isinstance(rows, list) and rows and seq_num != max_id:
             findings.append(_finding(
                 "high", "private_key", "l1#furniture_id_seq", seq,
-                "期望 %d（本号 collect 行数），实际 %s：指向导出者的实例序列"
-                % (expect_seq, seq_num)))
+                "应为 max(家具行 id)=%d，实际 %s：服务端续编新家具会撞 id"
+                % (max_id, seq_num)))
     return findings
 
 

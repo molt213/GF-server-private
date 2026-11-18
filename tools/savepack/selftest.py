@@ -986,17 +986,19 @@ def s18(ctx: Ctx):
 
     applied = official.sanitize_for_export(l1)
 
-    # 1) 家具：按本号 collect 重建 5 行，收纳库口径
+    # 1) 家具：**不清** —— 每一件实例与摆放原样保留，只校准 seq。
+    #    collect 是「种类图鉴」（每种 1 行），with_user_info 是「每一件」
+    #    （同款可多件 + dorm/x/y），拿前者重建会把 3205 件砍成 5 件。
     furn = l1["furniture_with_user_info"]
-    assert isinstance(furn, list) and len(furn) == 5, \
-        "家具应重建为 5 行，实际 %r" % (
+    assert isinstance(furn, list) and len(furn) == 3205, \
+        "家具应原样保留 3205 行，实际 %r" % (
             len(furn) if isinstance(furn, list) else furn)
     for i, row in enumerate(furn):
-        assert row == {"dorm": "0", "furniture_id": collect[i]["furniture_id"],
-                       "id": str(i + 1), "x": -1, "y": -1}, row
-    assert all(r["dorm"] == "0" for r in furn), "重建行 dorm 必须全为 '0'"
-    assert all(r["x"] == -1 and r["y"] == -1 for r in furn), "重建行必须 x=y=-1"
-    assert l1["furniture_id_seq"] == 5, l1["furniture_id_seq"]
+        assert row == {"dorm": "1", "furniture_id": str(9000 + i),
+                       "id": str(i + 1), "x": i, "y": i}, row
+    assert l1["furniture_id_seq"] == 3791, \
+        "seq 应为 max(源 3791, max(id) 3205) = 3791，实际 %r" % (
+            l1["furniture_id_seq"],)
 
     # 2) 空态类型（服务端按类型读，类型错了会 500）
     for key, want in (("dorm_build_coin", dict),
@@ -1057,15 +1059,27 @@ def s18(ctx: Ctx):
         "类型改正失败：%r" % (l1b["dorm_build_coin"],)
     assert any("dorm_build_coin" in n and "类型改正" in n for n in notes), notes
 
-    # 8) 目标号真没家具（collect 为空）→ 才允许留空，让服务端按新号初始化
+    # 8) 源家具为空时的两种兜底：
+    #    8a) collect 也为空 → 允许留空，服务端按新号初始化
     l1c = copy.deepcopy(official.load_template())
     l1c["furniture_collect_info"] = []
     official.sanitize_for_export(l1c)
     assert l1c["furniture_with_user_info"] == [], l1c["furniture_with_user_info"]
     assert l1c["furniture_id_seq"] == 0, l1c["furniture_id_seq"]
 
-    return ("家具 3205→5 行（seq 3791→5），%d 键已洗，类型/幂等/空 collect 全过"
-            % len(applied))
+    #    8b) collect 非空但家具为空 → 按 collect 每种一行兜底（收纳库口径），
+    #        否则服务端 _ensure_furniture 会生成 2544 行默认家具
+    l1d = copy.deepcopy(official.load_template())
+    l1d["furniture_collect_info"] = [{"furniture_id": str(200 + i)}
+                                     for i in range(3)]
+    official.sanitize_for_export(l1d)
+    rows = l1d["furniture_with_user_info"]
+    assert len(rows) == 3, rows
+    assert all(r["dorm"] == "0" and r["x"] == -1 and r["y"] == -1 for r in rows), rows
+    assert l1d["furniture_id_seq"] == 3, l1d["furniture_id_seq"]
+
+    return ("家具 3205 件原样保留（seq 3791 不变），%d 键已洗，"
+            "类型/幂等/两种空家具兜底全过" % len(applied))
 
 
 @step("S19 audit_pack 双向：脏包有发现，净包 0 high")
@@ -1097,7 +1111,12 @@ def s19(ctx: Ctx):
     cats = {f["category"] for f in rep["findings"] if f["level"] == "high"}
     assert "private_key" in cats and "credential" in cats, cats
     locs = {f["location"] for f in rep["findings"] if f["level"] == "high"}
-    assert "l1#furniture_with_user_info" in locs, sorted(locs)[:12]
+    # 家具**不再**算私有键（2026-11-18 定案：实例与摆放要继承），所以改验
+    # 一个必然非空的真私有键 + 凭据。
+    assert "l1#furniture_with_user_info" not in locs, \
+        "家具不该再被报成私有键：%s" % sorted(locs)[:12]
+    assert ("l1#battlepass_with_user" in locs
+            or "l1#equip_preset_info" in locs), sorted(locs)[:12]
     assert "user_info.sign" in locs, sorted(locs)[:12]
 
     # 净包：同一份 l1 走 sanitize → 用 packer 重打（顺带过 normalize/validate）
@@ -1134,6 +1153,15 @@ def s19(ctx: Ctx):
         (f["location"], f["detail"]) for f in rep2["findings"]
         if f["level"] == "high"]
     assert rep2["counts"]["high"] == 0, rep2["counts"]
+    # 家具必须原样保留（件数与 id 序列都不能被砍）
+    with zipfile.ZipFile(clean_zip) as zf:
+        packed = json.loads(zf.read(L1_PATH).decode("utf-8"))
+    assert packed["furniture_with_user_info"] == clean_l1["furniture_with_user_info"], \
+        "净包家具与 sanitize 结果不一致（%d vs %d 行）" % (
+            len(packed.get("furniture_with_user_info") or []),
+            len(clean_l1.get("furniture_with_user_info") or []))
+    assert packed["furniture_id_seq"] == clean_l1["furniture_id_seq"], \
+        (packed.get("furniture_id_seq"), clean_l1.get("furniture_id_seq"))
     # 好友按用户决定保留 → 只记 info，不算问题
     assert any(f["category"] == "friends" and f["level"] == "info"
                for f in rep2["findings"]), rep2["findings"]

@@ -543,14 +543,46 @@ def _put(l1: dict, key: str, value, applied: list) -> None:
         applied.append(key)
 
 
-def _rebuild_furniture(l1: dict, applied: list) -> int:
-    """按目标号自己的 furniture_collect_info 重建家具，返回行数。
+def _sanitize_furniture(l1: dict, applied: list) -> int:
+    """家具：保留每一件实例与摆放，只校准 id 序列。
 
-    模板里的 furniture_with_user_info 是早期私服号的切片（3205 行），
-    直接留空更糟：handlers._ensure_furniture 会当成新号生成 2544 行默认
-    家具，并覆盖 furniture_collect_info / dorm_score_info。所以只能用目标
-    号真实的收藏表重建 —— 收纳库口径：dorm 0 / x,y = -1。
+    两张表的语义**不是**一回事（2026-11-18 用真实包实测）：
+      * `furniture_collect_info` 是「种类图鉴」—— 每种 1 行，只有
+        `furniture_id`（某号 889 种）；
+      * `furniture_with_user_info` 是「每一件实例」—— 同款可多件，每行带
+        `dorm` / `x` / `y`（同一号 2980 件，401 个种类有多件，最多 48 件；
+        其中 560 件已摆放在 16 个房间）。
+    所以「按 collect 每种造一行」会把 2980 件砍成 889 件、并把 560 行摆放
+    全部抹成收纳库 —— 有损，不能用。
+
+    正确做法：源里有家具就**原样保留**（这是导出者的真实资产与摆位，导入者
+    要继承的正是它），`furniture_id_seq` 校准成 `max(现有 id)`（实测新包的
+    seq 就恒等于 max(id)，语义是「已用最大 id」，不是「下一个」）。
+    只有源家具为空时才按 collect 兜底生成收纳库行 —— 空表会让
+    `handlers._ensure_furniture`（`handlers.py:541-586`）生成 2544 行默认
+    家具并覆盖 `furniture_collect_info` / `dorm_score_info`，比兜底更糟。
     """
+    rows = l1.get("furniture_with_user_info")
+    if isinstance(rows, list) and rows:
+        max_id = 0
+        for row in rows:
+            if isinstance(row, dict):
+                try:
+                    max_id = max(max_id, int(row.get("id") or 0))
+                except (TypeError, ValueError):
+                    pass
+        # 取 max(源 seq, max(id))：源 seq 更大说明有家具被删过，保留它可避免
+        # 服务端续编时复用已删除的 id（实测两个真实包的 seq 都恰好 == max(id)）。
+        try:
+            seq = max(int(l1.get("furniture_id_seq") or 0), max_id)
+        except (TypeError, ValueError):
+            seq = max_id
+        if l1.get("furniture_id_seq", _MISSING) != seq:
+            l1["furniture_id_seq"] = seq
+            applied.append("furniture_id_seq(%d，按 max(id) 校准)" % seq)
+        return len(rows)
+
+    # 兜底：源家具为空 → 按 collect 每种一行，收纳库口径
     collect = l1.get("furniture_collect_info")
     rows = []
     if isinstance(collect, list):
@@ -565,7 +597,7 @@ def _rebuild_furniture(l1: dict, applied: list) -> int:
     before = l1.get("furniture_with_user_info", _MISSING)
     if before is _MISSING or before != rows:
         l1["furniture_with_user_info"] = rows
-        applied.append("furniture_with_user_info(按 collect 重建 %d 行)"
+        applied.append("furniture_with_user_info(源为空，按 collect 兜底 %d 行)"
                        % len(rows))
     seq = len(rows)
     if l1.get("furniture_id_seq", _MISSING) != seq:
@@ -590,14 +622,18 @@ def sanitize_for_export(l1: dict) -> list:
     漏掉它们（sangvis_duplicate_win、_build_pending 系列就是这么漏的）。
     见 RUNTIME_INJECTED_KEYS。
 
+    **例外：家具不清**。`furniture_with_user_info` 是导出者的真实资产与
+    摆位（同款可多件、每行带 dorm/x/y），导入者要继承的正是它；只有源为空
+    时才按 collect 兜底。详见 _sanitize_furniture。
+
     就地修改 l1，返回被洗的键名列表。**applied 只记「值真的变了」的键**：
     本来就是空的键不列，所以同一份输入洗两次，第二次恒为 []（幂等）。
     类型被改正的会带 `(类型改正 a→b)` 后缀。键名一个都不删。
     """
     applied = []
 
-    # 1) 家具：按目标号自己的 collect 表重建（见 _rebuild_furniture）
-    _rebuild_furniture(l1, applied)
+    # 1) 家具：实例与摆放原样保留，只校准 id 序列（见 _sanitize_furniture）
+    _sanitize_furniture(l1, applied)
 
     # 2) 其余键按处置表写空值（写之前校验类型）
     for key, value in EXPORT_EMPTY_VALUES:

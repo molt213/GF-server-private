@@ -163,12 +163,13 @@ id 序列）。单条失败只跳过自己，不影响导出。
 
 | 处置 | 键 |
 |---|---|
-| 按目标号自己的 `furniture_collect_info` 重建 | `furniture_with_user_info` / `furniture_id_seq` |
+| **原样保留**（不清：实例与摆放都要继承，只校准 `furniture_id_seq`） | `furniture_with_user_info` / `furniture_id_seq` |
 | 写空结构（键名保留、类型按服务端要求） | 32 键里的 **29 键** + 官方 83 键里的 `daily_status_with_user_info`（`EXPORT_EMPTY_VALUES`，30 项） |
 | 置空串（保留 `user_info.id` / `user_id` / `name`） | `user_info.open_id` / `sign` / `app_guard_id` |
 
 32 键的分区（合计 32 = 2 + 29 + 1，已用 `EXPORT_EMPTY_VALUES` 核对）：
-家具 2 键按 collect 重建；29 键写空结构；剩下 1 键 `friend_with_user_info` 保留
+家具 2 键**原样保留**（只校准 `furniture_id_seq`）；29 键写空结构；剩下 1 键
+`friend_with_user_info` 保留
 （它在真实包里恒为空，好友本体在 `data/friends.json`，用户已决定保留好友）。
 `daily_status_with_user_info` 不在 32 键里（它属于官方 83 键），但同样必须清空（见灰域那一条）。
 
@@ -188,12 +189,18 @@ id 序列）。单条失败只跳过自己，不影响导出。
 `Sangvis/gasha`、`gashaDraw`、`gashaRefresh`、`exchangeMall`、`duplicateIndex`、
 `Friend/dormInfo`、`Daily/index`、`Battlepass/index`）。
 
-- **家具不能留空**：`furniture_with_user_info` 为空会触发 `handlers._ensure_furniture`
-  （`handlers.py:541-586`）生成 2544 行默认家具，并覆盖 `furniture_collect_info` /
-  `dorm_score_info`。所以按目标号真实的 `furniture_collect_info`（Index/index 的 83 键之一，
-  行结构只有 `{"furniture_id": "<id>"}`）重建，每行
-  `{"dorm":"0","furniture_id":<id>,"id":str(1..N),"x":-1,"y":-1}`，`furniture_id_seq=N`
-  （N = collect 行数）。**只有 collect 本身为空**（目标号真没家具）才留空，让服务端按新号初始化。
+- **家具要原样继承，不能按 collect 重建**（2026-11-18 修正）：两张表的语义不同 ——
+  `furniture_collect_info` 是**种类图鉴**（每种 1 行、只有 `furniture_id`），
+  `furniture_with_user_info` 是**每一件实例**（同款可多件，每行带 `dorm`/`x`/`y`）。
+  实测某号 collect **889 种**、with_user_info **2980 件**（401 个种类有多件，单款最多
+  48 件，560 件已摆放在 16 个房间）。按 collect 每种造一行会把 2980 件砍成 889 件、
+  并把摆放全抹成收纳库 —— 有损于用户要继承的东西。正确做法是**原样保留**实例与摆放，
+  只把 `furniture_id_seq` 校准为 `max(源 seq, max(行 id))`（实测两个真实包的 seq 都
+  恰好等于 max(id)；源 seq 更大说明有家具被删过，保留它可避免续编时复用已删除 id）。
+  只有在**源家具为空**时才按 collect 兜底 —— 空表会触发 `handlers._ensure_furniture`
+  （`handlers.py:541-586`）生成 2544 行默认家具并覆盖 `furniture_collect_info` /
+  `dorm_score_info`；`_ensure_furniture` 的早退条件正是 `furniture_with_user_info` 非空，
+  所以保留原样不会触发它。
 - **灰域 8 键必须整体清空**：`daily_cycle` / `daily_map_with_user_info` /
   `daily_status_with_user_info` 任意一个为空都会让 `daily_data._install_run`
   （`daily_data.py:1710-1712`）重建并清掉 `completed_spots`；模板 cycle 窗口
