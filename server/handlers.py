@@ -11329,9 +11329,30 @@ HEAVY_STAR_TIERS = {
     2: {5: 0.23, 4: 0.57, 3: 0.20},
     3: {5: 0.30, 4: 0.70, 3: 0.00},
 }
-# 三档未实现：客户端档位字段未解（取证员未给出 input_level→档 的结论，
-# 工作区里也找不到 extract.open 的档位说明），固定按 1 档 18/47/35 出。
+# 档位来源已解（2026-11-17 反汇编定案）：请求里的 input_level 就是
+# FactoryResourceController._currentLevel，1..3 是 special_develop_input
+# （game_config "1:3,20:5,50:10"）的 1-based 条目下标 —— 档 1/2/3 = 3/5/10
+# 个契约·核心。上界由 UpdateSPLevelButtonStatus 用 level == list.Count 关掉
+# 加号按钮锁死为 3。取证见 tools/dis_one.py 79003/79007/79016/79044 与
+# docs/re2/factory_research.md:637-671。input_level==0（普通 type!=2 分支
+# get_currentLevel 返回 wzr）归一到 1 档。
 HEAVY_STAR_TIER_USED = 1
+
+
+def _heavy_tier_from_level(level):
+    """input_level(1..3 特殊投入档下标) → HEAVY_STAR_TIERS 键。
+
+    0/None/负数（普通批量建造）退回 HEAVY_STAR_TIER_USED，>3 钳到 3
+    （客户端上界 = special_develop_input 条数 = 3）。
+    """
+    try:
+        lv = int(level)
+    except (TypeError, ValueError):
+        return HEAVY_STAR_TIER_USED
+    if lv < 1:
+        return HEAVY_STAR_TIER_USED
+    return min(lv, 3)
+
 
 # 装备星级（按四项总和，降序查档）。**自定义，非官方**：官方平均
 # 6.5/15/30/48.5。重型/特殊同用这张表（池里 5★ 25 件，远超 5 件门槛）。
@@ -11637,7 +11658,10 @@ def _pick_gun_rank(total):
 
 
 def _pick_heavy_rank(tier=None):
-    """重型人形星级：HEAVY_STAR_TIERS 档位轮盘（档位固定 1 档，见常量注释）。"""
+    """重型人形星级：HEAVY_STAR_TIERS 档位轮盘。
+
+    tier 缺省时用 HEAVY_STAR_TIER_USED；未知键回退到该缺省档。
+    """
     table = HEAVY_STAR_TIERS.get(tier or HEAVY_STAR_TIER_USED)
     if not table:
         table = HEAVY_STAR_TIERS[HEAVY_STAR_TIER_USED]
@@ -11769,22 +11793,40 @@ def _formula_input_level(req):
 
 
 def _formula_special_input(kind, input_level):
-    """special_*_input 阈值 → 本次特殊投入档（最高阈值 ≤ input_level）。"""
+    """special_*_input 的**第 input_level 条**（1-based 下标）→ 该档特殊投入数。
+
+    2026-11-17 反汇编定案：客户端发的 input_level 是
+    FactoryResourceController._currentLevel，取值 1..3，就是
+    special_develop_input（"1:3,20:5,50:10"）的 1-based 条目下标，不是资源
+    阈值（Data::GetSpecialDevInputValue 按 ',' 切条、按 ':' 切两段写
+    devSpInputLevel{level=i+1, +0x14=前段, +0x18=后段}；
+    get_currentLevelCostGunCore 用 level-1 索引后取 [+0x18]）。旧实现按
+    `input_level >= 阈值` 比较，1/2/3 全部命中第一条，导致 2/3 档不可区分。
+
+    返回该条的第二段（core/契约数）；input_level<=0（普通建造，客户端
+    get_currentLevel 返回 0）或表为空时返回 0；超出条数时钳到末条。
+    """
     key = {"gun": "special_develop_input",
            "equip": "special_equip_input",
            "fairy": "special_fairy_input"}.get(kind)
-    best = 0
+    try:
+        lv = int(input_level)
+    except (TypeError, ValueError):
+        return 0
+    if lv <= 0:
+        return 0
+    entries = []
     for part in _game_config_str(key or "").split(","):
         kv = part.strip().split(":")
         if len(kv) != 2:
             continue
         try:
-            lv, num = int(kv[0]), int(kv[1])
+            entries.append(int(kv[1]))
         except ValueError:
             continue
-        if input_level >= lv:
-            best = num
-    return best
+    if not entries:
+        return 0
+    return entries[min(lv, len(entries)) - 1]
 
 
 def _formula_special_range(kind):
@@ -11939,7 +11981,8 @@ def _formula_of(kind, req=None, costs=None):
 
     选池规则（ask G10 的硬性口径）：
       · build_heavy=1 → 重型池（人形 obtain=2；装备/妖精提高星级下限）；
-      · input_level 达到 special_*_input 的第 2 档（本档 20）→ 特殊池；
+      · input_level 达到 special_*_input 的第 2 条（客户端发 1..3 的 1-based
+        下标，见 _formula_special_input 注释）→ 特殊池；
         同时要求资源总量 ≥ special_*_resource_range 下限（costs 可算时）；
       · 否则普通池。
     costs 只做日志/资源区间参考，不参与扣款（客户端已本地扣）。
@@ -11956,7 +11999,11 @@ def _formula_of(kind, req=None, costs=None):
                 total += max(0, int(costs.get(k) or 0))
             except (TypeError, ValueError):
                 pass
-    allow_special = (lv >= 20 or special_num >= 5) and \
+    # input_level 是 1..3 的 1-based 档位下标（不是 1/20/50 资源阈值），所以
+    # 「达到第 2 档」= lv >= 2。旧实现写 lv >= 20，客户端发 1/2/3 时永远不成立，
+    # 只有 special_num>=5 兜底（gun 的 2/3 档是 5/10 才偶然命中，equip/fairy
+    # 的 2 档是 4 就完全落空）。
+    allow_special = lv >= 2 and \
         (not isinstance(costs, dict) or total >= lo)
     if kind == "gun":
         if heavy:
@@ -12129,8 +12176,9 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
                   % stc_row.get("id"), flush=True)
 
     # 星级
+    heavy_tier = _heavy_tier_from_level(input_level) if heavy else None
     if heavy:
-        rank = _pick_heavy_rank()
+        rank = _pick_heavy_rank(heavy_tier)
     else:
         rank = _pick_gun_rank(total)
 
@@ -12195,9 +12243,15 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
     print("[develop] formula=%s lv=%s heavy=%s tier=%s costs=%s -> gun=%s "
           "rank=%s type=%s(GFTool) col9=%s dur=%s"
           % (formula["id"], lv, heavy,
-             HEAVY_STAR_TIER_USED if heavy else "-", costs, pick[0],
+             heavy_tier if heavy else "-", costs, pick[0],
              pick[10], _gun_row_type(pick), pick[9],
              _develop_duration("gun", pick[0])), flush=True)
+    # 档位落盘：logcat 会被重启清空，复核要能从 content/player/l1.changes.log
+    # 直接 grep tier=1/2/3。input_level 只能证明客户端发了档位，证明不了
+    # 服务端真的按哪一档出货，所以把 tier 单独写一行到持久日志。
+    state.log_note("develop tier formula=%s lv=%s heavy=%s tier=%s -> gun=%s rank=%s"
+                   % (formula["id"], lv, heavy,
+                      heavy_tier if heavy else "-", pick[0], pick[10]))
     return pick[0]
 
 
@@ -12207,6 +12261,10 @@ def develop_gun(uid, req):
     """人形制造（建造）。请求 {mp,ammo,mre,part,build_slot,input_level}
     （M4 实抓 + RequestDevelopGun::Request 字面量定案）。扣资源 → 在
     outhouse_establish_info 对应房间写建造计时。
+
+    单件重型：请求不含 build_heavy（RequestDevelopGun 无该字段），服务端按
+    input_level>=1 派生 heavy=1（普通单件历史实抓 36/36 条 input_level=0，
+    重型面板 3/3 条为 1/3），见下方实现处注释。
 
     响应键：`gun_id` 是客户端 RequestDevelopGun.SuccessJsonHandleData 唯一
     读取的字段（反汇编定案），客户端拿它查 5005.develop_duration 起倒计时。
@@ -12230,7 +12288,17 @@ def develop_gun(uid, req):
                 "develop_act_info": d.get("develop_act_info", []),
                 "outhouse_establish_info": d.get("outhouse_establish_info", []),
                 "user_info": state.ui(d)}
-    formula, lv, _special = _formula_of("gun", req,
+    # 单件重型面板不发 build_heavy：RequestDevelopGun 没有该字段（M4 实抓 +
+    # 2026-11-17 实机复核，req 只有 mp/ammo/mre/part/build_slot/input_level），
+    # 重型面板「开始制造」也走本端点。单件 Gun/developGun 历史 36 条
+    # input_level=0 全部是普通面板，重型面板 3 条为 1/3（special_develop_input
+    # 的档位下标）→ input_level>=1 即派生 heavy，让 HEAVY_STAR_TIERS 三档在
+    # 单件路径生效（2026-11-17 实机 FAIL 修复）。
+    if not heavy and _formula_input_level(req) >= 1:
+        heavy = 1
+    formula_req = dict(req)
+    formula_req["build_heavy"] = heavy
+    formula, lv, _special = _formula_of("gun", formula_req,
                                         {"mp": mp, "ammo": ammo,
                                          "mre": mre, "part": part})
 
@@ -12324,10 +12392,13 @@ def develop_multi_gun(uid, req):
     `cmp w8,#2` → 写 1/0）。故这里直接吃请求里的 build_heavy（客户端已算好），
     缺省 0。
 
-    重型星级档位：**档位字段未解，固定 1 档**（HEAVY_STAR_TIER_USED=1）。
-    工厂 UI 能改的只有 FactoryResourceController._currentLevel（= 请求的
-    input_level，meta 78256 0x2aaa18c → w4），它不是重型档位；三档在客户端
-    没有落到任何请求字段（本轮复核 78256 只传 devLevel 与 type 两个 int）。
+    重型星级档位：**input_level**（= FactoryResourceController._currentLevel，
+    meta 78256 0x2aaa18c → w4）。客户端侧它是 1..3 的 1-based 特殊投入档下标
+    （special_develop_input "1:3,20:5,50:10" 的第 1/2/3 条 = 3/5/10 个契约·
+    核心），上界由 UpdateSPLevelButtonStatus（level == list.Count 关加号）
+    锁为 3。服务端用 _heavy_tier_from_level(lv) 映射到 HEAVY_STAR_TIERS，
+    lv==0（普通建造 type!=2 分支 get_currentLevel 返回 0）归一为 1 档。
+    costs 不是档位：5068 dt=2 的七行四元组按枪种区分，同枪种只有一行。
 
     响应契约（RequestBatchDevelopGun::SuccessJsonHandleData，meta 94913，
     本轮 `dis_one.py 94913` + `lit_slot.py --scan 94913` 复核）：**dict 根**，
