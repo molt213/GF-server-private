@@ -710,9 +710,47 @@ def assert_template_neutral(tpl: dict, where: str = "模板") -> None:
         "默认宿舍房号应为 '1'，实际 %r" % (tpl["dorm_build_coin_current_room"],)
 
 
+def assert_baseline_neutral(base: dict, where: str = "official_baseline") -> None:
+    """锁住「83 键基线不带任何人的数据」。
+
+    两道判据：
+      1. 所有标量都必须是空值（"" / 0 / 0.0 / False / None）；
+      2. 键名**全是数字**的字典，键必须是 "1".."N" 连续序号。
+
+    第 2 条是因为基线曾把导出者的实例 id 留在键名里：值置空后按值扫不出来，
+    但 `equip_with_user_info` 的 542 个键、`fairy_with_user_info` 37 个、
+    `squad_with_user_info` 11 个、`vehicle_component_with_user_info` 330 个
+    全是导出者拥有的实例 id（与旧包重合 540/36/11/330）。validate_l1 只用
+    基线做顶层键存在性与标量类型漂移检查，从不读嵌套字典键名，所以改成
+    序号占位对校验零影响。
+    """
+    assert isinstance(base, dict), "%s 顶层不是对象" % where
+    assert len(base) == 83, "%s 应为 83 键，实际 %d" % (where, len(base))
+
+    def walk(v, path):
+        if isinstance(v, dict):
+            ks = list(v)
+            if ks and all(str(k).lstrip("-").isdigit() for k in ks):
+                want = [str(i + 1) for i in range(len(ks))]
+                assert ks == want, \
+                    "%s %s 的键不是 1..N 序号（疑似实例 id 残留）：%s" % (
+                        where, path or "/", ks[:6])
+            for k, x in v.items():
+                walk(x, path + "/" + str(k))
+        elif isinstance(v, list):
+            for i, x in enumerate(v):
+                walk(x, "%s[%d]" % (path, i))
+        else:
+            assert v in ("", 0, 0.0, False, None), \
+                "%s %s 有非空标量 %r —— 基线不许带任何人的数据" % (
+                    where, path or "/", v)
+
+    walk(base, "")
+
+
 @step("S15 模板中性 + 官方补充键：同名同构才覆盖，其余不动")
 def s15(ctx: Ctx):
-    from savepack import official
+    from savepack import official, validate
 
     l1 = official.load_template()
     assert_template_neutral(l1, "official_template.json")
@@ -724,6 +762,20 @@ def s15(ctx: Ctx):
     for trace in ("1000001", "2184747", "loc_openid", "复核",
                   "419284751", "11808446", "equip1"):
         assert trace not in raw, "模板里残留导出者痕迹：%r" % trace
+
+    # 同一批内置数据里的 83 键基线也必须中性：值全空、数字键是 1..N 序号。
+    # 基线曾把导出者的 920 个实例 id 留在 equip/fairy/squad/vehicle_component
+    # 四个字典的**键名**里（值早已置空，所以按值扫不出来）。validate_l1 只读
+    # 顶层键与标量类型、从不读嵌套字典键名，序号占位对校验零影响。
+    bl_path = official.bundle_dir() / "official_baseline.json"
+    bl_raw = bl_path.read_text(encoding="utf-8")
+    bl = json.loads(bl_raw)
+    routes = list(bl.get("responses") or {})
+    assert routes == [validate.INDEX_ROUTE], routes
+    assert_baseline_neutral(bl["responses"][routes[0]], bl_path.name)
+    for trace in ("2184747", "650677", "水木艚泥", "SGWL", "loc_openid",
+                  "48153962", "760324", "36860", "16174", "419284751"):
+        assert trace not in bl_raw, "基线里残留账号标识：%r" % trace
 
     fake_furn = [{"dorm": "1", "furniture_id": "9001", "id": "1",
                   "x": 3, "y": 4}]

@@ -254,7 +254,15 @@ id 序列）。单条失败只跳过自己，不影响导出。
   结构转换，剩下的由导出末端 `sanitize_for_export` 清空 —— 见上一节。
   > 旧版这里写的是「家具 3205 / 每日地图 66 / 战线 31」，那是导出者 l1 切片的规模，
   > 已作废。
-- `official_baseline.json` — 官方 **83 键**的类型骨架（validate 的缺键与类型漂移检查用）
+- `official_baseline.json` — 官方 **83 键**的骨架（validate 的缺键与类型漂移检查用）。
+  **值全空、数字键名全是 `1..N` 序号**（2026-11-18 修正）：旧版只把标量置空，
+  却把导出者的 **920 个实例 id 留在键名里** —— `equip_with_user_info` 542 个、
+  `fairy_with_user_info` 37、`squad_with_user_info` 11、
+  `vehicle_component_with_user_info` 330，与旧包重合度 540/36/11/330。
+  值层面扫不出来（30,314 个标量全是 `""`/`0`），但键名就是数据。
+  `validate_l1` 只读顶层键存在性与标量类型、从不读嵌套字典键名，所以换成序号
+  对校验零影响；`selftest.py` 的 `assert_baseline_neutral` 锁住这条
+  （变异测试已验：改回一个实例 id → S15 FAIL）。
 - `official_item_ids.json` — 3314 个 STC 道具 id（validate 的告警用）
 
 重建 exe（在 `tools/` 下）：
