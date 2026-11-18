@@ -60,7 +60,12 @@ Dragalipatch 补丁器改原包重定向流量，原版客户端复活，公开�
 - 凭据只从环境变量/密钥服务读，源码不落字面量；出网仅 http/https、host 白名单、拒私网/环回。
 - 结论与坑随时写进本目录文档；里程碑完成即停下汇报。
 
-## 存档打包 exe（`打包存档.exe`）
+## 存档打包 exe（`打包存档.exe`）—— **已废弃**
+
+> **已废弃，不再维护。** 唯一导出入口是下面的 **`GF存档导出.exe`**（`tools/official_entry.py`）。
+> `打包存档.exe`（`tools/pack_exe_entry.py` + `savepack/auto.py`）只打本机 `server/` 目录，
+> 不经过 `sanitize_for_export`，导出的包会带本机存档的进度与实例 id —— 不要再拿它出包。
+> 本节仅作历史记录保留。
 
 放私服根目录双击即用，把 `server/` 里的用户数据打成 `save-<uid>-<yyyymmdd>.gfsave.zip`，
 目标机器不需要装 Python。源码形态仍可用 `cd tools && python -m savepack.auto`。
@@ -92,7 +97,8 @@ python -m PyInstaller --onefile --console --name GFSavePack --paths . ^
 ```
 pktmon 抓登录流量 → pcapng 里取 Index/getUidPC 表单（first_getuidpc_form）
 → 改 req_id 重放（openid/sid/ticket → uid/sign，yundoudou 解）
-→ Index/index（uid + outdatacode，sign 解）→ 补私服专有 32 键 → normalize → validate → 打包
+→ Index/index（uid + outdatacode，sign 解）→ 补私服专有 32 键（空态模板打底）→
+  官方补充接口同名直搬 → 本地推算 → sanitize → normalize → validate → 打包
 ```
 
 凭据来源：网关是**明文 HTTP**。用 Windows 自带的 `pktmon` 抓「登录那一段」的流量，
@@ -108,7 +114,7 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 → 取 Index/getUidPC 的**响应**，yundoudou 解出 uid/sign
 → 自己构造 Index/index 请求拉 83 键（失败则退回抓包里客户端自己收到的那份）
 → 好友列表单独取 Friend/list（抓包里有就白拿，没有就用 sign 补拉一次）→ data/friends.json
-→ 补私服专有 32 键 → normalize → validate → 打包
+→ 补私服专有 32 键（空态模板打底）→ 补充接口直搬 / 本地推算 → sanitize → normalize → validate → 打包
 ```
 
 **好友列表为什么要单独取**：`Index/index` 的 83 键里 `friend_with_user_info` 官方本来就是空表，
@@ -117,10 +123,21 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 转换时只搬 `Friend/list` 本来就带的字段（uid/name/lv/头图/最后登录/收集数…），
 名片、梯队、妖精详情不在这个响应里，留空并标 `detail_known=false` —— 不拿 0 或配置去造合成数据。
 
-**官方 83 键之外的补充数据（2026-11-13 第二轮）**：私服 l1 比官方多 32 个键，分四种来源：
+**官方 83 键之外的补充数据（2026-11-18 修订）**：私服 l1 比官方多 32 个键。
+**模板只提供空结构**（32 键的键名与类型固定，值一律中性空态），真实数据只来自
+三处：官方补充接口同名直搬、本地推算、结构转换；**这三处都接不了（或接到的东西
+本身就带导出者痕迹）的键，由导出末端的 `sanitize_for_export` 统一清空**。
 
-1. **同名直搬**（3 个）：`Friend/dormInfo`（`furniture_data:true`）→ `furniture_with_user_info`；
-   `Battlepass/index` → `battlepass_with_user` / `battlepass_pt_item`。
+> 历史坑（已修）：模板原先不是中性空态，而是早期私服 l1（`user_id=1000001`）的切片。
+> 与 `save-2184747-20261112.gfsave.zip` 逐键比对：20 键逐字节相同、12 键只有时间戳
+> 差异；模板里 0 处 `2184747`、34 处 `1000001`，32 键里 17 个非空（家具 3205 行、
+> 每日地图 66 行、战线 31 行…）。直接当默认值用，等于把导出者自己的进度塞给别人。
+> 现在模板已改写成中性空态（`tools/blank_template.py`），导出管线末端再兜一道
+> `sanitize_for_export`。
+
+1. **同名直搬**（3 个，`official.merge_extra` + `EXTRA_DIRECT_KEYS`）：`Friend/dormInfo`
+   （`furniture_data:true`）→ `furniture_with_user_info`；`Battlepass/index` →
+   `battlepass_with_user` / `battlepass_pt_item`。
    依据是 handler 注释里写明「客户端宿舍全靠它」「样本 schema = gfport 真实响应」。
 2. **本地推算**（5 个，`official.derive_local`）：`_build_pending` ← `develop_act_info` 的
    `build_slot`/`gun_id`；`_equip_build_pending` ← `develop_equip_act_info`；`_fairy_build_pending` ←
@@ -130,13 +147,70 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
    → `chess_ticket_daily`/`chess_gasha_acquired`/`chess_team`；`Sangvis/duplicateIndex` 的
    `{"1"/"2"/"3": {win_counter}}` → `sangvis_duplicate_win`；`Friend/dormInfo.info.dorm_id` →
    `dorm_build_coin_current_room`；`Dorm/spare_name_list` 数组 → `dorm_spare_info` 字典。
-4. **接不了**（7 个，保持模板）：`battlepass_pt_base`（私服基线配置）、`dorm_build_coin`（官方只给
-   当前房间可领量，不给按房间累积）、`equip_preset_info`（要按 352 个人形逐个查 `Equip/presetList`）、
-   `event_prize_got`（只给 `has_get_prize` 逗号串）、`sangvis_exchange_with_user` /
+4. **接不了**（7 个，由 `sanitize` 清空）：`battlepass_pt_base`（私服基线配置）、`dorm_build_coin`
+   （官方只给当前房间可领量，不给按房间累积）、`equip_preset_info`（要按 352 个人形逐个查
+   `Equip/presetList`）、`event_prize_got`（只给 `has_get_prize` 逗号串）、`sangvis_exchange_with_user` /
    `sangvis_gasha_with_user`（没有读接口）、`sangvis_preset_info`（只有写接口）。
+   这些键**不能删、类型不能改**（服务端按固定类型读，错类型直接 500），一律写空结构：
+   `dorm_build_coin` 必须 dict、`battlepass_with_user` 必须 list、`battlepass_pt_base` 必须 dict。
 
 `merge_extra` 只覆盖白名单里的同名键、空表不动；`derive_local` 在覆盖之后跑（要用官方家具算
 id 序列）。单条失败只跳过自己，不影响导出。
+
+**导出末端的 `sanitize_for_export`（`official.py`，主流程 `official_entry.py:230-238`）**：
+排在 `merge_extra` / `derive_local` **之后**（否则刚洗干净的键又被写回导出者的值）、
+`normalize` / `validate` **之前**（让校验看到最终形态）。它做三件事：
+
+| 处置 | 键 |
+|---|---|
+| 按目标号自己的 `furniture_collect_info` 重建 | `furniture_with_user_info` / `furniture_id_seq` |
+| 写空结构（键名保留、类型按服务端要求） | 32 键里的 **29 键** + 官方 83 键里的 `daily_status_with_user_info`（`EXPORT_EMPTY_VALUES`，30 项） |
+| 置空串（保留 `user_info.id` / `user_id` / `name`） | `user_info.open_id` / `sign` / `app_guard_id` |
+
+32 键的分区（合计 32 = 2 + 29 + 1，已用 `EXPORT_EMPTY_VALUES` 核对）：
+家具 2 键按 collect 重建；29 键写空结构；剩下 1 键 `friend_with_user_info` 保留
+（它在真实包里恒为空，好友本体在 `data/friends.json`，用户已决定保留好友）。
+`daily_status_with_user_info` 不在 32 键里（它属于官方 83 键），但同样必须清空（见灰域那一条）。
+
+其中 8 键是「**模板为空、但导出链路会写 / 私服包会带**」，最容易漏（静态看模板全是 `{}`，
+看不出污染）：
+
+| 键 | 谁写进来的 | 不清的后果 |
+|---|---|---|
+| `sangvis_duplicate_win` | `EXTRA_PULLS` 拉 `Sangvis/duplicateIndex` → 结构转换写导出者胜场 | 融合演习胜场被继承 |
+| `_build_pending` / `_equip_build_pending` / `_fairy_build_pending` | `derive_local` 从导出者的三个 `develop_*_act_info` 推算 | 导出者正在造的枪/装备/妖精带过去 |
+| `event_prize_got` / `event_score_prize_got` | 不在官方 83 键、不走 `EXTRA_PULLS`；**从官方号导出时恒空，但导出源是私服包时会带** | 导入者继承导出者的已领奖状态 |
+| `sangvis_exchange_with_user` / `sangvis_gasha_with_user` | 同上 | 导入者继承导出者的兑换次数与捕获池进度 |
+
+这 8 键清空后的服务端行为逐个读过消费点（都是 `or {}` / `setdefault`，不会 500）：
+活动领奖显示未领、积分奖可重领、内核商店未兑换、收归池由 5099/5100 静态表重建；
+隔离冒烟 11 个相关端点全过（`Index/getEventInfo`、`getEventPrize`、`getEventAllPrize`、
+`Sangvis/gasha`、`gashaDraw`、`gashaRefresh`、`exchangeMall`、`duplicateIndex`、
+`Friend/dormInfo`、`Daily/index`、`Battlepass/index`）。
+
+- **家具不能留空**：`furniture_with_user_info` 为空会触发 `handlers._ensure_furniture`
+  （`handlers.py:541-586`）生成 2544 行默认家具，并覆盖 `furniture_collect_info` /
+  `dorm_score_info`。所以按目标号真实的 `furniture_collect_info`（Index/index 的 83 键之一，
+  行结构只有 `{"furniture_id": "<id>"}`）重建，每行
+  `{"dorm":"0","furniture_id":<id>,"id":str(1..N),"x":-1,"y":-1}`，`furniture_id_seq=N`
+  （N = collect 行数）。**只有 collect 本身为空**（目标号真没家具）才留空，让服务端按新号初始化。
+- **灰域 8 键必须整体清空**：`daily_cycle` / `daily_map_with_user_info` /
+  `daily_status_with_user_info` 任意一个为空都会让 `daily_data._install_run`
+  （`daily_data.py:1710-1712`）重建并清掉 `completed_spots`；模板 cycle 窗口
+  （2026-10-29~11-05）本来也已过期。灰域进度跨号不可迁移（`spot_id` 绑 cycle/map），
+  这是协议限制，不是实现取舍。
+- **预设 / 技能槽清空的原因**：`equip_preset_info` / `sangvis_preset_info` / `squad_skill_slot`
+  里带 `gun_with_user_id`、`sangvis_with_user_id`、`equips.equipN` 这类**实例 id**，
+  `normalize.py` 只改行级 `user_id`，碰不到这些嵌套实例 id。`squad_skill_slot` 是死键
+  （服务端无消费点）。
+- **凭据三个字段服务端都不读**：`sign` 由 `sign_for(openid)` 确定性重算
+  （`gfserver.py:1277-1279`）、`open_id` 由 `_openid_for(uid)` 生成、`app_guard_id` 全仓库
+  0 命中。留着只会把导出者的账号痕迹带进包里。
+- **好友列表保留**：`data/friends.json` 由 `packer.read_a_files`（`packer.py:39-51`）
+  无条件拷入（只看文件在不在），用户已决定导出包保留好友。**这是既定行为，不要改**；
+  `打包存档.exe` / `auto.py` 已废弃，也不必为它加开关。
+- 自检：`cd tools && python -m savepack.selftest`（21 个 step，S1–S19 含 S7b/S10b）；离线审包：
+  `python tools/savepack/audit_pack.py <pack.zip> --strict`（新建，见其模块注释）。
 
 **为什么不重放 getUidPC**：服务端按 `req_id` 去重，原样重放会被拒。旧方案「提取请求表单 →
 改 req_id 重放」是全链风险最高的一环；现在只读客户端自己收到的那份响应 —— ticket 和 req_id
@@ -166,26 +240,38 @@ id 序列）。单条失败只跳过自己，不影响导出。
 | `tools/savepack/pcapng.py` | pcapng 读取：SHB 字节序、IDB/linktype、EPB/SPB、坏块重同步 |
 | `tools/savepack/tcpflow.py` | 链路层（Ethernet/VLAN/裸 IP/SLL）+ IP + TCP 重组 + HTTP 解析 |
 | `tools/savepack/live.py` | 三层提取（响应配对 → 响应盲试 → 原始字节正则）+ 好友列表提取 + 诊断 |
-| `tools/savepack/official.py` | 拉 Index/index、合并模板、写临时 server 目录 |
+| `tools/savepack/official.py` | 拉 Index/index、合并模板、`sanitize_for_export`、写临时 server 目录 |
+| `tools/savepack/audit_pack.py` | 离线审包：账号私有键 / 实例 id / 凭据 / 好友行（`--strict` 有 high 级发现即 rc=1） |
+| `tools/blank_template.py` | 把 `official_template.json` 改写成中性空态（幂等，键名与类型不动） |
 | `tools/savepack/proxy.py` | hosts 守护 + 反向代理（**已停用**，只留 `--fix-hosts` 清理历史残留） |
-| `tools/official_entry.py` | 主流程与 exe 入口（`--selftest` 只查内置数据） |
+| `tools/official_entry.py` | **唯一导出入口**（`GF存档导出.exe`；`--selftest` 只查内置数据） |
 
 三个内置数据（打在 exe 里）：
 
-- `official_template.json` — 私服专有 **32 键**的默认值：家具 3205 / 每日地图 66 / 战线 31；
-  进度类（每日通关、领取记录、电池累积）已清零
+- `official_template.json` — **空态模板**：私服专有 **32 键**，键名与类型固定，
+  值一律中性空态（家具 0 行、每日地图 0 行、战令/兵棋/宿舍/咖啡店全空、黑卡 0）。
+  由 `tools/blank_template.py` 生成（幂等）。真实数据只来自官方补充接口 + 本地推算 +
+  结构转换，剩下的由导出末端 `sanitize_for_export` 清空 —— 见上一节。
+  > 旧版这里写的是「家具 3205 / 每日地图 66 / 战线 31」，那是导出者 l1 切片的规模，
+  > 已作废。
 - `official_baseline.json` — 官方 **83 键**的类型骨架（validate 的缺键与类型漂移检查用）
 - `official_item_ids.json` — 3314 个 STC 道具 id（validate 的告警用）
 
-重建 exe（在 `tools/` 下，三个 `--add-data` 必须用绝对路径，否则会被解析到 spec 目录）：
+重建 exe（在 `tools/` 下）：
 
 ```
 python -m PyInstaller --onefile --console --uac-admin --name GFOfficialExport --paths . ^
-  --add-data "<repo>/tools/savepack/official_template.json;savepack" ^
-  --add-data "<repo>/tools/savepack/official_baseline.json;savepack" ^
-  --add-data "<repo>/tools/savepack/official_item_ids.json;savepack" ^
-  official_entry.py
+  GFOfficialExport.spec
 ```
+
+三个数据文件由 `GFOfficialExport.spec` 的 `datas` 提供，路径基于 spec 里的
+`SPECPATH` 拼（`os.path.join(SPECPATH, 'savepack', 'official_template.json')` 这类），
+**不写死机器上的绝对路径**；打包后仍落在 exe 内的 `savepack/` 目录，
+`official.bundle_dir()` 用 `sys._MEIPASS/savepack` 找它们。
+
+> 历史坑：早先 spec 的 `datas` 写死 `D:/claude/...` 绝对路径，换机器/换目录就打包失败
+> 或打进别的副本；用命令行 `--add-data` 时又必须给绝对路径（相对路径会被解析到 spec
+> 目录）。现在统一走 spec，路径由 `SPECPATH` 推导。
 
 注意：`--uac-admin` 必须保留（pktmon 抓包要管理员）；**不能** `--exclude-module email`
 （`http.client` 依赖它）。
