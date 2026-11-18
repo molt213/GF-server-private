@@ -12144,7 +12144,10 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
 
     2026-11-16 逻辑重写（用户拍板，骨架取自 iop.js）：
     - 星级：普通/特殊按四项总和查 GUN_STAR_TIERS（自定义，非官方）后标准
-      轮盘；重型按 HEAVY_STAR_TIERS（当前固定 1 档，三档未实现）。
+      轮盘；重型按 HEAVY_STAR_TIERS 三档 —— input_level=1/2/3 → 档 1/2/3
+      （见 _heavy_tier_from_level；0/负数/非数字归 1 档，>3 钳到 3 档）。
+      2026-11-18 设备日志实证 lv=1/2/3 分别落 tier=1/2/3；三档分布经
+      6 万次离线抽样与配置吻合（tier3 不出 3★，5★ 18%→23%→30%）。
     - 候选枪种：满足 GUN_GATES（重型用 GUN_GATES_HEAVY）的枪种集合。普通
       池 type6(SG) 恒不进（SG 只在重型出），5005 obtain=1 本来也没有 SG 行。
     - 池：flagged 里 rank 命中、枪种在候选集内、且非联动（col47）的行。
