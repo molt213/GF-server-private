@@ -830,6 +830,8 @@ def settle_rescue_pets(d):
     build_starttime / build_num：官方样本那两列是 1790299407 / "1"，但反汇编
     证据里没有任何一处把它们接到 pet 上（点亮列表的判据是
     [establish+0x38]!=null && pet+0x28!=null），所以保持最小改动。
+    那两列归制造对账管（settle_develop_reconcile / _outhouse_want：102 按
+    装备+妖精 act 条数对齐），与救助站互不干扰。
     返回本次补了几行。
     """
     n = 0
@@ -1182,6 +1184,10 @@ def dorm_get_build_coin(uid, req):
             st = d.setdefault("dorm_build_coin", {})
             # 余量留在容器：accrued = 本次没收走的电池；ts 推到现在（本时段已收）
             st[str(room)] = {"accrued": got - paid, "ts": state.now()}
+            # 任务进度：电池收集（5189 battery_collect；carnival 的
+            # battery_collect → Dorm-0，bingo 的 get_build_coin =「累计获得
+            # 电池」）。只在真收到 paid>0 时记，到上限收 0 不算。
+            _quest_tick(d, "battery_collect")
         return got, paid
 
     got, paid = state.mutate(apply, "Dorm/get_build_coin room=%s" % room)
@@ -1768,6 +1774,7 @@ def dorm_gasha_draw(uid, req):
         state.add_item(d, ITEM_EXCHANGE_COIN, tickets)
         d["furniture_id_seq"] = next_id - 1
         _refresh_dorm_meta(d)
+        _quest_tick(d, "procurement", n=max(1, draw))
         return {"furniture": got_fur, "cosmetic": [], "cosmetic_item": [],
                 "decompose": [], "decompose_list": [], "gift_id": 0,
                 "num": draw, "exchange_tickets": tickets,
@@ -3636,6 +3643,261 @@ def event_letter_index(uid, req):
     return {"letter_with_user_info": _letter_rows(l1())}
 
 
+# ---- 活动抽奖 / 信件写·发·撤 / 收货地址（Event 其余 6 条）--------------------
+# 全部是 **JSON 信封**（不是明文 ack）：响应仍由 gfserver 走
+# "#" + encode_json_text 的通用分支，**不要**登记进 PLAIN_ACK_ROUTES ——
+# 明文 ack 只给「客户端 AC.AuthCode::Decode 后校验 == "[]"」那类端点
+# （见 _ensure_plain_ack 与 Sangvis/retireSangvis 的注释）。
+# 其中 drawLottery / saveLetter / sendLetter / setShippingAddress 的
+# SuccessJsonHandleData 反汇编为明文，方法体里没有任何 JsonData::get_Item
+# → 响应只回合法空对象 {}，不编造字段。
+EVENT_SHIPPING_KEY = "shipping_address_with_user"
+
+
+def _event_flag(value):
+    """请求里的布尔口径（bool / "0"/"1" / "false"/"true"）→ bool。"""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false")
+    return bool(value)
+
+
+def _event_letter_payload(req):
+    """请求里的信件载荷 → (letter_id:int, content:str, has_send:bool)。
+
+    字段口径有实证：typed_inventory.v2.tsv:37595-37597
+    LetterData = letterId:int / content:string / hasSend:bool。
+    **JSON 键名未实证**：RequsetSaveLetterData::Request（midx=110532
+    VA=0x2382e10，首字节 8971d53b）与 RequsetCancelLetterData::Request
+    （midx=110513 VA=0x237ff54，首字节 78a830c9）的方法体在磁盘上都是
+    反作弊密文，反汇编不出 WritePropertyName 的键串，所以这里对键名
+    （letterData / letterId / content / hasSend 及其下划线变体）与类型
+    全部容错：取不到就回 (0, "", False)，调用方据此整体 no-op。
+    """
+    raw = req.get("letterData")
+    if not isinstance(raw, dict):
+        return 0, "", False
+    try:
+        lid = int(raw.get("letterId") or raw.get("letter_id") or 0)
+    except (TypeError, ValueError):
+        lid = 0
+    return (lid, str(raw.get("content") or ""),
+            _event_flag(raw.get("hasSend", raw.get("has_send"))))
+
+
+def _event_letter_store(lid, content, is_send):
+    """把一封信写进 L1 letter_with_user_info（行形状对齐 _letter_rows 读侧）。
+
+    键 = letterId 字符串，值 = {letter_id:int, is_sent:"0"/"1", content:str}；
+    is_sent 用 "0"/"1" 字符串存，_letter_rows 已兼容该口径并转 bool。
+    """
+    def apply(d):
+        rows = d.get("letter_with_user_info")
+        if not isinstance(rows, dict):
+            rows = d["letter_with_user_info"] = {}
+        row = rows.get(str(lid))
+        if not isinstance(row, dict):
+            row = rows[str(lid)] = {}
+        row["letter_id"] = lid
+        row["content"] = content
+        row["is_sent"] = "1" if is_send else "0"
+        return True
+
+    return state.mutate(apply, "Event 信件写入 letterId=%d is_send=%s"
+                        % (lid, is_send))
+
+
+@handler("Event/drawLottery")
+def event_draw_lottery(uid, req):
+    """活动抽奖一次（RequestVoteLottery → 'Event/drawLottery'）。
+
+    信封：JSON 对象（非明文 ack）。
+    请求键：event_id、lottery_id（int 口径）。
+    响应键：**无** —— 成功回调不解析响应体，回合法空对象 {}。
+    证据：symmap.tsv RequestVoteLottery::Request midx=110498 VA=0x237d64c
+    明文反汇编（0x237d6ec ldr x8,[x8,#0x568]='event_id'、0x237d738
+    ldr x8,[x8,#0x708]='lottery_id'，各自后跟 JsonWriter::WritePropertyName
+    0x5c31394）；URL 取 [RequestUrls+0xf10]（0x237d7c0），
+    tools/_simrecon_requrls_map.out:481 static+0xf10 slot=0x7a32b78
+    'Event/drawLottery'；响应 SuccessJsonHandleData midx=110499 VA=0x237d864
+    明文只有 XLua DelegateBridge 桥（0x1e10198）后 ret → requiredKeys 空。
+
+    **契约未实证，实机验证后再定形**：抽奖的扣费口径（投票票券道具 id）
+    与发奖落点（客户端本地表 event_lotteryList 与 L1 的对账方式）没有任何
+    反汇编或实抓证据；本服 L1 也没有 lottery_info / lottery_user_info
+    （本次读 server/content/player/l1.json 实测两键均不存在）。所以这里
+    **不扣费、不发奖、不落库**，只记一条 log_note 供实机对齐，回 {}。
+    """
+    state.log_note("Event/drawLottery event_id=%r lottery_id=%r"
+                   "（骨架：未扣费未发奖，待实机定形）"
+                   % (req.get("event_id"), req.get("lottery_id")))
+    return {}
+
+
+@handler("Event/lotteryIndex")
+def event_lottery_index(uid, req):
+    """活动抽奖页数据（RequestLotteryInfo → 'Event/lotteryIndex'）。
+
+    信封：JSON **字典**（同 Event/letterIndex：客户端按字典取键，
+    给标量/数组会走 LitJson 的字典断言）。
+    请求键：userInfo（RequestLotteryInfo.userInfo:LotteryUserInfo，
+    typed_inventory.v2.tsv:64704；LotteryUserInfo = addr:LotteryAddrInfo +
+    dicVoteInfo，:39287-39288。**JSON 键名未证实**，本实现不读）。
+    响应键：requiredKeys 空（回 {}）。
+    证据：RequestLotteryInfo::SuccessJsonHandleData midx=109849 VA=0x2e9f5ac
+    的方法体在磁盘上是反作弊密文（首 8 字节 7a7070e4 8d0b37d9，与已确认
+    密文的 110530 同类），反汇编不出键名。候选键 listLotteryEventInfo /
+    listLotteryBoxInfo / lottery_with_user / lottery_total_count 只有两处
+    旁证：metadata.memfix.dat 的 stringLiteral 段实测存在这 4 个串；symmap.tsv
+    有 XLua GameDataWrap::_g_get_listLotteryEventInfo(0x267e190) /
+    _g_get_listLotteryBoxInfo(0x267e300)。它们**未被证明**是本响应读的键，
+    所以不写进响应。
+
+    **契约未实证，实机验证后再定形**：回空对象 {}（结构合法的空字典，
+    不含任何编造字段）。若实机 crashlog 报缺键，再按上面候选键补空数组。
+    """
+    return {}
+
+
+@handler("Event/saveLetter")
+def event_save_letter(uid, req):
+    """保存（草稿）一封信（RequsetSaveLetterData → 'Event/saveLetter'）。
+
+    信封：JSON 对象。
+    请求键：letterData（LetterData：letterId:int / content:string /
+    hasSend:bool，typed_inventory.v2.tsv:37595-37597）、isSend:bool
+    （:64776-64777）。**JSON 键名未实证**（Request midx=110532
+    VA=0x2382e10 是密文，首字节 8971d53b），故键名容错、取不到即 no-op。
+    响应键：**无**。证据：SuccessJsonHandleData midx=110533 VA=0x2383098
+    明文反汇编 —— 0x2383108 ldr x20,[x19,#0x38]（letterData）、
+    0x238310c ldrb w21,[x19,#0x40]（isSend）、0x238311c strb w21,[x20,#0x20]
+    （写 letterData.hasSend），随后 0x2383180 bl 0x581f63c 查
+    GameData.listLetterData 是否已含该 letterId、不存在则 0x23831f0
+    bl 0x582006c 加入，末尾直接 ret；全程无 JsonData::get_Item → requiredKeys 空。
+
+    服务端副作用：按 isSend 落一行进 L1 letter_with_user_info（形状与
+    Event/letterIndex 的读侧 _letter_rows 对齐），下次 letterIndex 原样下发。
+    本服 L1 现无该键（本次读 l1.json 实测不存在），首次写入即建空字典。
+    """
+    lid, content, has_send = _event_letter_payload(req)
+    if lid <= 0:
+        # 键名/类型取不到：不猜、不写脏行，只记日志。
+        state.log_note("Event/saveLetter 请求缺 letterId，no-op req=%r"
+                       % json.dumps(req, ensure_ascii=False)[:200])
+        return {}
+    sent = _event_flag(req.get("isSend")) or has_send
+    _event_letter_store(lid, content, sent)
+    return {}
+
+
+@handler("Event/sendLetter")
+def event_send_letter(uid, req):
+    """发送一封信（'Event/sendLetter'）。
+
+    信封：JSON 对象。
+    请求键：letterData、isSend（**推断**复用 RequsetSaveLetterData 的载荷）。
+    响应键：**无**（与 saveLetter 同族，成功回调不解析响应体），回 {}。
+    证据：没有独立请求类可证 —— typed_inventory.v2.tsv 全表 grep 'isSend'
+    只命中 RequsetSaveLetterData(:64777)，grep 'Sand' 只命中
+    RequestUrls.LetterSandData(:50351)；URL 本身是实证的：
+    tools/_simrecon_requrls_map.out:513 static+0x1010 slot=0x7ab68b0
+    'Event/sendLetter'（紧邻 letterIndex/saveLetter/revokeLetter 三个已核实槽）。
+    全 .text 段扫 BL 到 RequsetSaveLetterData..ctor(0x2382d6c) 与
+    RequsetCancelLetterData..ctor(0x237febc) 均 0 命中（构造点在被加密的
+    方法体里），OPSLetterWriteController::SendLetter(99683, VA 0x359ffb4) /
+    RequsetSaveLetterDataHandle(99681, VA 0x359fa68) 首字节均为密文
+    （047070c5 / f0988fe7）。
+
+    **契约未实证，实机验证后再定形**：「sendLetter 复用 RequsetSaveLetterData
+    且 isSend=true」是推断而非实证。实现上仍落一行 is_sent="1" 的信，
+    取不到 letterId 即 no-op，绝不编造内容。
+    """
+    lid, content, _has_send = _event_letter_payload(req)
+    if lid <= 0:
+        state.log_note("Event/sendLetter 请求缺 letterId，no-op req=%r"
+                       % json.dumps(req, ensure_ascii=False)[:200])
+        return {}
+    # isSend 恒为 True：发送语义与 saveLetter(isSend=false) 的分叉就在这里。
+    _event_letter_store(lid, content, True)
+    return {}
+
+
+@handler("Event/revokeLetter")
+def event_revoke_letter(uid, req):
+    """撤回一封未发送的信（RequsetCancelLetterData → 'Event/revokeLetter'）。
+
+    信封：JSON 对象。
+    请求键：letterData（LetterData 三字段，见 _event_letter_payload；
+    只到字段级，JSON 键名未实证）。
+    响应键：requiredKeys 空（回 {}）。
+    证据：symmap.tsv RequsetCancelLetterData::Request midx=110513
+    VA=0x237ff54（0x1dc 字节）/ SuccessJsonHandleData midx=110514
+    VA=0x2380130（0xd0），两个方法体在磁盘上都是密文（首字节 78a830c9 /
+    8b0260e4），反汇编不出键名；URL：tools/_simrecon_requrls_map.out:514
+    static+0x1018 slot=0x7b1d0d8 'Event/revokeLetter' ↔ typed_inventory:50352
+    RequestUrls.LetterCancelData。客户端入口
+    OPSLetterWriteController::RequsetCancelLetterDataHandle(99693,
+    VA 0x35a19ac) 方法体亦密文。
+
+    服务端副作用：从 L1 letter_with_user_info 删掉该 letterId 行（与
+    Event/letterIndex 的读侧同源）；L1 无该键或没有这一行时整体 no-op
+    （先读 l1() 判定，避免无意义写盘）。
+    """
+    lid, _content, _has_send = _event_letter_payload(req)
+    if lid <= 0:
+        return {}
+    rows = l1().get("letter_with_user_info")
+    if not isinstance(rows, dict) or str(lid) not in rows:
+        return {}
+
+    def apply(d):
+        cur = d.get("letter_with_user_info")
+        if not isinstance(cur, dict):
+            return False
+        return cur.pop(str(lid), None) is not None
+
+    state.mutate(apply, "Event/revokeLetter letterId=%d" % lid)
+    return {}
+
+
+@handler("Event/setShippingAddress")
+def event_set_shipping_address(uid, req):
+    """保存活动实物奖励的收货地址（RequestPushLotteryAddr → 'Event/setShippingAddress'）。
+
+    信封：JSON 对象。
+    请求键：addressee、phone_number、shipping_address（三键均为 string）。
+    响应键：**无**（成功回调不解析响应体），回 {}。
+    证据：RequestPushLotteryAddr::Request midx=109921 VA=0x2814fa8 明文
+    反汇编 —— 0x2815048 ldr x8,[x8,#0xce8]='addressee'→[x19+0x38]、
+    0x2815094 ldr x8,[x8,#0xdc0]='phone_number'→[x19+0x40]、0x28150e0
+    ldr x8,[x8,#0x610]='shipping_address'→[x19+0x48]，三处后各跟一次
+    0x5c31394 = LitJson.JsonWriter::WritePropertyName，
+    0x2815030/0x2815130 是 WriteStartObject/WriteEndObject；URL 取
+    [RequestUrls+0xf08]（0x2815168），tools/_simrecon_requrls_map.out:480
+    static+0xf08 slot=0x7afdd88 ↔ typed_inventory:50318 RequestUrls.PushLotteryAddr
+    （字段 n/p/a:string 见 :64705-64707）；响应
+    SuccessJsonHandleData midx=109922 VA=0x281520c 明文只有 XLua
+    DelegateBridge 桥（0x1e10198）后 ret → requiredKeys 空。客户端入口
+    LotteryEventCtrl::PushAddr(95348, VA 0x33d6b88) 在 0x33d6c34 bl
+    RequestPushLotteryAddr..ctor。
+
+    服务端副作用：整块写入 L1 shipping_address_with_user（本服 L1 实测
+    该键不存在，首次写入即建）。空串按空串存，不伪造占位值。
+    """
+    payload = {
+        "addressee": str(req.get("addressee") or ""),
+        "phone_number": str(req.get("phone_number") or ""),
+        "shipping_address": str(req.get("shipping_address") or ""),
+    }
+
+    def apply(d):
+        d[EVENT_SHIPPING_KEY] = dict(payload)
+        return True
+
+    state.mutate(apply, "Event/setShippingAddress addressee=%r phone=%r"
+                 % (payload["addressee"], payload["phone_number"]))
+    return {}
+
+
 # ---------------------------------------------------------------- 妖精指令 / 机动装甲能源
 # 两个资源都不是 user_info 字段，而是**道具**：
 #   · 妖精指令 = 道具 509：Data.get_FairySupportCommand 的兜底分支就是
@@ -4369,6 +4631,65 @@ def fetter_receive_all_org_bounty(uid, req):
     resp["status"] = 0
     resp["get_org_bounty_ids"] = got_ids
     return resp
+
+
+def _fetter_bounty_row(d, bounty_id):
+    """L1 fetter_bounty_with_user 里 fetter_bounty_id == bounty_id 的行。"""
+    for row in _rows_of(d, "fetter_bounty_with_user"):
+        if str(row.get("fetter_bounty_id")) == str(bounty_id):
+            return row
+    return None
+
+
+@handler("Fetter/receiveBounty")
+def fetter_receive_bounty(uid, req):
+    """领取单条羁绊悬赏。
+
+    信封：**明文 ack**——客户端 RequestFetterReceiveBounty::SuccessHandleData
+    （midx 109613 / meta 95713）走 WWW::get_text → CheckONE，只认 "[]"，
+    解析不了响应体；故 handler 必须 return []，且路由需登记进
+    server/gfserver.py 的 PLAIN_ACK_ROUTES（gfserver.py:926-…；dispatch 分支
+    gfserver.py:2826-2833），否则会按 '#'+gzip 下发 → 弹「程序运行错误」。
+    写法照抄 Gun/offSpecialEffect（handlers.py:3047-3063）。
+    请求键：**无法确认**——keyscan 109612 --all 只输出
+    '== method 109612 va=0x35b0f24 size=0xa8'，lit_slot --scan 109612/109611
+    均零字面量。按 Fetter/receiveOrgBounty（handlers.py:4518-4531）的宽容
+    策略依次试 fetter_bounty_id / bounty_id / id，取不到就只回 ack。
+    响应键：无（明文 []）。
+    状态：.tmp/dev/l1.json 的 fetter_bounty_with_user 共 37 行，形状
+    {id,user_id,fetter_bounty_id,value,is_received}，当前 37 行 is_received
+    全为 '1'；这里把命中行的 is_received 置 '1'（幂等）。
+    发奖：fetter_bounty 奖励表 id 未反汇编出来（本 ask 只给了 org 侧 5114 表），
+    未确定前**不发奖**，只落领取标记——客户端不解析响应体，不会报错。
+    """
+    raw = req.get("fetter_bounty_id")
+    if raw in (None, "", 0, "0"):
+        raw = req.get("bounty_id")
+    if raw in (None, "", 0, "0"):
+        raw = req.get("id")
+    try:
+        bounty_id = int(raw or 0)
+    except (TypeError, ValueError):
+        bounty_id = 0
+    if bounty_id <= 0:
+        return []
+
+    def apply(d):
+        row = _fetter_bounty_row(d, bounty_id)
+        if row is None:
+            return None
+        if str(row.get("is_received") or "0") == "1":
+            return "exists"
+        row["is_received"] = "1"
+        return "set"
+
+    res = state.mutate(apply, "Fetter/receiveBounty id=%d" % bounty_id)
+    if res is None:
+        state.log_note("Fetter/receiveBounty 未知 fetter_bounty_id=%d" % bounty_id)
+    else:
+        state.log_note("Fetter/receiveBounty id=%d -> %s" % (bounty_id, res))
+    # 明文 ack：客户端 CheckONE 只认 "[]"（见 docstring），不能带别的键
+    return []
 
 
 @handler("Explore/balance")
@@ -5528,6 +5849,7 @@ def explore_start(uid, req):
         ex["next_explore_time"] = now + dur + EXPLORE_AUTO_GAP
         if ex.get("is_auto") in (None, ""):
             ex["is_auto"] = "1"
+        _quest_tick(d, "explore")
         return row
 
     row = state.mutate(apply, "Explore/start tt=%s"
@@ -6486,6 +6808,397 @@ def mall_gem_to_resource(uid, req):
     return {"status": 1}
 
 
+def _mall_req_ids(req):
+    """请求里的 mall_list → [(mall_id(str), num)]（键名与容器形状都做兼容）。
+
+    `mall_list` 是 RequestClothes（clsfields meta 12067，字段 mallList）与
+    RequestBuyVehicleSkin（meta 12217，字段 mallList）的**唯一**请求字段，
+    但 JSON 键名与容器形状没有键名级实证（keyscan 109382 / 109333 只打出
+    无关 UI 路径串，symmap 方法归属错位）→ 这里同时吃：
+      · list：元素是 dict{id|mall_id, num} 或裸 id；
+      · dict：单行对象（含 id/mall_id）或 {id: num} 表；
+      · JSON 字符串（先 json.loads）。
+    解析不出回 []，调用方一律回 status=0（不猜、不改档）。
+    口径参照 _sangvis_mall_parse（handlers.py:7937），但**不接受 itemId**：
+    该字段语义未实证（OneClickBuyPackage 的 itemId 更可能是道具 id），
+    拿它当 mall_info.id 会错扣钻石。
+    """
+    raw = None
+    if isinstance(req, dict):
+        for key in ("mall_list", "mallList", "mall_data", "mallData"):
+            if req.get(key) is not None:
+                raw = req.get(key)
+                break
+    elif isinstance(req, list):
+        raw = req
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raw = None
+    out = []
+
+    def add(mid, num=1):
+        s = str(mid if mid is not None else "").strip()
+        if not s.isdigit():
+            return
+        try:
+            n = int(num)
+        except (TypeError, ValueError):
+            n = 1
+        out.append((s, max(1, n)))
+
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                mid = item.get("id")
+                if mid is None:
+                    mid = item.get("mall_id")
+                add(mid, item.get("num") or 1)
+            else:
+                add(item, 1)
+    elif isinstance(raw, dict):
+        if any(k in raw for k in ("id", "mall_id")):
+            mid = raw.get("id")
+            if mid is None:
+                mid = raw.get("mall_id")
+            add(mid, raw.get("num") or 1)
+        else:
+            for mid, num in raw.items():
+                add(mid, num)
+    if not out and isinstance(req, dict):
+        mid = req.get("id")
+        if mid is None:
+            mid = req.get("mall_id")
+        if mid is not None:
+            add(mid, req.get("num") or 1)
+    return out
+
+
+def _mall_info_row(mall_id):
+    """mall_info 按 id 取行（**不**限定 type，由调用方判 type / 奖励列）。
+
+    与 mall_gem_to_giftbag（handlers.py:6265-6268）同一查行口径：逐行
+    字符串比 id，命中后 _gem_convert（活动页代币价→钻石价）再交调用方。
+    无行回 None。
+    """
+    mid = str(mall_id or "")
+    for row in stc("mall_info"):
+        if str(row.get("id")) == mid:
+            return _gem_convert(dict(row))
+    return None
+
+
+def _mall_ids_of(value):
+    """mall_ids 列表 → [int,…]（list / "1,2" / {"1":…} 都吃）。
+
+    RequestPushChoosedSkinInfo 的 mall_ids 字段是数组，但元素形态（裸 id /
+    对象）未做键名级实证 → 三种形状都收；非法项丢弃（不猜值）。
+    """
+    if isinstance(value, dict):
+        value = list(value.keys())
+    if isinstance(value, (list, tuple)):
+        out = []
+        for v in value:
+            if isinstance(v, dict):
+                v = v.get("id") if v.get("id") is not None else v.get("mall_id")
+            s = str(v if v is not None else "").strip()
+            if s.isdigit() and int(s) > 0:
+                out.append(int(s))
+        return out
+    return [i for i in _int_csv(value) if i > 0]
+
+
+@handler("Mall/buyUniform")
+def mall_buy_uniform(uid, req):
+    """钻石购买指挥官制服（客户端 RequestClothes → Mall/buyUniform）。
+
+    信封：**json**（RequestClothes 有 __Hotfix0_SuccessJsonHandleData；
+    findmethod midx=109380/109381..ctor、109382.Request、
+    109383.SuccessJsonHandleData；clsfields meta 12067 fields=6：
+    mallList / jsonData / _c__Hotfix0_ctor / _c__Hotfix1_ctor /
+    __Hotfix0_Request / __Hotfix0_SuccessJsonHandleData）。
+    URL 实证：tools/_simrecon_requrls_map.out:135 `static+0x440
+    'Mall/buyUniform'`；按 (0x440-0x378)/8+111=136 映射到 RequestUrls 字段
+    索引 136 = GemBuyClothes（该偏移→索引映射由 5 条已实现路由交叉验证：
+    0x378→111 GetMallList = mall_static_tables handlers.py:6041、
+    0x418→131 GemBuyConstruction = mall_gem_to_max handlers.py:6363、
+    0x420→132 GemBuyGiftbag = mall_gem_to_giftbag handlers.py:6244、
+    0x430→134 GemBuyRes = mall_gem_to_resource handlers.py:6451、
+    0x438→135 GemBuyItem = mall_gem_to_item handlers.py:6295）。
+
+    请求键：`mall_list`（RequestClothes 字段 mallList；JSON 键名未做键名级
+    实证，容器形状见 _mall_req_ids）。requiredKeys 空 → 解析不出按 status=0。
+    响应键：**无实证** —— keyscan 109383 --all 只打出无关 UI 路径串
+    'Img_Tips'（symmap 方法归属错位）→ 按同族购买端点 mall_gem_to_giftbag
+    （handlers.py:6244；MallGood::RequestBuyGoodHandle 以 status==1 为成功
+    判据）的 status 口径回 `{"status":1}` / `{"status":0}`。实机验证后再定形。
+
+    落账：商品 = mall_info 里 id==mall_id 且 prize 带制服的 type=66 行
+    （实测 120/120 行的 prize_all.commander_uniform 非空，且这些行没有任何
+    其它奖励列）；制服 id 经 _uniform_ids（handlers.py:5921，表
+    chess_uniform_prize 319 行，91211→"1211" 实测）解析。落账行形状逐键照
+    _grant_package 的制服分支（handlers.py:4711-4722；L1
+    commander_uniform_info 42 行同形）：{user_id, commander_uniform_id,
+    color_get:[], get_color_num:"0", create_time}。幂等：已拥有同 id 时
+    不扣钻、回 status=0（重复购买不该白扣）。
+    """
+    pairs = _mall_req_ids(req)
+    if not pairs:
+        state.log_note("Mall/buyUniform 无可解析 mall_list req=%r"
+                       % (str(req)[:200],))
+        return {"status": 0}
+    mid, num = pairs[0]
+    good = _mall_info_row(mid)
+    if good is None:
+        return {"status": 0}
+    uids = _uniform_ids(good.get("prize_id"))
+    if not uids:
+        state.log_note("Mall/buyUniform id=%s 非制服商品 prize_id=%s"
+                       % (mid, good.get("prize_id")))
+        return {"status": 0}
+    price = int(good.get("gemprice") or 0) * num
+    cu_id = str(uids[0])
+    have = {str(r.get("commander_uniform_id"))
+            for r in (l1().get("commander_uniform_info") or [])
+            if isinstance(r, dict)}
+    if cu_id in have:
+        state.log_note("Mall/buyUniform id=%s 制服 %s 已拥有，不重复成交"
+                       % (mid, cu_id))
+        return {"status": 0}
+
+    def apply(d):
+        u = state.ui(d)
+        if int(u.get("gem") or 0) < price:
+            return None
+        if price:
+            state.add_res(d, gem=-price)
+        rows = d.get("commander_uniform_info")
+        if not isinstance(rows, list):
+            rows = d["commander_uniform_info"] = []
+        rows.append({"user_id": str(u.get("id") or 0),
+                     "commander_uniform_id": cu_id,
+                     "color_get": [], "get_color_num": "0",
+                     "create_time": str(int(state.now()))})
+        return cu_id
+
+    got = state.mutate(apply, "Mall/buyUniform id=%s uniform=%s price=%d"
+                              % (mid, cu_id, price))
+    if got is None:
+        return {"status": 0}
+    state.log_note("Mall/buyUniform id=%s -> commander_uniform %s"
+                   % (mid, cu_id))
+    return {"status": 1}
+
+
+@handler("Mall/buyVehicleSkin")
+def mall_buy_vehicle_skin(uid, req):
+    """钻石购买载具皮肤（客户端 RequestBuyVehicleSkin → Mall/buyVehicleSkin）。
+
+    信封：**json**（clsfields meta 12217 fields=4：mallList /
+    _c__Hotfix0_ctor / __Hotfix0_Request / __Hotfix0_SuccessJsonHandleData；
+    findmethod midx=109332.ctor / 109333.Request / 109334.SuccessJsonHandleData）。
+    URL 实证：tools/_simrecon_requrls_map.out:502 `static+0xfb8
+    'Mall/buyVehicleSkin'`；同一映射 (0xfb8-0x378)/8+111=503，RequestUrls
+    字段索引 503 打印即 BuyVehicleSkin（与路由字面量完全同名，独立佐证
+    映射成立）。
+
+    请求键：`mall_list`（RequestBuyVehicleSkin 字段 mallList；形状见
+    _mall_req_ids）。requiredKeys 空。
+    响应键：**无实证**（keyscan 109334 --all 无输出）→ 按同族购买端点
+    mall_gem_to_giftbag（handlers.py:6244）的 status 口径。实机验证后再定形。
+
+    落账：查 mall_info 行 → price=gemprice×num → 余额不足 status=0 →
+    扣钻 + _grant_good（handlers.py:6186，与 gemToGiftbag 同口径）。
+    **载具皮肤列（mall_info.skin）不落账**：_grant_good 不消费该列；
+    L1 vehicle_with_user_info.skin 是实例**当前装备值**（实测 3643→10063），
+    而 skin.json（972 行，id 1..50006）里查无 10063 这类载具皮肤 id →
+    拥有清单落在哪张表无实证 → 带 skin 列的商品一律不成交（status=0 +
+    留痕），避免白扣钻。商品没有任何可发奖励列时同样不成交。
+    """
+    pairs = _mall_req_ids(req)
+    if not pairs:
+        state.log_note("Mall/buyVehicleSkin 无可解析 mall_list req=%r"
+                       % (str(req)[:200],))
+        return {"status": 0}
+    mid, num = pairs[0]
+    good = _mall_info_row(mid)
+    if good is None:
+        return {"status": 0}
+    if str(good.get("skin") or "0") not in ("0", ""):
+        state.log_note("Mall/buyVehicleSkin id=%s skin=%s 载具皮肤入账表未实证，"
+                       "不成交" % (mid, good.get("skin")))
+        return {"status": 0}
+    if not any(str(good.get(k) or "0") not in ("0", "")
+               for k in ("mp", "ammo", "mre", "part", "gem", "item_ids",
+                         "gift", "prize_id")):
+        state.log_note("Mall/buyVehicleSkin id=%s 无可发奖励列，不成交" % mid)
+        return {"status": 0}
+    price = int(good.get("gemprice") or 0) * num
+
+    def apply(d):
+        u = state.ui(d)
+        if int(u.get("gem") or 0) < price:
+            return None
+        if price:
+            state.add_res(d, gem=-price)
+        return _grant_good(d, good, num)
+
+    got = state.mutate(apply, "Mall/buyVehicleSkin id=%s num=%d price=%d"
+                              % (mid, num, price))
+    if got is None:
+        return {"status": 0}
+    state.log_note("Mall/buyVehicleSkin id=%s -> %s"
+                   % (mid, json.dumps(got, ensure_ascii=False)))
+    return {"status": 1}
+
+
+@handler("Mall/getSkinGiftInfo")
+def mall_get_skin_gift_info(uid, req):
+    """皮肤礼包（盲盒）信息查询。
+    **最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    信封：**json**（RequestGetSkinBlindBoxInfo 有 __Hotfix0_SuccessJsonHandleData；
+    findmethod midx=109775..ctor / 109776.Request / 109777.SuccessJsonHandleData /
+    109778.<SuccessJsonHandleData>b__4_0；clsfields fields=5：event_id / info /
+    _c__Hotfix0_ctor / __Hotfix0_Request / __Hotfix0_SuccessJsonHandleData）。
+    URL 实证：tools/_simrecon_requrls_map.out:482 `static+0xf18
+    'Mall/getSkinGiftInfo'`；(0xf18-0x378)/8+111=483 = RequestUrls 字段索引
+    483，打印为 GetSkinBlindBoxInfo（盲盒皮肤信息 = 皮肤礼包信息，语义吻合）。
+
+    请求键：`event_id`（RequestGetSkinBlindBoxInfo 字段表实证）。requiredKeys 空。
+    响应键：**无实证** —— keyscan 109777 --all 与 109778 --all 只打出无关串
+    'CrewBasicInfo/Detail/Text_UnitName'（symmap 方法归属错位）；字段表里的
+    `info` 是 C# 字段名，不是 JSON 键名的实证。L1
+    mall_skin_gift_with_user_info 实测 0 行，官方基线
+    （tools/savepack/official_baseline.json 的 Index/index 响应）该键也是
+    []，没有任何可回数据 → 回结构合法的空对象 {}，**不编造 info 等键**。
+    """
+    state.log_note("Mall/getSkinGiftInfo 键未实证，仅留痕 req=%r"
+                   % (str(req)[:200],))
+    return {}
+
+
+@handler("Mall/ifAble")
+def mall_if_able(uid, req):
+    """购买资格查询（客户端 MallGoodController.RequestIfAbleToBuy）。
+    **最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    信封：**json**（按同族 Mall 查询类推断，非本端点实证）——
+      · URL 实证：tools/_simrecon_requrls_map.out:129 `static+0x410
+        'Mall/ifAble'`；(0x410-0x378)/8+111=130 = RequestUrls 字段索引 130，
+        打印为 RMBBuyConfirm；
+      · 客户端入口已定位：clsfields MallGoodController 含
+        __Hotfix0_RequestIfAbleToBuy / __Hotfix0_RequestIfAbleToBuyHandle，
+        findmethod midx=95986 / 95987；
+      · 但 findmethod 查 ifAble / Able / RMBBuyConfirm 全部 hits=0（没有对应
+        Request* 类），keyscan 95986 --all / 95987 --all 无键名输出，
+        dis_one 反查出的方法名（RequestRetireComponents::SuccessHandleData /
+        RequestSetDormVehicle::.ctor）与目标无关 → symmap 归属错位，
+        信封只能按同族推断。
+    反例提醒：同族 MallGood.RequestBuyConstructionHandle（mall_gem_to_max
+    handlers.py:6363）是**明文** ack，所以 'Handle' 后缀不能可靠区分信封；
+    本端点仍按契约 envelope=json 处置。
+
+    请求键 / 响应键：**均无实证**（契约 requiredKeys 为空）→ 回结构合法的
+    空对象 {}，不改 L1，只留痕。{} 是合法 JsonData 对象，客户端 get_Item
+    取缺失键得到 null 而不是抛异常（回 [] 会变成数组型 JsonData）。
+    """
+    state.log_note("Mall/ifAble 键未实证，仅留痕 req=%r"
+                   % (str(req)[:200],))
+    return {}
+
+
+@handler("Mall/quickBuyResource")
+def mall_quick_buy_resource(uid, req):
+    """一键购买资源包（客户端 OneClickBuyPackage → Mall/quickBuyResource）。
+
+    信封：**json**（按契约与同族购买端点，非本端点实证）——
+      · URL 实证：tools/_simrecon_requrls_map.out:132 `static+0x428
+        'Mall/quickBuyResource'`；(0x428-0x378)/8+111=133 = RequestUrls
+        字段索引 133，打印为 GemQuickBuyResource；
+      · 客户端入口：clsfields OneClickBuyPackage fields=23（costResourceGem /
+        currentGoodType / itemId / mallGoodLeft / mallGoodRight / … /
+        __Hotfix0_RequestQuicklyBuyResource / __Hotfix0_QuicklyBuyResourceHandle），
+        findmethod midx=101209 / 101210；
+      · 方法名不以 SuccessJsonHandleData / SuccessHandleData 结尾 → 信封无法按
+        定案判据判定；keyscan 101209 --all / 101210 --all 无键名输出
+        （dis_one 反查为 OPSConfig::get_endTime，symmap 错位）→ 请求键无实证。
+
+    请求键 / 响应键：**均无实证**（契约 requestKeys / requiredKeys 均为空，
+    confidence=low）→ 按硬规则 3 实现为**最小安全骨架**：不改 L1、不扣钻、
+    不发奖，只回结构合法的空对象 {}（合法 JsonData 对象；客户端 get_Item
+    取缺失键得 null 而非抛异常，回 [] 会变成数组型 JsonData）。
+    **契约未实证，实机验证后再定形。**
+
+    为什么不沿用 gemToResource 的成交路径：`type=="2"` 是 gemToResource
+    （handlers.py:6765，实抓 requests.log:165753 定案）的商品筛选口径，本端点
+    的请求键无实证 → 拿未实证的键去解析商品 id 再扣钻，一旦解析错位就会白扣
+    玩家钻石（不可逆）。契约虽标 reuse=mall_gem_to_resource，但那是「同族参照」
+    而非「本端点已实证」，与 confidence=low 下的最小骨架要求冲突时以硬规则 3
+    为准。**待实机抓包确认请求键与成交语义后，再按 gemToResource 口径补成交。**
+    """
+    state.log_note("Mall/quickBuyResource 键未实证，仅留痕 req=%r"
+                   % (str(req)[:200],))
+    return {}
+
+
+@handler("Mall/setMallSkinGift")
+def mall_set_skin_gift(uid, req):
+    """设置商城皮肤礼包的已选皮肤（客户端 RequestPushChoosedSkinInfo →
+    Mall/setMallSkinGift）。
+
+    信封：**json**（RequestPushChoosedSkinInfo 有 __Hotfix0_SuccessJsonHandleData；
+    findmethod midx=109917.ctor / 109918.Request / 109919.SuccessJsonHandleData；
+    clsfields meta 12194 fields=5：event_id / mall_ids / _c__Hotfix0_ctor /
+    __Hotfix0_Request / __Hotfix0_SuccessJsonHandleData）。
+    URL 实证：tools/_simrecon_requrls_map.out:483 `static+0xf20
+    'Mall/setMallSkinGift'`；(0xf20-0x378)/8+111=484 = RequestUrls 字段索引
+    484，打印为 PushChoosedSkinInfo（推送已选皮肤 = 设置商城皮肤礼包）。
+
+    请求键：`event_id` + `mall_ids`（两者都是类字段名实证；JSON 键名未做
+    键名级实证，但类字段名即契约 requestKeys，按此读取；mall_ids 的形状见
+    _mall_ids_of）。requiredKeys 空 → 缺任一键只留痕不改档。
+    响应键：**无实证**（keyscan 109919 --all 无输出）→ 回结构合法的空对象 {}。
+    实机验证后再定形。
+
+    落账：写 L1 mall_skin_gift_with_user_info（实测 0 行；官方基线
+    tools/savepack/official_baseline.json 里该键也是 []，**行 schema 无任何
+    实证**）→ 只落请求里已实证的两个键名 event_id / mall_ids，不添字段；
+    同 event_id 幂等覆盖（重复推送同一 event 只保留最后一次选择）。
+    event_id 存字符串，与 L1 其它 event 表（event_info / event_prize_got）
+    的 id 键口径一致。
+    """
+    try:
+        eid = int(req.get("event_id") or 0)
+    except (TypeError, ValueError):
+        eid = 0
+    ids = _mall_ids_of(req.get("mall_ids"))
+    if eid <= 0 or not ids:
+        state.log_note("Mall/setMallSkinGift 请求不完整 req=%r"
+                       % (str(req)[:200],))
+        return {}
+
+    def apply(d):
+        rows = d.get("mall_skin_gift_with_user_info")
+        if not isinstance(rows, list):
+            rows = d["mall_skin_gift_with_user_info"] = []
+        row = next((r for r in rows
+                    if isinstance(r, dict)
+                    and str(r.get("event_id")) == str(eid)), None)
+        if row is None:
+            row = {"event_id": str(eid), "mall_ids": []}
+            rows.append(row)
+        row["mall_ids"] = [str(i) for i in ids]
+        return row["mall_ids"]
+
+    got = state.mutate(apply, "Mall/setMallSkinGift event=%d mall_ids=%s"
+                              % (eid, ",".join(str(i) for i in ids)))
+    state.log_note("Mall/setMallSkinGift event=%d -> %s"
+                   % (eid, json.dumps(got, ensure_ascii=False)))
+    return {}
+
+
 # ---------------------------------------------------------------- 铁血/通行证
 
 # 铁血捕获（收归协议）静态表（tools/gen_sangvis_gasha_tables.py 抽取）：
@@ -7369,6 +8082,18 @@ def sangvis_gasha_draw(uid, req):
             units.append(u)
             pairs.append((pid, u, is_boss))
         comp_pkg = _gasha_compensation(d, failed, draw_type)
+        # 任务进度（铁血收归族，三个 type 都跳 SangvisGasha-0，见
+        # carnival_goto_page_info id 230/370/231）：
+        #   · sangvis_daily_retrieval —— 5188「每日收归 1 次」，普通捕获
+        #     （draw_type 0/1，扣 604 每日券或免费）每掷一次骰算一次；
+        #   · consume_aid —— 只有走事件券（if_event）的那次才算「消耗援助」，
+        #     免费/普通券不记（避免把日常收归重复算成消耗）。
+        # 火神（draw_type=2）是 605 付费抽，不属「每日收归」，不记。
+        # 计数按 attempts（真掷骰次数），池抽干被 break 的那几次不算。
+        if attempts > 0 and draw_type in (0, 1):
+            _quest_tick(d, "sangvis_daily_retrieval", n=attempts)
+            if draw_type == 1 and if_event:
+                _quest_tick(d, "consume_aid", n=attempts)
         return {"won": won, "failed": failed, "attempts": attempts,
                 "row": _gasha_row(d, pool, rec, rmap),
                 "units": units, "pairs": pairs, "comp_pkg": comp_pkg}
@@ -9286,6 +10011,9 @@ def sangvis_skill_upgrade(uid, req):
         if dur <= 0 or quick:
             row[field] = str(max(cur, target))
             paid = _pay_quick_train(d, timed) if quick else 0
+            # 立即完成不走 _apply_sangvis_skill_act，任务进度在这里补记
+            # （口径同该函数：upgrade + upgrade_skill）。
+            _quest_tick(d, "upgrade", "upgrade_skill")
             return "done quick=%s timed=%d coins=%s paid8=%d" % (
                 quick, timed, coins, paid)
         acts.append({
@@ -10234,6 +10962,12 @@ def sangvis_duplicate_battlefinish(uid, req):
             cur = 0
         wins[str(use)] = str(cur + 1) if isinstance(
             wins.get(str(use)), str) else cur + 1
+        # 任务进度：融合演习（5188 sangvis_exercise「融合演习 3 次」，
+        # carnival_goto_page_info 的 sangvis_exercise → MissionSelection-2-7
+        # 就是融合演习入口）。只在「当日首次胜利、真发奖」这条分支记：
+        # 上面的重放分支（ck in done）与败局/无效 type 都已 return，
+        # 不会重复计数。
+        _quest_tick(d, "sangvis_exercise")
         done.add(ck)
         # 只留近 3 天的记录，防止无限膨胀
         keep = sorted(x for x in done if x.split("|", 1)[0] >= str(
@@ -10573,6 +11307,10 @@ def _automission_settle(d, mid, number, team_ids):
     batches = max(0, int(number or 0))
     if not row or batches <= 0:
         return out
+    # 任务进度：自律作战完成（5188 auto_battle「自律作战」/bingo auto_mission
+    # 「任意关卡完成自律作战」）。finishAutomission 与 quickAutoMission 共用本
+    # 函数，两处入口都只在这一步之后才真正发奖，故在此记。
+    _quest_tick(d, "auto_battle")
     # 资源 + 指挥官经验
     gain = {}
     for k in ("mp", "ammo", "mre", "part"):
@@ -10800,6 +11538,10 @@ def finish_operation(uid, req):
         gain = _operation_gain(row, max(1, exec_left), stc_row)
         state.add_wallet(d, **gain)
         rows.remove(row)
+        # 任务进度：后勤完成一次（5189 operation「累计后勤支援」/5188
+        # operation 行）。只在本行真的存在并结算完时记，早退（row is None）
+        # 不记；abortOperation 是中止，不算完成，故那里不埋点。
+        _quest_tick(d, "operation")
         return rows, gain
 
     rows_after, gain = state.mutate(
@@ -10958,32 +11700,60 @@ QUICK_DEVELOP_ITEM = 3       # 快速制造契约（5000 行 3 code="Quick_Devel
 
 
 def _pay_quick_item(d, need):
-    """扣快速制造契约（item 3），**持有点到为止**并留痕。
+    """扣快速制造契约（item 3）：**必须扣满**，返回 (paid, ok)。
 
-    旧实现是 `state.add_item(d, 3, -1)` 无条件扣 → 库存为 0 时会写成负数
-    （state.add_item 对已有行直接累减）。G9 统一走这里，返回实扣数。
+    旧实现是「持有点到为止」（`paid = min(have, need)`）→ 契约 0 张也能把
+    制造直接完成，等于免费出货；`state.add_item` 还会把库存写成负数。
+    现在库存不足时**一张都不扣**（paid=0, ok=False），由调用方拒绝发放
+    产物、不清 act/pending —— 见 _collect_build / _collect_equip /
+    _collect_fairy 与两个 quickDevelop 明文 ack 端点。
+    need<=0 = 无需付费，返回 (0, True)。
     """
     need = int(need or 0)
     if need <= 0:
-        return 0
+        return 0, True
     have = _item_num(d, QUICK_DEVELOP_ITEM)
-    paid = min(have, need)
-    if paid:
-        state.add_item(d, QUICK_DEVELOP_ITEM, -paid)
-    if paid < need:
-        state.log_note("快速制造契约(3) 不足：需 %d 有 %d 实扣 %d"
-                       % (need, have, paid))
-    return paid
+    if have < need:
+        state.log_note("快速制造契约(3) 不足：需 %d 有 %d，本次不扣不发放"
+                       % (need, have))
+        return 0, False
+    state.add_item(d, QUICK_DEVELOP_ITEM, -need)
+    return need, True
+
+
+def _contract_payable(d, item_id, need):
+    """制造契约（item 1/2）余量校验：返回 (ok, why)。
+
+    所有制造入口都是 `state.add_item(d, item, -N)` 直接扣，库存 0 张时会写成
+    负数（= 白送一次制造）。这里在**任何落账动作之前**先查够不够，不足整单
+    拒绝（不扣资源、不写 act/pending、不出货）。need<=0 视为无需付费。
+    """
+    need = int(need or 0)
+    if need <= 0:
+        return True, ""
+    have = _item_num(d, item_id)
+    if have < need:
+        return False, "no-contract:%d need=%d have=%d" % (item_id, need, have)
+    return True, ""
 
 
 def _collect_build(d, slot, quick):
     """取出该口的枪 → 建 gun 行 → 清房间计时 + 移除 develop_act_info 行。
-    quick=True **只在真正领到产物后**扣一张快速制造契约（item 3）。
+
+    领取闸门见 _collect_gate：已完成（start_time + 5005 建造时长 <= now）
+    直接领；未完成时只有 quick 为真且快速契约够才领（quick 为真 = 调用方
+    已确认本次是「付费跳倒计时」）。不满足 → 返回 (None, None, 0)，不发放
+    产物、不清 act/pending，槽位原样留着等倒计时结束。
+    quick=True **只在真正领到产物后**扣一张快速制造契约（item 3）；契约
+    不足（_pay_quick_item 回 ok=False）同样不发放、不清 act/pending。
     G9：pending 丢了时回退 develop_act_info 的 gun_id（老 act 行也能领）。
     返回 (gun_row, room_row, paid_item3)。"""
+    allowed, pay_quick = _collect_gate(d, "gun", slot, quick, 1)
+    if not allowed:
+        return None, None, 0
     pending = d.get("_build_pending") or {}
     try:
-        gun_id = int(pending.pop(str(slot), 0) or 0)
+        gun_id = int(pending.get(str(slot), 0) or 0)
     except (TypeError, ValueError):
         gun_id = 0
     acts = d.get("develop_act_info") or []
@@ -10997,19 +11767,27 @@ def _collect_build(d, slot, quick):
                     gun_id = 0
             continue
         kept.append(a)
+    if not gun_id:
+        return None, None, 0
+    paid = 0
+    if pay_quick:
+        paid, ok = _pay_quick_item(d, 1)
+        if not ok:
+            # 契约不足：不发放、不动 pending/act（只补不清）
+            return None, None, 0
+    pending.pop(str(slot), None)
     d["develop_act_info"] = kept
-    gun_row = None
-    if gun_id:
-        gun_row = _new_gun_row(d, gun_id)
-        d.setdefault("gun_with_user_info", []).append(gun_row)
-        _gun_collect_add(d, gun_id)
-    paid = _pay_quick_item(d, 1) if (quick and gun_row is not None) else 0
+    gun_row = _new_gun_row(d, gun_id)
+    d.setdefault("gun_with_user_info", []).append(gun_row)
+    _gun_collect_add(d, gun_id)
     room = state.find_slot(d, "outhouse_establish_info",
                            room_id=str(slot), establish_type="101")
     if room is not None:
-        room["build_starttime"] = "0"
-        room["build_num"] = "0"
         room["build_tmp_data"] = None
+    # build_num/build_starttime 与「剩余 act 条数」对齐（口径同
+    # settle_develop_reconcile 的 _outhouse_want），别写成 0：还有别的槽在
+    # 建造时写 0 会让登录对账每次都改回来（无谓写盘）。
+    _sync_outhouse_build(d, "101")
     return gun_row, room, paid
 
 
@@ -11118,7 +11896,12 @@ def _multi_slots(d, start, num, max_slot, occupied):
 @handler("Gun/finishAllDevelopGun")
 def get_all_develop_gun(uid, req):
     """领取全部完成建造（工厂「领取全部」）。G9：接受
-    isUseQuickBuild/if_quick；只对有产物的槽扣 item 3 并回实扣后的 item 表。"""
+    isUseQuickBuild/if_quick；只对有产物的槽扣 item 3 并回实扣后的 item 表。
+
+    只领「已完成」的槽（start_time + _develop_duration("gun", gun_id) <= now，
+    见 _develop_collectible）。未完成的槽：请求 quick 为真且快速契约足够时
+    才领，否则**跳过**（不领、不清 act/pending），倒计时结束再来领。
+    """
     try:
         quick = bool(int(req.get("isUseQuickBuild") or req.get("if_quick") or 0))
     except (TypeError, ValueError):
@@ -11133,11 +11916,19 @@ def get_all_develop_gun(uid, req):
                     slots.append(s)
         rows = []
         paid = 0
+        skipped = 0
         for slot in slots:
+            # 领取闸门在 _collect_build 内部（_collect_gate）：未完成且没要
+            # 快速/契约不足 → 返回空，这里计一次跳过，不清 act/pending。
             gun_row, _room, p = _collect_build(d, slot, quick)
             paid += p
             if gun_row:
                 rows.append((slot, gun_row))
+            else:
+                skipped += 1
+        if skipped:
+            state.log_note("Gun/getAllDevelopGun 跳过未完成/无产物槽 %d 个"
+                           % skipped)
         return rows, paid
 
     rows, paid = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
@@ -11192,7 +11983,13 @@ def gun_quick_develop(uid, req):
                         a.get("build_slot") or a.get("slot")) == str(slot):
                     has = True
                     break
-        paid = _pay_quick_item(d, 1) if has else 0
+        if not has:
+            return 0
+        paid, ok = _pay_quick_item(d, 1)
+        if not ok:
+            # 契约不足：不完成计时（act 行 start_time 保持原值），
+            # 槽位留着继续倒计时，客户端本地扣的 1 由重登以服务端 L1 为准回补。
+            return 0
         long_ago = state.now() - 86400 * 30
         for a in d.get("develop_act_info") or []:
             if isinstance(a, dict) and str(
@@ -11256,6 +12053,15 @@ def gun_develop_multi(uid, req):
         slots = _multi_slots(d, start, num, max_slot, occupied)
         if slots is None:
             return {"why": "slot-range", "ids": []}
+        # 四资源按 costs×N 扣：余额不足/负数同样整单拒绝（与 developMultiGun
+        # 同口径，旧实现只查契约、资源会扣成负数）
+        ok, why = _wallet_payable(d, total)
+        if not ok:
+            return {"why": why, "ids": []}
+        # 人形制造契约 item 1 × num：不足整单拒绝（旧实现直接扣成负数）
+        cok, cwhy = _contract_payable(d, 1, num)
+        if not cok:
+            return {"why": cwhy, "ids": []}
         ids = []
         acts = d.setdefault("develop_act_info", [])
         pending = d.setdefault("_build_pending", {})
@@ -11276,6 +12082,11 @@ def gun_develop_multi(uid, req):
         state.add_wallet(d, mp=-total["mp"], ammo=-total["ammo"],
                          mre=-total["mre"], part=-total["part"])
         state.add_item(d, 1, -num)
+        # 任务进度：与 Gun/developMultiGun 同一口径（两条批量制造路由都在
+        # 注册表里，客户端走哪条都算制造）。n=num 按件数记。
+        _quest_tick(d, "develop_gun", "develop_all", n=num)
+        if heavy:
+            _quest_tick(d, "special_develop_gun", n=num)
         return {"why": "", "ids": ids}
 
     res = state.mutate(apply, "Gun/developMulti start=%s n=%s costs=%s"
@@ -12112,6 +12923,346 @@ def _develop_duration(kind, ident):
     return 0
 
 
+def _develop_finished(kind, ident, start_time):
+    """该 act 行是否「已完成」（客户端倒计时到 0）。
+
+    判据 = start_time + _develop_duration(kind, ident) <= now。这是领取路径
+    唯一该看的「能不能领」条件：导入的官方存档只带 develop_*_act_info
+    （start_time/产物 id），私服内部键 _*_build_pending 在导出时被清洗掉，
+    旧实现拿 pending ∪ act 的并集去领 → 把还在倒计时的槽也直接出货。
+
+    start_time 解析失败 / duration 查不到（0）时：start_time 有效就按
+    「已完成」处理（duration=0 的条目客户端本来也是立刻可领），start_time
+    无效则视为未完成（宁可少发，不白送）。
+    """
+    try:
+        st = int(float(start_time or 0))
+    except (TypeError, ValueError):
+        return False
+    if st <= 0:
+        return False
+    dur = int(_develop_duration(kind, ident) or 0)
+    return st + dur <= state.now()
+
+
+def _act_rows_of(d, kind):
+    """按制造类型取 act 行列表：equip 是 dict（键=slot），其余是 list。
+
+    返回 [(slot_str, act_row)]，跳过非 dict 行与无 slot 的行。统一入口，
+    让三个 finishAll 与 settle_develop_reconcile 用同一套槽位口径。
+    """
+    out = []
+    if kind == "equip":
+        acts = d.get("develop_equip_act_info")
+        if isinstance(acts, dict):
+            for k, row in acts.items():
+                if isinstance(row, dict):
+                    out.append((str(row.get("build_slot") or k), row))
+        elif isinstance(acts, list):
+            # 官方导入存档是 list（settle_develop_reconcile 会归一成 dict，
+            # 但登录结算前/中途也要能读，避免把制造记录当成不存在）
+            for row in acts:
+                if not isinstance(row, dict):
+                    continue
+                s = row.get("build_slot")
+                if s is None or s == "":
+                    continue
+                out.append((str(s), row))
+        return out
+    key = "develop_act_info" if kind == "gun" else "develop_fairy_act_info"
+    for row in d.get(key) or []:
+        if not isinstance(row, dict):
+            continue
+        s = row.get("build_slot") or row.get("slot")
+        if s is None or s == "":
+            continue
+        out.append((str(s), row))
+    return out
+
+
+def _develop_ident(kind, row):
+    """act 行里的产物 id（gun_id / equip_id / fairy_id），解析失败回 0。"""
+    key = {"gun": "gun_id", "equip": "equip_id",
+           "fairy": "fairy_id"}.get(kind, "")
+    try:
+        return int((row or {}).get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pending_key(kind):
+    return {"gun": "_build_pending", "equip": "_equip_build_pending",
+            "fairy": "_fairy_build_pending"}.get(kind, "")
+
+
+def _equip_acts(d):
+    """develop_equip_act_info 取 dict 形态（本服写入口径：键=slot）。
+
+    官方导入存档里该键是 **list**（设备 L1 样本 `develop_equip_act_info: []`），
+    直接 `acts.get(slot)` 会读不到行、写回时还会把整个 list 覆盖成 {}（丢记录）。
+    这里就地归一成 dict，返回 dict。行内容不改；只有**没有 build_slot** 的行
+    无法建键，会留在原 list 里被丢弃 —— 这种行没有任何槽位信息，领取/占用
+    都无从判断，留着只会让两种形状继续混存。
+    """
+    acts = d.get("develop_equip_act_info")
+    if isinstance(acts, dict):
+        return acts
+    out = {}
+    if isinstance(acts, list):
+        for row in acts:
+            if isinstance(row, dict):
+                s = row.get("build_slot")
+                if s is not None and s != "":
+                    out[str(s)] = row
+    d["develop_equip_act_info"] = out
+    return out
+
+
+def _develop_collectible(d, kind, slot):
+    """该槽的产物是否「已完成」（倒计时到 0，客户端显示可领取）。
+
+    返回 (ok, why)。未完成 → (False, "unfinished")；是否允许付费跳倒计时由
+    _collect_gate 判断，这里只看时间。
+    """
+    acts = dict(_act_rows_of(d, kind))
+    row = acts.get(str(slot))
+    if row is None:
+        # pending 里有、act 没有：官方存档/老数据缺 act 行，无从判断时长 →
+        # 视为已完成（产物 id 已在 pending，不是凭空生成）。
+        return True, ""
+    ident = _develop_ident(kind, row)
+    if _develop_finished(kind, ident, row.get("start_time")):
+        return True, ""
+    return False, "unfinished"
+
+
+def _develop_quick_ok(d, need):
+    """快速领取前预检契约是否够（不扣，只查）。"""
+    need = int(need or 0)
+    if need <= 0:
+        return True
+    return _item_num(d, QUICK_DEVELOP_ITEM) >= need
+
+
+def _collect_gate(d, kind, slot, quick, quick_need=1):
+    """领取前的统一闸门：返回 (allowed, pay_quick)。
+
+    已完成（倒计时到 0）→ (True, False)：直接领，**不扣**快速契约。
+    未完成 → 只有请求明确要快速且契约够扣 quick_need 张时才 (True, True)
+    （付费跳倒计时）；否则 (False, False)：调用方不发放产物、不清
+    act/pending，槽位留着等倒计时结束。
+    """
+    finished, _why = _develop_collectible(d, kind, slot)
+    if finished:
+        return True, False
+    if quick and _develop_quick_ok(d, quick_need):
+        return True, True
+    return False, False
+
+
+# --------------------------------------- 制造状态对账（Index/index 登录结算）
+# 导入官方存档时只带 develop_*_act_info（客户端可见的制造记录），私服内部键
+# _*_build_pending 在导出时被清洗掉 → 导入后是空的。旧「领取全部」遍历
+# pending ∪ act 的并集、_collect_equip 又从 act 兜底取 equip_id，于是把 act
+# 里的记录当成品白送（不扣资源/契约，也不看倒计时）——「2 个栏位却领出 4 个」
+# 就是这类不同步。这里在登录结算时把 act 行里的产物 id 补进 pending，让后续
+# 领取走正常路径（_collect_gate 看倒计时 + 付费）。
+# 口径：**只补不清**（pending 已有的槽一律不动），幂等，可反复调用。
+OUTHOUSE_DEVELOP_ROOMS = {"101": "gun", "102": "equip"}
+
+
+def _normalize_equip_acts(d):
+    """develop_equip_act_info 归一成 dict（键 = str(build_slot)），返回搬了几行。
+
+    官方存档里该键可能是 **list**，本服写入口径是 dict 键=slot；两种形状
+    混存时 `acts.get(slot)` 读不到行，后续领取/开工还会把整个 list 覆盖成
+    {}（丢记录）。这里只做形状归一，不删不改行内容。
+
+    空 list（`[]`，官方存档的常见形态）**不动**：没有行可搬，也没必要为
+    它写一次盘；等到真正写入制造行时 _equip_acts 会按老口径转成 dict。
+    """
+    acts = d.get("develop_equip_act_info")
+    if not isinstance(acts, list) or not acts:
+        return 0
+    rows = [r for r in acts if isinstance(r, dict)
+            and r.get("build_slot") not in (None, "")]
+    _equip_acts(d)
+    return len(rows)
+
+
+def _reconcile_pending(d, kind):
+    """act 行 → _*_build_pending 单向补齐（只补不清），返回补了几条。"""
+    key = _pending_key(kind)
+    pending = d.get(key)
+    if not isinstance(pending, dict):
+        pending = d[key] = {}
+    n = 0
+    for slot, row in _act_rows_of(d, kind):
+        ident = _develop_ident(kind, row)
+        if not ident:
+            continue
+        try:
+            cur = int(pending.get(str(slot), 0) or 0)
+        except (TypeError, ValueError):
+            cur = 0
+        if cur:
+            continue                      # 已有产物 id：不覆盖（只补不清）
+        pending[str(slot)] = str(ident)
+        n += 1
+    return n
+
+
+def _outhouse_want(d, row):
+    """该 outhouse 行按制造 act 应有的 (build_num, build_starttime) 字符串。
+
+    101 = 人形建造室 → develop_act_info 条数；
+    102 = 装备制造室 → develop_equip_act_info + develop_fairy_act_info 条数
+    （装备与妖精共用同一批制造栏位，见 Fairy/develop 的占用集合并）。
+    build_starttime 取这些 act 里最早的 start_time（客户端按它画进度）；
+    条数 0 → ("0", "0")。
+
+    L1 里 101/102 各只有一行（一间房），而制造栏位有 max_build_slot /
+    max_equip_build_slot 个，所以这里按**房间**统计全部 act 条数
+    （= 正在建造的件数）；Gun/developGun 老实现是「room_id==build_slot 那一行
+    build_num += 1」，只有槽 1 会命中，两者口径不同 —— 本函数按 ask 的
+    「与 act 条数对齐」执行，开工/领取/登录三处都调它，保证不会再对不上。
+
+    **102 同时也是救助站宠物房**：本服 102~105 是四个宠物房（见
+    RESCUE_PET_FURNITURE，handlers.py:790），但可领养状态只由
+    build_tmp_data 承载（settle_rescue_pets / _rescue_pets_due /
+    _establish_build_result 都只读它，见 handlers.py:826、850、953），
+    build_num/build_starttime 只被工厂建造界面读，所以这里照常对齐、不动
+    build_tmp_data。
+    """
+    etype = str(row.get("establish_type") or "")
+    kind = OUTHOUSE_DEVELOP_ROOMS.get(etype)
+    if not kind:
+        return None
+    acts = _act_rows_of(d, kind)
+    if etype == "102":
+        acts = acts + _act_rows_of(d, "fairy")
+    starts = []
+    for _slot, a in acts:
+        try:
+            st = int(float(a.get("start_time") or 0))
+        except (TypeError, ValueError):
+            continue
+        if st > 0:
+            starts.append(st)
+    return str(len(acts)), (str(min(starts)) if starts else "0")
+
+
+def _apply_outhouse_row(d, row):
+    """单行对齐 build_num/build_starttime，返回改动了几列（0/1/2）。"""
+    want = _outhouse_want(d, row)
+    if want is None:
+        return 0
+    n = 0
+    if str(row.get("build_num") or "0") != want[0]:
+        row["build_num"] = want[0]
+        n += 1
+    if str(row.get("build_starttime") or "0") != want[1]:
+        row["build_starttime"] = want[1]
+        n += 1
+    return n
+
+
+def _sync_outhouse_build(d, etype):
+    """把该类型（"101"/"102"）的 outhouse 行 build_num/build_starttime 对齐 act。
+
+    与 settle_develop_reconcile 的登录对账**同一口径**（都走 _outhouse_want），
+    区别只是这里在写制造行的当下就同步，客户端不必等重登才看到正确进度。
+    返回改动的列数。
+    """
+    n = 0
+    for row in d.get("outhouse_establish_info") or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("establish_type") or "") != str(etype):
+            continue
+        n += _apply_outhouse_row(d, row)
+    return n
+
+
+def _align_outhouse_build(d):
+    """outhouse_establish_info 的 101/102 行 build_num/build_starttime 对齐 act 条数。
+
+    口径见 _outhouse_want。只动这两列，幂等；返回改动列数。
+
+    注：102 在本服救助站注释里也是宠物房（领养数据源是 build_tmp_data，不是
+    build_num/build_starttime），两列只被工厂建造界面读，改它不影响领养红点。
+    """
+    outhouse = d.get("outhouse_establish_info")
+    if not isinstance(outhouse, list):
+        return 0
+    n = 0
+    for row in outhouse:
+        if isinstance(row, dict):
+            n += _apply_outhouse_row(d, row)
+    return n
+
+
+def settle_develop_reconcile(d):
+    """登录结算：制造 act 行与 _*_build_pending / outhouse 建造列对齐（幂等）。
+
+    · 先把 develop_equip_act_info 的形状归一成 dict（官方存档是 list）；
+    · 三类制造逐条 act：pending 里该槽没有产物 id → 用 act 的
+      equip_id/gun_id/fairy_id 补进去（只补不清，已有值不覆盖）；
+    · outhouse_establish_info 的 101/102 行 build_num/build_starttime 与
+      act 条数对齐。
+    返回本次改动条数（没差异 = 0，调用方据此决定是否写盘）。
+    """
+    n = _normalize_equip_acts(d)
+    for kind in ("gun", "equip", "fairy"):
+        n += _reconcile_pending(d, kind)
+    n += _align_outhouse_build(d)
+    return n
+
+
+def _develop_reconcile_due(d):
+    """预检：不写盘也能判断有没有要对账的差异（避免每次登录都落盘）。"""
+    acts = d.get("develop_equip_act_info")
+    if isinstance(acts, list) and any(
+            isinstance(r, dict) and r.get("build_slot") not in (None, "")
+            for r in acts):
+        # 官方存档形态是 list：有行要搬成 dict 才算差异（空 list / 全无
+        # build_slot 的残行不动，_normalize_equip_acts 返回 0，不会空写盘）
+        return True
+    for kind in ("gun", "equip", "fairy"):
+        pending = d.get(_pending_key(kind))
+        if not isinstance(pending, dict):
+            pending = {}
+        for slot, row in _act_rows_of(d, kind):
+            if not _develop_ident(kind, row):
+                continue
+            try:
+                cur = int(pending.get(str(slot), 0) or 0)
+            except (TypeError, ValueError):
+                cur = 0
+            if not cur:
+                return True
+    outhouse = d.get("outhouse_establish_info")
+    if isinstance(outhouse, list):
+        for row in outhouse:
+            if not isinstance(row, dict):
+                continue
+            want = _outhouse_want(d, row)
+            if want is None:
+                continue
+            if (str(row.get("build_num") or "0") != want[0]
+                    or str(row.get("build_starttime") or "0") != want[1]):
+                return True
+    return False
+
+
+def settle_develop_reconcile_now():
+    """没差异就不写盘（与其它 settle_*_now 同口径）。"""
+    if not _develop_reconcile_due(state.load()):
+        return 0
+    return state.mutate(settle_develop_reconcile,
+                        "settleDevelopReconcile: 制造 act/pending/建造列对账")
+
+
 def _is_additional_row(row):
     """5005 col47 is_additional 真值判定。
 
@@ -12310,6 +13461,10 @@ def develop_gun(uid, req):
                                       "mre": mre, "part": part})
         if not ok:
             return {"why": why, "row": None, "gun_id": 0, "act": None}
+        # 人形制造契约 item 1 × 1：不足整单拒绝（旧实现直接扣成负数）
+        cok, cwhy = _contract_payable(d, 1, 1)
+        if not cok:
+            return {"why": cwhy, "row": None, "gun_id": 0, "act": None}
         gun_id = roll_gun(mp, ammo, mre, part,
                           input_level=lv, build_heavy=heavy,
                           costs={"mp": mp, "ammo": ammo,
@@ -12320,8 +13475,6 @@ def develop_gun(uid, req):
         row = state.find_slot(d, "outhouse_establish_info",
                               room_id=slot, establish_type="101")
         if row is not None:
-            row["build_starttime"] = str(state.now())
-            row["build_num"] = str(int(row.get("build_num") or 0) + 1)
             row["build_tmp_data"] = None
         d.setdefault("_build_pending", {})[slot] = str(gun_id)
         act = {"id": state.next_id(d, "develop_act_info"),
@@ -12332,6 +13485,13 @@ def develop_gun(uid, req):
         acts[:] = [a for a in acts if str(a.get("build_slot")
                                           or a.get("slot")) != str(slot)]
         acts.append(act)
+        # 建造列（build_num/build_starttime）与 act 条数同步（口径同登录对账）
+        _sync_outhouse_build(d, "101")
+        # 任务进度（quest_progress 账本）：单件制造记 develop_gun + develop_all，
+        # 重型档（input_level>=1 派生 heavy）另记 special_develop_gun。
+        _quest_tick(d, "develop_gun", "develop_all")
+        if heavy:
+            _quest_tick(d, "special_develop_gun")
         return {"why": "", "row": row, "gun_id": gun_id, "act": act}
 
     res = state.mutate(
@@ -12444,9 +13604,19 @@ def develop_multi_gun(uid, req):
         slots = _multi_gun_slots(d, num)
         if slots is None:
             return {"why": "slot-range", "built": [], "qrows": []}
+        # 快速分支要先扣 item 3 × num 才能直接出货：契约不足整单拒绝，
+        # 不能先落行再「持有点到为止」（旧实现会白送整单）。
+        if quick and not _develop_quick_ok(d, num):
+            return {"why": "no-quick-contract:%d>%d"
+                           % (num, _item_num(d, QUICK_DEVELOP_ITEM)),
+                    "built": [], "qrows": [], "slots": slots}
         ok, why = _wallet_payable(d, total)
         if not ok:
             return {"why": why, "built": [], "qrows": [], "slots": slots}
+        # 人形制造契约 item 1 × num：不足整单拒绝（旧实现直接扣成负数）
+        cok, cwhy = _contract_payable(d, 1, num)
+        if not cok:
+            return {"why": cwhy, "built": [], "qrows": [], "slots": slots}
         state.add_wallet(d, mp=-total["mp"], ammo=-total["ammo"],
                          mre=-total["mre"], part=-total["part"])
         state.add_item(d, 1, -num)
@@ -12466,6 +13636,9 @@ def develop_multi_gun(uid, req):
                          "build_slot": str(s), "start_time": str(now),
                          "gun_id": str(gid), "wish_gun": "0",
                          "is_produce": False})
+        _quest_tick(d, "develop_gun", "develop_all", n=num)
+        if heavy:
+            _quest_tick(d, "special_develop_gun", n=num)
         qrows = []
         if quick:
             # 快速分支：客户端直接按响应建 Gun 对象，服务端必须真落行，
@@ -12479,7 +13652,8 @@ def develop_multi_gun(uid, req):
             acts[:] = [a for a in acts if str((a or {}).get("build_slot")
                                               or (a or {}).get("slot"))
                        not in set(str(s) for s, _g in built)]
-            paid = _pay_quick_item(d, num) if qrows else 0
+            # 契约已在整单预检时确认够扣 num 张（见上方 no-quick-contract 分支）
+            paid, _ok = _pay_quick_item(d, num) if qrows else (0, True)
             # 客户端本地 set_quickDevelop(quick - developNum*qi)：qi 在 type==2
             # （重型）时取 special_develop_quickInput，否则 1。服务端只在存档
             # 里已有该字段时同步扣（缺字段不凭空造，见 open）。
@@ -12755,6 +13929,8 @@ def establish_build_finish(uid, req):
                     d["develop_act_info"] = [a for a in acts
                                              if str(a.get("build_slot")
                                                     or a.get("slot")) != slot]
+            # 建造列与剩余 act 条数同步（口径同登录对账，避免重登才纠正）
+            _sync_outhouse_build(d, "101")
         pet_ids = _pet_furniture_ids()        # 宠物房：房间行里带宠物家具 id
         # 只在**有未领取产物**（build_tmp_data 非空，形如 "40202,600,600,103,2202"，
         # 首字段 = 该房产物）时才产出；产出成功才清空 → 重复调用不会刷宠物。
@@ -12810,6 +13986,11 @@ def establish_build_finish(uid, req):
             row["build_starttime"] = "0"
             row["build_num"] = "0"
             row["build_tmp_data"] = None
+            # 101/102 的建造列归制造对账管：这里写 0 后立刻按 act 条数纠正，
+            # 否则登录对账每次都要改回来（无谓写盘），也与 _outhouse_want
+            # 的口径打架。
+            if etype in OUTHOUSE_DEVELOP_ROOMS:
+                _sync_outhouse_build(d, etype)
         return row, pkg
 
     row, pkg = state.mutate(apply, "Outhouse/establish_build_finish type=%s "
@@ -13715,6 +14896,10 @@ def gun_skill_upgrade(uid, req):
             row[field] = str(max(cur, to_level))
             if if_quick and timed > 0:
                 _pay_quick_train(d, timed)
+            # 立即完成（1-5 级 0 秒 / if_quick）不走 _apply_gun_skill_act，
+            # 任务进度要在这里补记一次（口径同该函数：upgrade +
+            # upgrade_skill，bingo「技能升级」人形/妖精皆可）。
+            _quest_tick(d, "upgrade", "upgrade_skill")
             return "done quick=%d timed=%d coins=%s" % (if_quick, timed, coins)
         acts.append({
             "user_id": state.ui(d).get("id"),
@@ -14481,31 +15666,48 @@ def _fairy_act_rows(d):
 
 def _collect_fairy(d, slot, quick, quick_num=1):
     """取出 _fairy_build_pending 该口的妖精 → 建 fairy 行 → 移除 act 行。
-    quick=True **只在真正领到产物后**扣快速制造契约（item 3，扣 quick_num 张）。
+
+    领取闸门见 _collect_gate：已完成（start_time + 5115 develop_duration
+    <= now）直接领；未完成时只有 quick 为真且快速契约够扣 quick_num 张才领。
+    不满足 → 返回 (slot, None, 0)，不发放产物、不清 act/pending。
+    quick=True **只在真正领到产物后**扣快速制造契约（item 3，扣 quick_num 张）；
+    契约不足（_pay_quick_item 回 ok=False）时同样不发放、不清 act/pending。
     返回 (slot, 新行或 None, 实扣 item3)。"""
+    allowed, pay_quick = _collect_gate(d, "fairy", slot, quick, quick_num)
+    if not allowed:
+        return (slot, None, 0)
     pending = d.get("_fairy_build_pending")
     if not isinstance(pending, dict):
         pending = d["_fairy_build_pending"] = {}
     fid = 0
     try:
-        fid = int(pending.pop(str(slot), 0) or 0)
+        fid = int(pending.get(str(slot), 0) or 0)
     except (TypeError, ValueError):
         fid = 0
     act_fid = 0
-    kept = []
     for a in _fairy_act_rows(d):
         if isinstance(a, dict) and str(a.get("build_slot")) == str(slot):
             try:
                 act_fid = int(a.get("fairy_id") or 0)
             except (TypeError, ValueError):
                 act_fid = 0
-            continue          # 老 act 行（pending 丢了）也能领
-        kept.append(a)
-    _fairy_act_rows(d)[:] = kept
+            break             # 老 act 行（pending 丢了）也能领
     fid = fid or act_fid
     if not fid:
         return (slot, None, 0)
-    paid = _pay_quick_item(d, quick_num) if quick else 0
+    paid = 0
+    if pay_quick:
+        paid, ok = _pay_quick_item(d, quick_num)
+        if not ok:
+            # 契约不足：不发放、不动 pending/act（只补不清）
+            return (slot, None, 0)
+    pending.pop(str(slot), None)
+    acts = _fairy_act_rows(d)
+    acts[:] = [a for a in acts
+               if not (isinstance(a, dict)
+                       and str(a.get("build_slot")) == str(slot))]
+    # 妖精与装备共用 102 制造室：建造列与 act 条数同步（口径同登录对账）
+    _sync_outhouse_build(d, "102")
     return (slot, _new_fairy_row(d, fid), paid)
 
 
@@ -14531,22 +15733,40 @@ def fairy_develop(uid, req):
     请求（实抓 2026-10-15 16:13:55，logs/mission_bodies.log）：
       {"build_slot":2,"build_multi":1,"mp":500,"ammo":500,"mre":500,"part":500,
        "input_level":1,"build_heavy":1,"build_quick":0}
-    扣四资源 mp/ammo/mre/part + 妖精制造契约（item 2，同 Equip 口径；按
-    build_multi 只数各扣 1），写 L1 `develop_fairy_act_info`（**list**）并把产物
-    暂存 `_fairy_build_pending`（dict 键=slot，收集时落 fairy_with_user_info）。
-    build_multi>1 = 批量制造（本实现：从 build_slot 起连续占 n 个槽，每槽一只）；
+    批量面板实抓（2026-10-20 20:04:38）：
+      {"build_slot":0,"build_multi":4,"mp":500,...,"build_quick":1}
+    扣四资源 mp/ammo/mre/part **× build_multi**（mp 等是**每件**成本：
+    95206 Request 直接写 FactoryResourceController::get_costSpFairyMp() 不乘
+    （0x263e4ec），批量面板显示总量是 SetResourceTest 0x2aa8098 本地
+    `mul developNum`；客户端响应后本地 set_mp(mp - count*per)（95207 尾部
+    0x263ef94 `msub w1, w24, w22, w21`，ammo/mre/part 同款）——服务端必须
+    扣同口径总量，只扣一次会少扣 (multi-1)×per）+ 妖精制造契约（item 2，
+    同 Equip 口径；扣 multi 张），写 L1 `develop_fairy_act_info`（**list**）并把
+    产物暂存 `_fairy_build_pending`（dict 键=slot，收集时落 fairy_with_user_info）。
+    build_multi>1 = 批量制造（从 build_slot 起连续占 n 个槽，每槽一只；
+    实抓批量 build_slot=0 → max(1,0)=1 起连占）。妖精与装备**共用同一批
+    制造栏位**（同 max_equip_build_slot 空间）：占用集合并上装备侧
+    `_equip_build_pending` + `develop_equip_act_info`，并用
+    state.ui(d)["max_equip_build_slot"] 校验 slot+i 不越界；被占用或越界
+    **整单拒绝**（旧实现只清同槽妖精 act 行就落账，2 个空栏也能造 4 只）。
     build_heavy 影响公式池星级（G10）；build_quick=1 时立即领取并逐只扣
     item 3 × special_fairy_quickinput（本档 10，95207 客户端本地 msub 同款；
     只在真正领到产物时扣）。
-    记账守卫：mp/ammo/mre/part 为负或余额不足 → 整单拒绝；build_multi 上限
-    FAIRY_BUILD_MULTI_MAX（10），超限同样不扣资源、不写制造行。
+    记账守卫：mp/ammo/mre/part 为负或余额不足（按 ×multi 总量）→ 整单拒绝；
+    build_multi 上限 FAIRY_BUILD_MULTI_MAX（10），超限同样不扣资源、不写
+    制造行；槽位占用/越界 → 整单拒绝。
 
     响应（meta 95207 RequestStartFairyDevelop::SuccessJsonHandleData 反汇编
     契约，r47 修复）：按请求 build_quick 双分支——
     · 正常分支（build_quick=0，this+0x44==0）：**dict 根**，'equip_ids' 必须
       是**长度 ≥ 请求数**的数组且每元素为 dict{slot, info}（info 形状=
       _fairy_info_row，与循环1 读取键完全对齐）。旧实现回数组根 →
-      root['equip_ids'] 取不到，工厂界面崩。
+      root['equip_ids'] 取不到，工厂界面崩。2026-11-19 dis_one 95207 复核：
+      0x263e89c 读 [x19+0x44] 分支；正常分支 0x263e92c→0x263e94c
+      get_Item("equip_ids")（0x79c7000+0x1e8）→ **dict 根有实机依据**；
+      docs/re2/factory_research.md 6.3「根是数组」描述的是快速分支（元素
+      键 info/fairy_with_user/special_fairy_quickinput 与 0x263eca0 一致），
+      两处不矛盾，正常分支保持 dict 根不动。
     · 快速分支（build_quick=1，this+0x44!=0）：客户端读
       Data::GetInt('special_fairy_quickinput') 后按**数组根** int 下标遍历，
       元素含 'fairy_with_user' 时必须是**单只妖精** dict{fairy_with_user_id,
@@ -14591,22 +15811,54 @@ def fairy_develop(uid, req):
     def apply(d):
         if bad:
             return {"why": "bad-request", "built": [], "quick_rows": []}
-        ok, why = _wallet_payable(d, {"mp": mp, "ammo": ammo,
-                                      "mre": mre, "part": part})
-        if not ok:
-            return {"why": why, "built": [], "quick_rows": []}
         if multi > FAIRY_BUILD_MULTI_MAX:
             return {"why": "multi-range:%d>%d"
                            % (multi, FAIRY_BUILD_MULTI_MAX), "built": [],
                     "quick_rows": []}
-        state.add_wallet(d, mp=-mp, ammo=-ammo, mre=-mre, part=-part)
+        total = {"mp": mp * multi, "ammo": ammo * multi,
+                 "mre": mre * multi, "part": part * multi}
+        ok, why = _wallet_payable(d, total)
+        if not ok:
+            return {"why": why, "built": [], "quick_rows": []}
+        # 妖精与装备共用同一批制造栏位（同 max_equip_build_slot 空间）：占用
+        # 集合并上装备侧 _equip_build_pending（dict 键=slot）与
+        # develop_equip_act_info（dict 键=slot），再加妖精侧 pending + act
+        # 行；用 max_equip_build_slot 校验 slot+i 不越界。被占用或越界整单
+        # 拒绝（不部分落账）。
+        try:
+            max_slot = int(state.ui(d).get("max_equip_build_slot") or 0)
+        except (TypeError, ValueError):
+            max_slot = 0
+        occupied = set((d.get("_fairy_build_pending") or {}).keys())
+        occupied |= set((d.get("_equip_build_pending") or {}).keys())
+        occupied |= set(_equip_acts(d).keys())
+        for a in _fairy_act_rows(d):
+            if isinstance(a, dict):
+                occupied.add(str(a.get("build_slot") or ""))
+        slots = _multi_slots(d, slot, multi, max_slot, occupied)
+        if slots is None:
+            return {"why": "slot-range", "built": [], "quick_rows": []}
+        # 妖精制造契约 item 2 × multi：不足整单拒绝（旧实现直接扣成负数）。
+        cok, cwhy = _contract_payable(d, FAIRY_CONTRACT_ITEM, multi)
+        if not cok:
+            return {"why": cwhy, "built": [], "quick_rows": []}
+        # build_quick 时每只立刻扣 item 3 × qi：整单先预检 qi×multi，
+        # 避免「落了几只、剩下契约不足」的半单状态。
+        if build_quick and not _develop_quick_ok(d, qi * multi):
+            return {"why": "no-quick-contract:%d>%d"
+                           % (qi * multi, _item_num(d, QUICK_DEVELOP_ITEM)),
+                    "built": [], "quick_rows": []}
+        # 四资源按**每件×build_multi** 扣：请求体 mp 是每件成本（95206 直接
+        # 写 get_costSpFairyMp()），客户端响应后本地 set_mp(mp - count*per)
+        # （95207 尾部 0x263ef94 msub，四资源同款）——服务端扣同口径总量。
+        state.add_wallet(d, mp=-total["mp"], ammo=-total["ammo"],
+                         mre=-total["mre"], part=-total["part"])
         acts = _fairy_act_rows(d)
         pending = d.get("_fairy_build_pending")
         if not isinstance(pending, dict):
             pending = d["_fairy_build_pending"] = {}
         out = []
-        for i in range(multi):
-            s = slot + i
+        for s in slots:
             fid = roll_fairy_id(d, input_level=level, build_heavy=heavy,
                                 costs=costs)
             row = {"fairy_id": str(fid), "build_slot": int(s),
@@ -14620,6 +15872,11 @@ def fairy_develop(uid, req):
             pending[str(s)] = str(fid)
             state.add_item(d, FAIRY_CONTRACT_ITEM, -1)
             out.append((s, fid))
+        # 妖精与装备共用 102 制造室：建造列与 act 条数同步（口径同登录对账）
+        _sync_outhouse_build(d, "102")
+        # 任务进度：妖精制造（develop_all 是「制造三线各扣一次」的公共键；
+        # 妖精没有单独的 develop_* 键，只记 develop_all）。n=multi 按只数记。
+        _quest_tick(d, "develop_all", n=multi)
         qrows = []
         if build_quick:
             # 批量面板直接快速制造：立即落 fairy 行并按只数扣 item 3（每只
@@ -14737,6 +15994,10 @@ def fairy_finish_all_develop(uid, req):
     直接抛。列表空 → 客户端 LightMessageTips「没有可领取」后正常 return
     （0x2e8b7ec），不崩。if_quick=1 每只扣 item3 × special_fairy_quickinput
     （本档 10），与 cost_item3_num 同源。非明文 ack。
+
+    只领「已完成」的槽（start_time + _develop_duration("fairy", fairy_id)
+    <= now，见 _develop_collectible）。未完成的槽：if_quick 为真且快速契约
+    够扣 qi 张时才领（付费跳倒计时），否则**跳过**（不领、不清 act/pending）。
     """
     try:
         quick = bool(int(req.get("if_quick") or 0))
@@ -14761,7 +16022,9 @@ def fairy_finish_all_develop(uid, req):
 
         out = []
         paid_total = 0
+        skipped = 0
         for s in sorted(slots, key=order):
+            # 领取闸门在 _collect_fairy 内部（_collect_gate）
             s, row, paid = _collect_fairy(d, s, quick, qi)
             paid_total += paid
             if row:
@@ -14769,6 +16032,10 @@ def fairy_finish_all_develop(uid, req):
                 r["fairy_with_user_id"] = str(row.get("id"))
                 r["build_slot"] = s
                 out.append(r)
+            else:
+                skipped += 1
+        if skipped:
+            state.log_note("Fairy/finishAllDevelop 跳过未完成槽 %d 个" % skipped)
         return out, paid_total
 
     rows, paid_total = state.mutate(
@@ -14904,6 +16171,7 @@ def fairy_adjust(uid, req):
             iv = int(new)
         except (TypeError, ValueError):
             iv = 0
+        _quest_tick(d, "adjust_fairy")
         return {"skill": iv, "old": cur, "new": new, "why": "",
                 "cost": paid_cost, "voucher": paid_voucher,
                 "adjust_count": count + 1}
@@ -15048,6 +16316,7 @@ def fairy_eat_fairy(uid, req):
             fairies.pop(k, None)
         main["fairy_exp"] = str(new)
         main["fairy_lv"] = str(_fairy_lv_by_exp(new))
+        _quest_tick(d, "eat_fairy")
         return {"gain": new - old, "why": "", "old": old, "new": new,
                 "lv": main["fairy_lv"],
                 "ratio": _game_config_float("fairy_eat_exp_ratio",
@@ -15276,6 +16545,9 @@ def fairy_skill_upgrade(uid, req):
         if dur <= 0 or quick:
             row["skill_lv"] = str(max(cur, to_level))
             paid = _pay_quick_train(d, timed) if quick else 0
+            # 立即完成不走 _apply_fairy_skill_act，任务进度在这里补记
+            # （口径同该函数：upgrade + upgrade_skill）。
+            _quest_tick(d, "upgrade", "upgrade_skill")
             return "done quick=%s timed=%d coins=%s paid8=%d" % (
                 quick, timed, coins, paid)
         acts.append({
@@ -15576,6 +16848,8 @@ def gun_fix_guns(uid, req):
             state.add_wallet(l1, mp=-total_mp, part=-total_part)
         if if_quick and rows:
             state.add_item(l1, QUICK_FIX_ITEM, -len(rows))
+        if rows:
+            _quest_tick(l1, "fix", n=len(rows))
         return (len(rows), total_mp, total_part, slots)
 
     n, mp, part, slots = state.mutate(
@@ -15715,6 +16989,10 @@ def squad_training(uid, req):
                      "squad_with_user_id": str(row.get("id")),
                      "start_time": state.now(), "num": num,
                      "add_exp": add_exp, "is_quick": 0})
+        # 任务进度：梯队数据分析（5189 squad_data_analyse；面板 = 梯队→训练，
+        # 用训练报告书换经验）。本端点直接加经验并扣报告书，是「一次训练」的
+        # 落账点（Squad/trainFinish 只是清 act 行，不再加经验）。
+        _quest_tick(d, "squad_data_analyse")
         return {"row": row, "slot": slot, "add_exp": add_exp,
                 "cost_power": num * TRAIN_POWER_PER_BOOK,
                 "cost_item": num}
@@ -16143,6 +17421,10 @@ def squad_chip_strengthen(uid, req):
             chips.pop(f, None)
             eaten.append(f)
         _chip_add_exp(row, add_exp)
+        # 任务进度：梯队芯片强化（5189 squad_eat_chip「吃掉芯片换经验」）。
+        # 只有真的吃到至少一枚（eaten 非空）才算一次，空提交不记。
+        if eaten:
+            _quest_tick(d, "squad_eat_chip")
         return {"why": "", "add": add_exp, "eaten": eaten}
 
     res = state.mutate(apply, "Squad/SquadChipStrengthen chip=%s foods=%s"
@@ -16161,6 +17443,647 @@ def squad_chip_strengthen(uid, req):
     return out
 
 
+# ================================================================ A3b 重装部队（Squad/）扩展端点
+# 本段 11 条路由的 URL 字面量来自 tools/_simrecon_requrls_map.out
+# （static+0x40 addSquad / 0x48 upSquadStar / 0x80 addSquadProgress /
+#   0x88 addUpStartProgress / 0x90 startUpStart / 0x98 cancelUpStart /
+#   0xa0 finishUpStart / 0xa8 speedUpStar / 0xb0 researchUp / 0x10 fixFinish /
+#   0x18 fixSquads）。
+# 与 A3 的区别：这 11 条的**请求键全部无实证**——keyscan 在这些
+# SuccessJsonHandleData 的 midx 上要么无键输出（110216/110213/110228/110259/
+# 110319/110287），要么只读出 UI 资源路径（110206 的 'Pics/Vehicle/Unlock_' 与
+# '.png'），要么方法体 tail call 到 Lua 桥、C# 侧根本不解析响应体
+# （110271 va=0x395da7c / 110267 va=0x395d5f4 / 110319 va=0x4c85a7c）。
+# 因此一律按「最小安全骨架」处理：
+#   · 请求键按**语义候选**读取（_squad_req_key / _squad_req_ids），读不到就不
+#     落账、只回整表——绝不按 C# 字段名臆造 JSON 键（docs/M33_nine_issues.md:303
+#     实证 C# 字段名≠JSON 键名）；
+#   · 响应统一套 _squad_tables（handlers.py:15054），再按需补本段新增的 act 表键；
+#   · Squad/fixFinish 与 Squad/researchUp 是明文 ack，handler 必须 return []，
+#     且要由接线脚本加进 gfserver.PLAIN_ACK_ROUTES（本文件不改 gfserver.py）。
+
+SQUAD_RANK_MAX = 5        # 升星上限的**观测值**：存档 11 支梯队 rank 均为 5，
+                          # docs/M33_nine_issues.md:908 记「星已满」；不是静态表值
+                          # （data/stc/squad.json 只有 id/skill1..3）
+SQUAD_RANK_SEC_DEFAULT = 0  # 升星时长占位：data/stc/game_config_info.json 里
+                            # 没有 squad 升星时长键（只有 fix_time_squad_* / 
+                            # squad_training_time_limit 等无关项）→ 取 0（立即到点）
+
+
+def _squad_fix_rows(d):
+    """squad_fix_act_info 行列表。
+
+    行 schema：squad_fix_slot / end_time 由 SquadFixAction::.ctor(meta 67287)
+    反汇编实证（docs/M33_nine_issues.md:307，读 squad_fix_slot/end_time）；
+    squad_with_user_id 按同族 squad_skill_act_info 行的键名同构补写
+    （handlers.squad_up_skill 的 act 行，docs/M33_nine_issues.md:303-310）。"""
+    rows = d.setdefault("squad_fix_act_info", [])
+    if not isinstance(rows, list):
+        rows = d["squad_fix_act_info"] = []
+    return rows
+
+
+def _squad_fix_slot_free(d):
+    """第一个空闲维修槽位（1..game_config squad_fix_slots），满了回 None。"""
+    used = set()
+    for r in _squad_fix_rows(d):
+        try:
+            used.add(int(r.get("squad_fix_slot") or r.get("fix_slot") or 0))
+        except (TypeError, ValueError):
+            pass
+    cap = _game_config_int("squad_fix_slots", 4)     # 本档 = 4
+    for s in range(1, max(1, cap) + 1):
+        if s not in used:
+            return s
+    return None
+
+
+def _squad_req_key(req):
+    """请求里的梯队定位键（行 id 或 squad_id）。
+
+    JSON 键名无实证（契约 requestKeys 为空；clsfields 给的 squad/squadId 是
+    C# 字段名）→ 按语义候选依次试读，读不到回 None，调用方据此只回整表。
+    候选顺序里 squad_with_user_id 优先（同族 act 行的服务端键名，
+    docs/M33_nine_issues.md:303），'id' 放最后仅作兜底（可能是 user id，
+    命中与否由 _squad_row 校验）。"""
+    if not isinstance(req, dict):
+        return None
+    for k in ("squad_with_user_id", "squad_id", "squadId", "squad", "id"):
+        v = req.get(k)
+        if v is None or isinstance(v, (dict, list)):
+            continue
+        if str(v) not in ("", "0", "None"):
+            return v
+    return None
+
+
+def _squad_req_ids(req):
+    """请求里的梯队实例 id 列表（维修/升星的 listFixAction 族）。
+
+    兼容裸数组 / {id: n} 对象 / 单值 / 元素为 SquadFixAction 对象四种形状
+    （Vehicle/fix 的 _vehicle_req_ids handlers.py:29725 同口径）。键名无实证
+    （clsfields 是 C# 的 listFixAction/slot）→ 全部候选并列试读。"""
+    if not isinstance(req, dict):
+        return []
+    for key in ("listFixAction", "fix_slot_list", "fix_slot",
+                "squad_with_user_ids", "squad_list", "squads",
+                "squad_with_user_id", "squad_id", "squad", "slot"):
+        raw = req.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, list):
+            vals = list(raw)
+        elif isinstance(raw, dict):
+            vals = list(raw.keys()) + list(raw.values())
+        else:
+            vals = [raw]
+        out = []
+        for v in vals:
+            if isinstance(v, dict):
+                picked = None
+                for kk in ("squad_with_user_id", "squad_id", "id"):
+                    if v.get(kk) is not None:
+                        picked = v.get(kk)
+                        break
+                if picked is None:
+                    continue
+                v = picked
+            elif isinstance(v, list):
+                continue
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                continue
+            if iv:
+                out.append(iv)
+        if out:
+            return out
+    return []
+
+
+def _squad_req_quick(req):
+    """请求里的「快速完成」标志（键名无实证：clsfields 是 C# 的 isQuick）。"""
+    if not isinstance(req, dict):
+        return 0
+    for k in ("if_quick", "isQuick", "is_quick", "quick"):
+        if k in req:
+            return 1 if _fi_int(req.get(k), 0) else 0
+    return 0
+
+
+def _squad_static_ids():
+    """data/stc/squad.json 的合法 squad_id 集合（缺表回空集）。"""
+    out = set()
+    for r in _stc_objs("squad"):
+        try:
+            out.add(int(r.get("id")))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _squad_new_row(d, squad_id):
+    """新建一行 squad_with_user_info。
+
+    字段集照抄存档/官方基线里既有行的键集
+    （tools/savepack/official_baseline.json 的 squad_with_user_info 行：
+    id/user_id/squad_id/squad_exp/squad_level/rank/advanced_level/life/
+    cur_def/ammo/mre/assist_*/damage/atk_speed/hit/def/skill1..3/
+    current_rank_progress/rank_end_time/current_adv_progress）；
+    数值取**最小骨架**（等级 1、经验 0、rank 1、life 0…）——契约未实证，
+    实机验证后再定形。skill1..3 取静态表 data/stc/squad.json 的对应行。
+    """
+    squads = d.get("squad_with_user_info")
+    if not isinstance(squads, dict):
+        squads = d["squad_with_user_info"] = {}
+    proto = {}
+    for r in squads.values():
+        if isinstance(r, dict) and r:
+            proto = r
+            break
+    row = dict((k, "0") for k in proto)
+    if not row:
+        row = {"id": "0", "user_id": "0", "squad_id": "0", "squad_exp": "0",
+               "squad_level": "0", "rank": "0", "advanced_level": "0",
+               "life": "0", "cur_def": "0", "ammo": "0", "mre": "0",
+               "skill1": "0", "skill2": "0", "skill3": "0",
+               "current_rank_progress": "0", "rank_end_time": "0",
+               "current_adv_progress": "0"}
+    best = 0
+    for k, r in squads.items():
+        try:
+            best = max(best, int((r or {}).get("id") or k or 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    row["id"] = str(best + 1)
+    row["user_id"] = str(state.ui(d).get("id") or "")
+    row["squad_id"] = str(squad_id)
+    row["squad_level"] = "1"
+    row["rank"] = "1"
+    row["life"] = "0"
+    for k in ("squad_exp", "advanced_level", "current_rank_progress",
+              "rank_end_time", "current_adv_progress"):
+        row[k] = "0"
+    for r in _stc_objs("squad"):
+        if str(r.get("id")) == str(squad_id):
+            for i in (1, 2, 3):
+                if r.get("skill%d" % i) is not None:
+                    row["skill%d" % i] = str(r.get("skill%d" % i))
+            break
+    return row
+
+
+def _squad_fix_duration(row):
+    """重装部队维修时长（秒）。
+
+    契约要求复用 Gun/fixGuns 的计时口径（fixcost.fix_duration），但
+    squad_with_user_info 行**没有 gun_id**，而 fixcost 的表按 gun_id 索引
+    （fixcost.gun_type_of → data 的 guns 表）。直接传 squad_id（1..11）会命中
+    同号**人形**行、算出别人的时长——所以这里传 0 强制表查失败，退到
+    fixcost.fallback_duration(squad_level)（= max(60, level*300)）。
+    契约未实证，实机验证后再定形。"""
+    lvl, life = 1, 0
+    try:
+        lvl = int(row.get("squad_level") or 1)
+        life = int(row.get("life") or 0)
+    except (TypeError, ValueError):
+        pass
+    dur = fixcost.fix_duration(0, lvl, life, 1)
+    if dur is None:
+        dur = fixcost.fallback_duration(lvl)
+    return max(0, int(dur))
+
+
+def _squad_complete_fix(d, slot):
+    """把第 slot 号重装部队维修槽位立刻完成（摘 act 行 + life 补满）。
+
+    槽位 → 梯队映射从 squad_fix_act_info 行的 squad_with_user_id 取；槽位号
+    对不上时按 end_time 升序取第 slot 条兜底（同 _complete_fix handlers.py:16884
+    口径）。返回被修完的梯队 squad_id（或 None）。
+    life 写 FIX_LIFE_FULL 大数哨兵：这是**人形**实证过的口径（handlers.py:16603
+    注释：客户端显示时把 life 截到上限）；重装部队的上限未实证，实机验证后
+    再定形。"""
+    rows = _squad_fix_rows(d)
+    hit = None
+    for r in rows:
+        try:
+            if int(r.get("squad_fix_slot") or r.get("fix_slot") or 0) == slot:
+                hit = r
+                break
+        except (TypeError, ValueError):
+            continue
+    if hit is None:
+        pending = []
+        for r in rows:
+            try:
+                pending.append((int(r.get("end_time") or 0), r))
+            except (TypeError, ValueError):
+                continue
+        pending.sort(key=lambda t: t[0])
+        if slot < 1 or slot > len(pending):
+            return None
+        hit = pending[slot - 1][1]
+    row = _squad_row(d, hit.get("squad_with_user_id"))
+    rows.remove(hit)
+    if row is None:
+        return None
+    row["life"] = str(FIX_LIFE_FULL)
+    return str(row.get("squad_id"))
+
+
+@handler("Squad/addSquad")
+def squad_add_squad(uid, req):
+    """梯队新增/解锁（RequestSquadAdd.SuccessJsonHandleData midx=110206
+    meta=95362）。
+
+    信封：'#'+gzip JSON（方法名以 SuccessJsonHandleData 结尾，按项目判据
+    docs/M33_nine_issues.md:303）。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:7 static+0x40。
+    请求键：**无实证**（keyscan 110206 只读出 UI 资源路径
+    'Pics/Vehicle/Unlock_' 与 '.png'；clsfields RequestSquadAdd 的 info/squad
+    是 C# 字段名，不作 JSON 键）→ 按 _squad_req_key 的语义候选读取。
+    响应键：squad_with_user_info 整表（客户端 UI 靠整表替换刷新，契约 reuse 段 +
+    _squad_tables handlers.py:15054）+ squad_unlock_with_user_info。
+    落账：在 squad_with_user_info 新增一行（_squad_new_row：字段集照抄既有行，
+    数值取最小骨架）；已存在同 squad_id 的行时幂等返回，不重复建。
+    """
+    sid = _squad_req_key(req)
+    if sid is not None:
+        def apply(d):
+            squads = d.get("squad_with_user_info")
+            if not isinstance(squads, dict):
+                squads = d["squad_with_user_info"] = {}
+            for r in squads.values():
+                if not isinstance(r, dict):
+                    continue
+                if (str(r.get("squad_id")) == str(sid)
+                        or str(r.get("id")) == str(sid)):
+                    return str(r.get("squad_id"))
+            # 静态表非空时只接受表内 squad_id，避免把误读的 user id 建成梯队
+            valid = _squad_static_ids()
+            try:
+                if valid and int(sid) not in valid:
+                    return None
+            except (TypeError, ValueError):
+                return None
+            row = _squad_new_row(d, sid)
+            squads[str(row["id"])] = row
+            return str(row.get("squad_id"))
+
+        got = state.mutate(apply, "Squad/addSquad squad=%s" % sid)
+        print("[squad] addSquad squad=%s -> %s" % (sid, got), flush=True)
+    d = state.load()
+    resp = _squad_tables(d)
+    resp["squad_unlock_with_user_info"] = d.get("squad_unlock_with_user_info", [])
+    return resp
+
+
+@handler("Squad/addSquadProgress")
+def squad_add_squad_progress(uid, req):
+    """解锁进度推进（RequestSquadAddUnLockProgress.SuccessJsonHandleData
+    midx=110216 meta=95389）。
+
+    信封：'#'+gzip JSON（方法名判据）。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:15 static+0x80；类映射按「URL 槽位 0x80-0xa8
+    六连 ↔ meta 声明顺序 95387-95407 逐条对齐」定（契约 addSquadProgress 条，
+    同表 0x40-0x78 八连已被 handlers.py 的 addSquad/upSquadStar/train/…/quickSkill
+    全命中，位置映射可信）。
+    请求键：**无实证**（keyscan 110216 无键输出；clsfields 的
+    squadInfoId/squadPieceCost/advanceDataCellCost/squadUnLock 是 C# 字段名）
+    → 梯队用 _squad_req_key，增量读 num/progress/add，缺省取 game_config
+    squad_piece_to_data（本档 = 50）。
+    响应键：_squad_tables + squad_unlock_with_user_info 整表。
+    落账：l1['squad_unlock_with_user_info'] 行的 current_progress（行 schema
+    已由存档实证：current_progress/squad_id/user_id，本档 2 行）。
+    """
+    sid = _squad_req_key(req)
+    add = _fi_int(req.get("num") or req.get("progress") or req.get("add"), 0)
+    if add <= 0:
+        add = _game_config_int("squad_piece_to_data", 50)
+    if sid is not None:
+        def apply(d):
+            rows = d.get("squad_unlock_with_user_info")
+            if not isinstance(rows, list):
+                rows = d["squad_unlock_with_user_info"] = []
+            target = _squad_row(d, sid)
+            want = str(target.get("squad_id")) if target else str(sid)
+            hit = None
+            for r in rows:
+                if isinstance(r, dict) and str(r.get("squad_id")) == want:
+                    hit = r
+                    break
+            if hit is None:
+                hit = {"user_id": str(state.ui(d).get("id") or ""),
+                       "squad_id": want, "current_progress": "0"}
+                rows.append(hit)
+            hit["current_progress"] = str(int(hit.get("current_progress") or 0)
+                                          + add)
+            return hit["current_progress"]
+
+        got = state.mutate(apply, "Squad/addSquadProgress squad=%s +%s"
+                           % (sid, add))
+        print("[squad] addSquadProgress squad=%s +%s -> %s"
+              % (sid, add, got), flush=True)
+    d = state.load()
+    resp = _squad_tables(d)
+    resp["squad_unlock_with_user_info"] = d.get("squad_unlock_with_user_info", [])
+    return resp
+
+
+@handler("Squad/addUpStartProgress")
+def squad_add_up_start_progress(uid, req):
+    """升星进度增加（RequestSquadAddPromotionProgress.SuccessJsonHandleData
+    midx=110213 meta=95392）。
+
+    信封：'#'+gzip JSON。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:16 static+0x88；类映射见 addSquadProgress
+    条的六连位置对齐（语义「增加升星进度」= AddPromotionProgress）。
+    请求键：**无实证**（keyscan 110213 无键输出，磁盘方法体密文/仅委托；
+    clsfields 的 squadId/squadPieceCost/advanceDataCellCost 是 C# 字段名）
+    → 梯队用 _squad_req_key，增量读 num/progress/add，缺省 squad_piece_to_data。
+    响应键：_squad_tables。
+    落账：l1['squad_with_user_info'][<行>]['current_rank_progress']
+    （存档实证该字段存在，值 '0'）。
+    """
+    sid = _squad_req_key(req)
+    add = _fi_int(req.get("num") or req.get("progress") or req.get("add"), 0)
+    if add <= 0:
+        add = _game_config_int("squad_piece_to_data", 50)
+    if sid is not None:
+        def apply(d):
+            row = _squad_row(d, sid)
+            if row is None:
+                return None
+            row["current_rank_progress"] = str(
+                int(row.get("current_rank_progress") or 0) + add)
+            return row["current_rank_progress"]
+
+        got = state.mutate(apply, "Squad/addUpStartProgress squad=%s +%s"
+                           % (sid, add))
+        print("[squad] addUpStartProgress squad=%s +%s -> %s"
+              % (sid, add, got), flush=True)
+    return _squad_tables(state.load())
+
+
+@handler("Squad/cancelUpStart")
+def squad_cancel_up_start(uid, req):
+    """取消升星（RequestSquadCancelPromotion.SuccessJsonHandleData midx=110228
+    meta=95398）。
+
+    信封：'#'+gzip JSON。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:18 static+0x98；类映射见 addSquadProgress
+    条的六连位置对齐。keyscan 110228 唯一命中 'FinishCover'（UI 文案，非响应键）；
+    clsfields 字段仅 squadId。
+    请求键：无实证 → _squad_req_key。
+    响应键：_squad_tables。
+    落账：rank_end_time 归 '0'，current_rank_progress 归 '0'（存档实证两字段
+    存在）。**进度回滚口径未实证**：官方是否退还升星材料未知，本实现只清进度
+    不补材料——实机验证后再定形。
+    """
+    sid = _squad_req_key(req)
+    if sid is not None:
+        def apply(d):
+            row = _squad_row(d, sid)
+            if row is None:
+                return None
+            row["rank_end_time"] = "0"
+            row["current_rank_progress"] = "0"
+            return str(row.get("squad_id"))
+
+        got = state.mutate(apply, "Squad/cancelUpStart squad=%s" % sid)
+        print("[squad] cancelUpStart squad=%s -> %s" % (sid, got), flush=True)
+    return _squad_tables(state.load())
+
+
+@handler("Squad/finishUpStart")
+def squad_finish_up_start(uid, req):
+    """升星结算（RequestSquadPromotionSuccess.SuccessJsonHandleData midx=110271
+    meta=95402）。
+
+    信封：'#'+gzip JSON。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:19 static+0xa0；类映射见 addSquadProgress
+    条的六连位置对齐（语义「升星结算」= PromotionSuccess）。反汇编 110271
+    （va=0x395da7c）tail call 到 Lua 桥，C# 侧不解析响应体；keyscan 无有效键；
+    clsfields 字段仅 squadId。
+    请求键：无实证 → _squad_req_key。
+    响应键：_squad_tables。
+    落账：rank +1（封顶 SQUAD_RANK_MAX，观测值见常量注释）、
+    current_rank_progress 归 0、rank_end_time 归 0（存档字段实证）。
+    """
+    sid = _squad_req_key(req)
+    if sid is not None:
+        def apply(d):
+            row = _squad_row(d, sid)
+            if row is None:
+                return None
+            rank = int(row.get("rank") or 0)
+            row["rank"] = str(min(rank + 1, SQUAD_RANK_MAX))
+            row["current_rank_progress"] = "0"
+            row["rank_end_time"] = "0"
+            return row["rank"]
+
+        got = state.mutate(apply, "Squad/finishUpStart squad=%s" % sid)
+        print("[squad] finishUpStart squad=%s -> rank %s" % (sid, got), flush=True)
+    return _squad_tables(state.load())
+
+
+@handler("Squad/fixFinish")
+def squad_fix_finish(uid, req):
+    """重装部队维修完工（RequestSquadFinishFix.SuccessHandleData midx=110259
+    meta=95416）。
+
+    信封：**明文 ack**（SuccessHandleData = WWW::get_text → CheckONE，只认
+    '1'/'[]'；双重独立佐证 server/gfserver.py:939-946 的注释 +
+    docs/M33_nine_issues.md:882-886）。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:1 static+0x10。
+    请求键：**无实证**（keyscan 110259 无键输出；clsfields 的 slot/listFixAction
+    是 C# 字段名，且 docs/M33_nine_issues.md:307 实证 SquadFixAction::.ctor 读
+    squad_fix_slot/end_time 是 **act 行键**而非请求键）→ 槽位按
+    _squad_req_ids 的语义候选读取，缺省 1。
+    响应：**必须 return []**（明文，不带 '#'、不 gzip），并须由接线脚本把
+    'Squad/fixFinish' 加进 gfserver.PLAIN_ACK_ROUTES。
+    落账：复用 _fix_finish_impl handlers.py:16934 的同构实现
+    （_squad_complete_fix），操作 l1['squad_fix_act_info']：摘 act 行 + life 补满。
+    """
+    slots = _squad_req_ids(req)
+    slot = slots[0] if slots else 1
+    got = state.mutate(lambda d: _squad_complete_fix(d, slot),
+                       "Squad/fixFinish slot=%s" % slot)
+    print("[squad] fixFinish slot=%s -> squad %s" % (slot, got), flush=True)
+    return []
+
+
+@handler("Squad/fixSquads")
+def squad_fix_squads(uid, req):
+    """重装部队维修开始（RequestSquadBeginFix.SuccessJsonHandleData midx=110222
+    meta=95413）。
+
+    信封：'#'+gzip **JSON**（与 Gun/fixGuns 的明文 ack 不同，勿照抄信封）。
+    证据来源：URL 字面量 tools/_simrecon_requrls_map.out:2 static+0x18；
+    docs/M33_nine_issues.md:902 明写「P1 维修台三连：Squad/fixSquads（BeginFix，
+    JSON）」。
+    请求键：**无实证**（clsfields 的 isQuick/listFixAction/costMp/costPart/
+    costQuickFix 是 C# 字段名；keyscan 110221/110222 均无键输出）→ 快速标志用
+    _squad_req_quick，梯队列表用 _squad_req_ids。
+    响应键：_squad_tables + squad_fix_act_info 整表（本档该表当前为 []，
+    存档实证 save-2184747-20261112.gfsave.zip 的 l1.json）。
+    落账：squad_fix_act_info 行 {squad_fix_slot, squad_with_user_id, end_time}
+    （前两键由 SquadFixAction::.ctor meta 67287 实证，docs/M33_nine_issues.md:307；
+    squad_with_user_id 按同族 squad_skill_act_info 行同构补写）；快速修复直接
+    life 补满。**成本不扣**：重装部队行无 gun_id，fixcost.fix_cost 按 gun_id
+    索引，传 squad_id 会串到同号人形行 → 传 0 强制 None（同 Vehicle/fix 的
+    「成本不扣」口径，handlers.py:29950）。
+    """
+    if_quick = _squad_req_quick(req)
+    ids = _squad_req_ids(req)
+    now = state.now()
+
+    def apply(d):
+        made = 0
+        for iid in ids:
+            row = _squad_row(d, iid)
+            if row is None:
+                continue
+            slot = _squad_fix_slot_free(d)
+            if slot is None:
+                print("[squad] warn: no free fix slot for %s" % iid, flush=True)
+                break
+            end = now if if_quick else now + _squad_fix_duration(row)
+            if if_quick:
+                row["life"] = str(FIX_LIFE_FULL)
+            _squad_fix_rows(d).append({
+                "squad_fix_slot": str(slot),
+                "squad_with_user_id": str(row.get("id")),
+                "end_time": str(end),
+            })
+            made += 1
+        return made
+
+    made = state.mutate(apply, "Squad/fixSquads quick=%s ids=%s"
+                        % (if_quick, ids))
+    print("[squad] fixSquads quick=%s ids=%s -> %s rows"
+          % (if_quick, ids, made), flush=True)
+    d = state.load()
+    resp = _squad_tables(d)
+    resp["squad_fix_act_info"] = d.get("squad_fix_act_info", [])
+    return resp
+
+
+@handler("Squad/researchUp")
+def squad_research_up(uid, req):
+    """科技研究升级（RequestSquadResearchUp.SuccessHandleData midx=110287
+    meta=94747）。
+
+    信封：**明文 ack**（SuccessHandleData = WWW::get_text → CheckONE，只认
+    '1'/'[]'；双重独立佐证 server/gfserver.py:939-946 +
+    docs/M33_nine_issues.md:882-886）。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:21 static+0xb0 与 :23 static+0xc0
+    （同一 slot 0x7ae5810 声明两次；中间 0xb8 是 'Index/buyerAge'，对应
+    docs/M33_nine_issues.md:889 所述「RequestSquadAddIteration 无独立路由字面量」）。
+    请求键：无实证（keyscan 110287 无键输出；clsfields 仅 squad）。
+    响应键：**无**——明文 ack，响应体是空 JSON 数组 []，不带 '#'、不 gzip，
+    无任何 JSON 键（CheckONE 只校验解密结果 == '[]'）。
+    **最小安全骨架**：回 [] 过 CheckONE，不落账——docs/M33_nine_issues.md:906-907
+    记「静态只定位到 UGUIPrefabs/Squad/ScientificResearch* prefab，未定位到发送
+    按钮」，落账口径实机验证后再定形。须由接线脚本把 'Squad/researchUp' 加进
+    gfserver.PLAIN_ACK_ROUTES。
+    """
+    return []
+
+
+@handler("Squad/speedUpStar")
+def squad_speed_up_star(uid, req):
+    """快速升星（RequestSquadPromotionQuick.SuccessJsonHandleData midx=110267
+    meta=95406）。
+
+    信封：'#'+gzip JSON。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:20 static+0xa8；类映射见 addSquadProgress
+    条的六连位置对齐（语义「快速升星」= PromotionQuick）。反汇编 110267
+    （va=0x395d5f4）tail call 到 Lua 桥，C# 侧不解析响应体；clsfields 字段
+    squadId/costQuickItem。
+    请求键：无实证 → _squad_req_key。
+    响应键：_squad_tables。
+    落账：立即升星（同 finishUpStart：rank+1 封顶、current_rank_progress 归 0、
+    rank_end_time 归 0）。**不扣快速券**：升星券的 item id 无实证（存档里
+    item 4 = 快速修复、item 8 = 快速训练都已另有归属），按「不要编造字段值」
+    先不扣，实机验证后再定形。
+    """
+    sid = _squad_req_key(req)
+    if sid is not None:
+        def apply(d):
+            row = _squad_row(d, sid)
+            if row is None:
+                return None
+            rank = int(row.get("rank") or 0)
+            row["rank"] = str(min(rank + 1, SQUAD_RANK_MAX))
+            row["current_rank_progress"] = "0"
+            row["rank_end_time"] = "0"
+            return row["rank"]
+
+        got = state.mutate(apply, "Squad/speedUpStar squad=%s" % sid)
+        print("[squad] speedUpStar squad=%s -> rank %s" % (sid, got), flush=True)
+    return _squad_tables(state.load())
+
+
+@handler("Squad/startUpStart")
+def squad_start_up_start(uid, req):
+    """开始升星（RequestSquadStartPromotion.SuccessJsonHandleData midx=110293
+    meta=95395）。
+
+    信封：'#'+gzip JSON——结论取自方法名后缀（该 midx 在 keyscan 报
+    'no VA (encrypted/absent)'，无法反汇编确认）。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:17 static+0x90；类映射见 addSquadProgress
+    条的六连位置对齐（语义「开始升星」= StartPromotion）。clsfields 字段仅 squadId。
+    请求键：无实证 → _squad_req_key。
+    响应键：_squad_tables。
+    落账：rank_end_time = now + 升星时长。**升星时长无表可查**
+    （data/stc/game_config_info.json 无 squad 升星时长键）→ 取
+    SQUAD_RANK_SEC_DEFAULT = 0（立即到点）；契约未实证，实机验证后再定形。
+    """
+    sid = _squad_req_key(req)
+    if sid is not None:
+        def apply(d):
+            row = _squad_row(d, sid)
+            if row is None:
+                return None
+            row["rank_end_time"] = str(state.now() + SQUAD_RANK_SEC_DEFAULT)
+            return row["rank_end_time"]
+
+        got = state.mutate(apply, "Squad/startUpStart squad=%s" % sid)
+        print("[squad] startUpStart squad=%s -> end %s" % (sid, got), flush=True)
+    return _squad_tables(state.load())
+
+
+@handler("Squad/upSquadStar")
+def squad_up_squad_star(uid, req):
+    """升星（RequestSquadUpStar.SuccessJsonHandleData midx=110319 meta=95366）。
+
+    信封：'#'+gzip JSON。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:8 static+0x48；类名直配 RequestSquadUpStar
+    （meta 95364-95366）。反汇编 110319（va=0x4c85a7c）tail call 到 0x4c88b04，
+    后者是 Lua 桥（0x1d3dfd4），C# 侧不解析响应体；keyscan 110319 无键输出；
+    clsfields 字段仅 squad。
+    请求键：无实证 → _squad_req_key。
+    响应键：_squad_tables 整表（非空 dict）。docs/M33_nine_issues.md:908 记
+    「upSquadStar：星已满，且 SuccessJsonHandleData 非数组会静默 return、UI 不
+    刷新」——本实现按契约回非空 dict，刷新行为待实机验证。
+    落账：squad_with_user_info 行的 rank +1（封顶 SQUAD_RANK_MAX）。
+    """
+    sid = _squad_req_key(req)
+    if sid is not None:
+        def apply(d):
+            row = _squad_row(d, sid)
+            if row is None:
+                return None
+            rank = int(row.get("rank") or 0)
+            row["rank"] = str(min(rank + 1, SQUAD_RANK_MAX))
+            return row["rank"]
+
+        got = state.mutate(apply, "Squad/upSquadStar squad=%s" % sid)
+        print("[squad] upSquadStar squad=%s -> rank %s" % (sid, got), flush=True)
+    return _squad_tables(state.load())
+
+
 # ================================================================ A4 装备开发
 # 线格式（反汇编）：StartEquipmentDevelop {mp,ammo,mre,part,build_slot,input_level}
 #   GetAllDevelopEquipment {is_cost_item3}
@@ -16169,6 +18092,7 @@ def squad_chip_strengthen(uid, req):
 # develop_equip_act_info 样本（dict 键=slot）。
 
 EQUIP_CONTRACT_ITEM = 2       # 装备制造契约（实测校准）
+EQUIP_BUILD_MULTI_MAX = 10    # 单次批量制造上限（与 FAIRY_BUILD_MULTI_MAX 同口径）
 
 # 5038（StcEquip）列 6-19 = 装备可 roll 属性的 "min,max" 原始区间。
 # 列序与 _table_meta.json 的 columns 一致（pow/hit/.../bullet_number_up）。
@@ -16401,21 +18325,32 @@ def start_equip_develop(uid, req):
                                       "mre": mre, "part": part})
         if not ok:
             return {"why": why, "equip_id": 0}
+        # 装备制造契约 item 2 × 1：不足整单拒绝（旧实现直接扣成负数）
+        cok, cwhy = _contract_payable(d, EQUIP_CONTRACT_ITEM, 1)
+        if not cok:
+            return {"why": cwhy, "equip_id": 0}
         equip_id = roll_equip_id(input_level=lv, build_heavy=heavy,
                                  costs={"mp": mp, "ammo": ammo,
                                         "mre": mre, "part": part})
         state.add_wallet(d, mp=-mp, ammo=-ammo, mre=-mre, part=-part)
         u = state.ui(d)
         state.add_item(d, EQUIP_CONTRACT_ITEM, -1)
-        acts = d.setdefault("develop_equip_act_info", {})
-        if not isinstance(acts, dict):
-            acts = d["develop_equip_act_info"] = {}
+        acts = _equip_acts(d)
         acts[slot] = {"equip_id": str(equip_id), "build_slot": int(slot),
                       "user_id": u.get("id"), "start_time": state.now(),
                       "mp": str(mp), "ammo": str(ammo), "mre": str(mre),
                       "part": str(part), "input_level": lv, "core": 0,
                       "item_num": 0, "is_produce": 1}
         d.setdefault("_equip_build_pending", {})[slot] = str(equip_id)
+        _sync_outhouse_build(d, "102")
+        # 任务进度（quest_progress 账本）：装备单件制造记 develop_equip +
+        # develop_all。重型口径按**装备面板 type 原值**（普通=1、重型=3，
+        # 与 Equip/developMulti 的 docstring / 0x27dc054 一致）——实抓
+        # Equip/develop 请求体里没有 build_heavy（→0），旧实现用
+        # `if heavy:` 会把普通面板的 1 误记成重型制造。
+        _quest_tick(d, "develop_equip", "develop_all")
+        if heavy >= 3:
+            _quest_tick(d, "special_develop_equip")
         return {"why": "", "equip_id": equip_id}
 
     res = state.mutate(apply, "Equip/StartEquipDevelop slot=%s mp=%d ammo=%d mre=%d part=%d"
@@ -16438,7 +18373,7 @@ def start_equip_develop(uid, req):
     return resp
 
 
-def _equip_rescue(d, slot, note):
+def _equip_rescue(d, slot, note, login=False):
     """失步自愈（2026-11-15 实机复现 + 反汇编 78521 定案）：客户端指名
     slot 立即完成/领取而服务端 pending/act 均无记录 = 服务端状态丢失而
     客户端槽位仍在建造（客户端本地 act 来自 develop 响应，只有领取响应
@@ -16453,7 +18388,18 @@ def _equip_rescue(d, slot, note):
     让随后的领取走正常链路（入包+响应带行+卡片清空，无再点入口）。
 
     限流 120s/slot（_equip_rescue_ts 落盘）：响应回来前的连点/重试最多
-    多一次静默 NRE，绝不重复入包。返回 True=已复活。"""
+    多一次静默 NRE，绝不重复入包。
+
+    2026-11-19 收紧：**只允许登录结算路径调用**（login=True）。请求路径
+    （Equip/finishDevelop / Equip/quickDevelop）传默认 login=False 一律
+    拒绝——旧实现在任意 build_slot 上每 120s 白 roll 一件装备且不扣资源/
+    契约，是无限刷装备漏洞。登录对账（settle_develop_reconcile）**不调用**
+    本函数：它只把 act 行里已有的 equip_id 补进 pending，不凭空 roll 新
+    装备（否则重登本身就成了出货口）。返回 True=已复活。"""
+    if not login:
+        state.log_note("Equip rescue 拒绝：非登录结算路径 slot=%s（%s）"
+                       % (slot, note))
+        return False
     now = state.now()
     resc = d.get("_equip_rescue_ts")
     if not isinstance(resc, dict):
@@ -16466,9 +18412,7 @@ def _equip_rescue(d, slot, note):
         return False
     equip_id = roll_equip_id()
     u = state.ui(d)
-    acts = d.get("develop_equip_act_info")
-    if not isinstance(acts, dict):
-        acts = d["develop_equip_act_info"] = {}
+    acts = _equip_acts(d)
     acts[str(slot)] = {"equip_id": str(equip_id), "build_slot": int(slot),
                        "user_id": u.get("id"),
                        "start_time": now - 86400 * 30,
@@ -16488,34 +18432,49 @@ def _equip_rescue(d, slot, note):
 
 
 def _collect_equip(d, slot, quick):
-    """领取该槽装备 → 新行 + 移除 act/pending。quick 只在**有产物**时扣
-    item 3（持有点到为止）。返回 (row, 实扣 item3)。
+    """领取该槽装备 → 新行 + 移除 act/pending。
 
-    2026-11-15：请求指名 slot 而服务端无记录时走 _equip_rescue 自愈复活
-    （限流内），不再回「无产物」响应——78521 无安全形状，回空必 NRE。"""
+    领取闸门见 _collect_gate：已完成（start_time + 5038 列 33 建造时长
+    <= now）直接领，**不扣**快速契约；未完成时只有 quick 为真且契约够才领
+    （付费跳倒计时）。不满足 → 返回 (None, 0)，不发放、不清 act/pending。
+    quick 只在**有产物且确实是快速领取**时扣 item 3，且**必须扣满**
+    （_pay_quick_item 回 ok=False → 不发放、不清 act/pending）。
+    返回 (row, 实扣 item3)。
+
+    2026-11-19：请求路径**不再**走 _equip_rescue。旧实现在「pending/act
+    均无记录」时立刻 roll 一件装备复活，任意 build_slot 每 120s 白拿一件
+    （不扣资源、不扣契约）= 无限刷装备漏洞。自愈已收归登录结算
+    （settle_develop_reconcile 补 pending；见 _equip_rescue 注释），请求
+    路径查不到产物就回空（78521 的 NRE 由客户端本地 act 已被登录对账
+    清掉来规避）。"""
+    allowed, pay_quick = _collect_gate(d, "equip", slot, quick, 1)
+    if not allowed:
+        return None, 0
     pending = d.get("_equip_build_pending") or {}
     try:
-        equip_id = int(pending.pop(str(slot), 0) or 0)
+        equip_id = int(pending.get(str(slot), 0) or 0)
     except (TypeError, ValueError):
         equip_id = 0
-    acts = d.get("develop_equip_act_info") or {}
-    act = acts.get(str(slot)) if isinstance(acts, dict) else None
+    acts = _equip_acts(d)
+    act = acts.get(str(slot))
     if not equip_id and isinstance(act, dict):
         try:
             equip_id = int(act.get("equip_id") or 0)   # 老 act 行也能领
         except (TypeError, ValueError):
             equip_id = 0
     if not equip_id:
-        _equip_rescue(d, slot, "finishDevelop")
-        pending = d.get("_equip_build_pending") or {}
-        try:
-            equip_id = int(pending.pop(str(slot), 0) or 0)
-        except (TypeError, ValueError):
-            equip_id = 0
-    row = _new_equip_row(d, equip_id) if equip_id else None
-    if isinstance(acts, dict):
-        acts.pop(str(slot), None)
-    paid = _pay_quick_item(d, 1) if (quick and row is not None) else 0
+        return None, 0
+    paid = 0
+    if pay_quick:
+        paid, ok = _pay_quick_item(d, 1)
+        if not ok:
+            # 契约不足：不发放、不清 act/pending（只补不清）
+            return None, 0
+    pending.pop(str(slot), None)
+    row = _new_equip_row(d, equip_id)
+    acts.pop(str(slot), None)
+    # 装备制造室（102）建造列与 act 条数同步（口径同登录对账）
+    _sync_outhouse_build(d, "102")
     return row, paid
 
 
@@ -16542,8 +18501,9 @@ def _equip_result(d, add_list=None, cost_item3=0, eu_row=_EU_FULL):
         handler，卡片停在「制造完毕」——这就是单件领取不清空的根因。
       · None → **省略 equip_with_user 键**。2026-11-15 实机定案：78521 对
         「无产物」没有安全形状（缺键 → Equip::.ctor(null) NRE，卡片卡
-        「制造完毕」、连点静默 NRE），所以无产物统一走 _equip_rescue 复活，
-        None 只剩限流兜底/异常场景，绝不入包幽灵装备。
+        「制造完毕」、连点静默 NRE）。2026-11-19 起无产物**不再** roll 新
+        装备（_equip_rescue 收归登录结算，请求路径不许复活），改为省略键 +
+        空 add_list：客户端「没有可领取」正常返回，绝不入包幽灵装备。
     可选键 fairy_with_user 在 78521 里走 Contains 分叉且 get_Long（数字），
     装备领取一律不带。"""
     eqs = d.get("equip_with_user_info", {})
@@ -16551,7 +18511,9 @@ def _equip_result(d, add_list=None, cost_item3=0, eu_row=_EU_FULL):
             "fairy_with_user_add_list": [],
             "cost_item3_num": cost_item3,
             "equip_with_user_info": eqs,
-            "develop_equip_act_info": d.get("develop_equip_act_info", {}),
+            # 客户端按 dict（键=槽）读制造行；官方存档的 list 形态在这里
+            # 统一成 dict（_equip_acts 只搬不删；空 list → {}）
+            "develop_equip_act_info": _equip_acts(d),
             "item_with_user_info": d.get("item_with_user_info", []),
             "user_info": state.ui(d)}
     if eu_row is _EU_FULL:
@@ -16610,27 +18572,28 @@ def quick_equip_develop(uid, req):
     Equip/finishDevelop 走 _collect_equip 出产物 + 78521 全量响应
     （equip_with_user=单行 dict）——「直接出产物+回全量」口径由领取响应承担。
 
-    旧「等自愈」病根的修法：对账前置——本步就查槽，服务端无记录（状态
-    丢失而客户端槽仍在建造）时**立即** _equip_rescue 复活一件合法装备
-    （120s/slot 限流不变），保证 finishDevelop 到达时必有产物，不再把
-    复活推迟到领取步；rescue 限流失败则不扣费（客户端本地扣的 1 由重登
-    以服务端 L1 为准回补）。"""
+    旧「等自愈」病根的修法：**改为登录结算对账**（settle_develop_reconcile
+    把 act 行的 equip_id 补进 _equip_build_pending）。请求路径**不再**调用
+    _equip_rescue：任意 build_slot 每 120s 白 roll 一件装备（不扣资源、不扣
+    契约）就是无限刷装备漏洞。服务端查不到该槽就回 0（不扣费、不结束计时），
+    客户端本地扣的 1 由重登以服务端 L1 为准回补。"""
     slot = str(int(req.get("build_slot") or 1))
 
     def apply(d):
         pending = d.get("_equip_build_pending")
-        acts = d.get("develop_equip_act_info")
+        acts = _equip_acts(d)
         has = ((isinstance(pending, dict) and str(slot) in pending)
-               or (isinstance(acts, dict) and str(slot) in acts))
-        revived = False
+               or str(slot) in acts)
         if not has:
-            revived = _equip_rescue(d, slot, "quickDevelop")
-        acts = d.get("develop_equip_act_info")
-        if isinstance(acts, dict) and str(slot) in acts:
+            return 0
+        paid, ok = _pay_quick_item(d, 1)
+        if not ok:
+            # 契约不足：不结束计时（act 行 start_time 保持原值），槽位留着
+            # 继续倒计时。
+            return 0
+        if str(slot) in acts:
             acts[str(slot)]["start_time"] = state.now() - 86400 * 30
-        if has or revived:
-            return _pay_quick_item(d, 1)
-        return 0
+        return paid
 
     paid = state.mutate(apply, "Equip/quickDevelop slot=%s" % slot)
     state.log_note("Equip/quickDevelop slot=%s paid_item3=%s（明文 ack，产物留 finishDevelop）"
@@ -16642,7 +18605,14 @@ def quick_equip_develop(uid, req):
 @handler("Equip/FinishAllDevelopEquip")
 @handler("Equip/finishAllDevelop")        # 实抓名（工厂"领取全部"，2026-10-02）
 def finish_all_develop_equip(uid, req):
-    """装备制造领取全部（{is_cost_item3/if_quick}）；cost_item3_num 回实扣数。"""
+    """装备制造领取全部（{is_cost_item3/if_quick}）；cost_item3_num 回实扣数。
+
+    只领「已完成」的槽（start_time + _develop_duration("equip", equip_id)
+    <= now，见 _develop_collectible）。导入的官方存档只带 develop_equip_act_info
+    而没有 _equip_build_pending，旧实现把还在倒计时的 act 行也直接出货。
+    未完成的槽：请求 is_cost_item3/if_quick 为真且快速契约足够时才领（付费
+    跳倒计时），否则**跳过**（不领、不清 act/pending），倒计时结束再来领。
+    """
     try:
         quick = bool(int(req.get("is_cost_item3") or req.get("if_quick") or 0))
     except (TypeError, ValueError):
@@ -16650,16 +18620,20 @@ def finish_all_develop_equip(uid, req):
 
     def apply(d):
         slots = set((d.get("_equip_build_pending") or {}).keys())
-        acts = d.get("develop_equip_act_info") or {}
-        if isinstance(acts, dict):
-            slots |= set(acts.keys())
+        slots |= set(_equip_acts(d).keys())
         rows = []
         paid_total = 0
+        skipped = 0
         for s in sorted(slots):
+            # 领取闸门在 _collect_equip 内部（_collect_gate）
             r, paid = _collect_equip(d, s, quick)
             paid_total += paid
             if r:
                 rows.append(r)
+            else:
+                skipped += 1
+        if skipped:
+            state.log_note("Equip/finishAllDevelop 跳过未完成槽 %d 个" % skipped)
         return rows, paid_total
 
     rows, paid_total = state.mutate(
@@ -16674,22 +18648,54 @@ def finish_all_develop_equip(uid, req):
 def equip_develop_multi(uid, req):
     """装备批量制造（RequestBatchDevelopEquipment 同族）。
 
-    从 build_slot 起连续占 N 个空槽；越界/占用整单拒绝。四资源按 costs×N
-    扣、装备制造契约 item 2 扣 N；逐槽写 develop_equip_act_info 与
-    _equip_build_pending。
+    请求器 = RequestBatchDevelopEquipment（meta 94921，`lit_slot.py --scan
+    94921` 复核键序）：`mp, ammo, mre, part, input_level, build_quick,
+    build_multi, build_heavy`（无 build_slot，start 恒兜底 1；旧链实抓
+    logcat 12614 `{"build_slot":5,"build_multi":2,"mp":100,...}` 才带）。
+    mp/ammo/mre/part 是**单件**成本：客户端 SuccessJsonHandleData（meta
+    94922）按 developNum 相乘后本地扣款（0x27dc8e8 起 `msub w1, w24, w23,
+    w21` → set_mp，其余三项同款；quick/非 quick 两分支循环退出后都落到
+    0x27dc848 同一段扣款），请求体不乘。
+
+    build_heavy 在装备批量里 = 客户端面板 type 原值（94921 直接写
+    [x19+0x4c]，0x27dbe00）：普通=1、重型=3（94922 按 `cmp w8,#3` 分重型
+    成本与快速契约档，0x27dc054）。故快速扣 qi 用 `heavy == 3` 判——区别
+    于人形批量的 0/1 口径（Gun 94912 里 type==2 派生为 1/0）。
+
+    从 build_slot 起连续占 N 个空槽；越界/占用整单拒绝。装备与妖精**共用
+    同一批制造栏位**（同 max_equip_build_slot 空间）：占用集合并上妖精侧
+    `_fairy_build_pending` + `develop_fairy_act_info` 行，防两边互相把
+    同一槽写重（act 行 schema 同单件 Equip/develop：dict 键=slot）。
+    四资源按 costs×N 扣（先 _wallet_payable 校验，余额不足/负数整单拒绝，
+    不扣成负数）、装备制造契约 item 2 扣 N；逐槽写 develop_equip_act_info
+    与 _equip_build_pending（act 行存**每件**成本，与单件口径一致）。
 
     批量数来源链（r47）：实抓请求只有 {"mp":10,"build_multi":2,...}
     （logcat 145010 崩溃前实抓），旧链 developNum/develop_num/num 全空 →
-    批量恒 1；补 build_multi（与 Fairy/develop 同族键）。
+    批量恒 1；补 build_multi（与 Fairy/develop 同族键）。上限
+    EQUIP_BUILD_MULTI_MAX（10，与 FAIRY_BUILD_MULTI_MAX 同口径），超限
+    整单拒绝、不扣资源不写行。
 
     响应（meta 94922 RequestBatchDevelopEquipment::SuccessJsonHandleData
-    反汇编契约，r47 修复）：**dict 根**，'equip_ids' 必须是**长度 ≥ 请求
-    developNum 的数组**且每元素为 dict{slot, info{equip_id, fairy_id, type,
-    passive_skill, quality_lv}}（循环1 上界=客户端请求数，逐元素 get_Item(Int32)
-    后读 ['slot']/['info'] 五键；回 int id 数组 → get_Item(Int32) 抛
-    ArgumentOutOfRangeException，18:45:15 logcat 145010/145022 实证崩溃）。
-    失败也要填满 N 个合法元素（equip_id=0，循环1 只 get_Int 不查表）。
-    根级另保留 _equip_result 全表键（94922 不读，无害）+
+    反汇编契约，r47 修复 + 本轮补快速分支）：按请求 build_quick 双分支——
+    · 非快速（[0x44]!=1，0x27dc0a0）：**dict 根**，'equip_ids' 必须是
+      **长度 ≥ developNum 的数组**且每元素为 dict{slot, info{equip_id,
+      fairy_id, type, passive_skill, quality_lv}}（循环1 上界=客户端请求
+      数，逐元素 get_Item(Int32) 后读 ['slot']/['info'] 五键；回 int id
+      数组 → get_Item(Int32) 抛 ArgumentOutOfRangeException，18:45:15
+      logcat 145010/145022 实证崩溃）。失败也要填满 N 个合法元素
+      （equip_id=0，循环1 只 get_Int 不查表）。
+    · 快速（[0x44]==1，0x27dc428 起）：客户端先本地
+      set_quickDevelop(quick - developNum*qi)（qi = type==3 时
+      Data::GetInt('special_develop_quickInput')，否则 1），再按**数组根**
+      get_Count 循环（0x27dc4e8 int 下标 / 0x27dc810），元素
+      Contains('equip_with_user') 时把该键值喂给 Equip::.ctor(行, 1, 0)
+      直接入包（键集=78521 定案 23 键，_new_equip_row 对齐）。故快速分支
+      服务端立即落行、清 pending/act、扣 item 3×N（持有点到为止），响应回
+      **数组** [{"equip_with_user": <新行>}]；元素缺该键时 Contains 为假
+      直接跳过（0x27dc504/0x27dc604）→ 失败兜底给空 dict {}（元素本身为
+      null 会命中 0x27dc4f0→0x27dc5d4 的 null 检查抛异常，绝不能回 null）。
+    根级另保留 _equip_result 全表键（94922 非快速分支不读，无害）+
     equip_with_user_add_list = 本次新增的制造中 act 行（r47 C：恒 [] 无反馈；
     该键 94922 不读——keyscan 12 键无 add_list，仅满足非空口径）。
     """
@@ -16707,44 +18713,105 @@ def equip_develop_multi(uid, req):
     total = {k: v * num for k, v in per.items()}
     lv = _formula_input_level(req)
     heavy = int(req.get("build_heavy") or 0)
+    try:
+        quick = bool(int(req.get("build_quick") or 0))
+    except (TypeError, ValueError):
+        quick = False
 
     def apply(d):
+        if num > EQUIP_BUILD_MULTI_MAX:
+            return {"why": "multi-range:%d>%d"
+                           % (num, EQUIP_BUILD_MULTI_MAX), "ids": [],
+                    "slots": [], "qrows": []}
         try:
             max_slot = int(state.ui(d).get("max_equip_build_slot") or 0)
         except (TypeError, ValueError):
             max_slot = 0
+        # 装备与妖精共用同一批制造栏位：占用集合并上妖精侧 pending（dict
+        # 键=slot）与 develop_fairy_act_info 行（list，每行 build_slot）。
         occupied = set((d.get("_equip_build_pending") or {}).keys())
-        acts = d.get("develop_equip_act_info")
-        if not isinstance(acts, dict):
-            acts = d["develop_equip_act_info"] = {}
+        occupied |= set((d.get("_fairy_build_pending") or {}).keys())
+        acts = _equip_acts(d)
         occupied |= set(acts.keys())
+        for a in d.get("develop_fairy_act_info") or []:
+            if isinstance(a, dict):
+                occupied.add(str(a.get("build_slot") or ""))
         slots = _multi_slots(d, start, num, max_slot, occupied)
         if slots is None:
-            return {"why": "slot-range", "ids": [], "slots": []}
+            return {"why": "slot-range", "ids": [], "slots": [], "qrows": []}
+        ok, why = _wallet_payable(d, total)
+        if not ok:
+            return {"why": why, "ids": [], "slots": slots, "qrows": []}
+        # 装备制造契约 item 2 × num：不足整单拒绝（旧实现直接扣成负数）
+        cok, cwhy = _contract_payable(d, EQUIP_CONTRACT_ITEM, num)
+        if not cok:
+            return {"why": cwhy, "ids": [], "slots": slots, "qrows": []}
+        # 快速分支要扣 item 3 × num 才直接出货：整单先预检，不足不落账。
+        if quick and not _develop_quick_ok(d, num):
+            return {"why": "no-quick-contract:%d>%d"
+                           % (num, _item_num(d, QUICK_DEVELOP_ITEM)),
+                    "ids": [], "slots": slots, "qrows": []}
         ids = []
         pending = d.setdefault("_equip_build_pending", {})
         now = state.now()
         for s in slots:
+            # 出池按**单件** per（星级门槛吃单件四元组，与 Gun/developMultiGun
+            # 逐槽 roll(..., costs=单件) 同口径；整单 total 会把门槛放大 N 倍）。
             eid = roll_equip_id(input_level=lv, build_heavy=heavy,
-                                costs=total)
+                                costs=dict(per))
             ids.append(eid)
             pending[str(s)] = str(eid)
             acts[str(s)] = {"equip_id": str(eid), "build_slot": int(s),
                             "user_id": state.ui(d).get("id"),
-                            "start_time": now, "mp": str(total["mp"]),
-                            "ammo": str(total["ammo"]),
-                            "mre": str(total["mre"]),
-                            "part": str(total["part"]), "input_level": lv,
+                            "start_time": now, "mp": str(per["mp"]),
+                            "ammo": str(per["ammo"]),
+                            "mre": str(per["mre"]),
+                            "part": str(per["part"]), "input_level": lv,
                             "core": 0, "item_num": 0, "is_produce": 1}
         state.add_wallet(d, mp=-total["mp"], ammo=-total["ammo"],
                          mre=-total["mre"], part=-total["part"])
         state.add_item(d, EQUIP_CONTRACT_ITEM, -num)
-        return {"why": "", "ids": ids, "slots": slots}
+        _sync_outhouse_build(d, "102")
+        # 任务进度：装备批量制造（与单件 start_equip_develop 同口径）。
+        # build_heavy 在装备批量里 = 客户端面板 type 原值（普通=1、重型=3，
+        # 见本函数 docstring 与下方 qi 判定 0x27dc054），所以只有 3 才算重型。
+        _quest_tick(d, "develop_equip", "develop_all", n=num)
+        if heavy >= 3:
+            _quest_tick(d, "special_develop_equip", n=num)
+        qrows = []
+        if quick:
+            # 快速分支（94922 isQuick==1）：客户端直接按响应建 Equip 入包，
+            # 服务端必须真落行，且行 id 与 equip_with_user_info 一致（下次
+            # 全量同步才对得上）。
+            for s, eid in zip(slots, ids):
+                erow = _new_equip_row(d, eid)
+                qrows.append((s, erow))
+                pending.pop(str(s), None)
+                acts.pop(str(s), None)
+            # 契约已在整单预检时确认够扣 num 张（见上方 no-quick-contract 分支）
+            paid, _ok = _pay_quick_item(d, num) if qrows else (0, True)
+            # 客户端本地 set_quickDevelop(quick - developNum*qi)：qi 在
+            # type==3（重型）时取 special_develop_quickInput，否则 1
+            # （94922 0x27dc054/0x27dc428）。服务端只在存档里已有该字段时
+            # 同步扣（缺字段不凭空造，口径同 Gun/developMultiGun）。
+            qi = _game_config_int("special_develop_quickInput", 10) \
+                if heavy == 3 else 1
+            u = state.ui(d)
+            if u.get("quickDevelop") is not None:
+                try:
+                    cur = int(u.get("quickDevelop") or 0)
+                except (TypeError, ValueError):
+                    cur = 0
+                u["quickDevelop"] = str(max(0, cur - num * qi))
+            return {"why": "", "ids": ids, "slots": slots, "qrows": qrows,
+                    "paid_item3": paid, "qi": qi}
+        return {"why": "", "ids": ids, "slots": slots, "qrows": []}
 
-    res = state.mutate(apply, "Equip/developMulti start=%s n=%s costs=%s"
-                       % (start, num, total))
+    res = state.mutate(apply, "Equip/developMulti start=%s n=%s costs=%s "
+                       "quick=%s heavy=%s"
+                       % (start, num, total, quick, heavy))
     if not isinstance(res, dict):
-        res = {"why": "err", "ids": [], "slots": []}
+        res = {"why": "err", "ids": [], "slots": [], "qrows": []}
     if res.get("why"):
         state.log_note("Equip/developMulti 未落账 start=%s n=%s 原因=%s"
                        % (start, num, res["why"]))
@@ -16753,9 +18820,20 @@ def equip_develop_multi(uid, req):
     d = state.load()
     ids = res.get("ids") or []
     slots = res.get("slots") or []
-    acts = d.get("develop_equip_act_info")
-    if not isinstance(acts, dict):
-        acts = {}
+    qrows = res.get("qrows") or []
+    if quick:
+        # 快速分支响应根 = **数组**（94922 0x27dc4e8 int 下标 + 0x27dc810
+        # get_Count 循环）：每元素 {"equip_with_user": <新行 dict>}；
+        # 未落账项给空 dict（Contains('equip_with_user') 为假 → 客户端跳过；
+        # 元素为 null 会命中 null 检查抛异常，绝不能回 null）。
+        # 长度必须 = developNum（短数组只是少入包，仍按满数补齐）。
+        qlist = []
+        for s, erow in qrows:
+            qlist.append({"equip_with_user": erow})
+        while len(qlist) < num:
+            qlist.append({})
+        return qlist
+    acts = _equip_acts(d)
     # meta 94922 契约：equip_ids 长度 ≥ 请求数，每元素 dict{slot, info}；
     # info 五键 get_Int 写 DevelopAction（type!=0→客户端存 2，与妖精 0 区分）。
     # 失败（why 非空）也必须填满 num 个合法元素，否则 get_Item(Int32) 越界。
@@ -16817,6 +18895,246 @@ def gun_develop_collect_list(uid, req):
     L1 没有制造历史表；回合法空数组，客户端 Count=0 不崩、记录页为空。
     """
     return {"log_list": []}
+
+
+def _equip_recover_cost(equip_id):
+    """装备回收（Equip/coreRecoverEquip）的四资源成本 {mp,ammo,mre,part}。
+
+    表来源：game_config_info `equip_recover_supplies`
+    （data/stc/game_config_info.json:855，值
+    "200,200,200,200;100,100,100,100;120,120,120,120;140,140,140,140;
+    160,160,160,160"）—— 分号分组、组内逗号四值。
+    **索引口径未实证**：反汇编 94935 只证明成本取自 RequestRecoverEquip
+    实例的 [x0+0x3c/0x40/0x44/0x48]（客户端本地算好），不证明按什么维度
+    选组。这里按 5038 的 rank 列（_table_meta.json 的 columns 序：rank=索引
+    3）取第 rank 组并夹到 1..len(groups)——组 2..5（100/120/140/160）随
+    rank 单调递增，与「越稀有越贵」自洽，属**推断**，实机验证后再定形。
+    5038 查不到该 equip_id、或成本表缺失/坏值 → None（调用方拒绝整单）。
+    """
+    raw = _game_config_str("equip_recover_supplies")
+    if not raw:
+        return None
+    groups = []
+    for grp in raw.split(";"):
+        vals = []
+        for x in grp.split(","):
+            try:
+                vals.append(int(x.strip() or 0))
+            except ValueError:
+                vals = []
+                break
+        if len(vals) >= 4:
+            groups.append(vals[:4])
+    if not groups:
+        return None
+    src = _equip_5038_row(equip_id)
+    if src is None:
+        return None
+    try:
+        rank = int(src[3] or 0)
+    except (IndexError, TypeError, ValueError):
+        rank = 0
+    idx = min(max(rank, 1), len(groups)) - 1
+    mp, ammo, mre, part = groups[idx]
+    return {"mp": mp, "ammo": ammo, "mre": mre, "part": part}
+
+
+@handler("Equip/coreRecoverEquip")
+def equip_core_recover_equip(uid, req):
+    """装备回收（RequestRecoverEquip.SuccessJsonHandleData midx=109969
+    meta=94935，VA 0x281a654，0x324 字节，未加密已完整反汇编）。
+
+    信封：**json**（方法名以 SuccessJsonHandleData 结尾 = '#'+gzip 信封，
+    判据见 handlers.py:34593-34594）。证据来源：URL 字面量
+    tools/_simrecon_requrls_map.out:260 static+0x828 'Equip/coreRecoverEquip'
+    （紧邻 :259 static+0x820 'Gun/coreRecoverGun'，同属回收组）。
+    请求键：`equip_id` —— Request meta 94934 / VA 0x281a424，keyscan 在
+    0x0281a4cc-0x0281a4dc 实证 WritePropertyName('equip_id')，
+    `ldr w21,[x19,#0x38]` 是该请求体唯一 int 值。
+    响应键：**响应根本身就是一条装备 dict**（不是包裹对象）。
+    0x0281a6ec `JsonData::Contains(响应根, 'id')`：为假 → 0x0281a73c 直接
+    ret（不扣资源、不入包）；为真 → 依次 `UserInfo::get_mp/ammo/mre/part`
+    减 [x20+0x3c/0x40/0x44/0x48]（0x0281a774/0x281a7d0/0x281a82c/0x281a888
+    的 `sub w1,w22,w24` + set_*），再 0x0281a8b8 `Equip::.ctor(响应根,1,0)`
+    + 0x0281a918 `Performance::.ctor` 入包。故响应必须回 Equip::.ctor 的
+    20 键集（handlers.py:18516-18520 由 meta 78521 反汇编钉死）作**根级**
+    单行 dict。
+
+    **与契约 reuse 段的冲突（已在 open 记录）**：reuse 写
+    `_equip_result(d, add_list=[row], eu_row=row)`（包裹对象 + 子键单行），
+    但 94935 的 Contains('id') 与 Equip::.ctor 都作用在**响应根**上，
+    requiredKeys 也全是单行字段。按 evidence/requiredKeys 实现根级单行。
+
+    成本：反汇编里 [x0+0x3c..0x48] 是**请求对象**的四个成本 int（客户端
+    本地算），不是响应键；响应仍补 mp/ammo/mre/part 四键（Equip::.ctor
+    只 get_Item 它认识的 20 键，多余键被忽略）。
+    落账：_wallet_payable 校验 → 余额不足/5038 查无此 equip_id → 回 `{}`
+    （不含 'id'，客户端走 ret 分支，不扣不发，绝不入包幽灵装备）；
+    够则扣四资源 + _new_equip_row 入包，回该行。
+    **冷却未实现**：official_baseline.json 有 next_core_recover_equip_time
+    字段，但 94935 里没有时间闸门，客户端是否本地判定未实证 → 不实现，
+    实机验证后再定形。
+    """
+    try:
+        equip_id = int(req.get("equip_id") or 0)
+    except (TypeError, ValueError):
+        equip_id = 0
+    cost = _equip_recover_cost(equip_id) if equip_id > 0 else None
+    if not cost:
+        state.log_note("Equip/coreRecoverEquip 未落账 equip_id=%r（5038/成本表"
+                       "查不到）" % (req.get("equip_id"),))
+        return {}
+
+    def apply(d):
+        ok, why = _wallet_payable(d, cost)
+        if not ok:
+            return {"why": why, "row": None}
+        state.add_wallet(d, **{k: -v for k, v in cost.items()})
+        return {"why": "", "row": _new_equip_row(d, equip_id)}
+
+    res = state.mutate(apply, "Equip/coreRecoverEquip equip_id=%s" % equip_id)
+    if not isinstance(res, dict) or res.get("why"):
+        state.log_note("Equip/coreRecoverEquip 未落账 equip_id=%s 原因=%s"
+                       % (equip_id, (res or {}).get("why")))
+        return {}
+    row = res.get("row") or {}
+    resp = dict(row)
+    resp.update({k: str(v) for k, v in cost.items()})
+    state.log_note("Equip/coreRecoverEquip equip_id=%s -> 实例 %s 扣 %s"
+                   % (equip_id, row.get("id"), cost))
+    return resp
+
+
+@handler("Equip/developCollectDel")
+def equip_develop_collect_del(uid, req):
+    """取消制造记录的收藏星标（装备制造记录页，EquipDevelopLog）。
+
+    信封：**plain** —— RequestDelCollectHandle（meta 78573 / VA 0x33ae038）：
+    0x033ae0bc `WWW::get_text` → 0x033ae0f0 `ConnectionController::CheckONE`
+    → 0x033ae0f4 `tbz w0,#0` 失败 ret；成功 0x033ae0f8
+    `EquipDevelopLog::set_isEquipCollect(x0, 0)` + Action::Invoke，
+    **全程无 JsonData 调用** → 必须 return [] 并进 PLAIN_ACK_ROUTES
+    （CheckONE 只认明文 ack，判据同 handlers.py:18583-18585 Equip/quickDevelop）。
+    请求键：`log_id`（RequestDelCollect meta 78572 / VA 0x33addec，keyscan
+    在 0x033aded8 实证）。响应键：无。
+    L1 没有制造日志表（Equip/developLog 恒回 {"log_list": []}）→ 没有可
+    取消标记的行，只留痕、不改状态。
+    """
+    state.log_note("Equip/developCollectDel log_id=%r（无日志表，仅留痕）"
+                   % (req.get("log_id"),))
+    _ensure_plain_ack("Equip/developCollectDel")
+    return []
+
+
+@handler("Equip/developEquip")
+def equip_develop_equip(uid, req):
+    """装备制造（工厂制造组第三个入口）。
+
+    信封：**json**。证据来源：URL 字面量 tools/_simrecon_requrls_map.out:251
+    static+0x7e0 'Equip/developEquip'，紧邻 :252 static+0x7e8
+    'Equip/developMulti' / :253 static+0x7f0 'Equip/finishAllDevelop'，同属
+    工厂制造组。**未找到专属 Request 类**（python tools/findmethod.py
+    EquipmentDevelop 只回 RequestStartEquipmentDevelop 三方法），故请求/响应
+    契约按同族 Equip/developMulti 定：
+    请求键 = mp/ammo/mre/part/input_level/build_quick/build_heavy（meta 94921
+    复核键序，见 handlers.py:18673-18675）+ build_slot；
+    响应 = meta 94922 契约（equip_ids 每元素 {slot, info{equip_id, fairy_id,
+    type, passive_skill, quality_lv}}，见 handlers.py:18702-18720）+
+    _equip_result 的 equip_with_user_add_list / equip_with_user_info /
+    develop_equip_act_info / cost_item3_num（handlers.py:18531-18539）。
+    落账：直接转调 equip_develop_multi（handlers.py:18669），两者落账口径
+    一致（四资源×N、契约 item2×N、逐槽写 act/pending）。
+    """
+    return equip_develop_multi(uid, req)
+
+
+@handler("Equip/developLog")
+def equip_develop_log(uid, req):
+    """装备制造记录列表（制造记录页打开时请求）。
+
+    信封：**json**。证据来源：RequestEquipDevelopLog 的请求侧 keyscan
+    78793 在 0x03435a7c 取 'dev_type' 并 WritePropertyName；响应侧 keyscan
+    78794 在 0x03435db0 取 'log_list' 后 `get_Item` + `get_Count` 遍历，
+    每条喂 EquipDevelopLog::.ctor。
+    请求键：`dev_type`。
+    响应键：`log_list` —— 必须是**数组**（客户端直接 get_Count 遍历；缺键
+    会抛 "The JsonData instance has to be initialized first"，同族实证见
+    handlers.py:18891-18894）。
+    L1 没有制造历史表（存档 l1.json 只有 equip_with_user_info /
+    develop_equip_act_info / equip_preset_info）→ 回空数组，客户端 Count=0
+    不崩、记录页为空（与 Equip/developCollectList handlers.py:18880 同判据）。
+    """
+    return {"log_list": []}
+
+
+@handler("Equip/developLogCollect")
+def equip_develop_log_collect(uid, req):
+    """给制造记录加收藏星标（装备制造记录页，EquipDevelopLog）。
+
+    信封：**plain** —— RequestCollectHandle（meta 78571，VA 0x33add04，0xe8
+    字节；本条方法体：
+    0x033addbc `ConnectionController::CheckONE` → 0x033addc0 `tbz w0,#0`
+    失败 ret；成功 0x033addd8 tail-call `EquipDevelopLog::set_isEquipCollect(x0, 1)`，
+    **全程无 JsonData 调用** → 必须 return [] 并进 PLAIN_ACK_ROUTES
+    （判据同 handlers.py:18583-18585 Equip/quickDevelop）。
+    请求键：`dev_uid`(0x033ad5f8) / `log_id`(0x033ad64c) / `log_info`
+    (0x033ad67c)，后者的内层另带 dev_uname/dev_lv/equip_id —— 全部由
+    RequestCollect meta 78570 实证（keyscan 78570）。
+    响应键：无。L1 没有制造日志表（Equip/developLog 恒回空数组）→ 只留痕。
+    """
+    state.log_note("Equip/developLogCollect log_id=%r dev_uid=%r"
+                   "（无日志表，仅留痕）"
+                   % (req.get("log_id"), req.get("dev_uid")))
+    _ensure_plain_ack("Equip/developLogCollect")
+    return []
+
+
+@handler("Equip/spProduceDevelop")
+def equip_sp_produce_develop(uid, req):
+    """特殊装备生产（RequestEquipSpProduceDevelop::SuccessJsonHandleData
+    midx=109506 同族；本条是 midx=109502 / meta=95753）。
+
+    信封：**json** 有硬证据 —— python tools/findmethod.py Produce 输出
+    RequestEquipSpProduceDevelop.SuccessJsonHandleData midx=109502 meta=95753，
+    方法名以 SuccessJsonHandleData 结尾（任务书定的信封判据）。
+    **方法体在磁盘上是密文**：python tools/dis_one.py 95753 --max 20 只回一行
+    （无指令）；python tools/keyscan.py 95753 --all 与
+    GF_META=memfix python tools/lit_slot.py --scan 95753 均零键。
+    故请求/响应键名**无实证**，按同族 Equip/produceDevelop
+    （handlers.py:36906 直接转调 start_equip_develop）与 _equip_result 定契约：
+    请求键 mp/ammo/mre/part/input_level/build_slot/build_quick/build_heavy
+    （见 handlers.py:18326-18332）；
+    响应 equip_with_user_add_list / equip_with_user_info /
+    develop_equip_act_info / cost_item3_num / equip_id
+    （handlers.py:18531-18539 + 18392-18393）。
+    **键名置信度低于其余六条**（契约 confidence=medium）。
+    落账：转调 equip_produce_develop → start_equip_develop，与 Equip/develop
+    同一口径（扣四资源 + 契约、Roll 5038、写 act/pending）。
+    """
+    return equip_produce_develop(uid, req)
+
+
+@handler("Equip/spProduceRecover")
+def equip_sp_produce_recover(uid, req):
+    """特殊装备生产回收（RequestEquipSpProduceRecover）。
+
+    信封：**json** 有硬证据 —— python tools/findmethod.py Produce 输出
+    RequestEquipSpProduceRecover.SuccessJsonHandleData midx=109506 meta=95744，
+    方法名以 SuccessJsonHandleData 结尾。URL 字面量见
+    tools/_simrecon_requrls_map.out:425 static+0xd50 'Equip/spProduceRecover'
+    （紧邻 :424 static+0xd48 'Equip/produceRecover'）。
+    **方法体同样加密**：python tools/dis_one.py 95744 零指令；
+    python tools/keyscan.py 95744 --all 与
+    GF_META=memfix python tools/lit_slot.py --scan 95744 零键。
+    请求侧 RequestEquipSpProduceRecover.Request（meta 95743）反汇编零指令 →
+    请求键不可知，按同族 Equip/produceRecover（handlers.py:18309「实抓无参
+    查询」）定空参。
+    响应键：复用 handlers.py:18313-18316 的六键空表口径
+    （equip_with_user_recover_list / fairy_with_user_recover_list /
+    recover_list / list / equip_with_user / user_info）。
+    私服无待回收产物 → 回空表，客户端按空列表跳过。
+    """
+    return equip_produce_recover(uid, req)
 
 
 # ---------------------------------------------------------------- 战斗（M5.5g）
@@ -20232,6 +22550,26 @@ def _settle_mission_win(mid, ctx):
         first_win = _mi_int(row, "win_counter") == 0
         row["counter"] = str(_mi_int(row, "counter") + 1)
         row["win_counter"] = str(_mi_int(row, "win_counter") + 1)
+        # 任务进度：胜利键。
+        #   · win_normal / win_enemy 是「任意战斗胜利」的泛键（5188/5189 都有）；
+        #   · s_win 是 S 评价：_mission_rank 的 5 = 卓越（金星），bingo /
+        #     carnival 的 s_win 文案都是「以 S 评价完成 N 场战斗」；
+        #   · coin_mission 是资源关（5016.coin_type 非 0 的 10 行：1301-1303 /
+        #     1601-1603 / 1704-1707，coin_ap 5/8），通关即记一次。
+        # 注意 **operation 不在这里记**：5188/5189 的 operation 行与
+        # Operation/* 后勤族同名，按 ask 口径挂在 Operation/finishOperation
+        # 的成功分支（见该函数）。
+        # win_robot / win_person / win_boss / win_armor / win_armorrobot /
+        # win_armorperson 的语义是「消灭 N 个某类敌兵」（bingo_task_info
+        # 31/32/33 行），需要敌人构成；5016 没有可靠列（force_type 语义未定、
+        # boss_team_id 在 2139 行都是 1），**判不准就不记**，只留泛键。
+        mrow = _mission_row(mid) or {}
+        win_keys = ["win_normal", "win_enemy"]
+        if int(rank) >= 5:
+            win_keys.append("s_win")
+        if _mi_int(mrow, "coin_type") > 0:
+            win_keys.append("coin_mission")
+        _quest_tick(d, *win_keys)
         # 活动关首胜奖励（邮件）：模拟作战 if_emergency==2 不发；幂等账本
         # mission_reward_ledger.json 保证同一 uid/同一关只发一次。
         if first_win and _mi_int(_mission_row(mid) or {}, "if_emergency") != 2:
@@ -20499,6 +22837,11 @@ def _simulation_grant(d, mid, count):
         return None
     pkg = _simulation_package(row, count)
     _grant_package(d, pkg)
+    # 任务进度：模拟作战（5189 combat_simulation「模拟作战 12 次」/bingo
+    # simulated_warfare）。两处调用点（Mission/simulation 扫荡与
+    # battleFinish 的 1101-1503 模拟关卡结算）都只在 5235 有行、真发奖时
+    # 走到这里，失败路径（票不足/无行）不会误记；count 是批次，按次记。
+    _quest_tick(d, "combat_simulation", n=max(1, int(count or 1)))
     return pkg
 
 
@@ -22029,6 +24372,15 @@ def mission_battle_finish(uid, req):
                      daily_res.get("pt_added"), daily_res.get("first_clear"),
                      json.dumps(daily_res.get("drop") or {}, ensure_ascii=False),
                      daily_res.get("replay")), flush=True)
+            # 任务进度：灰域占领点位（5189 map_capture「在灰域探查中累计占领
+            # 3 个点位」/bingo 同文案）。只认非重放（replay=False）的结算：
+            # 同一 (cycle,map,spot,mission) 重放会回 replay=True，重记会重复
+            # 计数；"spot 已完成" 的失败分支 daily_res.ok=False，也进不来。
+            # apply_battle_result 自己已经 mutate 过一次（拿不到它的可写 d），
+            # 所以这里单独走一次 mutate。
+            if not daily_res.get("replay"):
+                state.mutate(lambda dd: _quest_tick(dd, "map_capture"),
+                             "quest: map_capture spot=%s" % daily_spot)
         else:
             print("[daily] battleFinish spot=%s skip: %s"
                   % (daily_spot, daily_res.get("reason")), flush=True)
@@ -24011,6 +26363,112 @@ def _quest_period_ends(now):
     return day_end, week_end
 
 
+# ---------------------------------------------------------------- 任务进度账本
+#
+# 2026-11-19：进度以前恒 0（_daily_block/_weekly_row/_weekly_block 都注了
+# 「无计数器源」）。但客户端把 progress 当**累计计数**用（WeekQuestInfo.
+# get_IsAccomplished 拿任务行的 type 查字典，跟任务行的目标数量比大小），
+# 所以玩法一动作就该 +1，否则任务永远做不完、红点不出。
+#
+# 账本落在 L1 的 quest_progress：
+#   {"day": <当日结束 epoch>, "week": <本周结束 epoch>,
+#    "daily": {type: n}, "weekly": {type: n}}
+# 读侧用 _quest_progress_view 校验周期（跨日/跨周即视为 0，旧桶等下一次
+# tick 覆盖，不清空——l1 是热加载的，少写一次盘就少一次风险）。
+QUEST_PROGRESS_KEY = "quest_progress"
+
+
+def _quest_progress_view(d, now=None):
+    """当前周期的进度桶 (daily, weekly)；跨周期返回空字典。"""
+    now = state.now() if now is None else now
+    day_end, week_end = _quest_period_ends(now)
+    rec = d.get(QUEST_PROGRESS_KEY)
+    if not isinstance(rec, dict):
+        return {}, {}
+    try:
+        day_ok = int(rec.get("day") or 0) == int(day_end)
+        week_ok = int(rec.get("week") or 0) == int(week_end)
+    except (TypeError, ValueError):
+        return {}, {}
+    daily = rec.get("daily") if day_ok else None
+    weekly = rec.get("weekly") if week_ok else None
+    return (daily if isinstance(daily, dict) else {},
+            weekly if isinstance(weekly, dict) else {})
+
+
+def _quest_tick(d, *keys, n=1):
+    """在 l1 的 quest_progress 里给若干 type 键 +n（daily 与 weekly 同加）。
+
+    只在 `state.mutate(apply)` 的 apply 内调用（需要拿到可写 d）。
+    返回实际累加的键列表，便于调用处留痕。
+    """
+    now = state.now()
+    day_end, week_end = _quest_period_ends(now)
+    rec = d.get(QUEST_PROGRESS_KEY)
+    if not isinstance(rec, dict):
+        rec = d[QUEST_PROGRESS_KEY] = {}
+    try:
+        if int(rec.get("day") or 0) != int(day_end):
+            raise ValueError
+    except (TypeError, ValueError):
+        rec["day"] = int(day_end)
+        rec["daily"] = {}
+    try:
+        if int(rec.get("week") or 0) != int(week_end):
+            raise ValueError
+    except (TypeError, ValueError):
+        rec["week"] = int(week_end)
+        rec["weekly"] = {}
+    hit = []
+    for key in keys:
+        key = str(key or "").strip()
+        if not key:
+            continue
+        for bucket in ("daily", "weekly"):
+            b = rec.get(bucket)
+            if not isinstance(b, dict):
+                b = rec[bucket] = {}
+            try:
+                cur = int(b.get(key) or 0)
+            except (TypeError, ValueError):
+                cur = 0
+            b[key] = cur + int(n)
+        hit.append(key)
+    return hit
+
+
+# daily_complete / weekly_complete 不是「动作计数」，而是**派生值**：
+# 官方样本 Index/home 的 weekly.progress 里 weekly_complete=8、同一份
+# accomplish_quest_list="8,6,1,3,5,7,9,10"（8 条），而 5189.weekly_complete
+# 行的 count=4 —— 若它是「达标一次 +1」，达到 4 之后就不再涨，不会等于 8。
+# 所以它是「已完成任务条数」，由读侧按当前 progress 现算，不落账本（落账本
+# 会和 tick 的时序打架）。官方 home 样本没有 daily 块，daily_complete 按
+# 同构推断（5188 的 daily_complete 行 count=4、daily_progress="6:8317" 是
+# 「完成 6 条领每日奖」的门槛，与「条数」语义一致）。
+def _quest_complete_count(table_id, prog, skip_type="", only_ids=None):
+    """已达标任务条数（daily_complete / weekly_complete 的官方口径）。"""
+    return len(_quest_done_ids(table_id, prog, only_ids=only_ids,
+                               skip_type=skip_type))
+
+
+def _quest_progress_out(keys, prog, complete_key=None, complete_value=None):
+    """progress 字典：表里每个 type 键都有值，缺键补 0。
+
+    complete_key 是派生键（daily_complete / weekly_complete），值由调用方
+    现算后传入；其余键直接取账本，缺键/坏值一律 0。
+    """
+    out = {}
+    for k in keys:
+        key = str(k)
+        try:
+            out[key] = int(prog.get(key) or 0)
+        except (TypeError, ValueError):
+            out[key] = 0
+    if complete_key:
+        out[complete_key] = max(0, int(complete_value or 0))
+    return out
+
+
 def _quest_id_list(table_id):
     """5188/5189 的 identity 列 → [任务 id]（表缺失回 []）。"""
     ids = []
@@ -24059,6 +26517,52 @@ def _quest_type_keys(table_id):
     return keys
 
 
+def _quest_done_ids(table_id, prog, only_ids=None, skip_type=""):
+    """按 5188/5189 的 count 列 + 当前 progress 算出已达标任务的 identity。
+
+    客户端 get_IsAccomplished 的判据是 `current_count >= condition` 且
+    `condition > 0`（DailyQuestInfo::get_IsAccomplished 0x2ebed18：
+    0x2ebed88 get_condition → 0x2ebed8c cmp/b.ge，0x2ebeda4 cset gt）。
+    condition 就是任务行的 count 列，而 progress 的键是 type（不是
+    identity），所以这里必须经表行把 type 映射回 identity。
+
+    only_ids：只在这些 identity 里判（daily 只认当天抽中的 8 条）；
+    skip_type：跳过某个 type（weekly_complete 的自指行不能算自己）。
+    """
+    out = []
+    want = None if only_ids is None else set(only_ids)
+    for row in _stc_zip_rows(table_id):
+        if not isinstance(row, dict):
+            continue
+        qid = _career_int(row.get("identity"))
+        if qid <= 0 or (want is not None and qid not in want):
+            continue
+        typ = str(row.get("type") or "").strip()
+        if not typ or typ == skip_type:
+            continue
+        need = _career_int(row.get("count"))
+        if need <= 0:
+            continue
+        try:
+            cur = int(prog.get(typ) or 0)
+        except (TypeError, ValueError):
+            cur = 0
+        if cur >= need:
+            out.append(qid)
+    return out
+
+
+def _quest_accomplish_csv(ids):
+    """accomplish_quest_list：**已领取**任务 identity 的逗号串（空则 "0"）。
+
+    客户端 DailyQuestOverallInfo::InitAccomplishList（0x2ebef88 起，Daily 段
+    被反作弊剥离、Weekly 同模板 0x34bf0a4）对该键做 Split(',') + Int32.Parse，
+    空串必抛 FormatException，所以没有已领项时兜底 "0"（0 不是任何任务的
+    identity，等价于空集合）。
+    """
+    return ",".join(str(int(x)) for x in ids) or "0"
+
+
 def _refresh_count_csv(ids):
     """refresh_count：任务列表里每个任务一个刷新计数。
 
@@ -24073,6 +26577,170 @@ def _refresh_count_csv(ids):
     Split 后对空串调用 Int32.Parse。
     """
     return ",".join("0" for _ in ids) or "0"
+
+
+# ------------------------------------------------------------ 日常/周常领奖账本
+#
+# 2026-11-19：每日/每周任务以前只「显示」（progress 恒 0、没有领奖入口）。
+# 进度账本接通后（见 QUEST_PROGRESS_KEY），领奖要真正发奖且**幂等**：
+# 同一任务第二次请求回空包，跨日后同一条每日任务可以重新领。
+#
+# 账本形状（data/quest_claim_ledger.json）：
+#   {"claimed": {"daily": {"<identity>": {"time": <epoch>}}, "weekly": {...}}}
+# 只记 daily / weekly 两类。生涯仍走 data/career_claim_ledger.json
+# （_career_ledger_load / _career_ledger_save），两本账**不搬、不双写**，
+# 避免 QuickGetQuestsResourceInMails 与 accomplishAllQuests 抢同一本账。
+#
+# 周期判定只看记录里的 time，不额外存周期字段（账本形状保持上面那样）：
+# daily 用 _bj_day_start 比自然日，weekly 用 _quest_period_ends 比自然周。
+QUEST_CLAIM_LEDGER_FILE = os.path.join(BASE, "data", "quest_claim_ledger.json")
+# 原子写的临时落点（与正式文件同目录的固定文件名，不参与路径拼接）。
+QUEST_CLAIM_LEDGER_TMP = os.path.join(BASE, "data", "quest_claim_ledger.tmp")
+_QUEST_KINDS = ("daily", "weekly")
+
+
+def _quest_ledger_load():
+    """领奖账本 → {"claimed": {"daily": {...}, "weekly": {...}}}（坏文件当空）。"""
+    try:
+        with open(QUEST_CLAIM_LEDGER_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    claimed = data.get("claimed")
+    if not isinstance(claimed, dict):
+        claimed = data["claimed"] = {}
+    for kind in _QUEST_KINDS:
+        if not isinstance(claimed.get(kind), dict):
+            claimed[kind] = {}
+    return data
+
+
+def _quest_ledger_save(data):
+    """原子写账本（临时文件 + os.replace；两个路径都是代码里的固定字面量）。"""
+    with open(QUEST_CLAIM_LEDGER_TMP, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, sort_keys=True)
+    os.replace(QUEST_CLAIM_LEDGER_TMP, QUEST_CLAIM_LEDGER_FILE)
+
+
+def _quest_claim_fresh(kind, rec, now):
+    """账本记录是否属于**当前**周期（跨日/跨周即作废，不清理也按未领算）。"""
+    if not isinstance(rec, dict):
+        return False
+    try:
+        t = int(rec.get("time") or 0)
+    except (TypeError, ValueError):
+        return False
+    if t <= 0:
+        return False
+    if kind == "daily":
+        return _bj_day_start(t) == _bj_day_start(now)
+    return _quest_period_ends(t)[1] == _quest_period_ends(now)[1]
+
+
+def _quest_claimed_ids(kind, now=None):
+    """当前周期内已领的任务 identity 集合（daily / weekly 各一本账）。"""
+    now = state.now() if now is None else now
+    bucket = _quest_ledger_load()["claimed"].get(kind)
+    out = set()
+    if not isinstance(bucket, dict):
+        return out
+    for key, rec in bucket.items():
+        if not str(key).isdigit():
+            continue
+        if _quest_claim_fresh(kind, rec, now):
+            out.add(int(key))
+    return out
+
+
+def _quest_ledger_prune(ledger, now):
+    """丢掉跨周期的旧记录（daily 过日 / weekly 过周），账本只留当前周期。
+
+    返回是否删过东西：删过但本次没领到奖时也要落盘，否则账本文件里会
+    长期堆着过期条目（读侧有 _quest_claim_fresh 兜底，不影响正确性）。
+    """
+    changed = False
+    for kind in _QUEST_KINDS:
+        bucket = ledger["claimed"].get(kind)
+        if not isinstance(bucket, dict):
+            continue
+        stale = [k for k, rec in bucket.items()
+                 if not _quest_claim_fresh(kind, rec, now)]
+        for key in stale:
+            bucket.pop(key, None)
+            changed = True
+    return changed
+
+
+# 5188/5189 行内奖励列（_STC_ZIP_COLUMNS 的列名）。这两张表里这 7 列当前
+# 全是 0——奖励实际挂在 prize_id 指向的 5079 行（8308 每日 / 8309 每周 /
+# 8318 weekly_complete），所以组包必须两路都取，否则发出去的是空包。
+_QUEST_REWARD_INT_KEYS = ("user_exp", "mp", "ammo", "mre", "part", "core",
+                          "gem")
+
+
+def _quest_row_package(row):
+    """5188/5189 任务行 → Package（行自带奖励列 + prize_id 展开）。
+
+    键集与官方 ex_prize 样本同形（_package），可直接交给 _grant_package
+    写进 L1，也可以原样塞进响应 Quest（家具/装备会被回写成客户端要的
+    对象数组形态）。exchange_prize_id 是「兑换」奖池，不是领奖奖励，不并入。
+    """
+    p = _package()
+    for k in _QUEST_REWARD_INT_KEYS:
+        try:
+            p[k] = int(row.get(k) or 0)
+        except (TypeError, ValueError):
+            p[k] = 0
+    gid = _career_int(row.get("gun_id"))
+    if gid > 0:
+        p["gun_id"] = [gid]
+    items = str(row.get("item_ids") or "").strip()
+    if items and items != "0":
+        p["item_ids"] = items
+    prize_id = _career_int(row.get("prize_id"))
+    if prize_id > 0:
+        _merge_package(p, _prize_package(prize_id))
+    return p
+
+
+def _quest_claim_ids(req, *keys):
+    """请求里的待领任务 id 列表（宽解析，写法照 _career_claim_ids）。
+
+    客户端本版本两个 Request 方法的请求体严格是单键
+    {"daily_quest_id": int} / {"weekly_quest_id": int}（见
+    index_accomplish_daily_quest 的取证注释）；keys 是调用方按类别给的
+    别名清单（daily 不认 weekly 的键，反之亦然）。同时吃 quest_ids 这种
+    通用别名、逗号串，以及 req 本身是裸数组/裸串的变体。去重保序。
+    """
+    sources = []
+    if isinstance(req, dict):
+        for key in keys:
+            if req.get(key) is not None:
+                sources.append(req.get(key))
+    elif isinstance(req, (list, tuple, str)):
+        sources.append(req)
+    ids = []
+    for raw in sources:
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, dict):
+                    item = (item.get("id") or item.get("quest_id")
+                            or item.get("identity"))
+                qid = _career_int(item)
+                if qid > 0 and qid not in ids:
+                    ids.append(qid)
+        elif isinstance(raw, str):
+            for part in raw.split(","):
+                qid = _career_int(part.strip())
+                if qid > 0 and qid not in ids:
+                    ids.append(qid)
+        else:
+            qid = _career_int(raw)
+            if qid > 0 and qid not in ids:
+                ids.append(qid)
+    return ids
 
 
 # ------------------------------------------------------------ 每日任务抽签
@@ -24272,7 +26940,7 @@ def _daily_apply_refresh(rec, quest_id, new_quest_id, no_fresh=False):
     return out, True
 
 
-def _daily_block(rec, end_time):
+def _daily_block(d, rec, end_time):
     """Index/Quest 的 daily：DailyQuestOverallInfo 结构（当天抽中的 8 条）。
 
     DailyQuestOverallInfo::.ctor（VA 0x2ebef88）无条件 get_String 读
@@ -24285,10 +26953,14 @@ def _daily_block(rec, end_time):
       **刷新响应**里的 refresh_count（JSON int 数组）形状不同，见
       index_refresh_daily_quest。
     - daily_quest_pool：5188 全池（21 个 identity）。
-    - accomplish_quest_list 保持空串（没有每日进度源，不假报完成）。
+    - accomplish_quest_list 是**已领取**的 identity 逗号串（本周期账本
+      data/quest_claim_ledger.json，见 _quest_claimed_ids），不是「已达标」：
+      客户端 get_IsReceived → CheckQuestAccomplish 就是拿 id 去这个集合
+      HashSet.Contains（Daily 0x2ebee58 / Weekly 0x34bd530），填达标 id 会让
+      任务直接显示成「已领取」而拿不到奖。
     - progress 的键必须用表里的 **type**（win_normal 等）∪ 官方 41 键，不是
       identity：实机 r21 用 identity 作键 → WeekQuestInfo.get_IsAccomplished
-      KeyNotFoundException（logcat:4475）。值一律 0（无计数器源）。
+      KeyNotFoundException（logcat:4475）。
     """
     pool = [row["id"] for row in _daily_pool_rows()]
     ids = [_career_int(x) for x in (rec.get("list") or [])]
@@ -24298,12 +26970,21 @@ def _daily_block(rec, end_time):
     for key in _WEEKLY_PROGRESS_KEYS:
         if key not in keys:
             keys.append(key)
+    daily_prog, _ = _quest_progress_view(d)
+    # daily_complete 是派生值（官方口径：已达标任务条数，见
+    # _quest_complete_count），不落账本；只统计当天抽中的这 8 条。
+    done_n = _quest_complete_count(5188, daily_prog, only_ids=ids)
+    claimed = _quest_claimed_ids("daily")
     return {"refresh_count": ",".join(str(c) for c in counts) or "0",
             "daily_quest_pool": ",".join(str(i) for i in pool) or "0",
             "daily_quest_list": ",".join(str(i) for i in ids) or "0",
-            "accomplish_quest_list": "",
+            # 只认当天抽中的这 8 条：池里其余任务没在列表上，标成已领会让
+            # 客户端去显示一条它没拿到的任务。
+            "accomplish_quest_list": _quest_accomplish_csv(
+                [qid for qid in ids if qid in claimed]),
             "end_time": int(end_time),
-            "progress": {str(k): 0 for k in keys}}
+            "progress": _quest_progress_out(keys, daily_prog,
+                                            "daily_complete", done_n)}
 
 
 def _weekly_row(d, uid, end_time):
@@ -24318,21 +26999,33 @@ def _weekly_row(d, uid, end_time):
     拿不到行 → 空引用（crashlog 7342 同源）。
 
     `progress` 的键按官方样本用 type（41 键全集，见 _WEEKLY_PROGRESS_KEYS），
-    值 0（无计数器源）。以前用 identity 1..11 作键 → 实机 KeyNotFoundException
-    （r21 logcat:4475：WeekQuestInfo.get_IsAccomplished）。
+    值取 l1 的 quest_progress 账本（_quest_progress_view，跨周即视为 0），
+    weekly_complete 由当前进度现算。以前用 identity 1..11 作键 → 实机
+    KeyNotFoundException（r21 logcat:4475：WeekQuestInfo.get_IsAccomplished）。
     """
     ids = _quest_id_list(5189)
     csv = ",".join(str(i) for i in ids)
+    _, weekly_prog = _quest_progress_view(d)
+    claimed = _quest_claimed_ids("weekly")
     return {
         "id": "0",
         "user_id": str(state.ui(d).get("user_id") or uid or ""),
         "refresh_count": "0",
         "weekly_quest_list": csv,
-        "accomplish_quest_list": "",
+        # 已领取的 identity（data/quest_claim_ledger.json 的 weekly 桶）。
+        # 客户端 get_IsReceived → CheckQuestAccomplish 拿 id 在这个集合里
+        # HashSet.Contains（WeekQuestInfo 0x34bd490 → 0x34bd530），所以这里
+        # 只能放**已领**的 id；空集合兜底 "0"（客户端 Split(',') 后
+        # Int32.Parse，空串抛 FormatException，见 _quest_accomplish_csv）。
+        "accomplish_quest_list": _quest_accomplish_csv(
+            [qid for qid in ids if qid in claimed]),
         "locked_quest_list": str(ids[-1]) if ids else "0",
         "end_time": str(int(end_time)),
         "weekly_accumulation": "0",
-        "progress": {str(k): 0 for k in _WEEKLY_PROGRESS_KEYS},
+        "progress": _quest_progress_out(
+            _WEEKLY_PROGRESS_KEYS, weekly_prog, "weekly_complete",
+            _quest_complete_count(5189, weekly_prog,
+                                  skip_type="weekly_complete")),
     }
 
 
@@ -24347,21 +27040,29 @@ def _weekly_block(d, uid, end_time):
 
     除 progress / weekly_progress 外全部是字符串（客户端 get_String；
     end_time 也按官方样本用字符串）。两个列表都填 5189 的真实 identity，
-    locked_quest_list 取最后一个 id；accomplish_quest_list 保持空串
-    （没有真实完成源，不假报完成）。progress 是官方 41 键全集、值 0，
+    locked_quest_list 取最后一个 id；accomplish_quest_list 填本周期**已领取**
+    的 identity（账本 data/quest_claim_ledger.json 的 weekly 桶，客户端
+    get_IsReceived 拿它判「已领取」）。progress 是官方 41 键全集，
     weekly_progress 是同一份字典的兼容别名。`refresh_count` 必须与
     weekly_quest_list 等长（客户端按下标取，见 _refresh_count_csv）。
     """
     ids = _quest_id_list(5189)
     csv = ",".join(str(i) for i in ids)
-    progress = {str(k): 0 for k in _WEEKLY_PROGRESS_KEYS}
+    _, weekly_prog = _quest_progress_view(d)
+    claimed = _quest_claimed_ids("weekly")
+    progress = _quest_progress_out(
+        _WEEKLY_PROGRESS_KEYS, weekly_prog, "weekly_complete",
+        _quest_complete_count(5189, weekly_prog, skip_type="weekly_complete"))
     return {
         "id": "0",
         "user_id": str(state.ui(d).get("user_id") or uid or ""),
         "refresh_count": _refresh_count_csv(ids),
         "weekly_quest_pool": csv,
         "weekly_quest_list": csv,
-        "accomplish_quest_list": "",
+        # 与 _weekly_row 同口径：本周期已领的 identity 逗号串，空集合兜底
+        # "0"（客户端 Split(',') 后 Int32.Parse，空串抛 FormatException）。
+        "accomplish_quest_list": _quest_accomplish_csv(
+            [qid for qid in ids if qid in claimed]),
         "locked_quest_list": str(ids[-1]) if ids else "0",
         "end_time": str(int(end_time)),
         "weekly_accumulation": "0",
@@ -24392,7 +27093,7 @@ def index_quest(uid, req):
     """
     d = state.load()
     day_end, week_end = _quest_period_ends(state.now())
-    return {"daily": _daily_block(_daily_state_get(uid), day_end),
+    return {"daily": _daily_block(d, _daily_state_get(uid), day_end),
             "weekly": _weekly_block(d, uid, week_end),
             "career": _career_counts(d),
             "career_quest_grade": _career_grade_list(d),
@@ -24445,7 +27146,7 @@ def index_refresh_daily_quest(uid, req):
             data = _daily_state_load()
             data[str(uid)] = rec
             _daily_state_save(data)
-        block = _daily_block(rec, day_end)
+        block = _daily_block(state.load(), rec, day_end)
         counts = [_career_int(x) for x in (rec.get("counts") or [])]
     resp = index_quest(uid, {})
     resp["daily"] = block
@@ -24533,10 +27234,13 @@ def quick_get_quests_resource_in_mails(uid, req):
     响应（SuccessJsonHandleData VA 0x28196e8）：恒读 "Quest"（Package），
     type==21 时再读 "career_mail_ids"（get_Count + 按下标遍历 ⇒ 必须是数组）。
 
-    发奖：每个达标且未领过的 5167 行按 prize_id（5079）生成奖励邮件，
-    `_grant_mail` 立即入账并置 if_received=1（邮件作为收据，后续一键领取
-    不会重复发），邮件 id 回填 career_mail_ids。data/career_claim_ledger.json
-    记 quest_id → mail id，重复请求幂等。
+    发奖（2026-11-19 按用户口径改为**直接入库**）：每个达标且未领过的 5167
+    行按 prize_id（5079）展开成 Package，`_grant_package` 直接写进玩家仓库
+    （道具/枪/装备/妖精/家具/制服/皮肤逐类建行），并把同一个包合并进响应
+    `Quest` 让客户端弹「获得」。**不再生成奖励邮件**——「已领取」横幅由客户端
+    领奖成功回调触发，与邮件无关。career_mail_ids 保留原数组形状（type==21
+    时客户端 get_Count + 按下标遍历），元素改成 quest_id，只用于刷红点。
+    data/career_claim_ledger.json 记 quest_id → prize_id，重复请求幂等。
     """
     type_ = _career_int(req.get("type"))
     if type_ not in (0, 21):
@@ -24562,19 +27266,8 @@ def quick_get_quests_resource_in_mails(uid, req):
     def apply(_d):
         ledger = _career_ledger_load()
         claimed = ledger["claimed"]
-        mails = mails_content()
-        # 可写性判定：_save_mails 写的是 _cache["mails"][1]，所以必须确认手里
-        # 这份 mails 就是缓存里那份（成功读取时 mails_content 原样返回缓存
-        # 列表）。只看 _cache.get("mails") is None 不够：mail.json 在缓存热了
-        # 之后被删/不可读时，mails_content 走 OSError 分支回临时 []、却不会清
-        # 旧缓存，此时缓存非 None，_save_mails 会把**旧列表**写回——新邮件收据
-        # 依然丢失（已进 L1、账本已记）。两种情形都整体放弃本次（不改 L1/账
-        # 本），等文件可读后重试。口径同 _grant_mission_rewards 的 can_mail
-        # 判断（handlers.py:18256），那边同样的旧缓存风险不在本次修改范围。
-        rec = _cache.get("mails")
-        if rec is None or rec[1] is not mails:
-            return []
         now = state.now()
+        total = _package()
         made = []
         seen = set()
         for qid in ids:
@@ -24590,28 +27283,25 @@ def quick_get_quests_resource_in_mails(uid, req):
             prize_id = _career_int(row.get("prize_id"))
             if prize_id <= 0:
                 continue
-            pkg = _prize_package(prize_id)
-            mail = _mission_reward_mail_row(prize_id, uid, now, mails, pkg)
-            # 注意：_grant_mail 成功时返回 None（只靠 if_received="1" 标记），
-            # 不能拿返回值判断成败——看标记位（解析失败时它保持 "0"）。
-            _grant_mail(_d, mail)
-            if str(mail.get("if_received")) != "1":
-                continue
-            mails.append(mail)
-            mid = _career_int(mail.get("id"))
-            made.append(mid)
-            claimed[key] = {"mail_id": str(mid), "prize_id": prize_id,
-                            "time": int(now)}
+            # 直接入库：_grant_package 会把 furniture/equips 回写成客户端要的
+            # 对象数组形态，返回值就是可以原样塞进响应 Quest 的包。
+            pkg = _grant_package(_d, _prize_package(prize_id))
+            _merge_package(total, pkg)
+            made.append(qid)
+            claimed[key] = {"prize_id": prize_id, "time": int(now),
+                            "direct": 1}
         if made:
-            _save_mails()
             ledger["updated"] = int(now)
             _career_ledger_save(ledger)
-        return made
+        return made, total
 
-    mail_ids = state.mutate(
-        apply, "Index/QuickGetQuestsResourceInMails type=%s ids=%d"
-        % (type_, len(ids)))
-    return {"Quest": _package(), "career_mail_ids": mail_ids}
+    made, quest_pkg = state.mutate(
+        apply, "Index/QuickGetQuestsResourceInMails type=%s ids=%d 直发"
+        % (type_, len(ids))) or ([], _package())
+    if made:
+        state.log_note("任务奖励直发仓库 quest_ids=%s" % (made,))
+    return {"Quest": quest_pkg,
+            "career_mail_ids": [str(q) for q in made]}
 
 
 # ================================================================ M17 基础体验
@@ -24928,6 +27618,10 @@ def dorm_get_data_cell(uid, req):
         ts = _datacell_clock(d)
         if ts is not None and ts > 0:
             d.setdefault("user_record", {})["last_datacell_change_time"] = str(ts)
+        # 注意：本端点收的是**数据样本**（item 14/15），不是电池，所以
+        # 不记 battery_collect —— 电池收集在 Dorm/get_build_coin（item 506，
+        # carnival_goto_page_info 的 battery_collect → Dorm-0 / bingo 的
+        # get_build_coin「累计获得电池」）。2026-11-19 复核时从本函数移到那里。
         return gain, surplus
 
     gain, surplus = state.mutate(apply, "Dorm/get_data_cell 收取数据样本")
@@ -24964,6 +27658,46 @@ def friend_mall(uid, req):
     `{"gfserver_unhandled":…}`——那会让 FriendController.RequestFriendLimitGood
     空引用（crashlog 实证）。"""
     return {"mall_list": []}
+
+
+@handler("Friend/buyMallByType9")
+def friend_buy_mall_type9(uid, req):
+    """友情商店购买（RequestBuyFriendMallGood → Friend/buyMallByType9）。
+
+    信封：json（走 SuccessJsonHandleData 解析，**不是**明文 ack）。
+
+    请求键：只有 `id`（int）。反汇编 RequestBuyFriendMallGood.Request
+    VA=0x27e501c（symmap.tsv:23656-23657 新版 VA）：0x27e50c0 adrp 0x7b19000
+    + 0x27e50c4 ldr x8,[x8,#0x470] → 'id' → 0x27e50d4
+    JsonWriter::WritePropertyName('id') → 0x27e5108 Write(int) → 0x27e5124
+    WriteObjectEnd；全函数只有这一个键，没有 num。
+
+    响应键：只有 `package`。SuccessJsonHandleData VA=0x27e525c：0x27e52f4
+    adrp 0x7ada000 + 0x27e52f8 ldr x8,[x8,#0x120] → 'package' → 0x27e5308
+    JsonData::get_Item('package') → 0x27e536c Package::GetPackage(0x2793904)；
+    其后 0x27e53d0 Data::SetFriendPoint(-price) 与 0x27e5414 / 0x27e545c 两处
+    quota 递减（都在服务端成功后客户端本地执行）。
+
+    本端点**不做真扣真发**：price 与 quota 都来自同一份商品目录，而目录端
+    Friend/mallByType9（server/handlers.py:27645-27660）恒回
+    {"mall_list": []}——`mall_info` 里 type=9 的 311 行是
+    event_code=dailyGiftbag 的钻石礼包（server/data/stc/mall_info_full.json
+    实测，非友情商店），也没有抓包样本。没有目录就没有 price 可扣
+    （SetFriendPoint(-price)）、没有 item 可发，凭空定一个价格只会扣错友情点
+    508。
+
+    故按最小安全骨架回**结构合法的空 Package**（_package()，
+    server/handlers.py:4830，与 14468/14475/14499 的 `{"package": _package()}`
+    同口径）：客户端 Package::GetPackage 能正常解包、不抛
+    "The JsonData instance has to be initialized first"，界面落到「购买失败」
+    分支。响应键 `package` 已实证；值语义（买哪件、扣多少、减哪条 quota）
+    因目录缺失**契约未实证，实机验证后再定形**——拿到 id→item/cost/quota
+    的商品目录后再补 SetFriendPoint 扣费与 quota 递减。
+    """
+    gid = _fi_int(req.get("id"), 0)
+    state.log_note("Friend/buyMallByType9 拒绝购买 id=%s"
+                   "（无友情商店商品目录，回空 package）" % gid)
+    return {"package": _package()}
 
 
 # ================================================================ 好友系统（Round 17）
@@ -26827,6 +29561,635 @@ def vehicle_visit_info(uid, req):
     }
 
 
+# ================================================================ 格纳库写操作 10 条补齐（2026-11-19）
+# 用户报「格纳库切换成机甲弹『程序运行错误！请重新登录！』」→ 缺的是
+# Vehicle/preset 与 Vehicle/setDormVehicle 两条写端点（未注册时回
+# '#'+gzip 兜底对象，明文 ack 路由 CheckONE 必败）。本批按契约取证
+# 逐条定形；请求键名来自 Request 方法的 JsonWriter::WritePropertyName
+# 槽位（lit_slot 0x7a52628='vehicle_id' / 0x7a3de38='if_quick' /
+# 0x7a7d850='fix_vehicle_list' / 0x7b40f08='fix_slot_list' /
+# 0x79d3d50='to_user_id'，2026-11-19 libil2cpp 静态复核）。
+#
+# 信封口径（契约 kind + 反汇编互验）：
+#   · plain_ack 6 条（setDormVehicle/setVisit/unlockTechTree/fixFinish/
+#     changeComponentLock/disassembleComponent）→ 明文 []，已同步登记
+#     gfserver.PLAIN_ACK_ROUTES；
+#   · Vehicle/fix 契约 kind=json：RequestVehicleStartFix::Request 实证
+#     构造 JsonWWWResultHandler（0x27b4620，反汇编复核），走标准
+#     '#'+gzip 信封、**不能**进 PLAIN_ACK_ROUTES；响应是 JSON 数组
+#     （SuccessJsonHandleData 0x2379db4 起 get_Item(int) 逐项
+#     SquadFixAction::.ctor(0x2e18bf4) → Vehicle::set_life(0x3b644f4)）。
+#     行键序（SquadFixAction::.ctor，lit_slot 解出）：'id'（get_Long，
+#     **无 Contains 守卫**）、'squad_with_user_id'（Contains 守卫）、
+#     'vehicle_id'（Contains 守卫，get_Int≥1 → Vehicle::set_status(1)）、
+#     'squad_fix_slot'（get_Int，**无守卫**）、'end_time'（get_Int，
+#     **无守卫**）→ 三个无守卫键缺一即 NRE，回行时必须齐。
+#   · Vehicle/preset 与 Vehicle/unlock：JsonWWWResultHandler，但 preset
+#     的 SuccessJsonHandleData 无任何键依赖（回 {} 即可）；unlock 读
+#     'vehicle_info'（Contains 守卫）→ new Vehicle::.ctor(json)。
+#   · Vehicle/maintain 读 'visit_message'（Contains 守卫 → get_Int）。
+
+def _vehicle_vmap(d):
+    """vehicle_with_user_info（dict 键=实例 id）→ 规整 dict；坏形回 {}。"""
+    vmap = d.get("vehicle_with_user_info") or {}
+    return vmap if isinstance(vmap, dict) else {}
+
+
+def _vehicle_row_by_instance(d, iid):
+    """按实例 id 取自己的载具行（dict 键与行内 id 双口径匹配）。"""
+    vmap = _vehicle_vmap(d)
+    row = vmap.get(str(iid))
+    if isinstance(row, dict):
+        return row
+    for r in vmap.values():
+        if isinstance(r, dict) and str(r.get("id")) == str(iid):
+            return r
+    return None
+
+
+def _vehicle_next_instance_id(d):
+    """新载具实例 id = 现有最大实例 id + 1（L1 实测 72/3643 小数字风格）。"""
+    best = 0
+    for k in _vehicle_vmap(d):
+        try:
+            best = max(best, int(k))
+        except (TypeError, ValueError):
+            continue
+    return str(best + 1)
+
+
+def _vehicle_full_life(row):
+    """载具满血值：L1 行的 life/hp（4050/450、4950/550 实测）取大者。
+
+    本服没有载具受伤源，几乎不会触发修复；这里只按「life<hp 视为受损、
+    修满 = max(life,hp)」的最小口径（契约未证实，勿按 9×hp 臆造倍率）。
+    """
+    life = _fi_int(row.get("life"), 0)
+    hp = _fi_int(row.get("hp"), 0)
+    return max(life, hp)
+
+
+def _vehicle_fix_rows(l1):
+    """vehicle_fix_act_info 行列表（私服新键，行 schema 照 Gun 的
+    fix_act_info：fix_slot / vehicle_with_user_id / end_time）。"""
+    rows = l1.setdefault("vehicle_fix_act_info", [])
+    if not isinstance(rows, list):
+        rows = l1["vehicle_fix_act_info"] = []
+    return rows
+
+
+def _vehicle_fix_slot_free(l1):
+    """第一个空闲修复槽位（1..max_fix_slot），满了回 None（同 _free_fix_slot）。"""
+    used = set()
+    for r in _vehicle_fix_rows(l1):
+        try:
+            used.add(int(r.get("fix_slot") or 0))
+        except (TypeError, ValueError):
+            pass
+    cap = 5
+    try:
+        cap = int((l1.get("user_info") or {}).get("max_fix_slot") or 5)
+    except (TypeError, ValueError):
+        pass
+    for s in range(1, cap + 1):
+        if s not in used:
+            return s
+    return None
+
+
+def _vehicle_fix_duration(life, full):
+    """载具修复时长（秒）。game_config fix_time_vehicle_HP = "20;1440;3600"
+    语义未证实，按最小口径：第 1 个值 = 秒/点缺失、第 3 个值 = 封顶
+    （契约未证实）。"""
+    per = _game_config_floats("fix_time_vehicle_HP")
+    per_hp = per[0] if per else 20.0
+    cap = per[2] if len(per) > 2 else 3600.0
+    missing = max(0, full - _fi_int(life, 0))
+    if missing <= 0:
+        return 0
+    return max(1, min(int(missing * per_hp), int(cap)))
+
+
+def _settle_vehicle_fixes(d):
+    """到期载具修复结算：fix_end_time 已过 → life 补满 + 摘 act 行。
+
+    与 settle_fixes（人形）同套路；顺路清掉指向已不存在实例的僵尸行。"""
+    now = state.now()
+    done = set()
+    for r in _vehicle_fix_rows(d):
+        try:
+            end = int(r.get("end_time") or 0)
+        except (TypeError, ValueError):
+            continue
+        row = _vehicle_row_by_instance(d, r.get("vehicle_with_user_id"))
+        if row is None or (end and end <= now):
+            done.add(id(r))
+            if row is not None:
+                row["fix_end_time"] = str(now)
+                row["life"] = str(_vehicle_full_life(row))
+    if done:
+        d["vehicle_fix_act_info"] = [
+            r for r in _vehicle_fix_rows(d) if id(r) not in done]
+    return len(done)
+
+
+def _vehicle_fix_row_payload(row, slot, end_time):
+    """Vehicle/fix 响应数组行（SquadFixAction::.ctor 的无守卫键必须齐）。"""
+    return {
+        "id": _fi_int(row.get("id"), 0),
+        "vehicle_id": _fi_int(row.get("vehicle_id"), 0),
+        "squad_fix_slot": _fi_int(slot, 1),
+        "end_time": _fi_int(end_time, 0),
+    }
+
+
+def _vehicle_req_ids(req, *keys):
+    """请求里的实例 id 列表（fix_vehicle_list/component_list/lock/unlock…）。
+
+    兼容裸数组、{"1":..} 对象、单值三种形状（客户端 JsonWriter 只写数组，
+    但重放工具可能给对象/单值）。"""
+    for key in keys:
+        raw = req.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, list):
+            vals = raw
+        elif isinstance(raw, dict):
+            vals = list(raw.keys()) + [v for v in raw.values()
+                                       if not isinstance(v, (dict, list))]
+        else:
+            vals = [raw]
+        ids = [_fi_int(v, 0) for v in vals if not isinstance(v, dict)]
+        ids = [i for i in ids if i]
+        if ids:
+            return ids
+    return []
+
+
+def _vehicle_preset_row(d, fuid, src_row):
+    """vehicle_preset_info 行（官方 L1 恒 []，行 schema 契约未证实）。
+
+    只抄载具行的「编成」字段（车型/乘组/部件串/科技树），数值字段不进
+    预设——客户端 SuccessJsonHandleData 只做 GetPresetById 本地比对，
+    请求体也无键（RequestSaveVehiclePreset::Request 无 JsonWriter 调用），
+    所以行的用途是**重登后的预设展示**，字段宁少勿错。"""
+    vid = _fi_int(src_row.get("vehicle_id"), 0)
+    return {
+        "user_id": str(_fi_int(fuid, 0)),
+        "preset_id": str(len(d.get("vehicle_preset_info") or []) + 1),
+        "vehicle_id": str(vid),
+        "crew": str(src_row.get("crew") or ""),
+        "component": str(src_row.get("component") or ""),
+        "common_component": str(src_row.get("common_component") or ""),
+        "locked_slots": str(src_row.get("locked_slots") or ""),
+        "unlocked_nodes": _vehicle_unlocked_nodes(vid),
+        "skill_id": _vehicle_skill_id(vid),
+    }
+
+
+def _vehicle_default_preset_row(d, fuid):
+    """vehicle_preset_info 为空时的默认预设行：优先当前展示车型
+    （user_friend_info.vehicle_id，格纳库切换机甲就是改这个键），
+    否则第一辆；按 _vehicle_row 造合法行再取编成字段。"""
+    want = _fi_int((d.get("user_friend_info") or {}).get("vehicle_id"), 0)
+    rows = [r for r in _vehicle_vmap(d).values() if isinstance(r, dict)]
+    src = next((r for r in rows
+                if _fi_int(r.get("vehicle_id"), 0) == want), None)
+    if src is None and rows:
+        src = rows[0]
+    if src is None:
+        return None
+    return _vehicle_preset_row(d, fuid, src)
+
+
+@handler("Vehicle/preset")
+def vehicle_preset(uid, req):
+    """保存载具预设（格纳库→编成预设，RequestSaveVehiclePreset::Request
+    midx=110132 / SuccessJsonHandleData midx=110133）。
+
+    契约：响应**无键依赖**（SuccessJsonHandleData 无 get_Item/get_String/
+    get_Int、无字符串字面量，只要求能被 JsonWWWResultHandler 解析成
+    JsonData）→ 回空对象 {}；请求体无键（Request 方法无 JsonWriter
+    调用，反汇编复核 0x2830acc），预设内容由客户端本地提交。
+    私服口径：把当前展示载具（user_friend_info.vehicle_id）固化成一条
+    预设行追加进 vehicle_preset_info（上限 vehicle_preset_max=10）；
+    首次（vehicle_preset_info 为空）先按 vehicle_with_user_info 生成
+    默认预设行（实现要求 3）。行 schema 契约未证实（见 _vehicle_preset_row）。
+    """
+
+    def apply(d):
+        _settle_vehicle_fixes(d)
+        rows = d.setdefault("vehicle_preset_info", [])
+        if not isinstance(rows, list):
+            rows = d["vehicle_preset_info"] = []
+        fuid = _self_friend_uid(d)
+        made = []
+        if not rows:
+            row = _vehicle_default_preset_row(d, fuid)
+            if row is not None:
+                rows.append(row)
+                made.append(row["preset_id"])
+        want = _fi_int((d.get("user_friend_info") or {}).get("vehicle_id"), 0)
+        src = next((r for r in _vehicle_vmap(d).values()
+                    if isinstance(r, dict)
+                    and _fi_int(r.get("vehicle_id"), 0) == want), None)
+        if src is None:
+            return made
+        max_preset = _game_config_int("vehicle_preset_max", 10) or 10
+        new_row = _vehicle_preset_row(d, fuid, src)
+        for r in rows:
+            if isinstance(r, dict) and str(r.get("vehicle_id")) == \
+                    new_row["vehicle_id"]:
+                r.update(new_row)
+                return made
+        if len(rows) >= max_preset:
+            rows.pop(0)
+        rows.append(new_row)
+        made.append(new_row["preset_id"])
+        return made
+
+    made = state.mutate(apply, "Vehicle/preset 预设行落库")
+    print("[vehicle] preset preset_id=%s" % (made or []), flush=True)
+    return {}
+
+
+@handler("Vehicle/setDormVehicle")
+def vehicle_set_dorm_vehicle(uid, req):
+    """格纳库切换展示机甲（RequestSetDormVehicle::Request midx=110162）。
+
+    请求 {"vehicle_id": N}（WritePropertyName 槽 0x7a52628='vehicle_id'，
+    单键）。客户端 SuccessHandleData 只 CheckONE 后把 dormShowVehicle 写
+    回本地，**响应无键** → 明文 ack []（PLAIN_ACK_ROUTES 已登记）。
+    服务端口径：user_friend_info.vehicle_id 是车间「当前展示」车型的
+    唯一锚（_vehicle_self_payload 读它选行），必须落账，否则重登后格纳库
+    回显旧车型（这正是用户报的「切换成机甲」）。车型未解锁时也照写
+    （客户端本地已切换，回滚反而更糟），留痕备注。
+    """
+    vid = _fi_int(req.get("vehicle_id") or req.get("vehicle_with_user_id")
+                  or req.get("vid"), 0)
+    if vid <= 0:
+        return []
+
+    def apply(d):
+        owned = {str(_fi_int(r.get("vehicle_id"), 0))
+                 for r in _vehicle_vmap(d).values() if isinstance(r, dict)}
+        fi = d.setdefault("user_friend_info", {})
+        old = _fi_int(fi.get("vehicle_id"), 0)
+        fi["vehicle_id"] = str(vid)
+        return "dorm vehicle %s -> %s%s" % (
+            old, vid, "" if str(vid) in owned else "（车型未解锁，仍照写）")
+
+    note = state.mutate(apply, "Vehicle/setDormVehicle 落账")
+    state.log_note("Vehicle/setDormVehicle -> %s" % note)
+    print("[vehicle] setDormVehicle %s" % note, flush=True)
+    return []
+
+
+@handler("Vehicle/setVisit")
+def vehicle_set_visit(uid, req):
+    """车间「允许参观」开关（RequestAllowVisitVehicleRoom::Request
+    midx=109235，请求体只有 is_vehicle_visit 一个键，契约已证）。
+
+    响应体内容完全不被读取（SuccessHandleData 无 get_text/无 CheckONE/
+    无 JsonData，契约同证），但该路由构造的是 WWWResultHandler 明文
+    ack → 必须 [] 且登记 PLAIN_ACK_ROUTES（否则 '#'+gzip 解出非 "[]"，
+    走 ProcessExceptionReport 弹「程序运行错误」——与其他明文 ack 同因）。
+    落账：user_friend_info.is_vehicle_visit（Vehicle/visitInfo 读它）。
+    """
+    val = _fi_int(req.get("is_vehicle_visit"), None)
+
+    def apply(d):
+        fi = d.setdefault("user_friend_info", {})
+        old = _fi_int(fi.get("is_vehicle_visit"), 0)
+        if val is None:
+            return "no-op（请求缺 is_vehicle_visit）"
+        fi["is_vehicle_visit"] = str(val)
+        return "is_vehicle_visit %s -> %s" % (old, val)
+
+    note = state.mutate(apply, "Vehicle/setVisit 落账")
+    state.log_note("Vehicle/setVisit -> %s" % note)
+    print("[vehicle] setVisit %s" % note, flush=True)
+    return []
+
+
+@handler("Vehicle/unlockTechTree")
+def vehicle_unlock_tech_tree(uid, req):
+    """科技树节点解锁（RequestUnlockTechTreeNode::Request midx=110423）。
+
+    契约：响应整段不读（SuccessJsonHandleData 无 get_text/无 CheckONE/
+    无 JsonData/无字面量）→ 明文 ack []。请求体同样无键（Request 方法
+    无 JsonWriter 调用，反汇编复核 0x2370b94）→ 具体节点只能宽容读取
+    （vehicle_id/node_id/…，实抓后按真键校正；契约未证实）。
+    落账口径：把目标车型的 L1 行 unlocked_nodes/skill_id 补成 5221 全表
+    ——与 Vehicle/visit 的 _vehicle_unlocked_nodes（全解锁口径）一致。
+    """
+    vid = _fi_int(req.get("vehicle_id") or req.get("vid"), 0)
+    node_ids = _vehicle_req_ids(req, "node_id_list", "node_ids", "node_id",
+                                "ids", "tech_tree")
+
+    def apply(d):
+        rows = [r for r in _vehicle_vmap(d).values() if isinstance(r, dict)]
+        row = None
+        if vid:
+            row = next((r for r in rows
+                        if _fi_int(r.get("vehicle_id"), 0) == vid), None)
+        if row is None and rows:
+            row = rows[0]
+        if row is None:
+            return "no-vehicle"
+        v = _fi_int(row.get("vehicle_id"), 0)
+        if node_ids:
+            have = [x for x in str(row.get("unlocked_nodes") or "").split(",")
+                    if x.strip()]
+            for n in node_ids:
+                if str(n) not in have:
+                    have.append(str(n))
+            row["unlocked_nodes"] = ",".join(have)
+        else:
+            row["unlocked_nodes"] = _vehicle_unlocked_nodes(v)
+        row["skill_id"] = _vehicle_skill_id(v)
+        return "vehicle_id=%s nodes=%s" % (v, row["unlocked_nodes"])
+
+    note = state.mutate(apply, "Vehicle/unlockTechTree 落账")
+    state.log_note("Vehicle/unlockTechTree -> %s" % note)
+    print("[vehicle] unlockTechTree %s" % note, flush=True)
+    return []
+
+
+@handler("Vehicle/fix")
+def vehicle_fix(uid, req):
+    """载具修复开始（RequestVehicleStartFix::Request midx=110474）。
+
+    请求 {"if_quick": N, "fix_vehicle_list": [实例id,...]}（槽位
+    0x7a3de38='if_quick' / 0x7a7d850='fix_vehicle_list'）。if_quick=1
+    即快速修复（参照 Gun/fixGuns：立即修满，不额外扣券——客户端弹窗
+    本地已扣，服务端再扣会双扣）。
+    响应（'#'+gzip 信封，**JSON 数组**）：每行 SquadFixAction::.ctor 的
+    无守卫键 id/squad_fix_slot/end_time 必须齐（见本节头注释）；空单回
+    []（get_Count==0 → 客户端循环跳过，合法）。
+    落账：写 vehicle_fix_act_info 槽位行 + 载具行 fix_end_time；快速
+    修复直接 life 补满。成本不扣（fix_cost_vehicle/vehicle_repair_cost
+    语义未证实，扣错重登回滚才弹错；客户端弹窗已按本地扣）。
+    """
+    if_quick = _fi_int(req.get("if_quick"), 0)
+    ids = _vehicle_req_ids(req, "fix_vehicle_list", "vehicle_list",
+                           "vehicle_with_user_ids", "vehicle_with_user_id")
+    now = state.now()
+
+    def apply(d):
+        out = []
+        for iid in ids:
+            row = _vehicle_row_by_instance(d, iid)
+            if row is None:
+                continue
+            full = _vehicle_full_life(row)
+            slot = _vehicle_fix_slot_free(d)
+            end = now if if_quick else now + _vehicle_fix_duration(
+                row.get("life"), full)
+            if if_quick:
+                row["life"] = str(full)
+            row["fix_end_time"] = str(end)
+            if slot is not None:
+                _vehicle_fix_rows(d).append({
+                    "fix_slot": str(slot),
+                    "vehicle_with_user_id": str(row.get("id")),
+                    "end_time": str(end),
+                })
+            else:
+                print("[vehicle] warn: no free fix slot for %s"
+                      % row.get("id"), flush=True)
+            out.append(_vehicle_fix_row_payload(row, slot or 1, end))
+        return out
+
+    out = state.mutate(apply, "Vehicle/fix quick=%s ids=%s"
+                       % (if_quick, ids))
+    print("[vehicle] fix quick=%s n=%d" % (if_quick, len(out)), flush=True)
+    return out
+
+
+@handler("Vehicle/fixFinish")
+def vehicle_fix_finish(uid, req):
+    """载具修复完工（RequestVehicleFinishFix::Request midx=110453）。
+
+    请求 {"fix_slot_list": [槽位...], "if_quick": N}（槽位
+    0x7b40f08='fix_slot_list' / 0x7a3de38='if_quick'）。响应只认明文
+    '1'/'[]'（SuccessHandleData = get_text → CheckONE，不读 JSON）→
+    明文 ack []（PLAIN_ACK_ROUTES 已登记）。
+    落账（参照 Gun/fixFinish）：按槽位取 vehicle_fix_act_info 行 → 载具
+    life 补满 + fix_end_time=now + 摘 act 行；槽位行缺失时按
+    fix_end_time 升序兜底（同 _complete_fix 口径）。
+    """
+    slots = _vehicle_req_ids(req, "fix_slot_list", "fix_slot")
+    now = state.now()
+
+    def apply(d):
+        finished = []
+        rows = _vehicle_fix_rows(d)
+        for slot in (slots or [1]):
+            hit = None
+            for r in rows:
+                if _fi_int(r.get("fix_slot"), 0) == slot:
+                    hit = r
+                    break
+            if hit is None:              # 行缺失：按到期时刻升序兜底
+                pending = []
+                for r in rows:
+                    try:
+                        pending.append((int(r.get("end_time") or 0), r))
+                    except (TypeError, ValueError):
+                        continue
+                pending.sort(key=lambda t: t[0])
+                hit = pending[0][1] if pending else None
+            if hit is None:
+                continue
+            row = _vehicle_row_by_instance(d, hit.get("vehicle_with_user_id"))
+            rows.remove(hit)
+            if row is not None:
+                row["life"] = str(_vehicle_full_life(row))
+                row["fix_end_time"] = str(now)
+                finished.append(str(row.get("id")))
+        return "slots=%s finished=%s" % (slots, finished)
+
+    note = state.mutate(apply, "Vehicle/fixFinish %s" % (slots or [1]))
+    state.log_note("Vehicle/fixFinish -> %s" % note)
+    print("[vehicle] fixFinish %s" % note, flush=True)
+    return []
+
+
+@handler("Vehicle/maintain")
+def vehicle_maintain(uid, req):
+    """车间维护（RequestVehicleMaintain::Request midx=110456）。
+
+    请求 {"to_user_id": N}（槽位 0x79d3d50='to_user_id'，单键）。
+    响应（'#'+gzip 信封）：{"visit_message": <int>}——SuccessJsonHandleData
+    Contains('visit_message') → get_Item → get_Int，之后读
+    vehicle_maintainance 配置串本地算展示文案（契约同证），服务端无需
+    回其余键。visit_message 取值 = game_config vehicle_visitmessage 的
+    首个文案 id（本档 31965；取值语义契约未证实，回 0 会让文案下标
+    落空，取配置首键是最小合理口径）。
+    落账：vehicle_maintain_info（私服留档键）{to_user_id: {num,last_time}}。
+    """
+    fuid = _fi_int(req.get("to_user_id") or req.get("toUserId")
+                   or req.get("f_userid") or req.get("user_id"), 0)
+    msg = 0
+    first = _game_config_str("vehicle_visitmessage", "").split(";")
+    if first and ":" in first[0]:
+        msg = _fi_int(first[0].split(":")[0], 0)
+
+    def apply(d):
+        info = d.setdefault("vehicle_maintain_info", {})
+        if not isinstance(info, dict):
+            info = d["vehicle_maintain_info"] = {}
+        key = str(fuid or _self_friend_uid(d))
+        cur = info.get(key) if isinstance(info.get(key), dict) else {}
+        cur["num"] = _fi_int(cur.get("num"), 0) + 1
+        cur["last_time"] = state.now()
+        info[key] = cur
+        return "to=%s num=%s" % (key, cur["num"])
+
+    note = state.mutate(apply, "Vehicle/maintain to_user_id=%s" % fuid)
+    state.log_note("Vehicle/maintain -> %s" % note)
+    print("[vehicle] maintain %s" % note, flush=True)
+    return {"visit_message": msg}
+
+
+@handler("Vehicle/unlock")
+def vehicle_unlock(uid, req):
+    """解锁新载具（RequestVehicleUnlock::Request midx=110479）。
+
+    请求 {"vehicle_id": N}（槽位 0x7a52628='vehicle_id'，单键）。
+    响应（'#'+gzip 信封）：{"vehicle_info": <单个载具行>}——Contains
+    守卫命中后 get_Item('vehicle_info') → new Vehicle::.ctor(json) →
+    写回 GameData 静态字段（契约同证），行形状复用 _vehicle_row +
+    5224 同盟模板补六个 String 子结构（同 _vehicle_friend_info 口径）。
+    落账：vehicle_with_user_info 追加新实例行（实例 id = 现有最大 + 1）；
+    已解锁（该车型已有实例）不重复建行，回现有行（幂等）。
+    """
+    vid = _fi_int(req.get("vehicle_id") or req.get("vid"), 0)
+    if vid <= 0:
+        # 不带 vehicle_info 键：Contains 守卫不成立客户端整段跳过（带空对象
+        # 会让 Vehicle::.ctor 对空行跑解析，Vehicle/visit r25 有同类实证）。
+        return {}
+
+    def apply(d):
+        owned = [r for r in _vehicle_vmap(d).values()
+                 if isinstance(r, dict)
+                 and _fi_int(r.get("vehicle_id"), 0) == vid]
+        if owned:
+            return {"row": owned[0], "created": False}
+        fuid = _self_friend_uid(d)
+        row = _vehicle_row(fuid, vid)
+        row["id"] = _vehicle_next_instance_id(d)
+        tpl = _vehicle_ally_template(vid) or {}
+        row["locked_slots"] = str(tpl.get("locked_slots") or "")
+        row["unlocked_nodes"] = (str(tpl.get("unlocked_nodes") or "")
+                                 or _vehicle_unlocked_nodes(vid))
+        row["skill_id"] = _vehicle_skill_id(vid)
+        row["component"] = str(tpl.get("component") or "")
+        row["common_component"] = str(tpl.get("common_component") or "")
+        row["crew"] = str(tpl.get("crew") or "")
+        row["skin"] = _fi_int(tpl.get("skin"), row.get("skin", 0))
+        d.setdefault("vehicle_with_user_info", {})[row["id"]] = row
+        return {"row": row, "created": True}
+
+    res = state.mutate(apply, "Vehicle/unlock vehicle_id=%s" % vid)
+    row = res.get("row") or {}
+    print("[vehicle] unlock vehicle_id=%s instance=%s created=%s"
+          % (vid, row.get("id"), res.get("created")), flush=True)
+    return {"vehicle_info": row}
+
+
+@handler("Vehicle/changeComponentLock")
+def vehicle_change_component_lock(uid, req):
+    """部件锁定/解锁（CommonVehicleComponentListController::RequestLock
+    midx=60115 直发，请求体 lock/unlock 两个数组，契约已证）。
+
+    响应只认明文 '1'/'[]'（RequestLockHandle = get_text → CheckONE，
+    不读 JSON）→ 明文 ack []（PLAIN_ACK_ROUTES 已登记）。
+    落账：vehicle_component_with_user_info 对应行 is_locked 置 1/0。
+    """
+    lock_ids = _vehicle_req_ids(req, "lock")
+    unlock_ids = _vehicle_req_ids(req, "unlock")
+
+    def apply(d):
+        rows = d.get("vehicle_component_with_user_info") or {}
+        if not isinstance(rows, dict):
+            rows = d["vehicle_component_with_user_info"] = {}
+        done = []
+        for iid, flag in ([(i, 1) for i in lock_ids]
+                          + [(i, 0) for i in unlock_ids]):
+            row = rows.get(str(iid))
+            if not isinstance(row, dict):
+                continue
+            row["is_locked"] = str(flag)
+            done.append("%s=%s" % (iid, flag))
+        return done
+
+    done = state.mutate(apply, "Vehicle/changeComponentLock lock=%s unlock=%s"
+                        % (lock_ids, unlock_ids))
+    state.log_note("Vehicle/changeComponentLock -> %s" % (done or []))
+    print("[vehicle] changeComponentLock lock=%s unlock=%s done=%s"
+          % (lock_ids, unlock_ids, done), flush=True)
+    return []
+
+
+@handler("Vehicle/disassembleComponent")
+def vehicle_disassemble_component(uid, req):
+    """部件拆解（RequestRetireComponents::Request midx=110014，请求体
+    component_list 数组，契约已证）。
+
+    响应只认明文 '1'/'[]'（SuccessHandleData = get_text → CheckONE，
+    不读 JSON）→ 明文 ack []。客户端本地按 GetComponentRetireMaterial ×
+    vehicle_component_strengthen_ratio 算返还并 AddItem（契约同证），
+    服务端必须镜像入账否则重登回滚。GetComponentRetireMaterial 方法体
+    磁盘密文无法定表（0x21e11a0 反汇编无输出），按最小合理口径（契约
+    未证实）：返还 = 组件累计 exp ÷ 100（game_config
+    vehicle_component_exp_item 的 item60 兑率）× strengthen_ratio，
+    折成「组件加工包」item 60 入账。
+    落账：组件行移除 + 部件串引用清洗（vehicle 行 component/
+    common_component 里的该实例 id 摘掉）。
+    """
+    ids = _vehicle_req_ids(req, "component_list", "component_ids")
+    ratio = _game_config_float("vehicle_component_strengthen_ratio", 0.8)
+
+    def apply(d):
+        rows = d.get("vehicle_component_with_user_info") or {}
+        if not isinstance(rows, dict):
+            rows = d["vehicle_component_with_user_info"] = {}
+        total_exp = 0
+        removed = []
+        for iid in ids:
+            row = rows.get(str(iid))
+            if not isinstance(row, dict):
+                continue
+            if _fi_int(row.get("is_locked"), 0):
+                state.log_note("Vehicle/disassembleComponent 跳过锁定 %s"
+                               % iid)
+                continue
+            total_exp += _fi_int(row.get("exp"), 0)
+            rows.pop(str(iid), None)
+            removed.append(iid)
+        gone = {str(i) for i in removed}
+        for row in _vehicle_vmap(d).values():
+            if not isinstance(row, dict):
+                continue
+            for key in ("component", "common_component"):
+                parts = [p for p in str(row.get(key) or "").split(",")
+                         if p.strip()]
+                keep = [p for p in parts if p.partition(":")[2] not in gone]
+                if keep != parts:
+                    row[key] = ",".join(keep)
+        packs = int(total_exp / 100.0 * ratio) if total_exp > 0 else 0
+        if packs > 0:
+            state.add_item(d, 60, packs)
+        return "removed=%s exp=%d packs=%d" % (removed, total_exp, packs)
+
+    note = state.mutate(apply, "Vehicle/disassembleComponent %s" % ids)
+    state.log_note("Vehicle/disassembleComponent -> %s" % note)
+    print("[vehicle] disassembleComponent %s" % note, flush=True)
+    return []
+
+
 def _ally_team_has_guns(atid):
     """5061 行有没有实际枪配置。
 
@@ -28444,6 +31807,10 @@ def equip_eat_equip(uid, req):
                   - _equip_level_of(old_exp, limit))
         target["equip_exp"] = str(total)
         target["equip_level"] = str(min(limit, max(old_level, old_level + gained)))
+        # 任务进度：装备强化（bingo eat_equip「进行 N 次装备强化」/5188
+        # identity 6 develop_equip 之外的同名强化行）。本分支已在
+        # gain>0 + 资源足够之后，失败早退都不会走到这里。
+        _quest_tick(d, "eat_equip")
         return {"add": gain, "cost": paid, "why": "",
                 "powerup": paid_powerup, "level": target["equip_level"]}
 
@@ -28657,6 +32024,7 @@ def equip_adjust(uid, req):
         row["last_adjust"] = json.dumps(before, ensure_ascii=False,
                                         separators=(",", ":"))
         row["adjust_count"] = str(count + 1)
+        _quest_tick(d, "adjust_equip")
         return {"rolled": rolled, "paid": paid, "why": "",
                 "cost": cost, "paid_cost": paid_cost, "voucher": voucher}
 
@@ -29414,6 +32782,10 @@ def _apply_gun_skill_act(d, act):
         to_level = int(gun.get("skill%d" % skill) or 0) + 1
     field = "skill%d" % skill
     gun[field] = str(max(int(gun.get(field) or 0), to_level))
+    # 任务进度：技能升级（carnival_task_info / bingo upgrade =「累计升级
+    # 人形/妖精技能」；upgrade_skill 是 5188 之外的同义键）。三条落账函数
+    # （人形/妖精/融合势力）都在这里记，登录到点结算与立即完成同一条路径。
+    _quest_tick(d, "upgrade", "upgrade_skill")
     return True
 
 
@@ -29458,6 +32830,9 @@ def _apply_fairy_skill_act(d, act):
         to_level = cur + 1
     group = _fairy_skill_group(row.get("fairy_id"))
     row["skill_lv"] = str(max(cur, min(to_level, _fairy_skill_max(group))))
+    # 任务进度：妖精技能升级同记 upgrade / upgrade_skill（口径同
+    # _apply_gun_skill_act；bingo「技能升级」写明人形、妖精皆可）。
+    _quest_tick(d, "upgrade", "upgrade_skill")
     return True
 
 
@@ -29485,6 +32860,8 @@ def _apply_sangvis_skill_act(d, act):
         to_level = cur + 1
     cap = _sangvis_skill_max(row.get("sangvis_id"), skill)
     row[field] = str(max(cur, min(to_level, cap)))
+    # 任务进度：融合势力技能升级同记 upgrade / upgrade_skill。
+    _quest_tick(d, "upgrade", "upgrade_skill")
     return True
 
 
@@ -29740,6 +33117,16 @@ def gun_eat_gun(uid, req):
         if add_exp > 0:
             gun["gun_exp"] = str(new_exp)
             gun["gun_level"] = str(_gun_level_by_exp(new_exp))
+        # 任务进度：`eat` = 喂食/人形强化（bingo 的 eat_gun「进行 N 次人形
+        # 强化」/ carnival_goto_page_info 的 eat → Factory-2 强化页）；
+        # `upgrade_value` 是 5188 identity 9 的 type（mission_type=3 强化组，
+        # 同一组里还有 adjust_equip / upgrade_equip），语义就是「强化数值」，
+        # 与这里加四维/经验的落账点一致。
+        # `upgrade` **不在这里记**——carnival_task_info 与 bingo 的 upgrade
+        # 都写作「技能升级」，由技能训练落账处记（见 _apply_gun_skill_act）。
+        # 空提交（food 全被跳过且没喂胶囊）什么都没强化，不记。
+        if food_rows or capsule_num > 0:
+            _quest_tick(d, "eat", "upgrade_value")
         return {"why": "", "stats": out, "add_exp": new_exp - old_exp,
                 "gun_level": gun["gun_level"], "cost": cost,
                 "capsule": capsule_num}
@@ -29811,6 +33198,8 @@ def gun_retire(uid, req):
             state.add_wallet(d, **total)
         if total_core:
             state.add_res(d, core=total_core)
+        if removed:
+            _quest_tick(d, "retire_gun", n=removed)
         return "removed=%d %s core=%d" % (removed, total, total_core)
 
     res = state.mutate(apply, "Gun/retireGun %s" % ids)
@@ -31178,6 +34567,690 @@ def sangvis_preset_to_team(uid, req):
     return []
 
 
+# ---------------------------------------------------------------- 融合势力（Sangvis）补齐批
+# 本批 11 条（ROUTE_COVERAGE.md:193-203 的 Sangvis 缺口）。信封判据沿用项目定案：
+# 方法名以 SuccessHandleData 结尾 = 明文 ack（CheckONE 只认 "[]"），以
+# SuccessJsonHandleData 结尾 = '#'+gzip 信封。每条 handler 的 docstring 里写明
+# 该条自己的 meta/VA 实证，不在此处重复。
+
+
+def _sangvis_fix_duration():
+    """铁血修复时长（秒）：取 game_config `fix_time_sangvis` 首项（=10800）。
+
+    客户端 `SangvisGun::GetFixDuration`（VA 0x315e8ac，本轮 re2_dis 实跑）读
+    `fix_time_sangvis`(0x7989838) 与 `fix_time_sangvis2`(0x7a32ba0) 两条配置，
+    再按 `basicSangvisTypeData` 的 mp_fix_ratio 等系数做「基值 + 二次项」合成
+    （0x315ed84-0x315ed98：`s1 = basic[0x44] * s11 * missing / maxLife`）。
+    **服务端拿不到 maxLife**（L1 sangvis 行无 max_life 字段、server/data/stc 也
+    没有等级→生命上限表，同 dorm_gift_to_sangvis 的 blocked 注释
+    handlers.py:33659），所以无法按缺失比例缩放 —— 只取配置基值 10800 秒，
+    与 Gun 侧 fixcost.fallback_duration 的「退化近似」同性质。
+    """
+    text = ""
+    try:
+        for row in stc("game_config_info"):
+            if str(row.get("parameter_name")) == "fix_time_sangvis":
+                text = str(row.get("parameter_value") or "")
+                break
+    except (OSError, ValueError, AttributeError):
+        text = ""
+    head = text.split(",")[0].strip()
+    try:
+        sec = int(float(head))
+    except (TypeError, ValueError):
+        sec = 0
+    return sec if sec > 0 else 10800
+
+
+def _sangvis_fix_settle(l1):
+    """结算到期的铁血修复：`fix_end_time` 已过 → life 写满并摘掉对应 act 行。
+
+    与 settle_fixes（handlers.py:16636，人形版）同构，但只遍历
+    sangvis_with_user_info、只摘 `sangvis_with_user_id` 命中的 act 行，
+    互不误伤（人形行没有 sangvis_with_user_id 键，str(None) 不会匹配）。
+    **不接入 Index/index**：登录结算点在本模块之外（gfserver.py:2672 只调
+    handlers.settle_fixes_now），按本 ask 硬规则不动其他模块 —— 故铁血修复
+    只在进入本族端点时惰性结算，见返回值里的 open 说明。
+    """
+    now = state.now()
+    n = 0
+    done = set()
+    for s in l1.get("sangvis_with_user_info") or []:
+        try:
+            end = int(s.get("fix_end_time") or 0)
+            life = int(s.get("life") or 0)
+        except (TypeError, ValueError):
+            continue
+        if end and end <= now and life < FIX_LIFE_FULL:
+            s["life"] = str(FIX_LIFE_FULL)
+            done.add(str(s.get("id")))
+            n += 1
+    if done:
+        l1["fix_act_info"] = [r for r in _fix_rows(l1)
+                              if str(r.get("sangvis_with_user_id")) not in done]
+    return n
+
+
+def _sangvis_fix_slots(l1):
+    """`fix_act_info` 里属于铁血的槽位行 → [row]（按 fix_slot 升序）。
+
+    判定：行内 sangvis_with_user_id 非空且非 "0"/"None"（人形行没有该键）。
+    """
+    out = []
+    for r in _fix_rows(l1):
+        if not isinstance(r, dict):
+            continue
+        sid = str(r.get("sangvis_with_user_id") or "")
+        if sid and sid != "0":
+            out.append(r)
+    out.sort(key=lambda r: _fi_int(r.get("fix_slot"), 0))
+    return out
+
+
+def _sangvis_fix_complete(l1, slot, pay):
+    """把第 `slot` 号铁血修复槽位立刻完成（pay=True 时扣 1 张快速修复契约）。
+
+    返回完成的实例 id（str）或 None。槽位行缺失时回 None（不改状态）——
+    铁血与人形共用 fix_act_info，槽位号是客户端 FixAction 列表的全局编号，
+    不能像人形版那样按 fix_end_time 升序兜底（会抢到人形槽位）。
+    """
+    now = state.now()
+    hit = None
+    for r in _sangvis_fix_slots(l1):
+        if _fi_int(r.get("fix_slot"), 0) == slot:
+            hit = r
+            break
+    if hit is None:
+        return None
+    want = str(hit.get("sangvis_with_user_id"))
+    for s in l1.get("sangvis_with_user_info") or []:
+        if str(s.get("id")) == want:
+            s["fix_end_time"] = str(now)
+            s["life"] = str(FIX_LIFE_FULL)
+            break
+    else:
+        # 槽位行指向已不存在的实例：只摘行，不扣券（没有任何东西被修好）
+        _fix_rows(l1).remove(hit)
+        return None
+    _fix_rows(l1).remove(hit)
+    if pay:
+        state.add_item(l1, QUICK_FIX_ITEM, -1)
+    return want
+
+
+def _sangvis_fix_ids(req):
+    """`fix_sangvis_list` → [实例 id 字符串]。
+
+    结构实证（`RequestSangvisFixStart::Request` meta 95622 / VA 0x2827380，
+    本轮 keyscan+dis_one 实跑）：`0x0282742c WritePropertyName('fix_sangvis_list')`
+    → `WriteObjectStart` → 按 `get_Count` 循环，每轮
+    `0x028274b0 bl 0x59550bc`（字典取第 i 个 key，int）→
+    `0x028274c0 bl 0x4a29c70`（Int32.ToString）→ `WritePropertyName`，
+    再 `0x02827504 bl 0x59693f4` 取值 → `[x23+0x18]` → `JsonWriter::Write`。
+    即 **{实例 id: <值>} 的字典**，键就是 sangvis 实例 id —— 与 Gun/fixGuns
+    的 `fix_guns={人形实例 id: 1}`（handlers.py:16802）同构，值内容私服忽略。
+    """
+    raw = req.get("fix_sangvis_list")
+    if not isinstance(raw, dict):
+        return []
+    out = []
+    for k in raw:
+        key = str(k).strip()
+        if key and key not in ("0", "None"):
+            out.append(key)
+    return out
+
+
+@handler("Sangvis/fix")
+def sangvis_fix(uid, req):
+    """铁血（融合势力）修复开始。
+
+    信封：**plain** —— `RequestSangvisFixStart::SuccessHandleData`（meta 95623 /
+    VA 0x28276d4）本轮 dis_one 实跑：`0x02827764 bl WWW::get_text` →
+    `0x02827798 bl ConnectionController::CheckONE` → 必须 return [] 且进
+    PLAIN_ACK_ROUTES（脚本统一接线）。
+
+    请求键（`RequestSangvisFixStart::Request` meta 95622 / VA 0x2827380，
+    本轮 `GF_META=memfix python tools/keyscan.py 95622 --all` 实跑）：
+      `fix_sangvis_list`(0x0282742c) —— {实例 id: <值>}，见 _sangvis_fix_ids；
+      `if_quick`(0x02827580) —— int，1 = 勾了「快速修复」。
+    响应键：无（明文 ack）。
+
+    落账口径**照抄 Gun/fixGuns**（handlers.py:16794）：
+      · if_quick=1 → `fix_end_time=now` + life 写 FIX_LIFE_FULL 哨兵 + 扣 1 张
+        快速修复契约（QUICK_FIX_ITEM=4）；不写 act 行；
+      · if_quick=0 → `fix_end_time=now+_sangvis_fix_duration()` + 写一条
+        `fix_act_info` 行，到期由 _sangvis_fix_settle 补满。
+    act 行 schema 由 `FixAction::.ctor`（VA 0x3179ff8，本轮 re2_dis 实跑）
+    逐键定案 —— **三键都无 Contains 守卫，缺键直接 NRE**：
+      0x317a078 get_Item('fix_slot') → 0x317a090 get_Int
+      0x317a0b8 get_Item('gun_with_user_id') → 0x317a0d0 get_Long
+      0x317a0f8 get_Item('start_time') → 0x317a110 get_Int
+    铁血行另加 0x317a140 get_Item('sangvis_with_user_id') → get_Long，
+    非 0 时 0x317a160 覆盖实例 id 并 0x317a164 置 isSangvis=1。
+    所以铁血行**必须同时写 gun_with_user_id="0"**（否则 ctor 在
+    gun_with_user_id 那步就 NRE），start_time 写到期时刻（同 Gun 侧
+    handlers.py:16856 的理由：客户端把 start_time 当收枪时刻）。
+    **不扣四资源**：铁血修复成本公式（`SangvisGun::GetFixInformation`
+    VA 0x315e498）要 `basicSangvisTypeData` 与 maxLife，服务端两者都不可得，
+    与 Vehicle/fix（handlers.py:29950「成本不扣」）同口径 —— 扣错会让重登
+    回滚并弹错。
+    """
+    _ensure_plain_ack("Sangvis/fix")
+    if_quick = _fi_int(req.get("if_quick"), 0)
+    ids = _sangvis_fix_ids(req)
+    if not ids:
+        state.log_note("Sangvis/fix 空 fix_sangvis_list req=%r" % (req,))
+        return []
+    want = set(ids)
+    now = state.now()
+    dur = _sangvis_fix_duration()
+
+    def apply(l1):
+        _sangvis_fix_settle(l1)
+        hit = 0
+        for s in l1.get("sangvis_with_user_info") or []:
+            if str(s.get("id")) not in want:
+                continue
+            hit += 1
+            rows = _fix_rows(l1)
+            # 同一实例重复开工（或先普通修后快速修）：先摘掉旧行，
+            # 避免同一 id 占两个槽位 / 快速修完还留着幽灵倒计时槽。
+            rows[:] = [r for r in rows
+                       if str(r.get("sangvis_with_user_id")) != str(s.get("id"))]
+            if if_quick:
+                s["fix_end_time"] = str(now)
+                s["life"] = str(FIX_LIFE_FULL)
+                continue
+            end = now + dur
+            s["fix_end_time"] = str(end)
+            slot = _free_fix_slot(l1)
+            if slot is None:
+                continue
+            rows.append({"fix_slot": str(slot),
+                         "gun_with_user_id": "0",
+                         "sangvis_with_user_id": str(s.get("id")),
+                         "start_time": str(end)})
+        if if_quick and hit:
+            state.add_item(l1, QUICK_FIX_ITEM, -hit)
+        return hit
+
+    n = state.mutate(apply, "Sangvis/fix ids=%s quick=%s" % (sorted(want),
+                                                            if_quick))
+    state.log_note("Sangvis/fix ids=%d 命中=%s quick=%s dur=%ss"
+                   % (len(want), n, if_quick, dur))
+    return []
+
+
+@handler("Sangvis/fixFinish")
+def sangvis_fix_finish(uid, req):
+    """铁血修复完工 / 快速完成。
+
+    信封：**plain** —— `RequestSangvisFixFinish::SuccessHandleData`（meta 95632 /
+    VA 0x2827200）本轮 dis_one 实跑：`0x02827284 bl WWW::get_text` →
+    `0x028272c4 b ConnectionController::CheckONE` → 必须 return [] 且进
+    PLAIN_ACK_ROUTES。
+
+    请求键（meta 95631 / VA 0x2826fb4，本轮 keyscan 实跑）：
+      `fix_slot`(0x02827064) —— int，修复槽位号；
+      `if_quick`(0x028270b0) —— int。
+    响应键：无（明文 ack）。
+
+    与 Gun 族的关键差异：铁血**没有**独立的 quickFix 路由。客户端
+    `FixAction::RequestQuickFinish`（VA 0x317a248）在 isSangvis 分支里直接
+    `0x0317a2e8 bl 0x2826f10 RequestSangvisFixFinish::.ctor(slot, 1)`
+    —— 即「快速完成」= 本端点 + if_quick=1。所以：
+      · if_quick=1 → 立刻完成该槽位 + 扣 1 张快速修复契约；
+      · if_quick=0 → 领取自然到期，**不扣券**（同 Gun/fixFinish 的理由：
+        自然到期本来就不该扣）。
+    槽位 → 实例的映射只认 `fix_act_info` 里 sangvis_with_user_id 命中的行；
+    行缺失即回 [] 不改状态（不按 fix_end_time 兜底，理由见 _sangvis_fix_complete）。
+    """
+    _ensure_plain_ack("Sangvis/fixFinish")
+    slot = _fi_int(req.get("fix_slot"), 1)
+    pay = bool(_fi_int(req.get("if_quick"), 0))
+
+    def apply(l1):
+        _sangvis_fix_settle(l1)
+        return _sangvis_fix_complete(l1, slot, pay)
+
+    got = state.mutate(apply, "Sangvis/fixFinish slot=%s quick=%s"
+                       % (slot, pay))
+    if got:
+        state.log_note("Sangvis/fixFinish slot=%s -> 实例 %s quick=%s"
+                       % (slot, got, pay))
+    else:
+        state.log_note("Sangvis/fixFinish slot=%s 无对应铁血槽位（未改动）" % slot)
+    return []
+
+
+@handler("Sangvis/collectList")
+def sangvis_collect_list(uid, req):
+    """铁血图鉴收集列表。
+
+    信封：**json** —— `RequestSangvisIllusInfos::SuccessJsonHandleData`
+    （meta 95677 / VA 0x282b5c0）本轮 dis_one 实跑：`0x0282b660 bl
+    JsonData::Contains` → `tbz w0,#0 → 0x282b7ac`（缺键整段跳过）→
+    `0x0282b680 JsonData::get_Item` → 循环 `get_Item(i)` + `get_Int`。
+
+    请求键：`user_id`（`Request` meta 95676 / VA 0x282b41c，本轮
+    `GF_META=memfix python tools/keyscan.py 95676 --all` 实跑 → KEY 'user_id'
+    0x0282b4c4）。类字段 gunTagsList/needBossList（clsfields --exact
+    RequestSangvisIllusInfos → F: gunTagsList, needBossList）未出现在键名里，
+    不采信。
+    响应键：`sangvis_collect_info` —— 必须是 **JSON 数组**，元素为 **int**
+    （0x282b6c0 get_Item(index) 后 0x282b6d8 直接 get_Int，无二级 get_Item）。
+    数据源 = L1 `sangvis_capture_collect_info`（实测 48 项，元素是字符串
+    "1001"/"2003"…），这里转成 int 下发；非数字项丢弃（客户端 get_Int 会抛）。
+    URL↔类绑定硬证据：RequestUrls 字段表第 397 项 = SangvisIllusInfos，
+    对应 `tools/_simrecon_requrls_map.out:396 static+0xc68 'Sangvis/collectList'`。
+    """
+    d = state.load()
+    out = []
+    for x in d.get("sangvis_capture_collect_info") or []:
+        try:
+            out.append(int(str(x).strip()))
+        except (TypeError, ValueError):
+            continue
+    return {"sangvis_collect_info": out}
+
+
+@handler("Sangvis/contract")
+def sangvis_contract(uid, req):
+    """铁血誓约（契约）。
+
+    信封：**json** —— `RequestSangvisContract::SuccessJsonHandleData`（meta 95738 /
+    VA 0x2825070）本轮 dis_one 实跑，**响应键无 Contains 守卫**：
+    `0x02825190 JsonData::get_Item('soul_bond_time')` → `0x02825198 cbnz x20` /
+    `0x0282519c bl 0x1d37280`（null 即抛 NRE）→ `0x028251a8 get_Int` →
+    `0x028251bc str w20,[x21,#0x48]`。所以响应**必须是对象且顶层含 int 型
+    `soul_bond_time`**，否则必崩。
+    请求键：`sangvis_with_user_id`（`Request` meta 95737 / VA 0x2824ec4，本轮
+    keyscan 实跑 → KEY 0x02824f6c）；类字段只有 gun
+    （clsfields --exact RequestSangvisContract → F: gun）。
+    响应键：`soul_bond_time`（必需，int）+ 同 Gun/contract 的超集
+    （sangvis_with_user_info / item_with_user_info / user_info）供本地刷新。
+
+    语义照抄 Gun/contract（handlers.py:32112）并换表：
+      · 已 soul_bond=1 → 幂等返回现状（不重复扣戒指、不重复翻倍上限）；
+      · 否则置 soul_bond=1、soul_bond_time=now、favor_toplimit ×2、扣戒指(item 7)。
+    客户端 0x02825124 `UserInfo::get_ring` → `0x0282515c set_ring(ring-1)` 与
+    0x0282517c `strb 1,[x21+0x44]`（置誓约标志）逐条对应，与 Gun 版反汇编同构。
+    """
+    key = str(req.get("sangvis_with_user_id") or "")
+
+    def apply(d):
+        row = _sangvis_row(d, key)
+        if row is None:
+            return None
+        if str(row.get("soul_bond") or "0") == "1":
+            return row                  # 已誓约：幂等
+        row["soul_bond"] = "1"
+        row["soul_bond_time"] = str(state.now())
+        try:
+            row["favor_toplimit"] = str(
+                int(row.get("favor_toplimit") or 0) * 2)
+        except (TypeError, ValueError):
+            pass
+        ring = None
+        for it in d.get("item_with_user_info") or []:
+            if str(it.get("item_id")) == "7":
+                ring = it
+                break
+        if ring is not None and int(ring.get("number") or 0) > 0:
+            ring["number"] = str(int(ring.get("number") or 0) - 1)
+        else:
+            state.log_note("Sangvis/contract 无戒指仍放行 sv=%s ring=%s"
+                           % (key, "缺行" if ring is None
+                              else ring.get("number")))
+        return row
+
+    out = state.mutate(apply, "Sangvis/contract sv=%s" % key)
+    d = state.load()
+    row = _sangvis_row(d, key) or {}
+    if out is None:
+        state.log_note("Sangvis/contract 未找到实例 sv=%s" % key)
+    # soul_bond_time 必须存在且可转 int（客户端 get_Int 无守卫）
+    try:
+        sbt = int(row.get("soul_bond_time") or 0)
+    except (TypeError, ValueError):
+        sbt = 0
+    return {"soul_bond_time": sbt,
+            "sangvis_with_user": row,
+            "sangvis_with_user_info": d.get("sangvis_with_user_info", []),
+            "item_with_user_info": d.get("item_with_user_info", []),
+            "user_info": state.ui(d)}
+
+
+@handler("Sangvis/changeSkin")
+def sangvis_change_skin(uid, req):
+    """铁血换装。
+
+    信封：**plain** —— `RequestSangvisChangeSkin::SuccessHandleData`（meta 95671 /
+    VA 0x2822444）方法名以 SuccessHandleData 结尾（项目定案判据），方法体在磁盘上
+    是密文（本轮 `python tools/dis_one.py 95671` 只打出方法头、无指令行）→
+    必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键：`sangvis_with_user_id` / `skin_id`。类字段实证 gun/skin
+    （clsfields --exact RequestSangvisChangeSkin → F: gun, skin），键名按同族
+    实测口径：Dorm/changeSkin 实抓 {gun_with_user_id, skin_id}
+    （handlers.py:27420），Fairy/changeSkin 实抓 {fairy_with_user_id, skin_id}
+    （handlers.py:16237）。
+    响应键：无（明文 ack）。
+
+    必须落库：L1 sangvis_with_user_info 行确有 `skin` 字段（save-2184747 实测
+    221 行、取值 "0"/"1"），不写就重登回滚（同 Dorm/changeSkin 的实证）。
+    **不做皮肤持有校验**：L1 `skin_with_user_info`（125 项）里没有铁血皮肤 id
+    （铁血 skin 取值 0/1，而该表键是 4-5 位数字的普通皮肤 id，不含 "1"），
+    照 Dorm/changeSkin 的校验会把所有铁血换装拒掉。
+    """
+    _ensure_plain_ack("Sangvis/changeSkin")
+    key = str(req.get("sangvis_with_user_id") or "")
+    try:
+        skin = int(req.get("skin_id") or 0)
+    except (TypeError, ValueError):
+        skin = 0
+    if not key:
+        return []
+
+    def apply(d):
+        row = _sangvis_row(d, key)
+        if row is None:
+            return None
+        row["skin"] = str(skin)
+        return skin
+
+    out = state.mutate(apply, "Sangvis/changeSkin sv=%s skin=%d" % (key, skin))
+    if out is None:
+        state.log_note("Sangvis/changeSkin 未找到实例 sv=%s" % key)
+    else:
+        state.log_note("Sangvis/changeSkin sv=%s -> skin=%d" % (key, skin))
+    return []
+
+
+@handler("Sangvis/changeLock")
+def sangvis_change_lock(uid, req):
+    """铁血上锁/解锁。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    信封：**plain**（按同族处置，非本端点实证）——
+      · URL 实证：`tools/_simrecon_requrls_map.out:408 static+0xcc8
+        'Sangvis/changeLock'`（字段 RequestUrls.SangvisChangeLock）；
+      · metadata 里**没有任何 Request*Sangvis*Lock / ChangeLock 类**（遍历 382 个
+        Request* 类型，含 lock 字段的只有 RequestLockMails / RequestChangeFairyLock /
+        RequestSquadAddUnLockProgress / RequestSquadChipLock，均非 Sangvis）；
+        lit_xref 对该槽报 0 个代码引用点（方法体加密）→ **请求键名无任何实证**。
+    同族信封证据本身分歧：Fairy/changeLock（handlers.py:16227，明文）vs
+    Chip/changeLock（handlers.py:9651）/ Equip/changeLock（handlers.py:36874，回整表）。
+    无法判定 → 只注册明文 []、**不改 L1**，与 Fairy/changeLock 的既有处置一致。
+    响应键：无（明文 ack）。
+    """
+    _ensure_plain_ack("Sangvis/changeLock")
+    state.log_note("Sangvis/changeLock 键未实证，仅留痕 req=%r" % (req,))
+    return []
+
+
+@handler("Sangvis/setPosition")
+def sangvis_set_position(uid, req):
+    """铁血编队阵型格坐标保存。
+
+    信封：**plain** —— 同族 Gun/setPosition（handlers.py:15205）实抓为扁平 map
+    `{实例id: 位置}` 且必须明文 `[]`（未注册时客户端弹「程序运行错误！请重新
+    登录！」并强制重登，已进 PLAIN_ACK_ROUTES）；铁血版按同一口径。
+    URL 实证：`tools/_simrecon_requrls_map.out:184 static+0x5c8
+    'Sangvis/setPosition'`（字段 RequestUrls.SetSangvisPosition，紧邻
+    0x5c0 'Gun/setPosition' / 0x5d0 'SetAllyPosition'）。
+    请求键：**无实证** —— metadata 无任何 Request*Position 类，lit_xref 对该槽
+    报 0 引用点（方法体加密）→ 契约 requestKeys 留空。
+    响应键：无（明文 ack）。
+
+    落账（最小面）：请求按扁平 map 解析，只更新**已在编队里**的实例的
+    `sangvis_team_with_user_info.info[槽].position` —— 该字段是 L1 既有键
+    （save-2184747 实测 info 每槽 {sangvis_with_user_id, position}）。
+    **不往 sangvis 行里新增 position 字段**：sangvis_with_user_info 的 28 个
+    实测键里没有 position，凭空加字段属于契约未实证的编造。
+    未命中任何编队槽位的键直接忽略（不改状态）。
+    """
+    _ensure_plain_ack("Sangvis/setPosition")
+    src = req.get("positions")
+    if not isinstance(src, dict):
+        src = req
+    want = {}
+    for k, v in (src or {}).items():
+        key = str(k).strip()
+        try:
+            pos = int(v)
+        except (TypeError, ValueError):
+            continue
+        if key and key not in ("0", "None") and pos >= 0:
+            want[key] = str(pos)
+    if not want:
+        state.log_note("Sangvis/setPosition 无可解析键 req=%r" % (req,))
+        return []
+
+    def apply(d):
+        n = 0
+        for t in d.get("sangvis_team_with_user_info") or []:
+            info = t.get("info") if isinstance(t, dict) else None
+            if not isinstance(info, dict):
+                continue
+            for slot, v in info.items():
+                if not isinstance(v, dict):
+                    continue
+                sid = str(v.get("sangvis_with_user_id") or "")
+                if sid in want:
+                    v["position"] = want[sid]
+                    n += 1
+        return n
+
+    n = state.mutate(apply, "Sangvis/setPosition keys=%d" % len(want))
+    state.log_note("Sangvis/setPosition 命中编队槽位=%s/%s"
+                   % (n, len(want)))
+    return []
+
+
+@handler("Sangvis/setSign")
+def sangvis_set_sign(uid, req):
+    """铁血签名（指挥官签名/标记）。
+
+    信封：**plain** —— `RequestSangvisSetSign::SuccessHandleData`（meta 95668 /
+    VA 0x282d828）本轮 dis_one 实跑：`0x0282d8ac bl WWW::get_text` →
+    `0x0282d8e0 bl ConnectionController::CheckONE` → 通过后只把请求对象里的
+    signid 写本地字段，**不解析响应体** → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键（`Request` meta 95667 / VA 0x282d630，本轮 keyscan 实跑）：
+      `sangvis_with_user_id`(0x0282d6d8) / `sign`(0x0282d734)；
+    类字段 gun/signid 印证（clsfields --exact RequestSangvisSetSign → F: gun, signid）。
+    响应键：无（明文 ack）。
+
+    落库：L1 sangvis 行有 `sign` 字段（save-2184747 实测取值 0/5/16），
+    不写就重登回滚。
+    """
+    _ensure_plain_ack("Sangvis/setSign")
+    key = str(req.get("sangvis_with_user_id") or "")
+    raw = req.get("sign")
+    try:
+        sign = int(raw) if raw not in (None, "") else 0
+    except (TypeError, ValueError):
+        sign = 0
+    if not key:
+        return []
+
+    def apply(d):
+        row = _sangvis_row(d, key)
+        if row is None:
+            return None
+        row["sign"] = str(sign)
+        return sign
+
+    out = state.mutate(apply, "Sangvis/setSign sv=%s sign=%s" % (key, sign))
+    if out is None:
+        state.log_note("Sangvis/setSign 未找到实例 sv=%s" % key)
+    return []
+
+
+@handler("Sangvis/setCollect")
+def sangvis_set_collect(uid, req):
+    """铁血「收藏」标记（图鉴/列表里的收藏星）。
+
+    信封：**plain** —— `RequsetSetCollect::SuccessHandleData`（meta 96026 /
+    VA 0x2383744，注意客户端类名拼写就是 Requset）本轮 dis_one 实跑：
+    `0x023837c8 bl WWW::get_text` → `0x023837fc bl ConnectionController::CheckONE`
+    → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键（`Request` meta 96025 / VA 0x23833e0，本轮 keyscan 实跑四个 get_Item）：
+      `gun_with_user_id`(0x023834a4) / `sangvis_with_user_id`(0x02383538) /
+      `fairy_with_user_id`(0x023835cc) / `is_collect`(0x02383658)；
+    类字段 gun/sangvisGun/fairy/collect 一一对应（clsfields --exact
+    RequsetSetCollect → F: gun, sangvisGun, fairy, collect）。
+    响应键：无（明文 ack）。
+
+    落账：**只写 sangvis 表**。Gun/setCollect（handlers.py:37479）走
+    _gun_collect_row 会先命中 gun 表，铁血与 gun 实例 id 万一撞号就会写错行，
+    故这里按 sangvis_with_user_id 直接定位 sangvis 行；缺该键时回退到
+    gun/fairy 键但**仍只在 sangvis 表里找**（不越界改别人的行）。
+    is_collect 在 L1 是字符串 "0"/"1"（save-2184747 实测 221 行中 3 行为 1）。
+    """
+    _ensure_plain_ack("Sangvis/setCollect")
+    flag = _gun_bool01(req.get("is_collect"))
+    key = str(req.get("sangvis_with_user_id")
+              or req.get("gun_with_user_id")
+              or req.get("fairy_with_user_id") or "")
+
+    def apply(d):
+        row = _sangvis_row(d, key)
+        if row is None:
+            return None
+        row["is_collect"] = flag
+        return flag
+
+    out = state.mutate(apply, "Sangvis/setCollect sv=%s collect=%s"
+                       % (key, flag))
+    if out is None:
+        state.log_note("Sangvis/setCollect 未命中铁血实例 id=%s（req=%r）"
+                       % (key, req))
+    else:
+        state.log_note("Sangvis/setCollect sv=%s -> is_collect=%s" % (key, flag))
+    return []
+
+
+@handler("Sangvis/applyShareTeam")
+def sangvis_apply_share_team(uid, req):
+    """套用分享/预设的铁血队伍。
+
+    信封：**plain** —— 同族 Sangvis/presetToTeam（handlers.py:34544）与
+    Sangvis/teamSangvis（handlers.py:8869）都是「team_id + 整表落 L1 + 明文 []」，
+    applyShareTeam 是同一件事的分享版。
+    URL 实证：`tools/_simrecon_requrls_map.out:509 static+0xff0 slot=0x79dec18
+    'Sangvis/applyShareTeam'`，字段名 = RequestUrls.SangvisApplyShareTeam
+    （metadata 字段表 off 0xff0/8=510）。
+    请求键：`team_id` / `preset_no` / `guns`。唯一候选类
+    RequestApplyTeamRecord.Request（meta 94873）的 KEY 集合去重 =
+    {team_id, preset_no, guns, gun_with_user_id, position}；类字段同名
+    （clsfields --exact RequestApplyTeamRecord → teamId/teamRecord/forceApply/
+    teamBefore/teamAfter）。
+    **未证**：该类对 0x79dec18 的 URL 归属（lit_xref 报 0 个引用点，方法体加密）。
+    因此按「键不符则不动状态」的安全策略实现：只有真的凑出非空队伍表才落库，
+    否则只回 []。
+
+    落账：与 presetToTeam 同口径 —— 按 team_id 找 sangvis_team_with_user_info
+    行、整体替换 info。队伍表来源优先级：
+      1) `guns` / `team_set` 字典（实测形状，同 Sangvis/teamSangvis 实抓）；
+      2) 给了 `preset_no` 时查 L1 `sangvis_preset_info` 里同 preset_no 的
+         `sangvis` 字典（Sangvis/preset 写入的形状，handlers.py:34534）。
+    两者都取不到 → 不改状态。
+    响应键：无（明文 ack）。
+    """
+    _ensure_plain_ack("Sangvis/applyShareTeam")
+    tid = str(req.get("team_id") or "")
+    slots = req.get("guns")
+    if not isinstance(slots, dict):
+        slots = req.get("team_set")
+    if not isinstance(slots, dict) or not slots:
+        try:
+            preset_no = str(int(req.get("preset_no") or 0))
+        except (TypeError, ValueError):
+            preset_no = ""
+        if preset_no:
+            for r in state.load().get("sangvis_preset_info") or []:
+                if not isinstance(r, dict):
+                    continue
+                if str(r.get("preset_no") or "") != preset_no:
+                    continue
+                cand = r.get("sangvis")
+                if isinstance(cand, dict) and cand:
+                    slots = cand
+                break
+    if not tid or not isinstance(slots, dict) or not slots:
+        state.log_note("Sangvis/applyShareTeam team=%s 无队伍表（未改动）req=%r"
+                       % (tid, req))
+        return []
+    info = {}
+    for slot, val in slots.items():
+        val = val if isinstance(val, dict) else {}
+        info[str(slot)] = {
+            "sangvis_with_user_id":
+                str(val.get("sangvis_with_user_id")
+                    or val.get("gun_with_user_id") or "0"),
+            "position": str(val.get("position") or "0")}
+
+    def apply(d):
+        for row in d.get("sangvis_team_with_user_info") or []:
+            if str(row.get("team_id") or "") != tid:
+                continue
+            row["info"] = info
+            return 1
+        return 0
+
+    n = state.mutate(apply, "Sangvis/applyShareTeam team=%s slots=%d"
+                     % (tid, len(info)))
+    if n:
+        state.log_note("Sangvis/applyShareTeam team=%s -> 已落 L1（%d 槽）"
+                       % (tid, len(info)))
+    else:
+        state.log_note("Sangvis/applyShareTeam team=%s 无匹配行（未落库）" % tid)
+    return []
+
+
+@handler("Sangvis/trans")
+def sangvis_trans(uid, req):
+    """铁血「转化」。
+
+    信封：**plain** —— `RequestSangvisTransfer::SuccessHandleData`（meta 95694 /
+    VA 0x282f08c）方法名以 SuccessHandleData 结尾（明文 ack 判据）；方法体
+    部分加密，本轮 dis_one 只打出方法头、re2_dis 对该 VA 无输出。
+    必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键（`Request` meta 95693 / VA 0x282edf4，本轮 keyscan 实跑）：
+      `sangvis_with_user_id_from`(0x0282eea4) /
+      `sangvis_with_user_id_to`(0x0282eef0) /
+      `if_trans_special`(0x0282ef3c)；
+    类另有 coreId/coreNum（clsfields --exact RequestSangvisTransfer），但这两个
+    键名未在 keyscan 中出现，不采信、不读取。
+    响应键：无（明文 ack）。
+
+    **最小安全骨架 —— 契约未实证，实机验证后再定形。**
+    已实证的只有「信封 + 三个请求键」；**转化语义（谁变谁、消耗什么、结果
+    单位如何算）没有任何证据**：无同族实现可对照（Gun 族无此功能），
+    `server/data/stc` 的 game_config 里也没有 sangvis trans 相关配置项
+    （本轮实跑：仅 theater_advantage_sangvis_score 含 sangvis，无 trans 项）。
+    契约 evidence 里「L1 只需改两行 sangvis 的 sangvis_id/sangvis_advance 等
+    字段」本身是推测（"等字段"），照此改档会在实机上产生不可逆的错误单位。
+    故本实现只做**存在性校验 + 留痕**，不动任何存档字段；实机抓包确认真实
+    前后状态后再定形。
+    """
+    _ensure_plain_ack("Sangvis/trans")
+    src = str(req.get("sangvis_with_user_id_from") or "")
+    dst = str(req.get("sangvis_with_user_id_to") or "")
+    special = _fi_int(req.get("if_trans_special"), 0)
+    d = state.load()
+    have = {str(s.get("id")) for s in d.get("sangvis_with_user_info") or []}
+    state.log_note("Sangvis/trans from=%s(%s) to=%s(%s) special=%s "
+                   "—— 转化语义未实证，未改档"
+                   % (src, "有" if src in have else "无",
+                      dst, "有" if dst in have else "无", special))
+    return []
+
+
 @handler("Equip/presetList")
 def equip_preset_list(uid, req):
     """读装备预设列表（RequestGunEquipPresetInfo，SuccessJsonHandleData
@@ -32518,3 +36591,5209 @@ def returnback_invite_info(uid, req):
         return []
     except Exception:                      # noqa: BLE001
         return []
+
+
+# ------------------------------------------------------------------ 路由覆盖补齐
+#
+# 2026-11-19 用 tools/route_audit.py 做四方差集（静态表 511 条 × PC 抓包 ×
+# 设备请求日志 × @handler 注册表），查出「客户端真打过、服务端没有」的端点。
+# 这一段集中放在文件末尾而不是插回各模块段：同一时间有工作流在改本文件中
+# 上部（格纳库/制造/任务），末尾追加能避免编辑冲突；后续整理再按模块搬迁。
+#
+# 响应信封的判定依据是客户端回调方法名（运行时 dump 反汇编实证的规律）：
+#   SuccessHandleData       → WWW::get_text → CheckONE，必须**明文** `[]`/'1'
+#   SuccessJsonHandleData   → 走 #+gzip 加密 JSON 信封
+# 判错必弹「程序运行错误」。
+
+
+@handler("Mission/quickFixGun")
+def mission_quick_fix_gun(uid, req):
+    """战役内快速修复。
+
+    客户端 RequestFixGun::SuccessHandleData（midx 109626）= get_text → CheckONE，
+    **明文 ack**，与 Gun/fixGuns 同族（见 handlers.py 的 fixGuns 长注释）。
+    请求体未实抓：按三种可能形态取 id（gun_with_user_id / gun_id / gun_ids /
+    fix_guns），统一折算成 fixGuns 的 {if_quick:1, fix_guns:{id:1}} 复用同一
+    套落账——立即满血 + 扣 1 张快速修复契约，避免两处口径漂移。
+    """
+    ids = []
+    for key in ("gun_with_user_id", "gun_id", "gun_ids"):
+        v = req.get(key)
+        if isinstance(v, list):
+            ids.extend(str(x) for x in v)
+        elif v not in (None, ""):
+            ids.append(str(v))
+    fg = req.get("fix_guns")
+    if isinstance(fg, dict):
+        ids.extend(str(k) for k in fg)
+    elif isinstance(fg, list):
+        ids.extend(str(x) for x in fg)
+    ids = [x for x in ids if x and x != "0"]
+    if not ids:
+        state.log_note("Mission/quickFixGun 无 gun id（req=%r）" % (req,))
+        return []
+    return gun_fix_guns(uid, {"if_quick": 1,
+                              "fix_guns": {x: 1 for x in ids}})
+
+
+@handler("Explore/career")
+def explore_career(uid, req):
+    """探索履历。RequestExploreCareer::SuccessHandleData（midx 109545，
+    VA 0x35aa300，0x90 字节，keyscan 无键）→ 明文 ack。
+    服务端没有履历表，回 [] 只保证不弹错误；若后续确认客户端要读数，
+    再按探索记录补形状。"""
+    return []
+
+
+@handler("Manual/view")
+def manual_view(uid, req):
+    """手册查看。RequestManualView::SuccessHandleData（midx 109864）→ 明文 ack。"""
+    return []
+
+
+@handler("Manual/Read")
+def manual_read(uid, req):
+    """手册条目已读上报（GriffinEntryManualController.RequestSetReadHandler，
+    midx 89114，VA 0x5d4fff8，0x90 字节，无键字面量）→ 明文 ack。
+    已读清单由 Manual/ReadList 提供（目前恒空）；这里保持幂等不落账，
+    与 ReadList 口径一致。"""
+    return []
+
+
+@handler("Equip/retire")
+def equip_retire(uid, req):
+    """装备解体。
+
+    客户端 FactoryEquipmentRetireController.RequestRetireEquipment(Handle)
+    （midx 75008/75009，Handle 是普通回调，不是 SuccessJsonHandleData）；
+    同族 Gun/retireGun 的 Handle 走 get_text → CheckONE 已实机实证，装备按
+    同口径回**明文** `[]`。
+
+    请求形态（未实抓）：裸数组 [实例 id,...] 或 {"equip_ids":[...]}。
+    返还：5038 列 28-31 = 四资源量（rank2 [1,0,1,0] → rank5 [4,0,3,2]，
+    见 server/data/stc/5038.json 实测分布）。锁定/在队装备跳过并留痕。
+    """
+    raw = req if isinstance(req, list) else (
+        req.get("equip_ids") or req.get("equip_with_user_id") or [])
+    if isinstance(raw, dict):
+        raw = list(raw.keys())
+    elif not isinstance(raw, list):
+        raw = [raw] if raw else []
+    keys = []
+    for x in raw:
+        k = str(x.get("equip_with_user_id") if isinstance(x, dict) else x)
+        if k and k not in ("", "0") and k not in keys:
+            keys.append(k)
+
+    def apply(d):
+        equips = d.get("equip_with_user_info") or {}
+        if not isinstance(equips, dict):
+            return "no-table"
+        refund = {}
+        removed = 0
+        for k in keys:
+            row = equips.get(k)
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("is_locked") or "0") == "1":
+                state.log_note("Equip/retire 跳过锁定 %s" % k)
+                continue
+            if str(row.get("team_id") or "0") not in ("", "0"):
+                state.log_note("Equip/retire 跳过在队 %s" % k)
+                continue
+            eqid = row.get("equip_id")
+            try:
+                src = _equip_5038_row(int(eqid))
+            except (TypeError, ValueError):
+                src = None
+            if src is not None:
+                for idx, key in zip((28, 29, 30, 31),
+                                    ("mp", "ammo", "mre", "part")):
+                    try:
+                        n = int(src[idx] or 0)
+                    except (IndexError, TypeError, ValueError):
+                        n = 0
+                    if n:
+                        refund[key] = refund.get(key, 0) + n
+            del equips[k]
+            removed += 1
+        if refund:
+            state.add_wallet(d, **refund)
+        return "removed=%d %s" % (removed, refund)
+
+    res = state.mutate(apply, "Equip/retire %s" % keys)
+    state.log_note("Equip/retire -> %s" % res)
+    return []
+
+
+@handler("Fetter/index")
+def fetter_index(uid, req):
+    """羁绊首页。客户端 RequestFetterBaseInfo::SuccessJsonHandleData
+    （midx 109600，meta 95703）解析响应；keyscan/lit_slot 在该方法里扫不到
+    任何 adrp+ldr 键名字面量（2026-11-19），说明它按包含式取键或只走
+    同族数据。直接复用 Fetter/orgInfo 的六键返回：多回 org_* 三个键对首页
+    无害（客户端 Contains 缺省跳过），少回会被 get_Item 拿到 null。"""
+    return fetter_org_info(uid, req)
+
+
+@handler("Fetter/milestone")
+def fetter_milestone(uid, req):
+    """羁绊里程碑总览。
+
+    信封：标准 #+gzip JSON（客户端 RequestFetterMilestone::SuccessJsonHandleData
+    midx 109606 / meta 95706，方法名以 SuccessJsonHandleData 结尾）。
+    请求键：无。keyscan 109606 --all 只输出 '== method 109606 va=0x35b0b34
+    size=0xa8'，GF_META=memfix lit_slot --scan 109606 只打印
+    'relocs in usage range: 249088'，零键名字面量；_dis_va.py 该 VA 整段
+    udf（静态代码被清零），无法反汇编。UI 侧 76080/76079/76055 同样零字面量。
+    响应键：**零键证据**。沿用 Fetter/index（handlers.py:36729-36736）在完全
+    相同处境下的做法——复用 Fetter/orgInfo 的六键返回（handlers.py:4398-4407）：
+    客户端按 Contains 取键，多回同族键无害，少键才会 get_Item 拿到 null。
+    额外把 L1 fetter_with_user 行内**已有**的 milestone / milestone_reward
+    原样直出（.tmp/dev/l1.json 三行分别是 '270'/'80'/'130' 与
+    '0,0,0,0,0'），不构造任何 L1 里没有的值。顶层 milestone/milestone_reward
+    的键名与容器形状未实证（见 open），只是给客户端一个可见入口。
+    """
+    resp = fetter_org_info(uid, req)
+    rows = [r for r in _rows_of(l1(), "fetter_with_user") if isinstance(r, dict)]
+    resp["milestone"] = [{"fetter_id": r.get("fetter_id"),
+                          "milestone": r.get("milestone")} for r in rows]
+    resp["milestone_reward"] = [{"fetter_id": r.get("fetter_id"),
+                                 "milestone_reward": r.get("milestone_reward")}
+                                for r in rows]
+    return resp
+
+
+@handler("Fetter/readStory")
+def fetter_read_story(uid, req):
+    """羁绊剧情阅读。
+
+    客户端 RequestFetterReadStory::SuccessJsonHandleData（midx 109610，
+    VA 0x35b0dd4，0xa8 字节）在 keyscan 下零键 → 不解析响应体，回 `{}` 即可。
+    已读记录按设备 l1 实证形状写 fetter_story_with_user：
+        {"id": <实例 id>, "user_id": <uid>, "fetter_story_id": <剧情 id>}
+    重复阅读幂等（同 fetter_story_id 已存在就只回 ack）。
+    """
+    sid = str(req.get("fetter_story_id") or req.get("story_id") or "")
+    if not sid:
+        return {}
+    uid_s = str(state.ui(state.load()).get("id") or "")
+
+    def apply(d):
+        rows = d.setdefault("fetter_story_with_user", [])
+        if not isinstance(rows, list):
+            rows = d["fetter_story_with_user"] = []
+        for r in rows:
+            if isinstance(r, dict) and str(r.get("fetter_story_id")) == sid:
+                return "exists"
+        best = 0
+        for r in rows:
+            try:
+                best = max(best, int(r.get("id") or 0))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        rows.append({"id": str(best + 1), "user_id": uid_s,
+                     "fetter_story_id": sid})
+        return "added"
+
+    res = state.mutate(apply, "Fetter/readStory story=%s" % sid)
+    state.log_note("Fetter/readStory %s -> %s" % (sid, res))
+    return {}
+
+
+@handler("Gun/developLog")
+def gun_develop_log(uid, req):
+    """人形制造日志。
+
+    **响应根必须是数组**（客户端对根做 foreach；回对象会在 LitJson 迭代处
+    抛「Instance of JsonData is not a dictionary」→ 制造记录面板卡死）。
+    私服没有存制造日志（历史出货只在客户端会话内可见），回空数组保证
+    「打开记录不弹错」；要显示历史需要在制造成功时落一份日志表。
+    """
+    return []
+
+
+@handler("Manual/counter")
+def manual_counter(uid, req):
+    """手册计数（RequestManualCounter::SuccessJsonHandleData midx 109858，
+    VA 0x31bc7b0 附近，lit_slot 扫描无键字面量）→ 不解析响应体，回 `{}`。"""
+    return {}
+
+
+@handler("Dorm/receive_favor")
+def dorm_receive_favor(uid, req):
+    """宿舍点击收好感（与 Dorm/receiveSangvisFavor 成对）。
+
+    增量 = game_config favor_click = 2500（server/data/stc/game_config_info.json
+    实测）；L1 gun_with_user_info 里 can_click 是当日可点次数（设备样本：
+    328 把 = 0、33 把 = 1），收完置 0。封顶走 _favor_add 的
+    favor_toplimit（誓约后 2000000，见该函数注释）。
+    响应按宿舍族口径 {"status": 1}（Dorm/giftToGun 同形）；
+    请求体未实抓，id 从 gun_with_user_id / gun_id / dorm_with_user_id 三处取。
+    """
+    key = str(req.get("gun_with_user_id") or req.get("gun_id")
+              or req.get("dorm_with_user_id") or "")
+    add = _game_config_int("favor_click", 2500)
+
+    def apply(d):
+        gun = _gun_row_by_id(d, key) if key else None
+        if gun is None:
+            return 0
+        try:
+            clicks = int(gun.get("can_click") or 0)
+        except (TypeError, ValueError):
+            clicks = 0
+        if clicks <= 0:
+            return 0
+        _favor_add(gun, add * clicks)
+        gun["can_click"] = "0"
+        return add * clicks
+
+    got = state.mutate(apply, "Dorm/receive_favor gun=%s" % key)
+    if got:
+        state.log_note("Dorm/receive_favor gun=%s favor+%d" % (key, got))
+    return {"status": 1 if got else 0}
+
+
+@handler("Equip/changeLock")
+def equip_change_lock(uid, req):
+    """装备锁定切换（工厂/仓库装备栏的锁图标）。
+
+    与 Chip/changeLock（handlers.py 上方）同族：字段 equip_with_user_id /
+    equip_id 二选一，切换 is_locked（"1"↔"0"）。响应回装备整表
+    `_equip_result(d)`——装备界面按「整表重建 + add_list」消费，与
+    Equip/eatEquip 等的返回口径一致（客户端回调无键名证据，回整表最稳）。
+    """
+    key = str(req.get("equip_with_user_id") or req.get("equip_id") or "")
+
+    def apply(d):
+        equips = d.get("equip_with_user_info") or {}
+        if not isinstance(equips, dict):
+            return "no-table"
+        row = equips.get(key)
+        if not isinstance(row, dict):
+            return "no-row"
+        row["is_locked"] = "0" if str(row.get("is_locked") or "0") == "1" else "1"
+        return "locked=%s" % row["is_locked"]
+
+    res = state.mutate(apply, "Equip/changeLock equip=%s" % key)
+    state.log_note("Equip/changeLock %s -> %s" % (key, res))
+    return _equip_result(state.load())
+
+
+@handler("Equip/produceDevelop")
+def equip_produce_develop(uid, req):
+    """装备生产（RequestEquipProduceDevelop::SuccessJsonHandleData midx 109494）。
+
+    与 Equip/develop（startDevelop，同族制造入口）语义重合：扣四资源 +
+    制造契约、Roll 5038 装备、写 develop_equip_act_info 槽位。直接转调，
+    保持两个入口落账口径一致（响应形状也随之为 _equip_result）。
+    客户端若走「立即生产」分支，另见 Equip/produceRecover（已有实现）。
+    """
+    return start_equip_develop(uid, req)
+
+
+def _quest_claim_run(uid, req, kind, claim_all=False):
+    """领取 daily / weekly 一类任务。
+
+    返回 ``(本次新领的 id 列表, 合并后的 Package, 本周期已领过的 id 列表)``。
+    第三个值给响应侧用：客户端只认 ``weekly_accumulation`` 键作为「领取成功」
+    信号（见 index_accomplish_daily_quest 的注释），重复请求虽然幂等不发奖，
+    也必须带上该键，否则界面永远停在「可领取」。
+
+    校验（表行 count 达标 + 本周期未领）与发奖都在 state.mutate 内完成：
+    账本读写同一把锁，双击/并发第二次请求只会拿到空包。
+    达标口径与客户端 get_IsAccomplished 一致（current_count >= condition，
+    见 _quest_done_ids）；每日只认当天抽中的那几条（池里其它任务不在列表
+    上，客户端不会去领）。
+
+    claim_all=True 时领取该类**全部**已达标且未领的任务（accomplishAllQuests
+    用，它的请求体是空的）；否则只领请求里点名的那些——解析不出 id 就什么
+    都不发，不把「请求畸形」当成「全领」。
+    """
+    table_id = 5188 if kind == "daily" else 5189
+    if kind == "daily":
+        # 客户端真实请求键是 daily_quest_id；其余是抓包变体/兼容别名。
+        keys = ("daily_quest_id", "quest_ids", "daily_ids", "id")
+    else:
+        keys = ("weekly_quest_id", "quest_ids", "weekly_ids", "id")
+    ids = _quest_claim_ids(req, *keys)
+    # 当天抽签记录在 state 锁外取：_daily_state_get 会拿 _DAILY_LOCK，
+    # 而 index_refresh_daily_quest 是 _DAILY_LOCK → state._lock 的顺序，
+    # 这里反过来嵌套会死锁。
+    rec = _daily_state_get(uid) if kind == "daily" else None
+    only_ids = ([_career_int(x) for x in (rec.get("list") or [])]
+                if rec is not None else None)
+    # 静态表在锁外读（_stc_zip_rows 有自己的 mtime 缓存），apply 里只做
+    # 账本判定与发奖，缩短持 state 锁的时间。
+    rows = {_career_int(r.get("identity")): r
+            for r in _stc_zip_rows(table_id) if isinstance(r, dict)}
+
+    def apply(_d):
+        # now 在锁内取：跨日/跨周边界正好落在请求里时，账本周期判定与
+        # 进度读侧必须用同一个时刻。
+        now = state.now()
+        ledger = _quest_ledger_load()
+        pruned = _quest_ledger_prune(ledger, now)
+        bucket = ledger["claimed"][kind]
+        daily_prog, weekly_prog = _quest_progress_view(_d, now)
+        prog = daily_prog if kind == "daily" else weekly_prog
+        if kind == "weekly":
+            # weekly_complete 是派生键（已达标条数），进度账本里没有它，
+            # 但 Index/Quest 下发的 progress 里有（_quest_progress_out 现算）。
+            # 领 8318（5189 identity 11，count=4）必须按客户端看到的那份值判，
+            # 所以这里补进 prog；本函数**不**跳过该行（列表展示时才排除它，
+            # 见 _weekly_block 的 skip_type）。
+            prog = dict(prog)
+            prog["weekly_complete"] = _quest_complete_count(
+                5189, weekly_prog, skip_type="weekly_complete")
+        done = set(_quest_done_ids(table_id, prog, only_ids=only_ids))
+        total = _package()
+        made = []
+        already = []
+        for qid in (sorted(done) if claim_all else ids):
+            if qid in made or qid not in done:
+                continue
+            if str(qid) in bucket:          # 本周期已领 → 幂等跳过
+                already.append(qid)
+                continue
+            row = rows.get(qid)
+            if not row:
+                continue
+            # 直接入库：_grant_package 会把 furniture/equips 回写成客户端
+            # 要的对象数组形态，返回值可以直接塞进响应 Quest。
+            pkg = _grant_package(_d, _quest_row_package(row))
+            _merge_package(total, pkg)
+            made.append(qid)
+            bucket[str(qid)] = {"time": int(now)}
+        if made or pruned:
+            _quest_ledger_save(ledger)
+        return made, total, already
+
+    return state.mutate(
+        apply, "Index/accomplish%sQuest 领奖 ids=%d%s"
+        % (kind.capitalize(), len(ids), " all" if claim_all else ""))
+
+
+def _quest_claim_block(uid, kind, as_array=False):
+    """领奖响应里的任务块：默认与 Index/Quest 同形（accomplish_quest_list
+    是逗号串），as_array=True 时改成 **int 数组**（同一批 id）。
+
+    同一个键在两条路径上形状不同（取证：Index/Quest 的
+    DailyQuestOverallInfo::.ctor 对 accomplish_quest_list 做 get_String；
+    accomplishAllQuests 的 daily/weekly 子对象走 UpdateAcomplishList，
+    get_Count / get_Item(int) / get_Int 逐个 HashSet.Add），所以
+    accomplishAllQuests 的两个子对象要发数组。
+
+    数组内容直接取块里那份 CSV 拆出来的 id（即**本周期已领取全集**），
+    不另算一份：HashSet.Add 幂等，发全集能让客户端集合与账本对齐，避免
+    它只拿到增量而把更早领过的任务又显示成「可领取」。
+    """
+    d = state.load()
+    day_end, week_end = _quest_period_ends(state.now())
+    if kind == "daily":
+        block = dict(_daily_block(d, _daily_state_get(uid), day_end))
+    else:
+        block = dict(_weekly_block(d, uid, week_end))
+    if as_array:
+        block["accomplish_quest_list"] = [
+            _career_int(x) for x in
+            str(block.get("accomplish_quest_list") or "").split(",")
+            if _career_int(x) > 0]
+    return block
+
+
+@handler("Index/accomplishWeeklyQuest")
+def index_accomplish_weekly_quest(uid, req):
+    """每周任务领奖（RequestCompleteWeeklyQuests，symmap 23726/23727）。
+
+    请求：Request（VA 0x27ec198）与 Daily 同一模板，只写一个属性
+    {"weekly_quest_id": <int>}（0x27ec248 WritePropertyName，键字面量槽
+    0x7a093a8；0x27ec26c JsonWriter::Write(int) 取 this+0x38）。这里宽解析
+    （quest_ids / weekly_ids / 裸数组 / 逗号串，见 _quest_claim_ids）。
+
+    响应：SuccessJsonHandleData（VA 0x27ec398）三个键都有 JsonData::Contains
+    保护，全部可选：weekly_accumulation / battlepass_pt_item / mail_list。
+
+    **weekly_accumulation 不是可选的**：它是客户端唯一的「领取成功」信号。
+    反汇编 0x027ec434 取该键字面量槽 → 0x027ec444 Contains → 0x027ec448
+    tbz 跳过；键存在才一路走到 0x027ec540 的
+    WeeklyQuestOverallInfo::AddCompppleteQuest（0x34bf310），把
+    weekly_quest_id 加进已领集合。缺这个键，UI 一直显示「可领取」，玩家会
+    反复点（2026-11-20 实机：同一条 daily 被点 30 次、账本早已记账）。
+    值取 0：客户端拿它与本地 DailyWeeklyQuestData+0x3c 比较算「+N」增量，
+    l1 里没有累积字段（_weekly_row 也固定发 "0"），两者一致就不会多给。
+    battlepass_pt_item / mail_list 仍不发（奖励已直接入库）。
+
+    幂等：data/quest_claim_ledger.json 的 weekly 桶先查后发；账本只记
+    daily/weekly，生涯仍走 data/career_claim_ledger.json（不搬、不双写）。
+    """
+    made, pkg, already = _quest_claim_run(uid, req, "weekly")
+    if made:
+        state.log_note("任务奖励直发 weekly quest_ids=%s" % (made,))
+    resp = {"Quest": pkg,
+            "weekly": _quest_claim_block(uid, "weekly"),
+            "accomplish_quest_list": [int(x) for x in made]}
+    if made or already:
+        resp["weekly_accumulation"] = 0
+    return resp
+
+
+@handler("Index/accomplishDailyQuest")
+def index_accomplish_daily_quest(uid, req):
+    """每日任务领奖（RequestCompleteDailyQuests，symmap 23720/23721）。
+
+    请求：Request（VA 0x27eb650）只写一个属性 {"daily_quest_id": <int>}
+    （0x27eb700 WritePropertyName，键字面量槽 0x7a50d60；0x27eb724
+    JsonWriter::Write(int) 取 this+0x38）。宽解析同 _quest_claim_ids。
+
+    响应：SuccessJsonHandleData（VA 0x27eb850）三个键都有 Contains 保护：
+    weekly_accumulation / battlepass_pt_item / mail_list。解析路径与 Weekly
+    逐字相同，只有 VA 不同。
+
+    **weekly_accumulation 必须发**：0x027eb8f8 取该键槽 → 0x027eb8fc
+    Contains → 0x027eb900 tbz w0,#0 跳过整段；键存在才执行到
+    0x027eb9c8..0x027eb9f8：
+      DailyWeeklyQuestData::get_Instance → +0x10 的 DailyQuestOverallInfo
+      → AddComppleteQuest(this+0x38 = daily_quest_id)（0x2ec0528）
+    这是客户端把任务从「可领取」改成「已领取」的唯一路径。缺键时服务端
+    已经发过奖、账本也记了，界面却毫无变化，玩家只能反复点（2026-11-20
+    实机：daily 19 被点 30 次，每次 200 / 849B）。
+    值取 0（l1 无累积字段，与 _weekly_row 一致）；客户端拿它与本地
+    +0x3c 比较，0 差不会多给任何东西。battlepass_pt_item / mail_list 不发。
+
+    每日奖励与周期：5188 行奖励列当前全 0，奖励实际在 prize_id=8308 指向的
+    5079 行（item_ids 10605-5,10606-5），由 _quest_row_package 一并展开。
+    账本按「北京自然日」判周期：同一条任务次日可再领，当日重复请求回空包
+    （但仍带 weekly_accumulation，让客户端的已领状态与服务端对齐）。
+    """
+    made, pkg, already = _quest_claim_run(uid, req, "daily")
+    if made:
+        state.log_note("任务奖励直发 daily quest_ids=%s" % (made,))
+    resp = {"Quest": pkg,
+            "daily": _quest_claim_block(uid, "daily"),
+            "accomplish_quest_list": [int(x) for x in made]}
+    if made or already:
+        resp["weekly_accumulation"] = 0
+    return resp
+
+
+@handler("Index/accomplishAllQuests")
+def index_accomplish_all_quests(uid, req):
+    """日常 + 周常一键全领（RequestCompleteAllQuests，symmap 23714/23715）。
+
+    请求体为空：Request（VA 0x27eaaa8）全文没有 JsonWriter::WriteObjectStart /
+    WritePropertyName / Write，取 URL 槽 [x8,#0x3c8] 后直接 CreateConnection。
+
+    响应是聚合包（SuccessJsonHandleData VA 0x27eabc0）：daily / weekly 两个
+    **对象**（客户端各自只在其上取 accomplish_quest_list → UpdateAcomplishList
+    → int 数组），另有 weekly_accumulation / battlepass_pt_item / mail_list
+    （本实现不发）。顶层不展开 daily/weekly 的键：两块都有 refresh_count /
+    end_time / progress / accomplish_quest_list，展开会互相覆盖。
+
+    生涯**不**并进来：生涯领奖走 Index/QuickGetQuestsResourceInMails +
+    data/career_claim_ledger.json，两本账不共用，避免同一任务被两条路径
+    各发一次。
+    """
+    made_d, pkg_d, _al_d = _quest_claim_run(uid, {}, "daily", claim_all=True)
+    made_w, pkg_w, _al_w = _quest_claim_run(uid, {}, "weekly", claim_all=True)
+    if made_d or made_w:
+        state.log_note("任务奖励直发 all daily=%s weekly=%s"
+                       % (made_d, made_w))
+    total = _package()
+    _merge_package(total, pkg_d)
+    _merge_package(total, pkg_w)
+    made = [int(x) for x in (made_d + made_w)]
+    return {"Quest": total,
+            "daily": _quest_claim_block(uid, "daily", as_array=True),
+            "weekly": _quest_claim_block(uid, "weekly", as_array=True),
+            "accomplish_quest_list": made}
+
+
+@handler("Index/guide")
+def index_guide(uid, req):
+    """引导进度同步（PC 抓包 12 次：每次进游戏都发）。
+
+    无离线契约证据：PC 抓包 body 是 outdatacode 密文（sign 在客户端会话里，
+    pcap 已按约定清理）；安卓侧 CommonGuideController::RequestSetGuideInfo
+    （midx 57631）的方法体在磁盘上是反作弊密文，反汇编不出指令。
+    按 L1 guide_info 的实测形状落账：{"user_id": <uid>, "guide": "<JSON 串>"}
+    ——设备样本里 guide 是**字符串**，内容是 {"course":[1,1,…]}。
+
+    请求：guide 若给字符串直接用；若给对象/数组则序列化成串；没给则只读。
+    响应：{"guide": <当前串>}（客户端即使只 Contains 取值也不会踩空）。
+    """
+    cur = ""
+    d = state.load()
+    gi = d.get("guide_info")
+    if isinstance(gi, dict):
+        cur = str(gi.get("guide") or "")
+
+    raw = req.get("guide")
+    if isinstance(raw, (dict, list)):
+        try:
+            raw = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = ""
+    if isinstance(raw, str) and raw and raw != cur:
+        def apply(l1d):
+            info = l1d.setdefault("guide_info", {})
+            if not isinstance(info, dict):
+                info = l1d["guide_info"] = {}
+            info["user_id"] = info.get("user_id") or state.ui(l1d).get("id")
+            info["guide"] = raw
+            return len(raw)
+
+        res = state.mutate(apply, "Index/guide %dB" % len(raw))
+        state.log_note("Index/guide 更新 %dB -> %s" % (len(raw), res))
+        cur = raw if isinstance(res, int) else cur
+    return {"guide": cur}
+
+
+# ================================================================ Gun 族 12 条补齐（2026-11-19）
+#
+# 与上段「路由覆盖补齐」同理，集中追加在文件末尾：并行工作流在改本文件上部
+# （格纳库/制造/任务），末尾追加避免编辑冲突，后续整理再按模块搬迁。
+#
+# 信封判据（与上段一致，来自运行时 dump 反汇编实证的规律）：
+#   SuccessHandleData      → WWW::get_text → ConnectionController::CheckONE
+#                            （0x27ab950，只认明文 "[]"/"1"）→ 必须 return []
+#                            且登记 gfserver.PLAIN_ACK_ROUTES
+#   SuccessJsonHandleData  → JsonWWWResultHandler → '#'+gzip 加密 JSON 信封
+#
+# 键名取证工具（本轮实跑）：
+#   python tools/keyscan.py <meta> [--all]      # 按「最近一次定义」跟踪寄存器，
+#                                               # 修掉 lit_slot --scan 的误报
+#   python tools/dis_one.py <meta> --max N      # 按 VA 反汇编方法体
+#   python tools/clsfields.py --methods <子串>  # 列 IL2CPP 类型字段/方法
+# 下面每条 docstring 都写了具体 meta 下标与 VA，便于复核。
+
+
+def _gun_id_list(value):
+    """请求里的实例 id 集合 → 去重后的字符串列表。
+
+    Gun/changeLock 的请求体是 {"lock":[id…],"unlock":[id…]}（反汇编
+    CommonCharacterListController::RequestLock 0x244c090 WriteArrayStart →
+    0x244c11c JsonWriter::Write 逐项写，0x244c214 WriteArrayEnd 收尾）。
+    为防其它调用点发单值/逗号串，这里统一归一。
+    """
+    out = []
+    if isinstance(value, (list, tuple)):
+        for x in value:
+            s = str(x).strip()
+            if s and s not in out:
+                out.append(s)
+    elif value not in (None, ""):
+        for tok in str(value).split(","):
+            s = tok.strip()
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def _gun_bool01(value):
+    """请求里的布尔字段 → "1"/"0"（兼容 true/false/1/0/"1"/"0"）。
+
+    Gun/setCollect 的 is_collect 在客户端是 bool（反汇编 0x2383744 起按 bool
+    分支选字面量 0x7cf0/0x7cf1），L1 里同一字段是字符串 "0"/"1"。
+    """
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if value is None:
+        return "0"
+    return "1" if str(value).strip().lower() in ("1", "true") else "0"
+
+
+def _gun_collect_row(d, key):
+    """按实例 id 取「收藏」类表的行 → (row, kind)；找不到 (None, "")。
+
+    gun_with_user_info / sangvis_with_user_info 是**列表**（行内 id 匹配），
+    fairy_with_user_info 是 **dict**（键 = 实例 id）。三张表 L1 实测都有
+    is_collect 字段（值 "0"）。
+    """
+    key = str(key or "")
+    if not key:
+        return None, ""
+    for g in d.get("gun_with_user_info") or []:
+        if isinstance(g, dict) and str(g.get("id")) == key:
+            return g, "gun"
+    for s in d.get("sangvis_with_user_info") or []:
+        if isinstance(s, dict) and str(s.get("id")) == key:
+            return s, "sangvis"
+    fairies = d.get("fairy_with_user_info")
+    if isinstance(fairies, dict):
+        row = fairies.get(key)
+        if isinstance(row, dict):
+            return row, "fairy"
+    return None, ""
+
+
+def _gun_team_set_has_member(slots):
+    """team_set 里是否至少有一个 id 属于 gun_with_user_info（→ bool）。
+
+    Gun/applyShareTeam 复用 gun_preset_to_team 前的前置校验：后者的
+    「不在新表的同队成员归 0」分支（handlers.py:34481-34484）会把该
+    team_id 下的人形整队清空，而本端点的请求类实证键是
+    `sangvis_with_user_id`（铁血形态，RequestGunApplySangvisTeamRecord
+    meta 94876 / VA 0x2e97d0c）。L1 实测两张表的实例 id 完全不相交
+    （gun 384 行 / sangvis 221 行，交集 0），铁血 id 落到 gun 表必然
+    0 命中，于是「清空」照做、「落队」落空 —— 纯破坏。
+    故这里只认 gun 表实例；任一槽命中才允许委托落账。
+    """
+    if not isinstance(slots, dict) or not slots:
+        return False
+    want = set()
+    for val in slots.values():
+        if not isinstance(val, dict):
+            continue
+        gid = str(val.get("gun_with_user_id") or "").strip()
+        if gid and gid != "0":
+            want.add(gid)
+    if not want:
+        return False
+    d = state.load()
+    for g in d.get("gun_with_user_info") or []:
+        if isinstance(g, dict) and str(g.get("id")) in want:
+            return True
+    return False
+
+
+@handler("Gun/applyShareTeam")
+def gun_apply_share_team(uid, req):
+    """套用队伍记录到梯队（分享队伍 / 编成预设的「应用」，RequestApplyTeamRecord）。
+
+    信封：**plain** —— RequestGunApplySangvisTeamRecord::SuccessHandleData
+    （meta 94877 / VA 0x2e981e4）在 0x2e982b4 调
+    ConnectionController::CheckONE(0x27ab950)、0x2e982b8 `tbz w0,#0`
+    → 失败直接返回（明文 ack 实证）→ 必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键：`team_id` / `team_set`（RequestGunApplySangvisTeamRecord::Request
+    meta 94876 / VA 0x2e97d0c，keyscan 实证 'team_id'/'team_set'/
+    'sangvis_with_user_id'/'position'）。
+    响应键：无（明文 ack）。
+
+    复用依据：`python tools/clsfields.py --methods ApplyTeam` 实测
+    RequestApplyTeamRecord(11838) 与 RequestGunApplySangvisTeamRecord(11839)
+    字段表逐项相同（teamId/teamRecord/forceApply/teamBefore/teamAfter/
+    teamPosId3After）——同一请求类被两个 URL 复用；后者对应的
+    Gun/presetToTeam 已实抓（handlers.py:32792 注释 requests.log:165817）
+    并已实现落队（写 team_id/location/position，原队成员不在新表的清出），
+    故直接复用 gun_preset_to_team（它读 guns 也读 team_set，返回 []）。
+
+    一处**本 handler 内的**键归一（不改 gun_preset_to_team）：上面 keyscan
+    实证的槽位键是 `sangvis_with_user_id`，而 gun_preset_to_team 只读
+    `gun_with_user_id` → 直接委托会静默落空（ack 仍对、队伍没变）。这里把
+    team_set 每槽的 sangvis_with_user_id 补一份 gun_with_user_id 再委托，
+    两种形态都能落队。
+
+    **跨表误清防护（2026-11-19 复核新增）**：gun_preset_to_team 的
+    `elif str(g.get("team_id") or 0) == str(team_id)` 分支
+    （handlers.py:34481-34484）会把该 team_id 下**未列入新表的人形**
+    team_id/location 归 0。若本次 team_set 是铁血形态（只有
+    sangvis_with_user_id，gun 表里一个都命中不了），直接委托就会把
+    team_id 相同的**人形编队整队清空** —— 这是不可逆的数据破坏。
+    故委托前先验「team_set 里至少有一个 id 属于 gun_with_user_info」，
+    不满足时只回明文 ack、不落账（不落盘只会保持原状，不会破坏数据）。
+    """
+    slots = req.get("team_set")
+    if isinstance(slots, dict) and slots:
+        norm = {}
+        for slot, val in slots.items():
+            if isinstance(val, dict):
+                v = dict(val)
+                if v.get("gun_with_user_id") in (None, "", 0, "0"):
+                    v["gun_with_user_id"] = v.get("sangvis_with_user_id")
+                norm[slot] = v
+            else:
+                norm[slot] = val
+        req = dict(req)
+        req["team_set"] = norm
+    if not _gun_team_set_has_member(slots):
+        state.log_note("Gun/applyShareTeam team=%r 无 gun 实例命中 → "
+                       "只 ack 不落队（防跨表误清人形编队）req=%s"
+                       % (req.get("team_id"), str(req.get("team_set"))[:200]))
+        return []
+    return gun_preset_to_team(uid, req)
+
+
+@handler("Gun/changeDamage")
+def gun_change_damage(uid, req):
+    """人形「受损」显示切换（SwitchGunDamage）。
+
+    信封：**json** —— SuccessJsonHandleData（meta 95898 / VA 0x26407d8，
+    size=0x80）。方法体在磁盘上是密文（hexdump 起始 38d372a0c4723089…，
+    非合法 ARM64 指令流），无运行时 dump 可读 → 响应键无证据。
+    Request（meta 95897 / VA 0x26405f8）keyscan 无键；类
+    RequestSwitchGunDamage 字段仅 guns，但 JSON 键名未实证。
+    请求键：无证据。响应键：无证据。
+
+    0x80 字节的方法体说明客户端几乎不解析响应 → 回**结构合法的空对象**
+    `{}`，不改状态，只留痕（契约未实证，实机验证后再定形）。
+    """
+    state.log_note("Gun/changeDamage（键未实证，仅留痕）req=%s"
+                   % (str(req)[:200],))
+    return {}
+
+
+@handler("Gun/changeLock")
+def gun_change_lock(uid, req):
+    """人形上锁/解锁（编成列表的锁图标，CommonCharacterListController）。
+
+    信封：**plain** —— RequestLockHandle（meta 55095 / VA 0x244c968）在
+    0x244c9fc 调 WWW::get_text、0x244ca30 调 CheckONE(0x27ab950)、
+    0x244ca34 `tbz w0,#0` → 0x244cd98 失败返回；成功路径只走
+    LitJson.JsonWriter(0x5c3c2dc) + 本地 UI/集合动作，**无 Package::GetPackage
+    也无 JsonData 读取** → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键（RequestLock meta 55094 / VA 0x244bf30，keyscan 实证）：
+    `lock`(0x244c04c) 与 `unlock`(0x244c234)，两者都是**数组**
+    （0x244c090 WriteArrayStart → 0x244c11c JsonWriter::Write 逐项 →
+    0x244c214 WriteArrayEnd）→ `{"lock":["<id>",…],"unlock":[…]}`。
+    响应键：无。
+
+    落账：lock 里的实例 is_locked="1"、unlock 里的 "0"——按请求的显式列表
+    直接置位（不做 "1"↔"0" 取反：重复上锁应保持锁定）。口径与
+    Chip/changeLock(handlers.py:8925)、Equip/changeLock(handlers.py:34520)
+    的 is_locked "1"/"0" 一致。
+    """
+    lock = _gun_id_list(req.get("lock"))
+    unlock = _gun_id_list(req.get("unlock"))
+    if not lock and not unlock:
+        state.log_note("Gun/changeLock 空请求 req=%r" % (req,))
+        return []
+
+    def apply(d):
+        rows = {}
+        for g in d.get("gun_with_user_info") or []:
+            if isinstance(g, dict):
+                rows[str(g.get("id"))] = g
+        hit = 0
+        for gid in lock:
+            row = rows.get(gid)
+            if row is not None:
+                row["is_locked"] = "1"
+                hit += 1
+        for gid in unlock:
+            row = rows.get(gid)
+            if row is not None:
+                row["is_locked"] = "0"
+                hit += 1
+        return hit
+
+    n = state.mutate(apply, "Gun/changeLock lock=%s unlock=%s"
+                     % (lock, unlock))
+    state.log_note("Gun/changeLock lock=%d unlock=%d 命中=%s"
+                   % (len(lock), len(unlock), n))
+    return []
+
+
+@handler("Gun/coreRecoverGun")
+def gun_core_recover_gun(uid, req):
+    """人形「核心回收」（工厂→回收，RequestRecoverGun）。
+
+    信封：**json** —— SuccessJsonHandleData（meta 94932 / VA 0x281bee8，
+    0x390 字节，未加密已完整反汇编）。
+    请求键：`gun_id`（Request meta 94931 / VA 0x281bcb8，keyscan 在
+    0x281bd70 实证）。
+    响应键：`gun_with_user_id` —— 0x281bf74-0x281bf88 adrp/ldr slot
+    0x7a2a2a8 → JsonData::get_Item(0x5c2dffc)，keyscan 解为
+    'gun_with_user_id'；随后 0x281bfa4 String::Format("{0}") →
+    0x281bfd8 Convert::ToInt64 → 0x281c044 `GF.Battle.Gun::.ctor`
+    (0x2c2da64) 用该 id 构造枪对象。
+
+    语义未实证：0x281c0d8 的 Data::GetString 读的是 game_config
+    `gun_recover_core`（本地表键，**不是响应键**）→ Split(',') → 取
+    [rank-1] → Substring(2) → ToInt32 → 0x281c1e0 `sub` 写回
+    [x23+0xc8]。反汇编只能证明「客户端拿 gun_with_user_id 建枪 + 按星级
+    核心值本地扣减某个计数」，扣的是核心还是回收次数、是否新建实例、
+    是否消耗枪，都无法从这段定论（[x23+0xc8] 属于哪个单例字段未解）。
+    故本实现**只回结构合法的 gun_with_user_id**（按请求的 gun_id 找自己
+    已持有的实例；找不到回 0），**不改任何存档**，留痕待实机验证。
+    """
+    gid = str(req.get("gun_id") or "")
+    d = state.load()
+    hit = ""
+    for g in d.get("gun_with_user_info") or []:
+        if isinstance(g, dict) and str(g.get("gun_id")) == gid:
+            hit = str(g.get("id") or "")
+            break
+    if hit:
+        state.log_note("Gun/coreRecoverGun gun_id=%s -> 实例 %s（未落账）"
+                       % (gid, hit))
+    else:
+        state.log_note("Gun/coreRecoverGun 未持有 gun_id=%s（req=%r）→ 回 0"
+                       % (gid, req))
+    return {"gun_with_user_id": hit or 0}
+
+
+@handler("Gun/developCollectDel")
+def gun_develop_collect_del(uid, req):
+    """取消制造记录的收藏星标（制造记录页，GunDevelopLog）。
+
+    信封：**plain** —— RequestDelCollectHandle（meta 78561 / VA 0x2426a28）：
+    0x2426ae0 调 CheckONE(0x27ab950)、0x2426ae4 `tbz w0,#0` → 0x2426b1c
+    ret；成功路径 0x2426af0 `bl 0x2425ccc GunDevelopLog::set_isCollect(x0,0)`
+    后 0x2426b18 `System.Action::Invoke`，**全程无 JsonData 调用**
+    → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+    请求键：`log_id`（RequestDelCollect meta 78560 / VA 0x24267dc，keyscan
+    在 0x24268d8 实证）。响应键：无。
+
+    私服没有制造日志表（Gun/developLog 恒回空数组，handlers.py:34466），
+    没有可取消标记的行 → 只留痕，不改状态。
+    """
+    state.log_note("Gun/developCollectDel log_id=%r（无日志表，仅留痕）"
+                   % (req.get("log_id"),))
+    return []
+
+
+@handler("Gun/developLogCollect")
+def gun_develop_log_collect(uid, req):
+    """给制造记录加收藏星标（制造记录页，GunDevelopLog）。
+
+    信封：**plain** —— RequestCollectHandle（meta 78559 / VA 0x24266f4）：
+    0x24267ac 调 CheckONE(0x27ab950)、0x24267b0 `tbz w0,#0` → 0x24267cc
+    ret；成功 0x24267c8 `b 0x2425ccc GunDevelopLog::set_isCollect(x0,1)`
+    —— 无 JsonData 调用 → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+    请求键：`log_id`（同族 DelCollect 已实证；RequestCollect 本身用
+    LitJson.JsonWriter 逐键拼整条日志行——dev_uid/log_id/log_info/dev_type/
+    item1_num/core/input_level/dev_uname/dev_lv/gun_id/mp/ammo/mre/part，
+    见 RequestCollect meta 78558 / VA 0x2425ff8）。响应键：无。
+
+    私服没有制造日志表（Gun/developLog 恒回空数组，handlers.py:34466）
+    → 只留痕，不改状态。
+    """
+    state.log_note("Gun/developLogCollect log_id=%r（无日志表，仅留痕）"
+                   % (req.get("log_id"),))
+    return []
+
+
+@handler("Gun/edit_soul_bond_time")
+def gun_edit_soul_bond_time(uid, req):
+    """修改誓约时间（RequestEditSoulBondTime）。
+
+    信封：**json** —— SuccessJsonHandleData（meta 95347 / VA 0x2b0fde8，
+    0xf4 字节）。方法体在磁盘上是密文（hexdump 起始 f84e71c918de30c9…，
+    f8 后接非指令字节），无运行时 dump 可读 → 响应键无证据。
+    请求键：无证据 —— Request（meta 95346 / VA 0x2b0fbf0）keyscan 无键；
+    类字段是 soulBondTime/gun（C# 字段名，非 JSON 键）。
+
+    契约「绝不瞎编键名」→ 回**结构合法的空对象** `{}`，不落账，只把请求
+    体记进变更日志等实机抓包定形（与 Fairy/setCollect 的
+    _fairy_undetermined 同口径；誓约时间由 Gun/contract 写 soul_bond_time，
+    见 handlers.py:30467）。
+    """
+    state.log_note("Gun/edit_soul_bond_time（形状未定，仅留痕）req=%s"
+                   % (str(req)[:200],))
+    return {}
+
+
+@handler("Gun/setCollect")
+def gun_set_collect(uid, req):
+    """人形/铁血/妖精的「收藏」标记（图鉴或列表里的收藏星）。
+
+    信封：**plain** —— RequestSetCollect::SuccessHandleData（meta 96026 /
+    VA 0x2383744）：0x23837fc 调 CheckONE(0x27ab950)、0x2383800
+    `tbz w0,#0` → 0x23838c4 ret；成功路径只写本地字段 [x8+0x198]、按 bool
+    选字面量 0x7cf0/0x7cf1 → Data::GetLang(0x2198e08) →
+    CommonController::LightMessageTips(0x2650fd8)，**全程无 JsonData**
+    → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+
+    请求键（RequestSetCollect::Request meta 96025 / VA 0x23833e0，
+    keyscan 实证四个 get_Item）：`gun_with_user_id`(0x23834a4) /
+    `sangvis_with_user_id`(0x2383538) / `fairy_with_user_id`(0x23835cc) /
+    `is_collect`(0x2383658)。响应键：无。
+
+    落账：三类 id 只会有一个非 0，命中哪张表就写哪张表的 is_collect
+    （L1 三张表实测都有该字段）。
+    """
+    flag = _gun_bool01(req.get("is_collect"))
+    key = str(req.get("gun_with_user_id")
+              or req.get("sangvis_with_user_id")
+              or req.get("fairy_with_user_id") or "")
+
+    def apply(d):
+        row, kind = _gun_collect_row(d, key)
+        if row is None:
+            return "no-row"
+        row["is_collect"] = flag
+        return "%s=%s" % (kind, flag)
+
+    res = state.mutate(apply, "Gun/setCollect id=%s collect=%s" % (key, flag))
+    if res == "no-row":
+        state.log_note("Gun/setCollect 未命中实例 id=%s（req=%r）"
+                       % (key, req))
+    else:
+        state.log_note("Gun/setCollect -> %s" % (res,))
+    return []
+
+
+@handler("Gun/setWishGun")
+def gun_set_wish_gun(uid, req):
+    """许愿建造活动：选定期望人形（GunSetWishGunUrl）。
+
+    信封：**json** —— SuccessJsonHandleData（meta 95798 / VA 0x262e4b8）。
+    请求键（Request meta 95797 / VA 0x262e2d0，keyscan 实证）：
+    `event_id`(0x262e378)、`gun_id`(0x262e3c4)。
+    响应键（keyscan 实证两次 get_Item）：`wish_gun_probability`
+    (0x262e5d8)、`wish_gun_probability_add`(0x262e60c)。
+
+    L1 `wish_gun_with_user_info`（实测 24 行）每行含 event_id / wish_gun /
+    wish_gun_probability / wish_gun_probability_add / wish_gun_count /
+    wish_gun_num —— **没有 gun_id 列**，选定的人形存在 `wish_gun` 里
+    （实测值如 "349"/"112"）。故按 event_id 匹配行、把 gun_id 写进
+    wish_gun，再回填该行现成的两个概率值。
+
+    活动行不存在时回 0/0 并留痕（不凭空造行：概率来自客户端活动配置，
+    服务端没有该表）。
+    """
+    eid = str(req.get("event_id") or "")
+    gid = str(req.get("gun_id") or "")
+    prob = {"wish_gun_probability": 0, "wish_gun_probability_add": 0}
+
+    def apply(d):
+        rows = d.get("wish_gun_with_user_info")
+        if not isinstance(rows, list):
+            return None
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("event_id") or "") != eid:
+                continue
+            if gid:
+                r["wish_gun"] = gid
+            try:
+                prob["wish_gun_probability"] = int(
+                    r.get("wish_gun_probability") or 0)
+            except (TypeError, ValueError):
+                pass
+            try:
+                prob["wish_gun_probability_add"] = int(
+                    r.get("wish_gun_probability_add") or 0)
+            except (TypeError, ValueError):
+                pass
+            return str(r.get("wish_gun") or 0)
+        return None
+
+    res = state.mutate(apply, "Gun/setWishGun event=%s gun=%s" % (eid, gid))
+    if res is None:
+        state.log_note("Gun/setWishGun 无活动行 event=%s gun=%s → 回 0/0"
+                       % (eid, gid))
+    else:
+        state.log_note("Gun/setWishGun event=%s -> wish_gun=%s prob=%s"
+                       % (eid, res, prob))
+    return prob
+
+
+@handler("Gun/supplyGun")
+def gun_supply_gun(uid, req):
+    """编成界面补给（FormationSupplyGun，非战斗内补给）。
+
+    信封：**json** —— SuccessJsonHandleData（meta 95106 / VA 0x2640260，
+    0x1d4 字节）。方法体在磁盘上是密文（hexdump 起始 92736fda85773388…，
+    非合法 ARM64 指令流），无运行时 dump 可读 → 响应键无证据。
+    Request（meta 95105 / VA 0x26400b4）keyscan 无键（0x2245e48 起 60 条
+    反汇编全是 ctor/JsonWriter，未到写键处）→ 请求键也未实证。
+    （战斗内的 DeploymentTeamInfoController.RequestSupply meta 72599 是
+    另一条链，对应 Mission/supplyTeam，见 handlers.py:23798。）
+
+    契约按信封判据定 json、键无证据留空 → 回**结构合法的空对象** `{}`，
+    不扣资源、不改 L1（编成补给的弹药/口粮公式未定案），只留痕等实机抓包。
+    """
+    state.log_note("Gun/supplyGun（键未实证，仅留痕）req=%s"
+                   % (str(req)[:200],))
+    return {}
+
+
+@handler("Gun/tagLike")
+def gun_tag_like(uid, req):
+    """人形标签点赞（LikeGunTag）。
+
+    信封：**plain** —— 元数据里没有任何 RequestTagLike* 类，只有
+    GunTagLikeLog（字段 gunId/tagId，全类只有 ..ctor，无 Request/Success
+    方法，`python tools/clsfields.py --methods TagLike` 实测 1 条）→ 无独立
+    信封证据，按同族 Gun/like 定案：RequestLikeGun::SuccessHandleData
+    (VA 0x2e9ec18) 走 WWW::get_text → CheckONE，不解析响应体；
+    handlers.py:28842 的 gun_like 回 [] 且 gfserver.py:937 已列入
+    PLAIN_ACK_ROUTES → 必须 return [] 且进 PLAIN_ACK_ROUTES。
+    请求键：GunTagLikeLog 的 gunId/tagId 只是 IL2CPP 字段名，JSON 键名
+    无实证 → 不改状态，回 []。
+    """
+    return []
+
+
+@handler("Gun/wishGunDevelop")
+def gun_wish_gun_develop(uid, req):
+    """许愿建造（GunWishGunDevelUrl）。
+
+    信封：**json** —— SuccessJsonHandleData（meta 95802 / VA 0x237de90，
+    size=0x128c，已完整反汇编）。
+
+    请求键（Request meta 95801 / VA 0x237dad8，keyscan + 反汇编双证）：
+      · `event_id`(0x237db98)：0x237dba0 `ldr w21,[x19,#0x38]` 取值后
+        JsonWriter::Write(0x5c30ef4)；
+      · `build_slots`(0x237dbe4)：0x237dc00 WriteArrayStart，0x237dcec
+        逐项 Write(槽号 int)，0x237dd60 WriteArrayEnd；
+      · `if_quick`(0x237dd88)：0x237dd90 `ldr w21,[x19,#0x44]` 后 Write。
+
+    响应键（keyscan 实证）：
+      · `develop_result`(0x237df54) —— **数组**：0x237e784
+        JsonData::get_Item(Int32) 逐项 → 0x237e7b4 DevelopAction::.ctor，
+        元素内读 `gun_id`(0x237e7d8)、`slot`(0x237e820)、
+        `wish_gun`(0x237e858)；
+      · `wish_gun_with_user`(0x237dfa0) —— **对象**：元素内读
+        `wish_gun`(0x237e0ac)、`wish_gun_probability`(0x237e110)、
+        `wish_gun_probability_add`(0x237e164)、`wish_gun_count`(0x237e1b8)、
+        `wish_gun_num`(0x237e270)；后两个是 "槽:数,槽:数" 串，客户端
+        Split(',')→Split(':')→Int32::Parse 建字典，且**空串项会被
+        op_Equality 跳过**（0x237e338），所以无值时给 "" 安全；
+      · 0x237e92c 的 `special_develop_quickInput` 是**本地 game_config 键**
+        （Data::GetInt），不是响应键。
+
+    注意：契约把 `gun_id`/`slot` 列为顶层 requiredKeys，反汇编实证它们是
+    `develop_result[i]` 的键（顶层只取 develop_result 与 wish_gun_with_user）。
+
+    两处**反汇编实证的**响应形状约束（2026-11-19 复核，此前实现踩了两条）：
+      · `develop_result` 的条数必须等于**请求的槽数**，不能恒回空数组：
+        0x237e73c `ldr w8,[x25,#0x40]` / 0x237e740 `cmp w8,#0` / 0x237e744
+        `b.le 0x237e990`（跳过），循环尾 0x237e8f8 `ldr w8,[x8,#0x40]` /
+        0x237e8fc `cmp w21,w8` / 0x237e900 `b.lt 0x237e778` —— 上界是 this
+        （`RequestWishGunDevel`，0x237debc `mov x25,x0`）的槽数字段，**不是**
+        响应数组的 Count；0x237e9c4 `msub w1,w19,w22,w24` 也用它做
+        「槽数 × special_develop_quickInput」扣快速建造券，可交叉印证。
+        第二段循环 0x237e9d4-0x237ea08 同样 `get_Item(i)` 按同一上界遍历，
+        且元素内再读 gun_with_user_id(0x237ea1c) / gun_id(0x237ea9c) /
+        wish_gun(0x237eb5c)。
+        循环体 0x237e784 `bl 0x5c2e1b8` = `JsonData::get_Item(int)`，
+        越界即抛 ArgumentOutOfRangeException（本服 crashlog.txt:162-163
+        实证同一条 List`1.get_Item → JsonData.get_Item 栈）。故空数组 +
+        非空 build_slots = 必崩。
+      · `wish_gun_with_user` 无活动行时必须回 **null**，不能回 `{}`：
+        0x237dfe8 `cbz x22,#0x237e718` 只对 null 跳过解析；`{}` 会继续
+        0x237e0ac `get_Item('wish_gun')` → 0x237e0b4 `cbnz x23` /
+        0x237e0b8 `bl 0x1d37280`（空引用抛出桩）→ NRE。
+
+    本实现：`wish_gun_with_user` 按 event_id 从 L1
+    `wish_gun_with_user_info` 回填（该行 schema 与响应元素一一对应，实测
+    24 行；无匹配行回 None）；`develop_result` 按 build_slots 逐槽回
+    **结构占位**（gun_id/gun_with_user_id/wish_gun 全 0 = 「本次未出货」）
+    ——许愿建造的出货逻辑（星级档由哪个字段决定、保底概率、扣券口径）
+    无证据，不编造具体产物，也不改 L1。契约未实证，实机验证后再定形。
+    """
+    eid = str(req.get("event_id") or "")
+    slots = req.get("build_slots")
+    if not isinstance(slots, list):
+        slots = []
+    info = None
+    d = state.load()
+    rows = d.get("wish_gun_with_user_info")
+    if isinstance(rows, list):
+        for r in rows:
+            if isinstance(r, dict) and str(r.get("event_id") or "") == eid:
+                info = {
+                    "wish_gun": str(r.get("wish_gun") or 0),
+                    "wish_gun_probability":
+                        str(r.get("wish_gun_probability") or 0),
+                    "wish_gun_probability_add":
+                        str(r.get("wish_gun_probability_add") or 0),
+                    "wish_gun_count": str(r.get("wish_gun_count") or ""),
+                    "wish_gun_num": str(r.get("wish_gun_num") or ""),
+                }
+                break
+    # 条数与请求槽数对齐（见 docstring 0x237e740 / 0x237e8f8），否则
+    # 客户端 get_Item(i) 越界抛 ArgumentOutOfRangeException
+    # （本服 crashlog.txt:162-163 有 List`1.get_Item → JsonData.get_Item
+    # (Int32) 的同栈实证）。
+    # 元素键必须齐全：两段循环分别读
+    #   · 第一段（0x237e784 起）：gun_id(0x237e7d8) / slot(0x237e820) /
+    #     wish_gun(0x237e858)，每个 get_Item 后紧跟 cbnz+抛出桩
+    #     （0x237e7e0 / 0x237e82c / 0x237e864）→ 缺键即 NRE；
+    #   · 第二段（0x237e9fc 起）：gun_with_user_id(0x237ea1c) / gun_id
+    #     (0x237ea9c) / wish_gun(0x237eb5c)，同样每个都有 cbnz+抛出桩
+    #     （0x237ea34 / 0x237eaa8 / 0x237eb64）。
+    # 0 = 未出货占位（契约未实证，实机验证后再定形）。
+    result = []
+    for i, s in enumerate(slots):
+        try:
+            slot = int(s)
+        except (TypeError, ValueError):
+            slot = i + 1
+        result.append({"gun_id": 0, "slot": slot, "wish_gun": 0,
+                       "gun_with_user_id": 0})
+    if info is None:
+        state.log_note("Gun/wishGunDevelop 无活动行 event=%s → "
+                       "wish_gun_with_user 回 null" % (eid,))
+    state.log_note("Gun/wishGunDevelop event=%s slots=%r quick=%r"
+                   "（出货未定形，develop_result 回 %d 条占位）"
+                   % (eid, slots, req.get("if_quick"), len(result)))
+    return {"develop_result": result, "wish_gun_with_user": info}
+
+
+# ================================================================ Dorm 族 11 条补齐（2026-11-19）
+#
+# 与上两段（「路由覆盖补齐」「Gun 族 12 条补齐」）同理：集中追加在文件末尾，避免
+# 与并行工作流在文件上部（格纳库/制造/任务）的编辑冲突，后续整理再按模块搬迁。
+#
+# 信封判据（与上段一致，来自运行时 dump 反汇编实证的规律）：
+#   SuccessHandleData      → WWW::get_text → ConnectionController::CheckONE
+#                            （只认明文 "[]"/"1"）→ handler 必须 return []
+#                            且路由名登记 gfserver.PLAIN_ACK_ROUTES
+#   SuccessJsonHandleData  → JsonWWWResultHandler → '#'+gzip 加密 JSON 信封
+#
+# 本轮（2026-11-19）实跑过的取证命令，各 handler 的 docstring 引用其输出：
+#   python tools/findmethod.py <Name> --all      # midx / meta / VA
+#   python tools/clsfields.py --exact <Class>    # 请求类字段序
+#   python tools/keyscan.py <meta> --all         # 响应键扫描（空输出 = 方法体密文）
+#   GF_META=memfix python tools/lit_slot.py --scan <meta>
+#   python tools/re2_dis.py <VA> <n>             # 按 VA 反汇编方法体
+#   grep -n <route> tools/_simrecon_requrls_map.out
+#
+# 注意：本段**不**修改 gfserver.py；明文 ack 路由由脚本统一接进
+# PLAIN_ACK_ROUTES（见本批 ImplResult.plainAcks）。
+DORM_NOTICE_KEY = "dorm_notice_info"
+DORM_GUIDE_FINISH_KEY = "dorm_guide_finish_info"
+
+
+def _dorm_analysis_req(req):
+    """Dorm/data_analysis* 的请求字段（slot/input_level/number/quick/costNum）。
+
+    键名口径 = **字段名即 JSON 键**（同 Dorm/skinToGun 对 RequestSendGift.Request
+    的注释，handlers.py:33403-33406）。字段来自本轮实跑
+    `python tools/clsfields.py --exact RequestSquadDataAnalysisBegin` →
+    `slot, input_level, number, quick, listPrice, …`（listPrice 是本地价，不发）；
+    Finish 类只发 `slot, quick`，FinishPart 只发 `quick, costNum`，缺键按 0。
+    解析结果**只进日志**（响应键无证据，见各 handler），不参与任何落账。
+    """
+    out = {}
+    for k in ("slot", "input_level", "number", "quick", "costNum"):
+        v = req.get(k)
+        if v in (None, ""):
+            out[k] = 0
+            continue
+        try:
+            out[k] = int(v)
+        except (TypeError, ValueError):
+            out[k] = 0
+    return out
+
+
+def _dorm_datacell_accrue(d, now):
+    """把情报中心「整周期产量」折进枢纽缓冲（**不取走、不产 gain**）。
+
+    与 Dorm/get_data_cell（handlers.py:27566-27641）的结算模型同构，只做前半段：
+        have   = min(暂存上限, 缓冲 + 产量 × floor((now-ts)/周期))
+        缓冲   = have
+        时钟   = base + cycles×周期（保留相位）
+    并把 user_record.last_datacell_change_time 镜像成 item14 的时钟（客户端画
+    「450/450」条读 UserRecord+0x44，handlers.py:27630-27639）。
+    **不推进** base<=0 的旧档/首见行：收取端点把它当「枢纽已满」且不起表
+    （handlers.py:27601-27602），本批端点的结算语义未实证，不凭空起表。
+    容器 surplus_datacell_info 缺失时直接回 {} 且不动 L1（建容器是收取端点的事）。
+    返回 {"14": 缓冲余量, "15": 缓冲余量}；cfg 读不到回 {}。
+    """
+    try:
+        (iid_r, per_r, cap_r, _sr), (iid_p, per_p, cap_p, _sp), unit = \
+            _datacell_cfg(d)
+    except (TypeError, ValueError):
+        return {}
+    buf = d.get("surplus_datacell_info")
+    if not isinstance(buf, dict):
+        return {}
+    by_id = {str(it.get("item_id")): it
+             for it in d.get("item_with_user_info") or []}
+    out, touched = {}, False
+    for iid, per, cap, bkey in ((iid_r, per_r, cap_r, "base"),
+                                (iid_p, per_p, cap_p, "senior")):
+        row = by_id.get(str(iid))
+        if row is None:
+            continue
+        try:
+            base = int(row.get("last_recover_time") or 0)
+        except (TypeError, ValueError):
+            base = 0
+        if base <= 0:
+            continue                       # 旧档/首见：不起表（见 docstring）
+        cycles = max(0, (now - base) // unit)
+        try:
+            cached = int(buf.get(bkey) or 0)
+        except (TypeError, ValueError):
+            cached = 0
+        have = min(cap, cached + cycles * per)
+        buf[bkey] = have
+        row["last_recover_time"] = str(base + cycles * unit)
+        out[str(iid)] = have
+        touched = touched or cycles > 0
+    if touched:
+        ts = _datacell_clock(d)
+        if ts is not None and ts > 0:
+            d.setdefault("user_record", {})["last_datacell_change_time"] = str(ts)
+    return out
+
+
+def _dorm_analysis_settle(note):
+    """Dorm/data_analysis 与 _finish 共用的结算入口。
+
+    `state.mutate`（state.py:85-91）**无条件** save（重写整份 L1），所以先
+    state.load() 探测：枢纽缓冲容器 surplus_datacell_info 不是 dict 时直接回 {}，
+    连 mutate 都不进（不产生任何写盘）。这是本批端点「不落账」口径的落实点。
+    """
+    try:
+        probe = state.load()
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(probe.get("surplus_datacell_info"), dict):
+        return {}
+    return state.mutate(lambda d: _dorm_datacell_accrue(d, state.now()), note)
+
+
+def _dorm_fur_free_pair(d):
+    """当前**未占用**的 (家具实例 id, 静态家具 id)。
+
+    与 dorm_skin_to_gun 的 `_fur_reject`（handlers.py:33442-33478）同口径：
+    客户端把响应里的 (dorm_with_user_id, furniture_id) 当新家具 Add 进按实例 id
+    建键的 tBaseDatas，返回已存在的实例 id 会抛「数据中存在重复id！」并中断
+    SuccessJsonHandleData（crashlog.txt:13958-13966）；静态 id 取玩家第一件已有
+    家具（101 兜底），绝不回 0（Furniture::get_info(0) → NRE，
+    crashlog.txt:13657-13670）。失败档不落盘，所以实例 id 只能是 max(id)+1。
+    """
+    ids, static_fid = [], 101
+    rows = d.get("furniture_with_user_info") or []
+    if isinstance(rows, list):
+        for r in rows:
+            try:
+                ids.append(int(r.get("id") or 0))
+            except (TypeError, ValueError):
+                pass
+            try:
+                fid = int(r.get("furniture_id") or 0)
+            except (TypeError, ValueError):
+                fid = 0
+            if fid > 0 and static_fid == 101:
+                static_fid = fid
+    try:
+        ids.append(int(d.get("furniture_id_seq") or 0))
+    except (TypeError, ValueError):
+        pass
+    return (max(ids) + 1 if ids else 0), static_fid
+
+
+def _dorm_fur_fail():
+    """失败档响应：带一对合法且未占用的家具键（口径同 dorm_skin_to_gun 的
+    `_fur_reject`，handlers.py:33442-33478）。不落盘。"""
+    try:
+        cur = state.load()
+    except (OSError, ValueError):
+        cur = {}
+    nid, fid = _dorm_fur_free_pair(cur)
+    return {"status": 0, "dorm_with_user_id": nid, "furniture_id": fid}
+
+
+def _dorm_fur_alloc(d, poster):
+    """成功档：新分配一个家具实例（收纳库，dorm=0 / x,y=-1）并刷新图鉴，
+    返回 (实例 id, 静态家具 id)。
+
+    逐行同构 dorm_skin_to_gun 的持久化段（handlers.py:33527-33550）：实例 id
+    必须**每次新发**（复用已存在实例 id 会让客户端抛「数据中存在重复id！」）；
+    静态 id 取 5087.poster（_gift_poster_furniture 已保证落在 5015 表内），
+    poster 无效（礼物 201-214 共 14 行）时退回玩家第一件已有家具的静态 id。
+    """
+    rows = d.get("furniture_with_user_info")
+    if not isinstance(rows, list):
+        rows = []
+        d["furniture_with_user_info"] = rows
+    static_fid = poster
+    if static_fid <= 0:
+        static_fid = 101
+        for r in rows:
+            try:
+                fid = int(r.get("furniture_id") or 0)
+            except (TypeError, ValueError):
+                fid = 0
+            if fid > 0:
+                static_fid = fid
+                break
+    ids = []
+    for r in rows:
+        try:
+            ids.append(int(r.get("id") or 0))
+        except (TypeError, ValueError):
+            pass
+    try:
+        ids.append(int(d.get("furniture_id_seq") or 0))
+    except (TypeError, ValueError):
+        pass
+    next_id = (max(ids) + 1) if ids else 1
+    rows.append({"id": str(next_id), "dorm": "0", "x": -1, "y": -1,
+                 "furniture_id": str(static_fid)})
+    d["furniture_id_seq"] = next_id
+    _refresh_dorm_meta(d)
+    return next_id, static_fid
+
+
+@handler("Dorm/data_analysis")
+def dorm_data_analysis(uid, req):
+    """数据分析开始（Begin）。**信封 = 标准 JSON（'#'+gzip）**。
+
+    请求键：slot / input_level / number / quick
+      （`python tools/clsfields.py --exact RequestSquadDataAnalysisBegin` 本轮实跑 →
+      `F: slot, input_level, number, quick, listPrice, …`；listPrice 是本地价格不发；
+      键名口径见 handlers.py:33403-33406）。
+    响应键：**无**（requiredKeys 为空）——
+      `python tools/keyscan.py 110242 --all` 只输出
+      `== method 110242 va=0x293f7b0 size=0x138`（无键名），
+      `GF_META=memfix python tools/lit_slot.py --scan 110242` 只输出
+      `relocs in usage range: 249088`；方法体在磁盘上是密文，re2_dis 反出 0 条
+      指令 → 不编造键，回 {}（LitJson 缺键 get_Item 得 null / get_Int 得 0，
+      见 handlers.py:33418-33419 的实证）。
+    证据来源：`python tools/findmethod.py SquadDataAnalysis --all` →
+    RequestSquadDataAnalysisBegin.{Request midx=110241 / SuccessJsonHandleData
+    midx=110242}，方法名以 SuccessJsonHandleData 结尾 ⇒ 按项目定案判据走 JSON 信封。
+    结算：按同模块 Dorm/get_data_cell（handlers.py:27555）的模型把情报中心整周期
+    产量折进枢纽缓冲（_dorm_datacell_accrue：**不取走、不产 gain**）；不调
+    _refresh_dorm_meta —— 本端点不碰家具。
+    契约未实证处：Begin 是否真的与情报中心同一结算、响应是否被读取，实机验证后
+    再定形。
+    """
+    p = _dorm_analysis_req(req)
+    _dorm_analysis_settle("Dorm/data_analysis slot=%s lv=%s n=%s quick=%s"
+                          % (p["slot"], p["input_level"], p["number"],
+                             p["quick"]))
+    return {}
+
+
+@handler("Dorm/data_analysis_complete")
+def dorm_data_analysis_complete(uid, req):
+    """数据分析（分批）完成。**信封 = 标准 JSON**；**最小安全骨架**。
+
+    confidence=low：只有「命名对应」，无 URL 绑定实证。
+    请求键：quick / costNum（`python tools/clsfields.py --exact
+      RequestSquadDataAnalysisFinishPart` 本轮实跑 → `F: quick, costNum,
+      listPrice, …`；listPrice 本地不发）。解析后只进日志，不参与落账。
+    响应键：**无**。关键负面证据（本轮实跑）：
+      `python tools/keyscan.py 110254 --all` → `== method 110254
+      va=0x29416d0 size=0x8`（8 字节，无键名）；
+      `python tools/re2_dis.py 0x29416d0 6` → 只有一条无意义指令
+      （`ldff1w {z3.d}, p4/z, …`）⇒ SuccessJsonHandleData 是空存根，客户端这条
+      分支很可能被裁掉、没有真实入口。
+    证据来源：`python tools/findmethod.py SquadDataAnalysis --all` →
+    RequestSquadDataAnalysisFinishPart.{Request midx=110253 / SuccessJsonHandleData
+    midx=110254}；`tools/_simrecon_requrls_map.out:6` 有
+    'Dorm/data_analysis_complete' 字符串记录，但无法证明它就是 FinishPart 发的。
+    契约未实证，实机验证后再定形：回结构合法的 {}，**不落盘、不扣费、不发奖**。
+    """
+    p = _dorm_analysis_req(req)
+    state.log_note("Dorm/data_analysis_complete quick=%s costNum=%s"
+                   "（无入口实证，空实现）" % (p["quick"], p["costNum"]))
+    return {}
+
+
+@handler("Dorm/data_analysis_finish")
+def dorm_data_analysis_finish(uid, req):
+    """数据分析完成（Finish）。**信封 = 标准 JSON（'#'+gzip）**。
+
+    请求键：slot / quick（`python tools/clsfields.py --exact
+      RequestSquadDataAnalysisFinish` 本轮实跑 → `F: slot, quick, listPrice, …`；
+      listPrice 本地不发）。
+    响应键：**无**（requiredKeys 为空）——`python tools/keyscan.py 110245 --all`
+      本轮实跑 → `== method 110245 va=0x293fd38 size=0x144c`（无键名）；
+      `GF_META=memfix python tools/lit_slot.py --scan 110245` 无键输出；VA
+      0x293fd38 在磁盘上密文 → 回 {}，不编造键。
+    证据来源：`python tools/findmethod.py SquadDataAnalysis --all` →
+    RequestSquadDataAnalysisFinish.{Request midx=110244 / SuccessJsonHandleData
+    midx=110245}，方法名以 SuccessJsonHandleData 结尾 ⇒ 标准 JSON 信封。
+    结算：与 Dorm/data_analysis 共用 _dorm_datacell_accrue（口径同
+    Dorm/get_data_cell，handlers.py:27566-27641），**不取走**、不产 gain。
+    契约未实证处同 Begin：实机验证后再定形。
+    """
+    p = _dorm_analysis_req(req)
+    _dorm_analysis_settle("Dorm/data_analysis_finish slot=%s quick=%s"
+                          % (p["slot"], p["quick"]))
+    return {}
+
+
+@handler("Dorm/data_analysis_finish_all")
+def dorm_data_analysis_finish_all(uid, req):
+    """数据分析「全部完成」。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：`python tools/findmethod.py SquadDataAnalysis --all` 本轮实跑 →
+    `RequestSquadDataAnalysisFinishAll.{Request midx=110247 /
+    **SuccessHandleData** midx=110248}` —— 方法名**不带 Json**，按项目已定案判据
+    （SuccessHandleData → WWW::get_text → ConnectionController::CheckONE，只认
+    解密结果 "[]"，见 handlers.py:5869-5872）⇒ 必须 return [] 且登记
+    gfserver.PLAIN_ACK_ROUTES（本文件不改 gfserver.py，由脚本统一接线）。
+    请求键：**无**（`python tools/clsfields.py --exact
+    RequestSquadDataAnalysisFinishAll` 本轮实跑 → 只有 `listPrice` 与 Hotfix 槽）。
+    响应键：**无**（明文 ack 无响应体）。
+    同族明文 ack 先例：Dorm/changeSkin（handlers.py:27429-27431）、Dorm/share
+    （handlers.py:27410-27413）、Dorm/skinRead（server/gfserver.py:975）。
+    """
+    return []
+
+
+@handler("Dorm/getDrawEvent")
+def dorm_get_draw_event(uid, req):
+    """抽奖活动数据（DrawEvent）。**信封 = 标准 JSON（'#'+gzip）**。
+
+    请求键：missiongroupid（`python tools/clsfields.py --exact RequestDrawEvent`
+      本轮实跑 → `F: missiongroupid, jsonData, …`；小写命名符合「字段名即 JSON
+      键」口径，jsonData 是本地容器不发）。
+    响应键：**无**（requiredKeys 为空）——`python tools/keyscan.py 109472 --all`
+      本轮实跑 → `== method 109472 va=0x1c67ca0 size=0x8`；
+      `python tools/re2_dis.py 0x1c67ca0 6` → `add x0, x0, #0x10` /
+      `b #0x35a74c0` 等跳板（目标 0x35a74c0 是编译器生成的 async 状态机，本轮
+      未追键名）⇒ 回 {}，不编造键。
+    证据来源：`python tools/findmethod.py RequestDrawEvent --all` →
+    RequestDrawEvent.{Request midx=109471 / SuccessJsonHandleData midx=109472}。
+    **风险**：`tools/_simrecon_requrls_map.out:145`（static+0x490）只证明字符串
+    存在，与 RequestDrawEvent 的绑定未实证；若实机发现客户端对根做 foreach
+    （需要数组），改回 []。
+    """
+    return {}
+
+
+@handler("Dorm/openRed")
+def dorm_open_red(uid, req):
+    """宿舍红包（开）。**信封 = 标准 JSON**；**最小安全骨架**（取证失败）。
+
+    取证（本轮实跑，全部为空）：
+      · `python tools/findmethod.py OpenRed` → `# hits=0`；
+      · 契约给出：遍历 metadata 全类型名（正则 openred|sharered|redpacket|
+        hongbao|packet）无任何 Request* 类命中（本轮未复跑该遍历，按契约材料引用）；
+      · L1 顶层键按 'red' 扫描无命中（本轮以 .tmp/acc/l1.json 实跑）；
+      · 唯一记录：`tools/_simrecon_requrls_map.out:166` static+0x538
+        slot=0x7979478 'Dorm/openRed'。
+    请求键 / 响应键：均无证据（requiredKeys 为空）。
+    契约未实证，实机验证后再定形：回结构合法的 {}，**不落盘、不发奖**。
+    若实现后发现客户端走 CheckONE（SuccessHandleData），须改明文 [] 并登记
+    PLAIN_ACK_ROUTES。
+    """
+    return {}
+
+
+@handler("Dorm/receiveSangvisFavor")
+def dorm_receive_sangvis_favor(uid, req):
+    """宿舍点击收铁血好感（与 Dorm/receive_favor 成对）。**信封 = 标准 JSON**。
+
+    同族实证（confidence=high）：
+      · dorm_receive_favor（handlers.py:36840-36871）的 docstring 明写「宿舍点击
+        收好感（与 Dorm/receiveSangvisFavor 成对）」；增量 =
+        game_config favor_click（2500，server/data/stc/game_config_info.json 本轮
+        实跑确认存在该 parameter_name） × can_click，收完置 can_click="0"，
+        封顶走 _favor_add（handlers.py:31361，favor_toplimit）。
+      · 查行方式仿 dorm_gift_to_sangvis（handlers.py:33677-33683）：遍历
+        sangvis_with_user_info 按 id 找行（L1 实测 122 行，行内确有 can_click 键）。
+    请求键：**未实抓**（receive_favor 自身注释也承认「请求体未实抓，id 从三处取」），
+      故按 sangvis_with_user_id / sangvis_id / gun_id 三键兜底。
+    响应键：按同族形状给 {"status": 1/0}（Dorm/receive_favor、Dorm/giftToGun 同形）
+      + add_favor / all_favorup_sangvis（Dorm/giftToSangvis 的形状，
+      handlers.py:33717-33720）——DormController::SettleDormFavor 按**绝对** favor
+      刷新（见 Dorm/change 注释 handlers.py:1126-1135）。本会话无该方法反汇编
+      证据，故 requiredKeys 仍为空。
+    """
+    key = str(req.get("sangvis_with_user_id") or req.get("sangvis_id")
+              or req.get("gun_id") or "")
+    add = _game_config_int("favor_click", 2500)
+
+    def apply(d):
+        row = None
+        for s in d.get("sangvis_with_user_info") or []:
+            if str(s.get("id")) == key:
+                row = s
+                break
+        if row is None:
+            return None
+        try:
+            clicks = int(row.get("can_click") or 0)
+        except (TypeError, ValueError):
+            clicks = 0
+        if clicks <= 0:
+            return None
+        _favor_add(row, add * clicks)
+        row["can_click"] = "0"
+        try:
+            favor_now = int(row.get("favor") or 0)
+        except (TypeError, ValueError):
+            favor_now = 0
+        return {"add": add * clicks, "favor": favor_now}
+
+    out = state.mutate(apply, "Dorm/receiveSangvisFavor sv=%s" % key)
+    if out is None:
+        return {"status": 0}
+    state.log_note("Dorm/receiveSangvisFavor sv=%s favor+%d"
+                   % (key, int(out.get("add") or 0)))
+    try:
+        sv_id = int(key)
+    except (TypeError, ValueError):
+        sv_id = 0
+    return {"status": 1,
+            "add_favor": int(out.get("add") or 0),
+            "all_favorup_sangvis": [{"sangvis_with_user_id": sv_id,
+                                     "favor_afteradd": int(out.get("favor") or 0)}]}
+
+
+@handler("Dorm/set_notice")
+def dorm_set_notice(uid, req):
+    """宿舍留言/看板设置。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源（confidence=high）：
+      · `python tools/findmethod.py SetDormNotice --all` 本轮实跑 →
+        RequestSetDormNotice.{Request midx=110159 / **SuccessHandleData**
+        midx=110160} —— 方法名**不带 Json** ⇒ 明文 ack（CheckONE 只认 "[]"），
+        必须 return [] 且登记 gfserver.PLAIN_ACK_ROUTES（脚本统一接线）。
+      · 请求键：`python tools/clsfields.py --exact RequestSetDormNotice` 本轮实跑 →
+        `F: notice, openNotice, is_show_commander, is_use_commander, …`。
+      · 强交叉证据：Friend/dormInfo 的响应就发
+        `"notice": {"is_view_notice": "1", "notice": ""}` 与
+        is_show_commander / is_use_commander（handlers.py:1040-1042），四个键名与
+        类字段精确对应。
+      · 明文 ack 先例：Dorm/changeSkin（handlers.py:27429-27431）、Dorm/share
+        （handlers.py:27410-27413）。
+    响应键：无（明文 ack 无响应体）。
+    落账：契约 reuse 指定「写 user_record/dorm 行的 notice 字段」，故主落点是
+    `user_record.dorm`（L1 实测 user_record 下无 dorm 键，本轮按需新建；值直接
+    取请求原文，不编造）。同时镜像进 L1 顶层自用块 dorm_notice_info 作留档。
+    注意：客户端**当前不读**这两块——Friend/dormInfo 仍硬编码
+    notice / is_show_commander / is_use_commander（handlers.py:1040-1042），
+    本批未接线（Friend/ 模块不在本 ask 范围），见 ImplResult.open。
+    """
+    def apply(d):
+        info = d.get(DORM_NOTICE_KEY)
+        if not isinstance(info, dict):
+            info = d[DORM_NOTICE_KEY] = {}
+        info["user_id"] = str(state.ui(d).get("id") or "")
+        rec = d.setdefault("user_record", {})
+        dorm_row = rec.get("dorm")
+        if not isinstance(dorm_row, dict):
+            dorm_row = rec["dorm"] = {}
+        for k in ("notice", "openNotice", "is_show_commander",
+                  "is_use_commander"):
+            if k in req:
+                val = str(req.get(k))
+                info[k] = val
+                dorm_row[k] = val
+        return len(info)
+
+    state.mutate(apply, "Dorm/set_notice")
+    return []
+
+
+@handler("Dorm/shareRed")
+def dorm_share_red(uid, req):
+    """分享红包。**信封 = 标准 JSON**；**最小安全骨架**（取证失败）。
+
+    取证（本轮实跑）：`python tools/findmethod.py ShareRed` → `# hits=0`。
+    唯一疑似类 RequestShareReward（`python tools/findmethod.py ShareReward --all`
+    本轮实跑 → Request midx=110186 / SuccessJsonHandleData midx=110187；
+    `python tools/clsfields.py --exact RequestShareReward` → 零业务字段）只是命名
+    相近（「分享奖励」vs「分享红包」），**无绑定实证**。
+    唯一记录：`tools/_simrecon_requrls_map.out:146` 'Dorm/shareRed'。
+    请求键 / 响应键：均无证据（requiredKeys 为空）。
+    契约未实证，实机验证后再定形：回结构合法的 {}，**不落盘、不发奖**。
+    若后续证实它就是 RequestShareReward，JSON 判据成立可保持空壳；若证实走
+    SuccessHandleData，须改明文 [] 并登记 PLAIN_ACK_ROUTES。
+    """
+    return {}
+
+
+@handler("Dorm/skinToNpc")
+def dorm_skin_to_npc(uid, req):
+    """给 NPC 送装扮礼物（RequestSendGiftToNpc）。**信封 = 标准 JSON**。
+
+    证据来源：`python tools/findmethod.py SendGiftToNpc --all` 本轮实跑 →
+    RequestSendGiftToNpc.{Request midx=110146 / SuccessJsonHandleData midx=110147 /
+    <SuccessJsonHandleData>b__5_0 midx=110148}；方法名以 SuccessJsonHandleData
+    结尾 ⇒ 标准 JSON 信封。路由字符串见
+    `tools/_simrecon_requrls_map.out:278`。
+    请求键：`python tools/clsfields.py --exact RequestSendGiftToNpc` 本轮实跑 →
+    `F: gift, mChangeSkinRepeat, isNewSkin, …`（后两个是响应回填的本地态，不发）；
+    **实际 JSON 键名未实抓**（对比同族 Dorm/skinToGun 的实抓三键
+    item_id/gun_with_user_id/num，handlers.py:33403-33406），故按
+    item_id / npc_id / num 多键兜底，并支持 gift 本身是
+    {"item_id","npc_id","num"} 对象（字段名 gift 是容器）。
+    响应键：`python tools/keyscan.py 110147 --all` 无键名输出、
+    `python tools/re2_dis.py 0x35657ec 16` 只反出 CanvasGroup::set_alpha 的存根 ⇒
+    requiredKeys 留空，键名按同族形状给。
+    主体仿 dorm_skin_to_gun（handlers.py:33402）：5087 装扮礼物（skin 列>0）才受理
+    → 先扣 gift_with_user_info 库存（不足/缺行 → 零改动）→ 未拥有 add_skin、
+    已拥有黑卡本体 +1（INDEX_SKIN_CONTRACT §7.3）→ 按 5087.poster 发海报家具实例。
+    **所有**返回（含失败档）都带合法的 (dorm_with_user_id, furniture_id)：同族
+    RequestSendGift.SuccessJsonHandleData(0x2629434) 缺键按 0 解析 →
+    Furniture::get_info(0) NRE 白屏（crashlog.txt:13657-13670），本端点若复用同一
+    响应解析必须同样带这两个键（handlers.py:33411-33425）。
+    未做：NPC 好感 —— L1 顶层键与 server/data/stc 都没有 npc 表（本轮实跑：L1
+    无 npc* 键），npc_id 无法校验，故只落礼物/皮肤/海报，不写任何 npc 好感。
+    """
+    gift = req.get("gift")
+    src = dict(req)
+    if isinstance(gift, dict):
+        # gift 是对象时以对象内的键为准，请求顶层键兜底（键名未实抓）
+        for k, v in gift.items():
+            src.setdefault(k, v)
+
+    def _pick(*names):
+        for n in names:
+            v = src.get(n)
+            if v not in (None, ""):
+                return v
+        return None
+
+    try:
+        item_id = int(_pick("item_id", "gift_id") or 0)
+        raw_num = _pick("num", "number")
+        num = 1 if raw_num in (None, "") else int(raw_num)
+    except (TypeError, ValueError):
+        return _dorm_fur_fail()
+    if num < 1:
+        return _dorm_fur_fail()
+    npc_key = str(_pick("npc_id", "npc_with_user_id", "id") or "")
+    if _gift_favor(item_id) is None:
+        return _dorm_fur_fail()          # 5087 无该行：不白送、不扣货
+    skin = _gift_skin(item_id)
+    if not skin:
+        return _dorm_fur_fail()          # 非装扮礼物：客户端本应走 giftToGun
+    poster = _gift_poster_furniture(item_id)
+    meta = {"id": 0, "fid": 0}
+
+    def apply(d):
+        if not _gift_consume(d, item_id, num):
+            return None
+        skins = d.get("skin_with_user_info")
+        if isinstance(skins, dict) and str(skin) in skins:
+            state.add_item(d, ITEM_SKIN_EXCHANGE, 1)
+            _sync_blackcard_mirror(d)
+        else:
+            state.add_skin(d, skin)
+        nid, fid = _dorm_fur_alloc(d, poster)
+        meta["id"], meta["fid"] = nid, fid
+        return {"skin": skin}
+
+    out = state.mutate(apply, "Dorm/skinToNpc npc=%s item=%d num=%d skin=%d"
+                       % (npc_key, item_id, num, skin))
+    if out is None:
+        return _dorm_fur_fail()
+    d = state.load()
+    return {"gift_with_user_info": d.get("gift_with_user_info", []),
+            "item_with_user_info": d.get("item_with_user_info", []),
+            "skin_with_user_info": d.get("skin_with_user_info", {}),
+            "user_info": state.ui(d),
+            "dorm_with_user_id": int(meta["id"]),
+            "furniture_id": int(meta["fid"])}
+
+
+@handler("Dorm/squadGuideFinish")
+def dorm_squad_guide_finish(uid, req):
+    """编队引导奖励领取。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：`python tools/findmethod.py GuideFinishPrize --all` 本轮实跑 →
+    RequestGuideFinishPrize.{Request midx=109797 / **SuccessHandleData**
+    midx=109798} —— 方法名**不带 Json** ⇒ 明文 ack（CheckONE 只认 "[]"），必须
+    return [] 且登记 gfserver.PLAIN_ACK_ROUTES（脚本统一接线）。
+    请求键：drawEventId（`python tools/clsfields.py --exact
+    RequestGuideFinishPrize` 本轮实跑 → 唯一业务字段）。
+    响应键：无（明文 ack 无响应体）。
+    风险：类名 GuideFinish* 与路由 squadGuideFinish 语义相近，但 URL 绑定未实证
+    （`tools/_simrecon_requrls_map.out:503` 只有字符串记录）；同族旁证
+    RequestMissionGuide 只有 Request、没有 Success* 方法（`python tools/
+    findmethod.py MissionGuide --all` 仅 2 条），已排除。
+    落账：把 drawEventId 记进 L1 自用块 dorm_guide_finish_info（去重；客户端不读
+    该块，响应无体）。引导进度本身的形状参照 Index/guide 的 guide_info
+    （handlers.py:37099-37136），但本端点没有 guide 串可写，故只记领取痕迹。
+    """
+    raw = req.get("drawEventId")
+    eid = str(raw) if raw not in (None, "") else ""
+
+    def apply(d):
+        info = d.get(DORM_GUIDE_FINISH_KEY)
+        if not isinstance(info, dict):
+            info = d[DORM_GUIDE_FINISH_KEY] = {}
+        info["user_id"] = str(state.ui(d).get("id") or "")
+        got = info.get("draw_event_ids")
+        if not isinstance(got, list):
+            got = info["draw_event_ids"] = []
+        if eid and eid not in got:
+            got.append(eid)
+        return len(got)
+
+    state.mutate(apply, "Dorm/squadGuideFinish drawEventId=%s" % eid)
+    return []
+
+
+# ================================================================ Commander 族 7 条（2026-11-19）
+#
+# 与上三段（「路由覆盖补齐」「Gun 族 12 条补齐」「Dorm 族 11 条补齐」）同理：
+# 集中追加在文件末尾，避免与并行工作流在文件上部的编辑冲突。
+#
+# 信封判据（同前段，来自运行时 dump 反汇编的规律）：
+#   SuccessHandleData      → WWW::get_text → ConnectionController::CheckONE
+#                            （只认明文 "[]"/"1"）→ handler 必须 return []
+#                            且路由名进 gfserver.PLAIN_ACK_ROUTES
+#   SuccessJsonHandleData  → JsonWWWResultHandler → '#'+gzip 加密 JSON 信封
+# 本段 7 条里 6 条是 SuccessHandleData（明文 ack），只有 getColor 是 JSON。
+#
+# 证据来源（各 handler docstring 逐条引用）：
+#   tools/_simrecon_requrls_map.out:369-374 / :435 —— 7 条路由字符串
+#   本 ask 附带的 meta/VA：类 RequestCommanderGender(95550-95552) /
+#   RequestSetCommanderEmoji(95553-95555) / RequestSaveCommanderDressed
+#   (95556-95558) / RequestSaveCommanderPreset(95559-95561) /
+#   RequestUseCommanderPreset(95562-95564) / RequestUseColorant(95565-95567) /
+#   RequestUnLockCommanderEffect(95768-95770)，以及 dis_one.py 对 95563/95566/
+#   95567 的反汇编窗口。
+#
+# L1 落点（本档 .tmp/dev/l1.json 实测，11 键）：
+#   commander_with_user_info = {user_id, commander_emoji, commander_title,
+#   dressed, preset1..preset4, fail_num, is_init_effect, gender}（全字符串）；
+#   commander_uniform_info = [{user_id, commander_uniform_id, color_get:[int],
+#   get_color_num:"str", create_time}]（33 行，行结构同 handlers.py:4946-4952
+#   的 _grant_package 制服分支，建行代码在 5034-5036；行号 2026-11-20 校正，
+#   原引用 4718-4722 因文件上部并行插入已漂移）。
+#   读取口径：_self_commander_info（handlers.py:28227）把 cw 的
+#   commander_emoji/commander_title/dressed/preset1..4 补进 commander_info。
+#
+# 注意：本段**不**修改 gfserver.py；明文 ack 路由由脚本统一接进
+# PLAIN_ACK_ROUTES（见本批 ImplResult.plainAcks）。
+COMMANDER_INFO_KEY = "commander_with_user_info"
+COMMANDER_UNIFORM_KEY = "commander_uniform_info"
+COMMANDER_PRESET_SLOTS = (1, 2, 3, 4)
+
+
+def _commander_info_row(d):
+    """L1 的 commander_with_user_info 单行（dict；缺失/类型不对则建新行）。
+
+    官方 L1 与 samples.json Index/index 里它都是**单行对象**而不是数组
+    （tools/savepack/official_baseline.json 的 Index/index 响应同名键 11 键
+    全空串），_self_commander_info（handlers.py:28227-28235，按 dict 读 cw
+    后把键补进 commander_info）也是按 dict 读，
+    所以这里统一按 dict 建容器。
+    """
+    cw = d.get(COMMANDER_INFO_KEY)
+    if not isinstance(cw, dict):
+        cw = d[COMMANDER_INFO_KEY] = {}
+    return cw
+
+
+def _commander_uniform_row(d, uniform_id):
+    """按 commander_uniform_id 找 commander_uniform_info 行（找不到回 None）。
+
+    表是**行数组**（handlers.py:4946-4952 _grant_package 制服分支的建行口径、
+    本档 33 行实测；原引用 4713-4722 因并行插入已漂移，2026-11-20 校正），
+    元素键 user_id/commander_uniform_id/color_get/get_color_num/create_time。
+    uniform_id 用字符串比较（实测行里是字符串 "1010"/"2820"）。
+    """
+    key = str(uniform_id or "")
+    if not key:
+        return None
+    for row in d.get(COMMANDER_UNIFORM_KEY) or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("commander_uniform_id")) == key:
+            return row
+    return None
+
+
+@handler("Commander/changeGender")
+def commander_change_gender(uid, req):
+    """改指挥官性别。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:369
+        `static+0xb90 'Commander/changeGender'`；
+      · 请求键 `gender`：类 RequestCommanderGender（meta 95550-95552，
+        findmethod.py midx=109384/109385/109386）；keyscan.py 95551 打出
+        `ldr x1,[x8] ; 'gender'` + JsonData/get_Item KEY 'gender'；
+      · 信封：方法名以 SuccessHandleData 结尾 ⇒ WWW::get_text → CheckONE
+        （只认 "[]"），必须 return [] 且登记 PLAIN_ACK_ROUTES。
+    响应键：无（明文 ack 无响应体）。
+    落账：L1 commander_with_user_info.gender（本档实测 'gender':'1'），并镜像
+    user_info.gender —— 两者实测同值，且 _self_friend_record 就是按
+    `fi.gender or ui.gender` 读（handlers.py:28289；原引用 27954 已漂移，
+    2026-11-20 校正）。值域按实测只认 0/1，
+    其它值不落库（不猜官方枚举）。
+    """
+    _ensure_plain_ack("Commander/changeGender")
+    gender = _fi_int(req.get("gender"), -1)
+    if gender not in (0, 1):
+        state.log_note("Commander/changeGender 值 %r 不在实测值域 0/1，不落库"
+                       % (req.get("gender"),))
+        return []
+
+    def apply(d):
+        _commander_info_row(d)["gender"] = str(gender)
+        state.ui(d)["gender"] = str(gender)
+        return gender
+
+    state.mutate(apply, "Commander/changeGender gender=%d" % gender)
+    return []
+
+
+@handler("Commander/changeEmoji")
+def commander_change_emoji(uid, req):
+    """改指挥官表情。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:370
+        `static+0xb98 'Commander/changeEmoji'`；
+      · 请求键 `emoji_id`：类 RequestSetCommanderEmoji（meta 95553-95555），
+        keyscan.py 95554 打出 'emoji_id' + JsonData/get_Item KEY 'emoji_id'；
+        clsfields.py --exact RequestSetCommanderEmoji 字段 `F: emoji`
+        （**字段名 emoji ≠ JSON 键 emoji_id**，按 keyscan 的键名走）；
+      · 信封：SuccessHandleData ⇒ 明文 ack。
+    响应键：无。
+    落账：L1 commander_with_user_info.commander_emoji（本档实测 '11'，另一
+    存档实测 '2'；_self_commander_info 在 handlers.py:28234 把它补进
+    commander_info，原引用 27899 已漂移，2026-11-20 校正）。emoji_id 取 int（客户端字段是 int，见 keyscan 的
+    get_Item + Write(int) 口径），负数不落库。
+    """
+    _ensure_plain_ack("Commander/changeEmoji")
+    emoji = _fi_int(req.get("emoji_id"), -1)
+    if emoji < 0:
+        state.log_note("Commander/changeEmoji emoji_id=%r 无法解析，不落库"
+                       % (req.get("emoji_id"),))
+        return []
+
+    def apply(d):
+        _commander_info_row(d)["commander_emoji"] = str(emoji)
+        return emoji
+
+    state.mutate(apply, "Commander/changeEmoji emoji=%d" % emoji)
+    return []
+
+
+@handler("Commander/changeDressed")
+def commander_change_dressed(uid, req):
+    """保存指挥官装扮。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    ⚠ 契约未实证，实机验证后再定形（本批 confidence=low）：
+      · 路由：tools/_simrecon_requrls_map.out:371
+        `static+0xba0 'Commander/changeDressed'`；
+      · 类 RequestSaveCommanderDressed（meta 95556-95558），clsfields.py
+        --exact 字段 `F: dressed`；SuccessHandleData ⇒ 明文 ack 已定案；
+      · **请求键名未取证**：Request 方法体（meta 95557 va=0x282f7ec）在 .so
+        里是密文 —— lit_slot.py --scan 95557 / dis_one.py 95557 只打出方法名
+        无指令，dis_mem.py 的窗口（so_tail_mem.bin，MEM_BASE=0x37f8000，
+        160KB）不含该 VA。按 ask 要求留空，不编键名。
+    请求键：无（契约 requiredKeys=[]，本实现不解析任何键）。
+    响应键：无。
+    落账：**不落库**。落库点是 L1 commander_with_user_info.dressed（本档实测
+    '1112:,2920:1,1131:,3640:2,1151:,0'，逗号分隔 'uniformId:colorId'），但
+    拿不到请求键名就无法判断客户端发的是整串还是别的形状 —— 写错键等于用
+    脏数据覆盖玩家装扮。等实机抓包定键名后再补落库。
+    """
+    _ensure_plain_ack("Commander/changeDressed")
+    state.log_note("Commander/changeDressed 收到请求（键名未取证，本实现只回 ack）"
+                   " req=%r" % (str(req)[:200],))
+    return []
+
+
+@handler("Commander/savePreset")
+def commander_save_preset(uid, req):
+    """保存指挥官装扮预设。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    ⚠ 契约未实证，实机验证后再定形（本批 confidence=low）：
+      · 路由：tools/_simrecon_requrls_map.out:372
+        `static+0xba8 'Commander/savePreset'`；
+      · 类 RequestSaveCommanderPreset（meta 95559-95561），clsfields.py
+        --exact 字段 `F: preset, index`；调用点
+        CommanderPresetListController::SaveCommanderPresetRequest
+        （meta 53659 va=0x3cc4a4c）反汇编可见 new RequestSaveCommanderPreset
+        后 b 到 0x2732d94 发送；SuccessHandleData ⇒ 明文 ack 已定案；
+      · **请求键名未取证**：Request 方法体（meta 95560 va=0x282fc5c）同样是
+        密文（dis_one / keyscan / lit_slot --scan 均无指令输出）。
+    请求键：无（契约 requiredKeys=[]）。
+    响应键：无。
+    落账：**不落库**。落库点是 L1 commander_with_user_info.preset1..preset4
+    （_self_commander_info 在 handlers.py:28235 读，原引用 27900 已漂移
+    2026-11-20 校正，本档实测 preset1=
+    '1112:,1120:,1132:,1140:,1152:,0'，preset2-4 空串）。虽然字段名
+    preset/index 提示「槽位 + 串」，但 JSON 键名未知、槽位编号口径未知
+    （1 起还是 0 起），按 Gun/preset（handlers.py:34376，覆盖同号旧行；原
+    引用 34041 已漂移，2026-11-20 校正）的
+    写法照抄会把预设写进错误槽 —— 等键名实证后再补。
+    """
+    _ensure_plain_ack("Commander/savePreset")
+    state.log_note("Commander/savePreset 收到请求（键名未取证，本实现只回 ack）"
+                   " req=%r" % (str(req)[:200],))
+    return []
+
+
+@handler("Commander/usePreset")
+def commander_use_preset(uid, req):
+    """应用指挥官装扮预设。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:373
+        `static+0xbb0 'Commander/usePreset'`；
+      · 请求键 `pos`：类 RequestUseCommanderPreset（meta 95562-95564），
+        dis_one.py 95563 完整反汇编：0x2375494 adrp+ldr 取槽
+        0x7af8000+0x3d0 = 'pos' → 0x23754a8 JsonWriter::WritePropertyName →
+        0x23754ac 读 [x19+0x38] (int) → 0x23754cc JsonWriter::Write →
+        0x23754e8 WriteObjectEnd ⇒ 请求体 {"pos":<int>}；keyscan.py 95563 亦
+        打出 KEY 'pos'。**字段名是 index 但 JSON 键是 pos**，不按字段名猜；
+      · 信封：SuccessHandleData ⇒ 明文 ack。
+    响应键：无。
+    落账：把 presetN（N=pos，1..4）搬到 commander_with_user_info.dressed。
+    ⚠ 这段「搬哪个字段」是**形状推断**：dressed 与 presetN 在本档实测同为
+    逗号分隔的 'uniformId:colorId' 串（dressed '1112:,2920:1,1131:,3640:2,
+    1151:,0' vs preset1 '1112:,1120:,1132:,1140:,1152:,0'），且预设的语义
+    就是「存/取装扮」，故应用预设 = 用预设串覆盖 dressed；pos 不在 1..4 或
+    该槽为空串时不动 L1（不写空串把玩家装扮清空）。
+    """
+    _ensure_plain_ack("Commander/usePreset")
+    pos = _fi_int(req.get("pos"), 0)
+    if pos not in COMMANDER_PRESET_SLOTS:
+        state.log_note("Commander/usePreset pos=%r 不在 1..4，不落库"
+                       % (req.get("pos"),))
+        return []
+
+    def apply(d):
+        cw = _commander_info_row(d)
+        src = str(cw.get("preset%d" % pos) or "")
+        if not src:
+            return None                      # 空槽：不动 dressed
+        cw["dressed"] = src
+        return pos
+
+    used = state.mutate(apply, "Commander/usePreset pos=%d" % pos)
+    if used is None:
+        state.log_note("Commander/usePreset pos=%d 预设槽为空，保持 dressed 不变"
+                       % pos)
+    return []
+
+
+@handler("Commander/getColor")
+def commander_get_color(uid, req):
+    """取用/解锁指挥官制服染色。**信封 = 标准 JSON**（'#'+gzip）。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:374
+        `static+0xbb8 'Commander/getColor'`；
+      · 类 RequestUseColorant（meta 95565-95567），clsfields.py --exact 字段
+        `F: uniformID, type, color, jsonData`；方法名以 SuccessJsonHandleData
+        结尾 ⇒ 标准 #+gzip JSON 信封；
+      · 请求键：dis_one.py 95566 三次 JsonWriter::WritePropertyName，槽值分别
+        'uniform_id'(0x237502c) / 'type'(0x2375078) / 'color'(0x23750d0)
+        ⇒ {"uniform_id":…, "type":…, "color":…}（uniform_id 是字符串，实测
+        制服行 commander_uniform_id 为 "1010" 这类串）；
+      · 响应键 `color`（requiredKeys）：dis_one.py 95567 在 0x2375254 对参数
+        x1（响应 JsonData）调 JsonData::Contains('color')，命中分支取
+        [x19+0x3c] 比较 —— 客户端**无条件读 'color'**，缺键会 KeyNotFound。
+    响应：{"color": <int>}，值 = 请求里的 color 回显（客户端只拿它做比对，
+    服务端无其它颜色状态可回，不编造颜色 id）。
+    落账：把 color 去重追加进该制服行的 color_get（int 数组，本档实测
+    [2,4,1] / [0,2]），行结构同 handlers.py:4946-4952（原引用 4718-4722 已
+    漂移，2026-11-20 校正）。
+    **不动 get_color_num**：实测它与 color_get 长度不相等（2820 行
+    color_get=[0,2] 而 get_color_num="0"；2920 行 [2,4,1] 而 "2"），语义
+    （染色剂余量？已用次数？）未取证，按契约不编造字段值。
+    type 的语义（解锁/使用）未实证：本实现只做颜色集合去重追加，不按 type
+    分支，也不扣道具（染色剂 id 未知，宁可不扣也不错扣）。
+    """
+    uniform_id = str(req.get("uniform_id") or "")
+    color = _fi_int(req.get("color"), -1)
+    if color < 0:
+        state.log_note("Commander/getColor color=%r 无法解析，按 0 回显"
+                       % (req.get("color"),))
+        color = 0
+
+    def apply(d):
+        row = _commander_uniform_row(d, uniform_id)
+        if row is None:
+            return None
+        got = row.get("color_get")
+        if not isinstance(got, list):
+            got = row["color_get"] = []
+        if color not in got:
+            got.append(color)
+        return len(got)
+
+    n = state.mutate(apply, "Commander/getColor uniform=%s type=%r color=%d"
+                           % (uniform_id, req.get("type"), color))
+    if n is None:
+        state.log_note("Commander/getColor uniform=%s 不在 commander_uniform_info"
+                       "（只回 color，不落库）" % uniform_id)
+    return {"color": color}
+
+
+@handler("Commander/unClockEffect")
+def commander_unclock_effect(uid, req):
+    """解锁指挥官特效。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:435
+        `static+0xda0 'Commander/unClockEffect'`；
+      · 类 RequestUnLockCommanderEffect（meta 95768-95770），clsfields.py
+        --exact 字段 `F: effectId`；keyscan.py 95769 打出
+        `ldr x1,[x8] ; 'effect_item_id'` + JsonData/get_Item KEY
+        'effect_item_id'（**JSON 键 effect_item_id ≠ 字段名 effectId**）；
+        SuccessHandleData ⇒ 明文 ack；
+      · 写法参照 Gun/offSpecialEffect（handlers.py:3047）：单字段写 + 明文 []。
+    响应键：无。
+    落账：L1 commander_with_user_info.is_init_effect（本档实测 '1'）。
+    L1 里没有「已解锁特效列表」这类容器（本轮实跑 l1 无 effect* 键），
+    effect_item_id 无从落账，故只置 is_init_effect="1"（唯一实测值），并把
+    effect_item_id 写日志留档 —— 不凭空造特效集合。
+    """
+    _ensure_plain_ack("Commander/unClockEffect")
+    eff = str(req.get("effect_item_id") or "")
+
+    def apply(d):
+        _commander_info_row(d)["is_init_effect"] = "1"
+        return "1"
+
+    state.mutate(apply, "Commander/unClockEffect effect_item_id=%s" % eff)
+    state.log_note("Commander/unClockEffect effect_item_id=%s -> is_init_effect=1"
+                   % eff)
+    return []
+
+
+# ================================================================ Index 族 28 条补齐（2026-11-19）
+#
+# 与上两段同理，集中追加在文件末尾：并行工作流在改本文件上部，末尾追加避免
+# 编辑冲突，后续整理再按模块搬迁。
+#
+# 信封判据（同上段，来自运行时 dump 反汇编实证的规律）：
+#   SuccessHandleData      → WWW::get_text → ConnectionController::CheckONE
+#                            （0x27ab950，只认明文 "[]"/"1"）→ 必须 return []
+#                            且登记 gfserver.PLAIN_ACK_ROUTES（本段不自行接线，
+#                            由接线脚本统一写入，见各 docstring 末行）
+#   SuccessJsonHandleData  → JsonWWWResultHandler → '#'+gzip 加密 JSON 信封
+#
+# 本轮实跑过的取证命令（复核用，工具在 tools/）：
+#   python -I tools/keyscan.py <meta>            # 按「最近一次定义」跟踪寄存器读键
+#   python -I tools/dis_one.py <meta> [--max N]  # 按 VA 反汇编方法体
+#   grep -n "Index/" tools/_simrecon_requrls_map.out   # 路由 ↔ RequestUrls 静态槽
+#
+# 路由槽位核对（tools/_simrecon_requrls_map.out，本轮 grep 实跑输出）：
+#   0xb8 buyerAge:22 / 0x120 modName:35 / 0x128 transferZone:36 /
+#   0x3f8 getGunCollect:126 / 0x408 sendGift:128 / 0x448 recoverBp:136 /
+#   0x478 ifNewMail:142 / 0x488 setMailLock:144 / 0x540 japanGem:167 /
+#   0x550 recoverResource:169 / 0x560 setUserName:171 / 0x568 login:172 /
+#   0x578 getTime:174 / 0x580 update:175 / 0x780 checkOrder:239 /
+#   0x848 logCheatContent:264 / 0x870 bannerEvent:269 / 0x8d8 changeAdjutant:282 /
+#   0x8f0 rankGuns:285 / 0x968 tips:300 / 0x9d8 cheat:314 /
+#   0xa98 bingGetGameSign:338 / 0xc88 quickFix:400 / 0xcd0 antiIndulgenceChange:409 /
+#   0xcd8 heartBeat:410 / 0xdf8 sevenAttendance:446 / 0xe38 noticeRead:454 /
+#   0xf40 questionnaire:487
+
+
+def _index_game_sign(uid):
+    """绑定类端点的确定性凭据串（按 uid 派生，源码里没有任何密钥字面量）。
+
+    客户端把 `game_sign` 当**不透明字符串**存下：RequestGetBindGameSign::
+    SuccessJsonHandleData（0x2e8c77c）取到后只做一次虚调用（ToString）再写字段
+    （见 bingGetGameSign 的 docstring），服务端不参与校验。用 sha256 而不是
+    随机数，保证同一账号重启后拿到同一串，避免客户端把「绑定状态」判成过期。
+    """
+    raw = "gfserver-bind-%s" % (uid,)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _index_questionnaire_token(uid, qid):
+    """问卷 token（确定性派生，口径同 _index_game_sign）。"""
+    raw = "gfserver-questionnaire-%s-%s" % (uid, qid)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _index_has_unread_mail():
+    """mail.json 里是否存在未读邮件（if_read != "1"）。
+
+    行 schema 与 Index/getMailList（handlers.py:2461）同源：`if_read` 是
+    "0"/"1" 字符串（本档 30 封实测全部为 "0"；Index/getOneMail
+    handlers.py:2619 读信时置 "1"）。
+    """
+    for m in mails_content():
+        if isinstance(m, dict) and str(m.get("if_read") or "") != "1":
+            return True
+    return False
+
+
+def _index_quick_fix_all(d, req):
+    """一键修复：把请求里点名的四类目标全部立刻修完（写 life + 摘 act 行）。
+
+    请求键（RequestQuickFixAll.Request meta 95635 / VA 0x2817764，本轮
+    keyscan 实跑）依次是 gun_with_user_ids / sangvis_with_user_ids /
+    squad_with_user_ids / vehicle_ids；每个值都用 _gun_id_list
+    （handlers.py:36903）归一成去重字符串列表。
+
+    落账口径照各族的「修复完成」实现：
+      · 人形：life=FIX_LIFE_FULL（handlers.py:16354）+ fix_end_time=now，
+        摘 fix_act_info 行（同 _complete_fix handlers.py:16629）；
+      · 铁血：同 _sangvis_fix_settle（handlers.py:34369）——life 写大数哨兵、
+        摘 sangvis_with_user_id 命中的 act 行；
+      · 重装部队：life 写大数哨兵（同 _squad_complete_fix handlers.py:17423），
+        摘 squad_fix_act_info 行（_squad_fix_rows handlers.py:17239）；
+      · 载具：life=_vehicle_full_life(row)（handlers.py:29385），摘
+        vehicle_fix_act_info 行（_vehicle_fix_rows handlers.py:29396）。
+    返回实际修完的目标数（仅用于日志）。
+    **不扣券**：一键修复的计费口径未实证（按目标各扣 1 张快速修复契约 4、
+    按次扣、还是免费），Gun/quickFix（handlers.py:16691）扣的是单槽 1 张，
+    不能直接外推；宁可不扣也不错扣，实机验证后再定形。
+    """
+    now = state.now()
+    n = 0
+
+    gun_ids = set(_gun_id_list(req.get("gun_with_user_ids")))
+    if gun_ids:
+        for g in d.get("gun_with_user_info") or []:
+            if str(g.get("id")) in gun_ids:
+                g["life"] = str(FIX_LIFE_FULL)
+                g["fix_end_time"] = str(now)
+                n += 1
+        d["fix_act_info"] = [r for r in _fix_rows(d)
+                             if str(r.get("gun_with_user_id")) not in gun_ids]
+
+    sv_ids = set(_gun_id_list(req.get("sangvis_with_user_ids")))
+    if sv_ids:
+        for s in d.get("sangvis_with_user_info") or []:
+            if str(s.get("id")) in sv_ids:
+                s["life"] = str(FIX_LIFE_FULL)
+                s["fix_end_time"] = str(now)
+                n += 1
+        d["fix_act_info"] = [r for r in _fix_rows(d)
+                             if str(r.get("sangvis_with_user_id")) not in sv_ids]
+
+    sq_ids = set(_gun_id_list(req.get("squad_with_user_ids")))
+    if sq_ids:
+        for key in list(d.get("squad_with_user_info") or {}):
+            row = _squad_row(d, key)
+            if row is None:
+                continue
+            if str(row.get("id")) in sq_ids \
+                    or str(row.get("squad_id")) in sq_ids:
+                row["life"] = str(FIX_LIFE_FULL)
+                n += 1
+        d["squad_fix_act_info"] = [
+            r for r in _squad_fix_rows(d)
+            if str(r.get("squad_with_user_id")) not in sq_ids]
+
+    veh_ids = set(_gun_id_list(req.get("vehicle_ids")))
+    if veh_ids:
+        for iid in veh_ids:
+            row = _vehicle_row_by_instance(d, iid)
+            if row is None:
+                continue
+            row["life"] = str(_vehicle_full_life(row))
+            row["fix_end_time"] = str(now)
+            n += 1
+        d["vehicle_fix_act_info"] = [
+            r for r in _vehicle_fix_rows(d)
+            if str(r.get("vehicle_with_user_id")) not in veh_ids]
+    return n
+
+
+@handler("Index/antiIndulgenceChange")
+def index_anti_indulgence_change(uid, req):
+    """防沉迷信息变更。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:409 `static+0xcd0
+        'Index/antiIndulgenceChange'`（本轮 grep 实跑）；
+      · 请求键 is_guest/is_adult/age：RequestAntiIndulgenceChange.Request
+        （meta 95696 / VA 0x27d675c），本轮 keyscan 实跑依次打出
+        `JsonData/get_Item KEY 'is_guest'` → 'is_adult' → 'age'；
+      · 信封：SuccessHandleData（meta 95697 / VA 0x27d6990，size 0xd8），
+        keyscan 全空 → 明文 ack。
+    响应键：无。
+    落账：**不落库**。L1 没有防沉迷/实名相关容器（本轮实跑 l1.json 的 115
+    个顶层键、user_record、user_info 均无 anti*/indulgence*/is_adult 类字段），
+    请求值无处安放；写新键属于契约未实证的编造，故只记日志留档。客户端每次
+    启动都会重发本请求，不落库不影响其判定。
+    接线：需由接线脚本把 'Index/antiIndulgenceChange' 加进
+    gfserver.PLAIN_ACK_ROUTES（gfserver.py:926）。
+    """
+    state.log_note("Index/antiIndulgenceChange is_guest=%r is_adult=%r age=%r"
+                   "（无落账点，只回 ack）"
+                   % (req.get("is_guest"), req.get("is_adult"),
+                      req.get("age")))
+    return []
+
+
+@handler("Index/bannerEvent")
+def index_banner_event(uid, req):
+    """活动横幅列表。响应 = 横幅行数组，空数组 = 无横幅。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:269 `static+0x870
+        'Index/bannerEvent'`（本轮 grep 实跑）；
+      · 行结构：EventBannerInfo..ctor（meta 85553 / VA 0x3685ad8）keyscan 出
+        id/pic/type/order/delay/start_time/end_time/extra/iftimelimit 九个
+        **无 Contains 守卫**的 get_Item —— 所以响应必须是「这些行的数组」，
+        且一旦给行，九键必须齐；
+      · 请求体：ServerInfo::RequestEventBannerInfo（meta 111987 /
+        VA 0x37fd31c）lit_slot 只见 'bannerEvent' URL 拼接片段，无 JSON 键。
+    **最小安全骨架 —— 契约未实证，实机验证后再定形**：顶层容器名未知
+    （契约 requiredKeys=[]），回结构合法的空数组 `[]`（= 零横幅），客户端
+    Count=0 不构造任何 EventBannerInfo，不会踩九键守卫。
+    实机验证点：若客户端对该路由读的是对象（如 {"banner_list": [...]}），
+    空数组会走 `Instance of JsonData is not a dictionary`，届时按 crashlog 定形。
+    """
+    return []
+
+
+@handler("Index/bingGetGameSign")
+def index_bing_get_game_sign(uid, req):
+    """绑定游戏凭据（B 站渠道的 game_sign）。**信封 = 标准 JSON**（'#'+gzip）。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:338 `static+0xa98
+        'Index/bingGetGameSign'`（本轮 grep 实跑）；
+      · 响应键 `game_sign`：RequestGetBindGameSign.SuccessJsonHandleData
+        （meta 95538 / VA 0x2e8c77c），本轮 keyscan 实跑打出
+        `JsonData/get_Item KEY 'game_sign'`；dis_one 实跑显示取到后
+        `ldr x9,[x8,#0x158] / blr x9` 一次虚调用（ToString）再
+        `str x0,[x19,#0x38]` —— 即**不透明字符串**；缺键分支
+        （0x2e8c810 tbz）跳过赋值，故不补键也不崩，但契约要求回；
+      · 请求体：Request（meta 95537 / VA 0x2e8c664）keyscan 无 JSON 键。
+    响应：{"game_sign": <确定性派生串>}，派生口径见 _index_game_sign
+    （sha256(uid)，源码内无任何凭据字面量）。
+    写法参照 Index/guildGetGameSign（handlers.py:33509，同为凭据端点）。
+    """
+    return {"game_sign": _index_game_sign(uid)}
+
+
+@handler("Index/buyerAge")
+def index_buyer_age(uid, req):
+    """年龄段选择（充值档的年龄门）。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:22 `static+0xb8 'Index/buyerAge'`
+        （本轮 grep 实跑；该槽位也被 Squad 族注释引用，见 handlers.py:17747）；
+      · 请求键 `age_step`：RequestSetAge.Request（meta 94752 / VA 0x262b108），
+        本轮 keyscan 实跑打出 4 次 `JsonData/get_Item KEY 'age_step'`；
+      · 信封：SuccessHandleData（meta 94753 / VA 0x262b2d4），keyscan 全空
+        → 明文 ack。
+    响应键：无。
+    落账：**不落库**。L1 user_record 有 `spendpoint_age_id`，但它是「消费点
+    年龄档 id」还是本端点写入的 age_step 未取证（本轮只 grep 到该字段名，
+    未找到写入点），按契约不拿它当落账点，避免写脏消费点判据；只记日志。
+    接线：需由接线脚本把 'Index/buyerAge' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    state.log_note("Index/buyerAge age_step=%r（无落账点，只回 ack）"
+                   % (req.get("age_step"),))
+    return []
+
+
+@handler("Index/changeAdjutant")
+def index_change_adjutant(uid, req):
+    """看板娘（副官）配置变更。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:282 `static+0x8d8
+        'Index/changeAdjutant'`（本轮 grep 实跑）；
+      · 请求键 `adjutant_multi`：RequestChangeAdjutant.Request
+        （meta 94892 / VA 0x27e66a4），本轮 keyscan 实跑打出 3 次
+        `JsonData/get_Item KEY 'adjutant_multi'` —— 与已实现的 Index/adjutant
+        （handlers.py:27099）**同一 payload**（"single|…,combined|…" 的 9 段
+        竖线串）；
+      · 信封：SuccessHandleData（meta 94893 / VA 0x27e6920），keyscan 全空
+        → 明文 ack。
+    响应键：无。
+    落账：直接复用 Index/adjutant 的解析与写盘（l1.user_adjutant_multi 的
+    {single, combined} 两块），两条路由同源，避免两份解析逻辑漂移。
+    接线：需由接线脚本把 'Index/changeAdjutant' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    return adjutant_set(uid, req)
+
+
+@handler("Index/cheat")
+def index_cheat(uid, req):
+    """作弊监控上报（客户端自检命中时发）。**信封 = 明文 ack（必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:314 `static+0x9d8 'Index/cheat'`
+        （本轮 grep 实跑）；
+      · 请求键 type/data：RequestCheatMonitoring.Request（meta 95358 /
+        VA 0x27e899c），本轮 keyscan 实跑打出 `KEY 'type'` ×4 与 `KEY 'data'`；
+      · 信封：SuccessHandleData（meta 95359 / VA 0x27e8bac，size 0x80），
+        keyscan 全空 → 明文 ack。
+    响应键：无。
+    落账：只记日志（上报类不改玩家数据，同 Index/crashLog handlers.py:30177
+    的口径）。明文 ack 是硬约束：回 '#'+gzip 会 CheckONE 失败弹
+    「程序运行错误」。
+    接线：需由接线脚本把 'Index/cheat' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    state.log_note("Index/cheat type=%r data=%r"
+                   % (req.get("type"), str(req.get("data"))[:200]))
+    return []
+
+
+@handler("Index/checkOrder")
+def index_check_order(uid, req):
+    """订单查询（充值回调前的状态核对）。**信封 = 明文 ack（必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:239 `static+0x780
+        'Index/checkOrder'`（本轮 grep 实跑）；
+      · 请求键 `order_id`：RequestCheckOrder.Request（meta 94838 /
+        VA 0x27e8cec），本轮 keyscan 实跑打出 2 次
+        `JsonData/get_Item KEY 'order_id'`；
+      · 信封：SuccessHandleData（meta 94839 / VA 0x27e8f1c），keyscan 全空
+        → 明文 ack。
+    响应键：无。
+    落账：只记日志。私服没有订单库（products.json 只是货架静态表），无从
+    核对；客户端只 CheckONE、不读响应体。
+    接线：需由接线脚本把 'Index/checkOrder' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    state.log_note("Index/checkOrder order_id=%r" % (req.get("order_id"),))
+    return []
+
+
+@handler("Index/getGunCollect")
+def index_get_gun_collect(uid, req):
+    """人形图鉴收集列表。**最小安全骨架 —— 契约未实证，实机验证后再定形**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:126 `static+0x3f8
+        'Index/getGunCollect'`（本轮 grep 实跑）；
+      · 未定位请求类：findmethod IllustratedList / RequestGunCollect 均 0 命中；
+      · 字面量 gun_collect_info / gun_collect 存在，故响应**很可能**含
+        gun_collect_info 键，但无类可证 → 按契约不硬编码键名。
+    响应：结构合法的空对象 `{}`。**不编造字段值**。
+    真相源已就位：L1 user_info.gun_collect（GUN_COLLECT_KEY handlers.py:11367，
+    _gun_collect_ids handlers.py:11370，登录链 settle_gun_collect_now 维护），
+    等拿到类/字面量证据后再按真实键名输出（大概率是 {gun_collect_info: [id…]}）。
+    """
+    state.log_note("Index/getGunCollect 请求（响应键名未取证，只回 {}）")
+    return {}
+
+
+@handler("Index/getTime")
+def index_get_time(uid, req):
+    """服务器时间。**最小安全骨架 —— 契约未实证，实机验证后再定形**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:174 `static+0x578 'Index/getTime'`
+        （本轮 grep 实跑）；
+      · 未定位请求类：findmethod RequestGetTime / RequestServerTime / GetTime
+        均 0 命中；ProtoMsg.S_GetServerTime 是 socket 协议，不是本路由；
+      · 同族热更闸门 Index/version 由网关内联实现并已回 now
+        （server/gfserver.py:2624-2641，本轮读源码确认 `"now": str(now)`）。
+    响应：结构合法的空对象 `{}`。**不编造时间键名**（now/server_time/timestamp
+    都可能，无证据不猜）。实机验证点：若客户端取不到时间而卡加载，按
+    crashlog 里的 get_Item 字面量再定形。
+    """
+    state.log_note("Index/getTime 请求（响应键名未取证，只回 {}）")
+    return {}
+
+
+@handler("Index/heartBeat")
+def index_heart_beat(uid, req):
+    """防沉迷心跳（游玩时长上报 + 剩余时间下发）。**信封 = 标准 JSON**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:410 `static+0xcd8
+        'Index/heartBeat'`，紧邻 antiIndulgenceChange @0xcd0（本轮 grep 实跑）；
+      · 响应键与**类型**：RequestHeartPackage.SuccessJsonHandleData
+        （meta 95700 / VA 0x2e9b2e4，size 0x804），本轮 dis_one + keyscan
+        实跑逐键读出：
+          time              ← get_Int    （0x2e9b3e8，str w→[+0x34]）
+          max_time          ← get_Int    （0x2e9b484，str w→[+0x38]）
+          status            ← get_Bool   （0x2e9b520，strb→[+0x3c]）
+          play_start        ← get_String （0x2e9b5c0，str x→[+0x48]）
+          play_end          ← get_String （0x2e9b65c，str x→[+0x50]）
+          is_legal_holidays ← get_Int    （0x2e9b6f8，str w→[+0x40]）
+        六键都有 JsonData::Contains 守卫（缺键跳过），但契约列为 requiredKeys；
+        客户端随后用 `[+0x34] < [+0x38]` 判「是否还有剩余时长」、用 status
+        （[+0x3c]）判「是否被限制」，并把两个字符串交给
+        SunBornUserCenter::SetUserCurrentPlayTime（0x2e9bad8）。
+      · 请求体：RequestHeartPackage.Request（meta 95699 / VA 0x2e9b194）
+        keyscan 无 JSON 键。
+    响应（私服口径 = 不限制）：time=0 / max_time=0（`0 < 0` 不成立 → 不限时）、
+    status=False（未受限）、play_start="" / play_end=""（无限制时段）、
+    is_legal_holidays=0。
+    **数值口径是推断**（私服不做防沉迷，取「零时长 + 未受限」这组自洽值），
+    契约未实证，实机验证后再定形：若客户端把 max_time=0 当「已用完」而弹
+    限制窗，改回 86400 量级再验。
+    """
+    return {"time": 0, "max_time": 0, "status": False,
+            "play_start": "", "play_end": "", "is_legal_holidays": 0}
+
+
+@handler("Index/ifNewMail")
+def index_if_new_mail(uid, req):
+    """新邮件红点查询。**信封 = 标准 JSON**（'#'+gzip）。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:142 `static+0x478
+        'Index/ifNewMail'`（本轮 grep 实跑）；
+      · 请求键 data_version/ab_version：RequestNewMail.Request（meta 94761 /
+        VA 0x2ea3d70），本轮 keyscan 实跑打出 `KEY 'data_version'` ×3 与
+        `KEY 'ab_version'` ×4；
+      · 响应键 kick/if_new_mail：RequestNewMail.SuccessJsonHandleData
+        （meta 94762 / VA 0x2ea4048），本轮 dis_one 实跑：kick 用 get_Bool
+        （0x2ea4120，为 true 时弹 MessageBox 并把 [x19+0x20] 清零）、
+        if_new_mail 用 get_Bool（0x2ea423c，写 [x19+0x38]）；两者之前都会
+        Data::RemoveAllExpiredMails（0x2ea40e4）。keyscan 实跑同样只出这两键。
+    响应：{"kick": False, "if_new_mail": <mail.json 里是否有未读>}。
+    if_new_mail **取真实数据**（_index_has_unread_mail，口径见该函数），
+    不写死 false —— 否则玩家永远看不到邮件红点。
+    落账：无（纯查询）。注意本 handler 不触发 _settle_mail_path
+    （handlers.py:2461 的 Index/getMailList 才做每日答谢邮件播种），所以
+    「当天新发的答谢邮件」要等一次 getMailList/home 才会被红点看到。
+    """
+    return {"kick": False, "if_new_mail": _index_has_unread_mail()}
+
+
+@handler("Index/japanGem")
+def index_japan_gem(uid, req):
+    """钻石余额查询（日服口径的 gem 面板）。**信封 = 标准 JSON**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:167 `static+0x540 'Index/japanGem'`
+        （本轮 grep 实跑）；
+      · 响应键 gem/gem_pay：RequestGemInfo.SuccessJsonHandleData（meta 94800 /
+        VA 0x2e895b4），本轮 dis_one 实跑两键都是 get_Int
+        （0x2e8965c `str w0,[x19,#0x3c]` / 0x2e8969c），keyscan 实跑同口径；
+      · 请求体：RequestGemInfo.Request（meta 94799 / VA 0x2e8941c）keyscan
+        无 JSON 键。
+    响应：{"gem": <user_info.gem>, "gem_pay": <user_info.gem_pay>}（都转 int，
+    客户端是 get_Int）。取真实 L1 值，不编造。
+    写法参照 Index/recoverEnergy（handlers.py:3817）：读 L1 真实字段回客户端。
+    """
+    u = l1().get("user_info") or {}      # 只读，不用 state.ui（避免动缓存对象）
+    return {"gem": int(u.get("gem") or 0),
+            "gem_pay": int(u.get("gem_pay") or 0)}
+
+
+@handler("Index/logCheatContent")
+def index_log_cheat_content(uid, req):
+    """作弊内容上报（客户端把可疑内容原文传回）。**信封 = 明文 ack**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:264 `static+0x848
+        'Index/logCheatContent'`，紧邻 crashLog 的 SendClientLog @0x850
+        （本轮 grep 实跑，同族上报）；
+      · 未定位请求类：findmethod UploadUserLog / RequestUpload 均 0 命中；
+        DataReportUploadTool 是通用上报工具类，非本路由。
+    **最小安全骨架 —— 契约未实证，实机验证后再定形**：同族 Index/crashLog
+    （handlers.py:30177，实测回 {} 即可）与 Index/downloadSuccess
+    （handlers.py:30187）都是「客户端不读响应」；本路由信封是明文，故回 `[]`
+    并登记 PLAIN_ACK_ROUTES，**不改任何状态**，只记日志留档。
+    接线：需由接线脚本把 'Index/logCheatContent' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    state.log_note("Index/logCheatContent req=%r" % (str(req)[:300],))
+    return []
+
+
+@handler("Index/login")
+def index_login(uid, req):
+    """登录握手（客户端在网关 Index/index 之后补发）。**最小安全骨架**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:172 `static+0x568 'Index/login'`
+        （本轮 grep 实跑）；
+      · 未定位请求类：findmethod RequestLogin 0 命中；SunBornUserCenter /
+        TxwyAndroidUserCenter 的 Login 是 SDK 层登录，不是网关路由；
+      · 主数据由网关 Index/index 内联实现（server/gfserver.py:2657，本轮读
+        源码确认：outdatacode → L1 原文，含登录结算）。
+    **契约未实证，实机验证后再定形**：回结构合法的空对象 `{}`。
+    不返回 L1 快照 —— 那是 Index/index 的职责，重复下发会与网关那份口径
+    漂移（且 2.2MB 载荷会让本请求超时）。
+    """
+    state.log_note("Index/login 请求（契约未取证，只回 {}）")
+    return {}
+
+
+@handler("Index/modName")
+def index_mod_name(uid, req):
+    """改名。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:35 `static+0x120 'Index/modName'`
+        （本轮 grep 实跑）；
+      · 请求键 `new_name`：RequestChangeName.Request（meta 95284 /
+        VA 0x27e7cdc），本轮 keyscan 实跑打出 2 次
+        `JsonData/get_Item KEY 'new_name'`；
+      · 信封：SuccessHandleData（meta 95285 / VA 0x27e7e78），keyscan 全空
+        → 明文 ack。
+    响应键：无。
+    落账：user_info.name 与 user_friend_info.name 同步写（本档实测两处同名
+    '水木艚泥'；自己的名片读 user_friend_info，同 Friend/set* 族
+    handlers.py:28811 起口径）。空串/非字符串不落库（不拿坏值覆盖名字）。
+    **不扣改名卡**：改名道具 id 与计费口径未取证，宁可不扣。
+    接线：需由接线脚本把 'Index/modName' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    name = req.get("new_name")
+    if not isinstance(name, str) or not name.strip():
+        state.log_note("Index/modName new_name=%r 非法，不落库" % (name,))
+        return []
+    name = name.strip()
+
+    def apply(d):
+        state.ui(d)["name"] = name
+        fi = d.get("user_friend_info")
+        if not isinstance(fi, dict):
+            fi = d["user_friend_info"] = {}
+        fi["name"] = name
+        return name
+
+    state.mutate(apply, "Index/modName name=%r" % name)
+    return []
+
+
+@handler("Index/noticeRead")
+def index_notice_read(uid, req):
+    """公告已读回执（重登公告窗关闭时发）。**信封 = 明文 ack（必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:454 `static+0xe38
+        'Index/noticeRead'`（本轮 grep 实跑）；
+      · 请求键 `notice_id`：RequestReloginNoticeCallback.Request（meta 95859 /
+        VA 0x281eb60），本轮 keyscan 实跑打出 4 次
+        `JsonData/get_Item KEY 'notice_id'`；
+      · 信封：SuccessHandleData（meta 95860 / VA 0x281ecfc，size 0x80），
+        keyscan 全空 → 明文 ack。
+    响应键：无。
+    落账：**不落库**。L1 没有「公告已读集合」容器（本轮实跑 l1.json 顶层
+    115 键中无 notice*），请求值无处安放；只记日志。私服公告由静态表驱动，
+    重登再弹一次不影响功能。
+    接线：需由接线脚本把 'Index/noticeRead' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    state.log_note("Index/noticeRead notice_id=%r（无落账点，只回 ack）"
+                   % (req.get("notice_id"),))
+    return []
+
+
+@handler("Index/questionnaire")
+def index_questionnaire(uid, req):
+    """问卷 token 下发。**信封 = 标准 JSON**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:487 `static+0xf40
+        'Index/questionnaire'`（本轮 grep 实跑）；
+      · 请求键 questionnaire_id：RequestBannerToken.Request（meta 95964 /
+        VA 0x27db6d8），本轮 keyscan 实跑打出
+        `JsonData/get_Item KEY 'questionnaire_id'`；
+      · 响应键 `token`：RequestBannerToken.SuccessJsonHandleData（meta 95965 /
+        VA 0x27db8a4），本轮 keyscan 实跑打出 `KEY 'token'`（另有 '<token>'
+        的 UI 占位字面量，非 JSON 键）。
+    响应：{"token": <确定性派生串>}，派生口径见 _index_questionnaire_token。
+    **token 的语义/格式未实证**（是否要能过问卷站校验不知道，私服也没有问卷
+    站），故只保证「稳定的不透明字符串、同 uid + 同问卷每次一致」，不编造
+    JWT/签名格式。实机验证点：若客户端把 token 拼进外部 URL，按实际报错定形。
+    """
+    qid = req.get("questionnaire_id")
+    return {"token": _index_questionnaire_token(uid, qid)}
+
+
+@handler("Index/quickFix")
+def index_quick_fix(uid, req):
+    """一键修复全部受损目标。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:400 `static+0xc88
+        'Index/quickFix'`（本轮 grep 实跑）；
+      · 请求键 gun_with_user_ids / sangvis_with_user_ids / squad_with_user_ids /
+        vehicle_ids：RequestQuickFixAll.Request（meta 95635 / VA 0x2817764），
+        本轮 keyscan 实跑按此顺序逐键打出（见 _index_quick_fix_all）；
+      · 信封：SuccessHandleData（meta 95636 / VA 0x2817cd4，size 0xe90），
+        keyscan 全空 → 明文 ack（不是 SuccessJsonHandleData）。
+    响应键：无。
+    落账：四类目标全部立刻修完（life 写满 + 摘 act 行），实现见
+    _index_quick_fix_all；**不扣券**（计费口径未实证，见该函数注释）。
+    参照 Gun/quickFix（handlers.py:16691）+ Index/fixUnbrokenTargets
+    （handlers.py:16717）：前者证「修复完成必须写 life，只写 end_time 修不好」，
+    后者证「同族盘点请求回明文 []」。
+    接线：需由接线脚本把 'Index/quickFix' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    counts = (len(_gun_id_list(req.get("gun_with_user_ids"))),
+              len(_gun_id_list(req.get("sangvis_with_user_ids"))),
+              len(_gun_id_list(req.get("squad_with_user_ids"))),
+              len(_gun_id_list(req.get("vehicle_ids"))))
+    if any(counts):
+        # 有目标才 mutate：state.mutate 无条件落盘 2.2MB L1，空请求不该写盘。
+        n = state.mutate(lambda d: _index_quick_fix_all(d, req),
+                         "Index/quickFix gun=%d sangvis=%d squad=%d vehicle=%d"
+                         % counts)
+        state.log_note("Index/quickFix 修完 %s 个目标（未扣券，计费口径未实证）"
+                       % n)
+    else:
+        state.log_note("Index/quickFix 四个 id 列表皆空，不落盘（只回 ack）")
+    return []
+
+
+@handler("Index/rankGuns")
+def index_rank_guns(uid, req):
+    """梯队（人形）排行榜。**最小安全骨架 —— 契约未实证，实机验证后再定形**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:285 `static+0x8f0
+        'Index/rankGuns'`，紧邻 rank 的 CheckRankingList @0x8e8
+        （本轮 grep 实跑）；
+      · 未定位请求类：findmethod InquireTeamData 0 命中；最接近的是
+        RankingListUIController::RequestGetTeamData（meta 108648 /
+        VA 0x3abd0f4），其 keyscan 只出 'Bg'（UI 字面量，非 JSON 键）；
+      · 同族 Index/rank 已按空榜实现（handlers.py:30197），键集
+        rank_list/count/rank_count/ranking_onlist_number/refresh_time/user_info
+        来自 RankingListUIController::AnalysisRankData 反汇编字面量。
+    响应：**直接复用 index_rank(uid, req)** 的空榜结构（空 rank_list + 自己的
+    零成绩行）—— 私服没有别人的成绩，空榜合法，且与 Index/rank 完全同形，
+    客户端用同一套解析器时不会踩键。
+    ⚠ 本路由的响应键集**未单独取证**（契约 confidence=low），若实机发现
+    rankGuns 读的是别的容器名，按 crashlog 定形。
+    """
+    return index_rank(uid, req)
+
+
+@handler("Index/recoverBp")
+def index_recover_bp(uid, req):
+    """融合势能（BP/道具 603）恢复。**最小安全骨架 —— 契约未实证**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:136 `static+0x448
+        'Index/recoverBp'`（本轮 grep 实跑）；
+      · GameData::RecoverBPFromRequestJson（meta 88317 / VA 0x2fc2eac）存在，
+        但 keyscan 无键；字面量 recover_bp_and_item603（litgrep idx 18383）
+        暗示响应含 bp 与道具 603 的恢复量，但**无类可证键名**；
+      · 同族 Battlepass/index 已有实现（handlers.py:9876），道具 603 的周期
+        恢复也已在服务端落地（_settle_sangvis_bp 一族，handlers.py:10436 起，
+        登录链 settle_sangvis_bp_now 调用）。
+    响应：结构合法的空对象 `{}`。**不编造 recover_bp / item603 之类键名**。
+    落账：不做 —— 603 的恢复由登录链与 Index/home 的 settle 完成，本路由再
+    结算一次会造成双重入账。
+    """
+    state.log_note("Index/recoverBp 请求（响应键名未取证，只回 {}）")
+    return {}
+
+
+@handler("Index/recoverResource")
+def index_recover_resource(uid, req):
+    """四基础资源 + 钻石的恢复查询。**信封 = 标准 JSON**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:169 `static+0x550
+        'Index/recoverResource'`，紧邻 recoverSsoc @0x548 / recoverEnergy @0x558
+        （本轮 grep 实跑）；
+      · 响应键与**写入语义**：RequestRecoverResource.SuccessJsonHandleData
+        （meta 94755 / VA 0x281c410），本轮 dis_one 实跑：
+          recover_mp   → get_Int 后 `UserInfo::set_mp(get_mp() + 值)`（0x281c528）
+          recover_ammo → get_Int 后 `set_ammo(get_ammo() + 值)`（0x281c5ac）
+          recover_mre  → get_Int 后 `set_mre(get_mre() + 值)`（0x281c630）
+          recover_part → get_Int 后 `set_part(get_part() + 值)`（0x281c6b4）
+          gem          → get_Int 后 `UserInfo::set_gem(值)`（0x281c754，
+                         **覆盖写，不是加法**）
+        前四键在 0x281c6dc 有 Contains 守卫，gem 与它们同一守卫。
+      · 请求体：RequestRecoverResource.Request（meta 94754 / VA 0x281c278）
+        keyscan 无 JSON 键（本轮实跑）。
+    响应：{"recover_mp":0,"recover_ammo":0,"recover_mre":0,"recover_part":0,
+    "gem": <user_info.gem 真实值>}。
+      · 四资源回 0：本服四基础资源**没有自然恢复模型**（Index/home 同样回
+        四个 0，handlers.py:3919 本轮读源码确认），回 0 = 不加不改，语义真实；
+      · gem **必须回真实值**：客户端是 set_gem 覆盖写，回 0 会把玩家钻石清零
+        —— 这是本 handler 的关键约束，不是编造。
+    ⚠ 若本路由实际语义是「用钻石购买资源」，那请求里应有金额键，但 keyscan
+    无键 → 契约未实证；本实现退化为「无操作 + 回真实余额」，实机验证后再定形。
+    写法参照 Index/recoverSsoc（handlers.py:3805）/ Index/recoverEnergy
+    （handlers.py:3817）：读真实状态回给客户端。
+    """
+    u = l1().get("user_info") or {}      # 只读，不用 state.ui（避免动缓存对象）
+    return {"recover_mp": 0, "recover_ammo": 0, "recover_mre": 0,
+            "recover_part": 0, "gem": int(u.get("gem") or 0)}
+
+
+@handler("Index/sendGift")
+def index_send_gift(uid, req):
+    """⚠ 路由名与语义不符：**Index/sendGift 实际是 CDKey（兑换码）入口**。
+
+    **最小安全骨架 —— 契约未实证，实机验证后再定形**。
+
+    证据来源：
+      · 路由字段是 CDKey：tools/_simrecon_requrls_map.out:128
+        `static+0x408 'Index/sendGift'`（本轮 grep 实跑）；
+      · 反证「不是送礼」：RequestSendGift 已被 Dorm/skinToGun 占用 ——
+        handlers.py:33146 注释实证 RequestSendGift.Request VA 0x2629224 的端点
+        字面量是 'Dorm/skinToGun'，请求键 item_id/gun_with_user_id/num；普通
+        送礼走 Dorm/giftToGun（handlers.py:33082）。
+      · 字面量 show_cdkey 存在（litgrep idx 18241；L1 也有 show_cdkey=1），
+        但 findmethod CDKey / RequestCDKey 0 命中 → **无法确定请求键名**。
+    响应：结构合法的空对象 `{}`。不实现兑换逻辑（没有兑换码库，也不知道请求
+    键是 code/cdkey/cd_key 中的哪个，更不知道响应键是 package 还是 item 列表）
+    —— 实机抓包定键名后再补。
+    """
+    state.log_note("Index/sendGift(=CDKey 入口) 收到请求（键名未取证，只回 {}）"
+                   " req=%r" % (str(req)[:200],))
+    return {}
+
+
+@handler("Index/setMailLock")
+def index_set_mail_lock(uid, req):
+    """锁定/解锁单封邮件。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:144 `static+0x488
+        'Index/setMailLock'`（本轮 grep 实跑）；
+      · 请求键 `mail_id`：RequestLockMails.Request（meta 94865 / VA 0x2e9ef18），
+        本轮 keyscan 实跑打出 2 次 `JsonData/get_Item KEY 'mail_id'`；
+      · 信封：SuccessHandleData（meta 94866 / VA 0x2e9f134，本轮 dis_one 实跑
+        确认方法名），keyscan 全空 → 明文 ack。
+    响应键：无。**与已实现的 Index/lockMail（handlers.py:2602）不同**：那条回
+    整包邮件（_mail_result），本路由客户端只 CheckONE、不读邮件包。
+    落账：语义照 Index/lockMail —— 命中行 if_locked 在 0/1 之间翻转，并写回
+    mail.json（_save_mails handlers.py:342，行 schema 见 mails_content
+    handlers.py:322）。
+    接线：需由接线脚本把 'Index/setMailLock' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    mid = str(req.get("mail_id") or "")
+
+    def apply(_d):
+        for m in mails_content():
+            if str(m.get("id")) == mid:
+                m["if_locked"] = 0 if str(m.get("if_locked")) == "1" else 1
+        return True
+
+    state.mutate(apply, "Index/setMailLock id=%s" % mid)
+    _save_mails()
+    return []
+
+
+@handler("Index/setUserName")
+def index_set_user_name(uid, req):
+    """设置用户名（登录流程内的改名入口）。**最小安全骨架 —— 契约未实证**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:171 `static+0x560
+        'Index/setUserName'`，紧邻 login @0x568 / getTime @0x578
+        （本轮 grep 实跑）；
+      · 未定位请求类：findmethod RequestSetUserName 0 命中；
+        LoginController::RequestSetUserName（meta 95082 / VA 0x23781c8，
+        size 0x84）过小且 keyscan 无键，疑为转发壳；
+      · 字面量 user_name 存在（litgrep idx 4560），但无类可证它是本路由的
+        请求键。
+    响应：结构合法的空对象 `{}`。**不落库**：真正的改名落账点已在本段的
+    Index/modName（请求键 new_name 有 keyscan 实证），本路由请求键未取证，
+    凭空按 user_name 解析可能把脏值写进名字。实机抓包定键名后再合并到
+    modName 的落账逻辑。
+    """
+    state.log_note("Index/setUserName 收到请求（键名未取证，只回 {}）"
+                   " req=%r" % (str(req)[:200],))
+    return {}
+
+
+@handler("Index/sevenAttendance")
+def index_seven_attendance(uid, req):
+    """新手七日签到。**信封 = 标准 JSON**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:446 `static+0xdf8
+        'Index/sevenAttendance'`（另有 MissionCountFunctionSwitch @0xe00 共用
+        同一 slot 0x7a2d3c8，本轮 grep 实跑两行都看到）；
+      · 字面量 seven_attendance_info / seven_attendance_duration /
+        seven_attendance_days 存在（litgrep idx 18205 / 20218 / 20372）；
+      · 同族 Index/attendance 已回 seven_attendance_info: []
+        （handlers.py:4111，本轮读源码确认），并在 apply 里维护
+        user_record.seven_attendance_days / seven_period_start
+        （handlers.py:4085-4095）。
+    响应：{"seven_attendance_info": [], "seven_attendance_days": <真实值>}。
+      · 列表回空 = 无七日签到活动行（本档 L1 没有活动期配置，回空比编造行
+        安全：客户端按 Count 遍历，空表不构造）；
+      · seven_attendance_days 取 user_record 真实值（"1,2,3" 这类逗号串），
+        不编造；
+      · **seven_attendance_duration 不回**：字面量存在，但语义（活动总天数？
+        剩余秒数？）与取值口径都未取证，按契约不编造字段值。
+    ⚠ 契约 confidence=medium：若实机发现客户端对该路由读的是对象
+    （{seven_attendance_info: {...}}）而非数组，按 crashlog 定形。
+    """
+    rec = l1().get("user_record") or {}
+    return {"seven_attendance_info": [],
+            "seven_attendance_days": str(rec.get("seven_attendance_days") or "")}
+
+
+@handler("Index/tips")
+def index_tips(uid, req):
+    """Tips（小贴士）已读列表同步。**信封 = 明文 ack（必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:300 `static+0x968 'Index/tips'`
+        （本轮 grep 实跑）；
+      · 请求键 `tips`：RequestSetTipsReadList.Request（meta 95250 /
+        VA 0x262dc0c），本轮 keyscan 实跑打出 `JsonData/get_Item KEY 'tips'`；
+        dis_one 实跑显示方法体先 WriteObjectStart 再逐键写（标准「请求体 =
+        一个对象」写法）；
+      · 信封：SuccessHandleData（meta 95251 / VA 0x262e0b4），本轮 keyscan
+        实跑只打出 'RequestSetTipsReadList:' 日志字面量，**无 JSON 键**
+        → 明文 ack。
+    响应键：无。
+    落账：把请求里的 tips 原样存进 L1 `tips_info`（本档实测该键存在且为
+    null —— 空值说明客户端能容忍它缺失/为空）。只接受 list/tuple 或 str，
+    其余类型不落库（不拿未知结构覆盖）。
+    ⚠ 形状推断：`tips_info` 的官方 schema 未取证（可能是 id 数组、也可能是
+    {type: [id…]}），这里只存「客户端自己发来的值」，不构造任何默认结构；
+    实机验证后再定形。
+    接线：需由接线脚本把 'Index/tips' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    raw = req.get("tips")
+    if isinstance(raw, (list, tuple)):
+        value = list(raw)
+    elif isinstance(raw, str) and raw:
+        value = raw
+    else:
+        state.log_note("Index/tips tips=%r 类型不支持，不落库" % (raw,))
+        return []
+
+    def apply(d):
+        d["tips_info"] = value
+        return len(value)
+
+    n = state.mutate(apply, "Index/tips 写 tips_info")
+    state.log_note("Index/tips 落账 %s 项（tips_info schema 未取证）" % n)
+    return []
+
+
+@handler("Index/transferZone")
+def index_transfer_zone(uid, req):
+    """跨服/换区（服务器迁移）。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:36 `static+0x128
+        'Index/transferZone'`（本轮 grep 实跑）；
+      · 请求体：RequestChangeServer.Request（meta 95277 / VA 0x27e7fdc），
+        本轮 keyscan 实跑无 JSON 键（空对象）；
+      · 信封：SuccessHandleData（meta 95278 / VA 0x27e8120），本轮 keyscan
+        实跑只打出 'MessageBox'（UI 字面量，非 JSON 键）→ 明文 ack。
+    响应键：无。
+    落账：**不改状态**。私服只有单区（user_info.transit_zone_status 存在但
+    语义未取证），换区无处可去；只记日志，客户端拿到 ack 后自行弹提示。
+    接线：需由接线脚本把 'Index/transferZone' 加进 gfserver.PLAIN_ACK_ROUTES。
+    """
+    state.log_note("Index/transferZone 请求（单区私服，无迁移目标，只回 ack）"
+                   " req=%r" % (str(req)[:200],))
+    return []
+
+
+@handler("Index/update")
+def index_update(uid, req):
+    """客户端热更检查（补发）。**最小安全骨架 —— 契约未实证**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:175 `static+0x580 'Index/update'`，
+        紧邻 login @0x568 / getTime @0x578（本轮 grep 实跑）；
+      · 未定位请求类：findmethod RequestUpdate 只命中 RequestUpdateAchievement /
+        RequestUpdateMedal（都不是本路由）；
+      · 同族热更闸门 Index/version 由网关内联实现（server/gfserver.py:2624-2641，
+        回 now/tomorrow_zero/month_zero/data_version/client_version/ab_version/
+        is_kick/weekday/authentication_url —— 本轮读源码确认）。
+    响应：结构合法的空对象 `{}`。**不重复下发版本键**：版本闸门在 Index/version
+    与 Index/index 两处已闭环，本路由键名未取证，猜键名反而可能与网关那份
+    打架。实机验证点：若客户端在本路由判「是否需要下载热更包」，按 crashlog
+    再定形。
+    """
+    state.log_note("Index/update 请求（响应键名未取证，只回 {}）")
+    return {}
+
+
+# ================================================================ Targettrain 族 7 条补齐（2026-11-19）
+#
+# 与上面几段同理，集中追加在文件末尾：并行工作流在改本文件上部，末尾追加避免
+# 编辑冲突，后续整理再按模块搬迁。
+#
+# 路由槽位（本轮实跑 `grep -n Targettrain tools/_simrecon_requrls_map.out`）：
+#   427 static+0xd60 slot=0x79a8860 'Targettrain/endBattle'
+#   428 static+0xd68 slot=0x79b1b68 'Targettrain/career'
+#   429 static+0xd70 slot=0x7aa3c80 'Targettrain/log'
+#   430 static+0xd78 slot=0x7abaaa0 'Targettrain/battleLog'
+#   431 static+0xd80 slot=0x7a2cdb0 'Targettrain/addCollect'
+#   432 static+0xd88 slot=0x7b34268 'Targettrain/lockCollect'
+#   433 static+0xd90 slot=0x7ae3508 'Targettrain/delCollect'
+#
+# 信封判据：`python -I tools/findmethod.py RequestCareer|RequestCollect|
+# RequestLog|RequestBattleLog|RequestEndBattle|RequestLockCollect|
+# RequestDelCollect|RequestAddCollect` 全部 `# hits=0`（本轮实跑）→ 这 7 条
+# 路由**没有 Request* 类**，SuccessHandleData / SuccessJsonHandleData 的判据
+# 用不上。唯一带 Targettrain 字样的请求类是 RequestTargettrainTrack
+# （meta 95762-95764），那是「靶机训练追踪」另一功能，不对应本批任何路由。
+#
+# 落账表：L1 实键 `targettrain_collect_user_info`（本轮读
+# server/content/player/l1.json：27 行，列 enemy_team_id / fight_type /
+# fight_coef / fight_environment_group / is_lock / order_id / user_id；
+# order_id 恰为 1..27、is_lock 26 个 '0' + 1 个 '1'、enemy_team_id 无重复）。
+#
+# 三条写接口的请求键本轮从**反汇编实得**（不是猜的）：
+#   addCollect  → meta 91618 VA 0x3733e60，写 enemy_team_id / fight_type /
+#                 fight_coef / fight_environment_group / order_id
+#   lockCollect → meta 91621 VA 0x37344f4，写前 4 个（无 order_id）
+#   delCollect  → meta 91625 VA 0x3734a08，写前 4 个（无 order_id）
+# ⚠ 三条响应回调（meta 91619/91622/91626）**不是** CheckONE 口径：本轮
+# `dis_one.py 91619` 实跑可见 0x373427c `bl WWW::get_text` → 0x3734290
+# `bl String::op_Equality`，比较对象是 cell 0x7af3110（`lit_slot.py
+# 0x7af3110` 解析为 '1'，与 CheckONE 内部用的 '1' 是同一个池单元），全程
+# **没有** AC.AuthCode::Decode / CheckONE，也不读 JsonData。即客户端要的是
+# 原文 "1"，而 gfserver 对 PLAIN_ACK_ROUTES 发的是 AuthCode 包过的 "[]"。
+# 本 ask 不许改 gfserver.py，无法造出原文 "1" 的响应通路 → 仍按契约回 []
+# 并登记 PLAIN_ACK_ROUTES，风险与处置见本段末的收尾注释与返回的 open。
+
+_TT_COLLECT_TABLE = "targettrain_collect_user_info"
+# addCollect 的请求键（meta 91618 逐条 WritePropertyName 实证）。
+_TT_COLLECT_KEYS = ("enemy_team_id", "fight_type", "fight_coef",
+                    "fight_environment_group", "order_id")
+# 行标识键：lock/del 的请求体里**没有 order_id**，只靠这 4 个定位行。
+_TT_COLLECT_ID_KEYS = ("enemy_team_id", "fight_type", "fight_coef",
+                       "fight_environment_group")
+
+
+def _tt_collect_rows(d):
+    """取 L1 的靶机收藏表；缺失或类型不对时建空数组（不动行内字段）。"""
+    rows = d.get(_TT_COLLECT_TABLE)
+    if not isinstance(rows, list):
+        rows = d[_TT_COLLECT_TABLE] = []
+    return rows
+
+
+def _tt_collect_body(req):
+    """把请求体归一成 dict（反汇编实证的键名都在对象里）。
+
+    本轮没实抓过这三条请求的完整字节，所以容错几种常见形态：
+    裸 dict 直接用；list 里若有 dict 就取第一个；其它一律回空 dict
+    （空 dict ⇒ 后续 no-op，不猜位置语义）。
+    """
+    if isinstance(req, dict):
+        return req
+    if isinstance(req, list):
+        for item in req:
+            if isinstance(item, dict):
+                return item
+    return {}
+
+
+def _tt_collect_match(rows, req):
+    """按请求里的标识键筛出匹配行（返回原行对象，供就地改/删）。
+
+    规则：`enemy_team_id` **必须有且相等**（它是 L1 实测的唯一列，27 行无
+    重复）；其余 3 个标识键「请求里出现才比较」，没出现不参与过滤。
+    没有 enemy_team_id 就返回空列表 —— 请求形态未实抓，宁可 no-op 也不按
+    位置/顺序猜（编造匹配规则比不动更危险）。
+    """
+    body = _tt_collect_body(req)
+    eid = body.get("enemy_team_id")
+    eid = "" if eid is None else str(eid)
+    if not eid:
+        return []
+    want = {}
+    for k in _TT_COLLECT_ID_KEYS[1:]:
+        if k in body:
+            v = body.get(k)
+            want[k] = "" if v is None else str(v)
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("enemy_team_id") or "") != eid:
+            continue
+        ok = True
+        for k, v in want.items():
+            rv = row.get(k)
+            if ("" if rv is None else str(rv)) != v:
+                ok = False
+                break
+        if ok:
+            out.append(row)
+    return out
+
+
+@handler("Targettrain/career")
+def targettrain_career(uid, req):
+    """靶机训练履历。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:428 `static+0xd68
+        'Targettrain/career'`（本轮 grep 实跑）；`python -I tools/lit_xref.py
+        'Targettrain/career'`（本轮实跑）→ literal index 29021 /
+        destinationIndex 115578 / slot 0x766bae8；
+      · **无 Request 类**：`python -I tools/findmethod.py RequestCareer` →
+        `# hits=0`（本轮实跑），故信封判据无法从 SuccessHandleData /
+        SuccessJsonHandleData 直接套；`findmethod Targettrain --all` →
+        `# hits=579`，其中全是 StcMission_targettrain* 静态表与
+        TargetTrainGameData 本地记录方法，没有与本路由同名的请求类；
+      · 同族参照 Explore/career（handlers.py:36639）：同为只读履历，其
+        RequestExploreCareer::SuccessHandleData（midx 109545）实证明文 ack 并
+        返回 []；
+      · `grep -c Targettrain .tmp/dev/requests.log` → 0（本轮实跑），客户端
+        从未实发过本路由。
+    响应键：无。服务端没有履历表 → 回 [] 只保证「打开页面不弹错」；若实机
+    确认客户端要读数，再按履历记录补形状。
+    """
+    _ensure_plain_ack("Targettrain/career")
+    return []
+
+
+@handler("Targettrain/log")
+def targettrain_log(uid, req):
+    """靶机训练日志列表。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:429 `static+0xd70
+        'Targettrain/log'`（本轮 grep 实跑）；lit_xref 得 literal index 29022 /
+        slot 0x766baf0，但该槽 0 reference site(s) —— 同一指标对已实机可用的
+        Chess/log 同样报 0（方法体加密），**不能当死路由证据**；
+      · 无 Request 类：`findmethod RequestLog` → `# hits=0`（本轮实跑）；
+      · 同族信封**分歧**：Gun/developLog（handlers.py:36804）回明文 `[]`，
+        Chess/log（handlers.py:34167）回 JSON 对象
+        `{chess_log_with_user: []}`；两者相反，故不能定 high。
+    响应键：无（按明文 [] 处置，即无响应键）。
+    落账：**不落账**。客户端回调未反汇编出键名，回空数组保证列表页不弹错；
+    实机若报缺键，再按 crashlog 定形。
+    """
+    _ensure_plain_ack("Targettrain/log")
+    state.log_note("Targettrain/log 请求（无日志表，回明文 []；契约未实证）")
+    return []
+
+
+@handler("Targettrain/battleLog")
+def targettrain_battle_log(uid, req):
+    """靶机训练战斗日志。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:430 `static+0xd78
+        'Targettrain/battleLog'`（本轮 grep 实跑），literal index 29023；
+      · 无 Request 类：`findmethod RequestBattleLog` → `# hits=0`（本轮实跑）；
+      · `.tmp/dev/requests.log` 中 `Targettrain` 命中 0 次（本轮实跑
+        `grep -c`），无实抓可比对；
+      · 与 Targettrain/log 同族同形（同一 TargetTrainGameData 记录族），同样
+        没有信封实证。
+    响应键：无。
+    落账：**不落账**，回明文 []，理由同 Targettrain/log。
+    """
+    _ensure_plain_ack("Targettrain/battleLog")
+    state.log_note("Targettrain/battleLog 请求（无日志表，回明文 []；契约未实证）")
+    return []
+
+
+@handler("Targettrain/endBattle")
+def targettrain_end_battle(uid, req):
+    """靶机训练战斗结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:427 `static+0xd60
+        'Targettrain/endBattle'`（本轮 grep 实跑），literal index 29020；
+      · 无 Request 类：`findmethod RequestEndBattle` → `# hits=0`（本轮实跑）；
+      · 客户端侧三个记录回调：TargetTrainGameData::AddRecordHandler
+        （meta 91619 / VA 0x37341f8）、LockRecordHandler（meta 91622 /
+        VA 0x3734828）、DeleteRecordHandler（meta 91626 / VA 0x3734d3c），
+        本轮 `dis_one.py` 实跑显示三者都只做「get_text → op_Equality → 本地
+        集合动作」，**没有一条构造结算请求**；本轮 `findmethod Targettrain
+        --all`（hits=579）里也没有 SendEndBattle* / EndBattle* 的发送方法
+        ⇒ 结算请求体完全未知；
+      · `lit_slot.py --scan` 对这三条只解析出错误提示串（'添加/锁定/删除靶机
+        收藏错误'），没有任何结算键名。
+    响应键：无。
+    落账：**不落账、不结算**（没有胜负/奖励口径可依），只回明文 [] 保证不弹
+    错误。实机验证点：结算面板若读响应键，按 crashlog 再定形。
+    """
+    _ensure_plain_ack("Targettrain/endBattle")
+    state.log_note("Targettrain/endBattle 请求（无结算口径，回明文 []；契约未实证）"
+                   " req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Targettrain/addCollect")
+def targettrain_add_collect(uid, req):
+    """靶机收藏（新增一条）。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:431 `static+0xd80
+        'Targettrain/addCollect'`（本轮 grep 实跑），literal index 29024；
+      · **请求键（本轮反汇编实证）**：`python -I tools/keyscan.py 91618` →
+        TargetTrainGameData::SendAddRecordToServer（meta 91618 /
+        VA 0x3733e60，size=0x398）连续调 JsonWriter::WritePropertyName，
+        键依次 'enemy_team_id' / 'fight_type' / 'fight_coef' /
+        'fight_environment_group' / 'order_id'；`lit_slot.py --scan 91618`
+        逐条解析出同样 5 个字符串。方法末尾 `ldr x21,[x8,#0xd80]`（0x37317c）
+        正是 RequestUrls 的 addCollect 槽，确认这条请求属于本路由；
+      · **响应**：AddRecordHandler（meta 91619 / VA 0x37341f8，size=0x1e4）
+        0x373427c `bl WWW::get_text`（0x5d167b4）→ 0x3734290
+        `bl String::op_Equality`（0x4709784），比较对象是 cell 0x7af3110
+        （`lit_slot.py 0x7af3110` → '1'）；成功分支只做本地集合动作 +
+        DoAfterServer，**不读 JsonData、不调 CheckONE**。
+        ⇒ 客户端要的原文是 **"1"**，不是 CheckONE 的 "[]"。本 ask 不许改
+        gfserver.py，造不出「原文 1」通路，故仍按契约回 [] + 登记
+        PLAIN_ACK_ROUTES；风险见本段头注释与返回的 open。
+    响应键：无。
+    落账：按上述 5 个键写 targettrain_collect_user_info 一行（字段名与 L1 实测
+    7 列一一同名，本轮读 l1.json 确认）。`order_id` 缺失时取现有最大值 +1
+    （派生值，不编造业务常量）；`enemy_team_id` 缺失则**整单 no-op**（没有
+    标识就无法定位这条收藏）。`is_lock` 新行置 '0'（L1 实测只有 '0'/'1' 两值，
+    26/1 分布）。
+    """
+    _ensure_plain_ack("Targettrain/addCollect")
+    src = _tt_collect_body(req)
+    body = {}
+    for k in _TT_COLLECT_KEYS:
+        if k in src:
+            v = src.get(k)
+            body[k] = "" if v is None else str(v)
+    if not body.get("enemy_team_id"):
+        state.log_note("Targettrain/addCollect 缺 enemy_team_id，no-op req=%r"
+                       % (json.dumps(req, ensure_ascii=False)[:200],))
+        return []
+
+    def apply(d):
+        rows = _tt_collect_rows(d)
+        order = body.get("order_id") or ""
+        if not order:
+            best = 0
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    best = max(best, int(r.get("order_id") or 0))
+                except (TypeError, ValueError):
+                    continue
+            order = str(best + 1)
+        rows.append({"user_id": _preset_uid(d, uid),
+                     "order_id": order,
+                     "enemy_team_id": body["enemy_team_id"],
+                     "fight_type": body.get("fight_type", ""),
+                     "fight_coef": body.get("fight_coef", ""),
+                     "fight_environment_group":
+                         body.get("fight_environment_group", ""),
+                     "is_lock": "0"})
+        return order
+
+    order = state.mutate(apply, "Targettrain/addCollect enemy=%s"
+                         % body["enemy_team_id"])
+    state.log_note("Targettrain/addCollect enemy_team_id=%s -> order_id=%s"
+                   % (body["enemy_team_id"], order))
+    return []
+
+
+@handler("Targettrain/delCollect")
+def targettrain_del_collect(uid, req):
+    """靶机收藏（删除）。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:433 `static+0xd90
+        'Targettrain/delCollect'`（本轮 grep 实跑），literal index 29026；
+      · **请求键（本轮反汇编实证）**：`python -I tools/keyscan.py 91625` →
+        TargetTrainGameData::SendDeleteRecordToServer（meta 91625 /
+        VA 0x3734a08，size=0x334）写 'enemy_team_id' / 'fight_type' /
+        'fight_coef' / 'fight_environment_group' 四个键 —— **没有 order_id，
+        也没有 is_lock**；方法末尾 `ldr x21,[x8,#0xd90]`（0x3734cc0）对上本
+        路由槽；
+      · **响应**：DeleteRecordHandler（meta 91626 / VA 0x3734d3c，
+        size=0x1f4）0x3734dc8 `bl WWW::get_text` → 0x3734ddc
+        `bl String::op_Equality`，比较 cell 0x7af3110（'1'）；不读 JsonData、
+        不调 CheckONE ⇒ 客户端要原文 "1"（同上，仍按契约回 [] 并登记）。
+    响应键：无。
+    落账：删除匹配行；`is_lock == '1'` 的行**跳过并留痕**，口径照
+    Equip/retire（handlers.py:36663）的「跳过锁定」。请求没带
+    enemy_team_id 时 `_tt_collect_match` 返回空 → 整单 no-op（不按位置猜）。
+    """
+    _ensure_plain_ack("Targettrain/delCollect")
+
+    def apply(d):
+        rows = _tt_collect_rows(d)
+        hit = _tt_collect_match(rows, req)
+        keep = []
+        dropped = 0
+        locked = 0
+        for row in rows:
+            if any(row is h for h in hit):
+                if str(row.get("is_lock") or "0") == "1":
+                    locked += 1
+                    keep.append(row)
+                    continue
+                dropped += 1
+                continue
+            keep.append(row)
+        rows[:] = keep
+        return "removed=%d locked=%d" % (dropped, locked)
+
+    res = state.mutate(apply, "Targettrain/delCollect req=%s"
+                       % (json.dumps(req, ensure_ascii=False)[:120],))
+    state.log_note("Targettrain/delCollect -> %s" % res)
+    return []
+
+
+@handler("Targettrain/lockCollect")
+def targettrain_lock_collect(uid, req):
+    """靶机收藏上锁/解锁切换。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:432 `static+0xd88
+        'Targettrain/lockCollect'`（本轮 grep 实跑），literal index 29025；
+      · **请求键（本轮反汇编实证）**：`python -I tools/keyscan.py 91621` →
+        TargetTrainGameData::SendLockRecordToServer（meta 91621 /
+        VA 0x37344f4，size=0x334）写 'enemy_team_id' / 'fight_type' /
+        'fight_coef' / 'fight_environment_group'（无 order_id、无显式目标
+        锁定值 ⇒ 语义是「翻转」）；方法末尾 `ldr x21,[x8,#0xd88]`
+        （0x37347ac）对上本路由槽；
+      · **响应**：LockRecordHandler（meta 91622 / VA 0x3734828，size=0x1e0）
+        0x37348ac `bl WWW::get_text` → 0x37348c0 `bl String::op_Equality`，
+        比较 cell 0x7af3110（'1'）；不读 JsonData、不调 CheckONE ⇒ 客户端要
+        原文 "1"（同上，仍按契约回 [] 并登记）；
+      · 同族切换实现（Chip/changeLock handlers.py:9630、Equip/changeLock
+        handlers.py:36858、Fairy/changeLock handlers.py:16206）都是 is_locked
+        在 '0'/'1' 间翻转，但 **L1 里 Targettrain 的列名实测是 `is_lock`**
+        （不是 is_locked，本轮读 l1.json 确认），故按 is_lock 写。
+    响应键：无。
+    落账：匹配行的 `is_lock` 在 '0'/'1' 间翻转；匹配不到（或缺
+    enemy_team_id）就 no-op 并留痕，不新建行。
+    """
+    _ensure_plain_ack("Targettrain/lockCollect")
+
+    def apply(d):
+        rows = _tt_collect_rows(d)
+        hit = _tt_collect_match(rows, req)
+        for row in hit:
+            row["is_lock"] = ("0" if str(row.get("is_lock") or "0") == "1"
+                              else "1")
+        return len(hit)
+
+    n = state.mutate(apply, "Targettrain/lockCollect req=%s"
+                     % (json.dumps(req, ensure_ascii=False)[:120],))
+    state.log_note("Targettrain/lockCollect 翻转 %d 行" % n)
+    return []
+
+
+# ---------------------------------------------------------------- Targettrain 收尾
+#
+# 接线：本段 7 条全部是明文 ack，需由接线脚本统一写进
+# gfserver.PLAIN_ACK_ROUTES（本 ask 不改 gfserver.py）：
+#   Targettrain/career      Targettrain/log       Targettrain/battleLog
+#   Targettrain/endBattle   Targettrain/addCollect
+#   Targettrain/lockCollect Targettrain/delCollect
+# 各 handler 已调 _ensure_plain_ack（handlers.py:8403 的动态补丁，运行时也生效），
+# 静态接线只是让「首个请求之前」就已在集合里。
+#
+# ⚠ 待实机确认的偏差点（不绕过、只如实记录）：
+#   addCollect / lockCollect / delCollect 三条的响应回调比较的是**原文 "1"**
+#   （op_Equality + cell 0x7af3110），而 PLAIN_ACK_ROUTES 通路发的是
+#   AC.AuthCode 包过的 "[]"。二者不等 ⇒ 客户端可能走失败分支（弹
+#   「添加/锁定/删除靶机收藏错误」的 LightMessageTips，但**不会**触发
+#   CheckONE 的「程序运行错误」重登，因为这三条根本不调 CheckONE）。
+#   要彻底对上需在网关加一条「原文 ack」通路（不经 AuthCode 直接发 "1"），
+#   属于 gfserver.py 的改动，超出本 ask 的硬规则 5。
+
+
+# ---------------------------------------------------------------- 战争剧场（Theater）
+#
+# 客户端契约（本轮静态取证；**未上实机**，逐条证据写在各 handler docstring）：
+#   · 路由槽位：tools/_simrecon_requrls_map.out:329-346，static+0xa50..0xad8
+#     共 17 条 'Theater/*' 字面量（本轮 grep 实跑）。
+#   · 信封判据：Request 类的回调后缀 SuccessHandleData ⇒ 明文 ack（回 []，
+#     进 PLAIN_ACK_ROUTES）；SuccessJsonHandleData ⇒ 标准 '#'+gzip JSON 信封。
+#   · L1 现状（server/content/player/l1.json 实读）：theater_exercise_info =
+#     {"theater_construction_info": []}、theater_with_user_info = []；且
+#     data/stc/ 下**没有任何 theater 静态表**（本轮 ls 实跑）⇒ 本段只回
+#     「结构合法的空骨架 + 已实证键的回显」，不造数值、不造奖励。
+#
+# 接线：本段 9 条明文 ack 需由接线脚本统一写进 gfserver.PLAIN_ACK_ROUTES
+# （本 ask 不改 gfserver.py）；各 handler 已调 _ensure_plain_ack（运行时也生效）：
+#   Theater/startTheaterBattle  Theater/team          Theater/teams
+#   Theater/vote                Theater/startTheaterExercise
+#   Theater/finishExercise      Theater/abortExercise  Theater/withdrawExercise
+#   Theater/makeConstruction
+
+THEATER_INFO_KEY = "theater_exercise_info"
+THEATER_USER_KEY = "theater_with_user_info"
+
+
+def _theater_block(d):
+    """取 L1 的 theater_exercise_info（dict）；类型不符就换成空 dict。
+
+    只在 state.mutate 的 apply 里调用（会写 d）；只读路径请直接用
+    `d.get(THEATER_INFO_KEY)` 判类型，避免 load() 出来的临时对象被误当已落盘。
+    """
+    blk = d.get(THEATER_INFO_KEY)
+    if not isinstance(blk, dict):
+        blk = {}
+        d[THEATER_INFO_KEY] = blk
+    return blk
+
+
+def _theater_num(src, key, default=0):
+    """从 dict 取整数标量（字符串 / 浮点口径都吃）；缺失或坏值回 default。"""
+    try:
+        v = (src or {}).get(key)
+        if v is None or v == "":
+            return default
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _theater_container(blk, key, kind):
+    """从 theater_exercise_info 取容器：kind='list' 要 list、'dict' 要 dict。
+
+    类型不符或缺失时回同类**空**容器（不造元素、不造键）。
+    """
+    v = (blk or {}).get(key) if isinstance(blk, dict) else None
+    if kind == "list":
+        return v if isinstance(v, list) else []
+    return v if isinstance(v, dict) else {}
+
+
+def _theater_rows(d):
+    """theater_with_user_info 归一成 [dict,…]（L1 里是数组，兼容单 dict 形态）。"""
+    raw = d.get(THEATER_USER_KEY)
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return [r for r in raw if isinstance(r, dict)]
+    return []
+
+
+@handler("Theater/startTheaterBattle")
+def theater_start_battle(uid, req):
+    """战争剧场开战。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:330 `static+0xa58
+        'Theater/startTheaterBattle'`；
+      · 信封：probe.py requrl 95495 输出 RequestUrls+#0xa58 →
+        RequestTheaterBattleStart.Request；该类方法表为 Request/SuccessHandleData
+        （findmethod.py RequestTheater 列表，meta 95495/95496）⇒ SuccessHandleData
+        后缀 ⇒ 明文 ack，回 "[]"；
+      · 请求键：keyscan 95495 --all → 'theater_teams' / 'squads' / 'if_fairy'
+        （其余为 '...' 噪声）。
+    请求键：theater_teams / squads / if_fairy。
+    响应键：无（CheckONE 只校验原文 "[]"）。
+    落账：**不动盘**——开战会话的账本结构（敌方行 / 点位 / 剩余场次）没有任何
+    实证，造一套只会在 endTheaterBattle 里对不上；这里只留痕。
+    """
+    _ensure_plain_ack("Theater/startTheaterBattle")
+    state.log_note("Theater/startTheaterBattle req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Theater/team")
+def theater_team(uid, req):
+    """战争剧场编队保存。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:329 `static+0xa50 'Theater/team'`；
+      · 信封：对应类 RequestSaveTheaterTeam（symmap.tsv：Request meta 95489 /
+        SuccessHandleData meta 95490）⇒ 明文 ack；
+      · 请求键：**取证失败**——keyscan 95489 --all 只出 '.usm' 噪声，lit_slot
+        --scan 95489 无输出（reloc 未覆盖该方法的字面量槽）⇒ 不知道要存什么。
+    请求键：无实证（见上）。
+    响应键：无。
+    落账：**不动盘**——不知道队伍行的键名与形状，写进去只会污染 L1 且
+    下一轮 Theater/data 回不出来；等实机抓到请求体再补。
+    """
+    _ensure_plain_ack("Theater/team")
+    state.log_note("Theater/team 请求（请求键未实证，不落账）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Theater/teams")
+def theater_teams(uid, req):
+    """战争剧场队伍列表。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:333 `static+0xa70 'Theater/teams'`；
+      · probe.py urldisp 0xa70 只命中 DeploymentController::RequestStartMissionHandle /
+        AddRefreshUI / AnalysisNightSpots / GameData::ReadUserInfo，**没有任何
+        RequestTheater* 类读这个槽** ⇒ 发送方是 UI/XLua 委托，磁盘侧无 Request
+        类可反汇编 ⇒ 信封与键均无实证。
+    请求键：无实证。
+    响应键：无实证。
+    信封：判 plain 属最小安全选择（若客户端其实走 JSON 解析，会拿到 "[]" 这种
+    合法空数组根，至少不抛解析异常）。
+    落账：不动盘。
+    """
+    _ensure_plain_ack("Theater/teams")
+    state.log_note("Theater/teams 请求（信封与键均未实证，回明文 []）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Theater/vote")
+def theater_vote(uid, req):
+    """战争剧场事件投票。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:334 `static+0xa78 'Theater/vote'`；
+      · 信封：probe.py requrl 95511 输出 RequestUrls+#0xa78，而 95511 =
+        RequestTheaterInvestigation.Request（findmethod.py RequestTheater 列表）；
+        静态表里没有独立的 investigation 路由，这解释了 17 条里为什么只有 vote。
+        该类方法表为 Request/SuccessHandleData（meta 95511/95512）⇒ 明文 ack；
+      · 请求键：keyscan 95511 --all → 'incident_id' / 'selection_id'。
+    请求键：incident_id / selection_id。
+    响应键：无。
+    落账：幂等——theater_exercise_info.theater_vote 是 {incident_id: selection_id}
+    字典，同一 incident 只记第一次（重复投票不覆盖、不报错）；缺 incident_id 时
+    只回 [] 不落盘。键名 theater_vote 是本段新增的服务端私有键（客户端不读）。
+    """
+    _ensure_plain_ack("Theater/vote")
+    incident = str(req.get("incident_id") or "").strip()
+    selection = str(req.get("selection_id") or "").strip()
+    if not incident:
+        state.log_note("Theater/vote 缺 incident_id（幂等跳过）req=%r"
+                       % (json.dumps(req, ensure_ascii=False)[:200],))
+        return []
+
+    def apply(d):
+        blk = _theater_block(d)
+        votes = blk.get("theater_vote")
+        if not isinstance(votes, dict):
+            votes = {}
+            blk["theater_vote"] = votes
+        if incident in votes:
+            return "dup"
+        votes[incident] = selection
+        return "set"
+
+    res = state.mutate(apply, "Theater/vote incident=%s selection=%s"
+                       % (incident, selection))
+    state.log_note("Theater/vote incident=%s selection=%s -> %s"
+                   % (incident, selection, res))
+    return []
+
+
+@handler("Theater/startTheaterExercise")
+def theater_start_exercise(uid, req):
+    """战争剧场演习开始。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:332 `static+0xa68
+        'Theater/startTheaterExercise'`；
+      · probe.py urldisp 0xa68 全部命中 DeploymentController::CheckBuild /
+        TarkovEffect / GameData::ReadCatchData / ReadUserInfo / XLua 委托，
+        无 RequestTheater* 类；findmethod.py 的 ExerciseStart /
+        TheaterExerciseStart / RequestTheaterExercise 均 hits=0
+        ⇒ 发送方在 UI 层，无 Request 类可定信封。
+    请求键：无实证。
+    响应键：无实证。
+    信封：判 plain 属最小安全选择（同 Theater/teams 的理由）。
+    落账：不动盘（没有演习会话的账本结构）。
+    """
+    _ensure_plain_ack("Theater/startTheaterExercise")
+    state.log_note("Theater/startTheaterExercise 请求（未实证，回明文 []）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Theater/balance")
+def theater_balance(uid, req):
+    """战争剧场余额刷新。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:339 `static+0xaa0 'Theater/balance'`；
+      · 信封：类 RequestTheaterBalance（findmethod.py RequestTheater 列表，
+        meta 95525 Request / 95526 SuccessJsonHandleData）⇒ 标准 JSON 信封；
+      · 请求键：keyscan 95525 --all 无输出；
+      · 响应键：keyscan 95526 无 get_Item（方法仅 0x120 字节）
+        ⇒ 两侧键集均无实证。
+    请求键：无。
+    响应键：**无实证**。按同族 Explore/balance（handlers.py:4695）的口径，把
+    theater_with_user_info 的**首行**平铺到顶层、并把原数组嵌套保留一份
+    （Explore/balance 回 dict 可直平铺；这里是行数组，只能取首行 —— 「取首行」
+    属推断，行数组里哪一行无证据，实机验证后再定形）。
+    L1 侧 theater_with_user_info 当前是空数组 ⇒ 实机只回空对象 + 空嵌套。
+    """
+    d = state.load()
+    rows = _theater_rows(d)
+    out = dict(rows[0]) if rows else {}
+    raw = d.get(THEATER_USER_KEY)
+    out[THEATER_USER_KEY] = raw if isinstance(raw, (list, dict)) else []
+    return out
+
+
+@handler("Theater/bossBattle")
+def theater_boss_battle(uid, req):
+    """战争剧场 BOSS 战结算。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:342 `static+0xab8 'Theater/bossBattle'`；
+      · 信封：probe.py requrl 95501 输出 RequestUrls+#0xab8 →
+        RequestTheaterBossBattleFinish.Request；方法表 Request/SuccessJsonHandleData
+        （meta 95501/95502）⇒ JSON 信封；
+      · 响应键：keyscan 95502 → 'finish_para'（其余 '' / ',' 是字符串拆分噪声）；
+      · 请求键：keyscan 95501 --all 只出 '...' ⇒ 留空。
+    请求键：无实证。
+    响应键：finish_para。
+    落账：**不记账**——Theater 战斗的敌方/点位账本没有实证（同 Mission/battleFinish
+    的账本在 Theater 侧不存在），造一套会在 endTheaterBattle 里对不上。
+    finish_para 的形状（对象 / 字符串）keyscan 未给出，回空对象最中性；
+    「契约未实证，实机验证后再定形」。
+    """
+    state.log_note("Theater/bossBattle 请求（finish_para 形状未实证，回空对象）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {"finish_para": {}}
+
+
+@handler("Theater/constructionCurPt")
+def theater_construction_cur_pt(uid, req):
+    """战争剧场建造当前点数（只读查询）。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:336 `static+0xa88
+        'Theater/constructionCurPt'`；
+      · 信封：probe.py requrl 95519 输出 RequestUrls+#0xa88 →
+        RequestTheaterCurrentPT.Request；方法表 Request/SuccessJsonHandleData
+        （meta 95519/95520）⇒ JSON 信封；
+      · 响应键：keyscan 95520 → construction_group_id / lv / init_pt / pt；
+      · 请求键：keyscan 95519 --all 只出 '...' ⇒ 留空。
+    请求键：无实证。
+    响应键：construction_group_id / lv / init_pt / pt。
+    取值：从 L1 theater_exercise_info.theater_construction_info 的**首行**读
+    （L1 现有形状就是数组，行内键与响应键同名）；无行时全部回 0 —— 不造进度。
+    """
+    blk = state.load().get(THEATER_INFO_KEY)
+    rows = _theater_container(blk, "theater_construction_info", "list")
+    row = rows[0] if rows and isinstance(rows[0], dict) else {}
+    return {"construction_group_id": _theater_num(row, "construction_group_id", 0),
+            "lv": _theater_num(row, "lv", 0),
+            "init_pt": _theater_num(row, "init_pt", 0),
+            "pt": _theater_num(row, "pt", 0)}
+
+
+@handler("Theater/data")
+def theater_data(uid, req):
+    """战争剧场主数据（进图/刷新主界面）。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:337 `static+0xa90 'Theater/data'`；
+      · 信封：probe.py requrl 95523 输出 RequestUrls+#0xa90 →
+        RequestTheaterData.Request；方法表 Request/SuccessJsonHandleData
+        （meta 95523/95524）⇒ JSON 信封；
+      · 请求键：keyscan 95523 → 'theater_event_id'；
+      · 响应键：keyscan 95524（76 条 get_Item，去重 23 个，其中
+        construction_group_id/lv/init_pt/pt/incident_id 是嵌套行内键，见
+        Theater/constructionCurPt 与 theater_construction_info）。
+    请求键：theater_event_id。
+    响应键：theater_info / theater_teams_info / theater_incident_info /
+    theater_construction_info / theater_event_log / theater_area_type2_log /
+    theater_id / theater_area_id / battle_pt / construction_pt / incident_pt /
+    best_pt / user_pt / ap / is_open / last_withdraw_time /
+    theater_cycle_withdraw_num。
+    建档：l1 侧 theater_with_user_info = [] ⇒ 必须有服务端行才有内容可回。这里
+    只做**最小建档**：把请求里的 theater_event_id 记进 theater_exercise_info
+    （幂等，值来自请求、不派生），其余容器与标量一律取 L1 现有值或安全空值
+    （空数组 / 空对象 / 0）。容器形态（list 还是 dict）与 is_open 的标量类型
+    keyscan 未给出，按「空数组给日志类、空对象给 info 类、is_open 给布尔」
+    下发，**契约未实证，实机验证后再定形**。
+    """
+    eid = str(req.get("theater_event_id") or "").strip()
+    if eid:
+        cur = state.load().get(THEATER_INFO_KEY)
+        cur_eid = str((cur or {}).get("theater_event_id") or "") \
+            if isinstance(cur, dict) else ""
+        if cur_eid != eid:
+            def apply(d):
+                _theater_block(d)["theater_event_id"] = eid
+                return eid
+            state.mutate(apply, "Theater/data 建档 theater_event_id=%s" % eid)
+    blk = state.load().get(THEATER_INFO_KEY)
+    if not isinstance(blk, dict):
+        blk = {}
+    return {
+        "theater_info": _theater_container(blk, "theater_info", "dict"),
+        "theater_teams_info": _theater_container(blk, "theater_teams_info", "list"),
+        "theater_incident_info": _theater_container(blk, "theater_incident_info",
+                                                   "list"),
+        "theater_construction_info": _theater_container(
+            blk, "theater_construction_info", "list"),
+        "theater_event_log": _theater_container(blk, "theater_event_log", "list"),
+        "theater_area_type2_log": _theater_container(
+            blk, "theater_area_type2_log", "list"),
+        "theater_id": _theater_num(blk, "theater_id", 0),
+        "theater_area_id": _theater_num(blk, "theater_area_id", 0),
+        "battle_pt": _theater_num(blk, "battle_pt", 0),
+        "construction_pt": _theater_num(blk, "construction_pt", 0),
+        "incident_pt": _theater_num(blk, "incident_pt", 0),
+        "best_pt": _theater_num(blk, "best_pt", 0),
+        "user_pt": _theater_num(blk, "user_pt", 0),
+        "ap": _theater_num(blk, "ap", 0),
+        "is_open": bool(_theater_num(blk, "is_open", 0)),
+        "last_withdraw_time": _theater_num(blk, "last_withdraw_time", 0),
+        "theater_cycle_withdraw_num": _theater_num(
+            blk, "theater_cycle_withdraw_num", 0),
+    }
+
+
+@handler("Theater/endTheaterBattle")
+def theater_end_battle(uid, req):
+    """战争剧场战斗结算。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:331 `static+0xa60
+        'Theater/endTheaterBattle'`；
+      · 信封：对应类 RequestTheaterBattleFinish（findmethod.py RequestTheater
+        列表，meta 95498 Request / 95499 SuccessJsonHandleData）⇒ JSON 信封；
+      · 响应键：keyscan 95499 → status / score / fight_success_condition /
+        finish_para / next_enemy_no；
+      · 请求键：keyscan 95498 --all 无输出（方法 0x134c 但无可解析字面量槽）
+        ⇒ 留空。
+    请求键：无实证。
+    响应键：status / score / fight_success_condition / finish_para / next_enemy_no。
+    落账：**不记账**（Theater 的敌方/点位/得分账本无实证，理由同 Theater/bossBattle）。
+    取值：status=0 / score=0 / fight_success_condition=0 / next_enemy_no=0、
+    finish_para={} 是「结构合法」的空值，**不是**对局结果 —— 客户端若按
+    status 判胜负会走失败分支，这是最小安全骨架的已知代价，实机验证后按
+    crashlog 再定形。
+    """
+    state.log_note("Theater/endTheaterBattle 请求（无记账口径，回 0 值骨架）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {"status": 0,
+            "score": 0,
+            "fight_success_condition": 0,
+            "finish_para": {},
+            "next_enemy_no": 0}
+
+
+@handler("Theater/finishExercise")
+def theater_finish_exercise(uid, req):
+    """战争剧场演习结算。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:343 `static+0xac0
+        'Theater/finishExercise'`；
+      · 信封：probe.py requrl 95508 输出 RequestUrls+#0xac0 →
+        RequestTheaterExerciseFinish.Request；方法表 Request/SuccessHandleData
+        （meta 95508/95509）⇒ 明文 ack；
+      · 请求键：keyscan 95508 --all 只出 '...' ⇒ 留空。
+    请求键：无实证。
+    响应键：无。
+    落账：**不发奖、不消费场次**——与 Mission/endTrialExercise 不同，Theater
+    演习的付费会话 / 奖励阶梯 / 场次计数在 L1 与静态表里都无实证，凭空造一套
+    会话只会把奖励发错；只留痕，等实机抓到请求体与奖励表再定形。
+    """
+    _ensure_plain_ack("Theater/finishExercise")
+    state.log_note("Theater/finishExercise 请求（无奖励口径，回明文 []）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Theater/abortExercise")
+def theater_abort_exercise(uid, req):
+    """战争剧场演习中止。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:340 `static+0xaa8
+        'Theater/abortExercise'`；
+      · probe.py urldisp 0xaa8 只命中 DeploymentController::RequestStartMission /
+        BattleController::RequestSangvisSimulatorBattleFinish 等，无 RequestTheater*
+        类；findmethod.py 无 AbortExercise 类 ⇒ 发送方在 UI 层，信封与键均无实证。
+    请求键：无实证。
+    响应键：无实证。
+    信封：判 plain 属最小安全选择（同 Theater/teams 的理由）。
+    落账：不动盘（没有演习会话可中止）。
+    """
+    _ensure_plain_ack("Theater/abortExercise")
+    state.log_note("Theater/abortExercise 请求（未实证，回明文 []）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return []
+
+
+@handler("Theater/withdrawExercise")
+def theater_withdraw_exercise(uid, req):
+    """战争剧场演习撤退。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:341 `static+0xab0
+        'Theater/withdrawExercise'`；
+      · 信封：probe.py requrl 95513 输出 RequestUrls+#0xab0 →
+        RequestTheaterBattleWithdraw.Request；方法表 Request/SuccessHandleData
+        （meta 95513/95514）⇒ 明文 ack；
+      · 请求键：keyscan 95513 --all 只出 '...' ⇒ 留空。
+    请求键：无实证。
+    响应键：无。
+    落账：只把 last_withdraw_time 记成当前时间（Theater/data 的响应键里有这个
+    键，语义与 Mission/abortTrial 的 last_battle_finish_time 同族：撤回/中止
+    时打时间戳）。不动其它字段——撤回是否退还次数无实证。
+    """
+    _ensure_plain_ack("Theater/withdrawExercise")
+    now = state.now()
+
+    def apply(d):
+        _theater_block(d)["last_withdraw_time"] = now
+        return now
+
+    state.mutate(apply, "Theater/withdrawExercise last_withdraw_time=%s" % now)
+    return []
+
+
+@handler("Theater/makeConstruction")
+def theater_make_construction(uid, req):
+    """战争剧场建造。**信封 = 明文 ack（响应必须是 "[]"）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:335 `static+0xa80
+        'Theater/makeConstruction'`；
+      · 信封：probe.py requrl 95517 输出 RequestUrls+#0xa80 →
+        RequestTheaterMakeConstruction.Request；方法表 Request/SuccessHandleData
+        （meta 95517/95518）⇒ 明文 ack；
+      · 请求键：keyscan 95517 --all → 'group_id' / 'num'。
+    请求键：group_id / num。
+    响应键：无。
+    落账：**不扣材料、不推进 lv**——建造消耗的道具 id / 点数口径没有任何实证
+    （data/stc/ 无 theater 表，theater_construction_info 为空），凭空扣料会直接
+    吃掉玩家资源。只留痕，等实机抓到扣料前后的 L1 差分再补。
+    """
+    _ensure_plain_ack("Theater/makeConstruction")
+    group = str(req.get("group_id") or "").strip()
+    num = _req_int(req, "num", 0)
+    state.log_note("Theater/makeConstruction group_id=%s num=%d"
+                   "（扣料口径未实证，不落账）" % (group, num))
+    return []
+
+
+@handler("Theater/teamAgainstBossEffect")
+def theater_team_against_boss_effect(uid, req):
+    """战争剧场队伍对 BOSS 的加成效果（只读）。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:344 `static+0xac8
+        'Theater/teamAgainstBossEffect'`；
+      · 信封：probe.py requrl 95529 输出 RequestUrls+#0xac8 →
+        RequestTheaterTeamEffect.Request；方法表 Request/SuccessJsonHandleData
+        （meta 95529/95530）⇒ JSON 信封；
+      · 请求键：keyscan 95529 --all → 'theater_area_id' / 'theater_teams'；
+      · 响应键：keyscan 95530 无 get_Item（方法仅 0x80 字节）⇒ 留空数组。
+    请求键：theater_area_id / theater_teams。
+    响应键：无实证。
+    取值：回空对象（键集为空、方法只 0x80 字节，客户端大概率不取键）。
+    「契约未实证，实机验证后再定形」。
+    """
+    state.log_note("Theater/teamAgainstBossEffect 请求（响应键未实证，回空对象）req=%r"
+                   % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Theater/prizeData")
+def theater_prize_data(uid, req):
+    """战争剧场奖励状态查询。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:345 `static+0xad0 'Theater/prizeData'`；
+      · 信封：probe.py requrl 95531 输出 RequestUrls+#0xad0 →
+        RequestTheaterRewardState.Request；方法表 Request/SuccessJsonHandleData
+        （meta 95531/95532）⇒ JSON 信封；
+      · 响应键：keyscan 95532 → 'type' / 'occupied_ids'（'102' 为数组元素类型名
+        噪声）；
+      · 请求键：keyscan 95531 --all 只出 '...' ⇒ 留空。
+    请求键：无实证。
+    响应键：type / occupied_ids。
+    取值：type=0、occupied_ids=[] —— 没有任何已领/已占的奖励记录（L1 无
+    theater 奖励账本），回 0 + 空数组即「一条都没领」，不造条目。
+    """
+    return {"type": 0, "occupied_ids": []}
+
+
+@handler("Theater/occupiedPrize")
+def theater_occupied_prize(uid, req):
+    """战争剧场领取奖励。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:346 `static+0xad8
+        'Theater/occupiedPrize'`；
+      · 信封：probe.py requrl 95535 输出 RequestUrls+#0xad8 →
+        RequestTheaterSendReward.Request；方法表 Request/SuccessJsonHandleData
+        （meta 95535/95536）⇒ JSON 信封；
+      · 请求键：keyscan 95535 --all → 'type' / 'occupied_id'；
+      · 响应键：keyscan 95536 → 'theaterReward'（'2' 为元素类型名噪声）。
+    请求键：type / occupied_id。
+    响应键：theaterReward（一个 Package 对象）。
+    取值：theaterReward = 空 Package（_package()，handlers.py:4830 的标准键集）。
+    **不发奖、不落账**——Theater 的奖励表（哪个 occupied_id 对应哪个 prize_id）
+    在 data/stc/ 里完全不存在，凭空发奖会直接污染玩家账本。空 Package 是
+    Package::GetPackage 能安全消费的合法形状（同 Index/getEventPrize 的拒绝分支，
+    handlers.py:14470）。
+    """
+    kind = str(req.get("type") or "").strip()
+    oid = str(req.get("occupied_id") or "").strip()
+    state.log_note("Theater/occupiedPrize type=%s occupied_id=%s"
+                   "（奖励表未实证，回空 Package）" % (kind, oid))
+    return {"theaterReward": _package()}
+
+
+# ================================================================ Mission 族 15 条补齐（2026-11-19）
+#
+# 与上几段（「路由覆盖补齐」「Gun 族 12 条补齐」「Dorm 族 11 条补齐」）同理：
+# 集中追加在文件末尾，避免与并行工作流在文件上部（战斗/任务）的编辑冲突；
+# 后续整理再按模块搬进 Mission 段（handlers.py:24102 起的 startTurn/teamMove 一带）。
+#
+# 信封判据（与上几段一致，来自运行时 dump 反汇编实证的规律）：
+#   SuccessHandleData      → WWW::get_text → ConnectionController::CheckONE
+#                            （0x27ab950，只认明文 "[]"/"1"）→ 必须 return []
+#                            且登记 gfserver.PLAIN_ACK_ROUTES
+#   SuccessJsonHandleData  → JsonWWWResultHandler → '#'+gzip 加密 JSON 信封
+# 本批 15 条契约全部是 JSON 信封（没有一条的类归属带 SuccessHandleData），
+# 所以 **plainAcks 为空**，本段不调用 _ensure_plain_ack。
+#
+# 取证命令（契约逐条给出，本轮用 grep 复核过槽位行号）：
+#   grep -n <route> tools/_simrecon_requrls_map.out   # `static+0xNNN slot=…`
+#   python tools/findmethod.py <RequestXxx> --all     # 类归属 / midx / VA
+#   python tools/keyscan.py <meta> [--all]            # 请求/响应键（空 = 无证据）
+# offset/8 = RequestUrls 字段下标；本段所有槽位都落在 0xd8..0x1040 区间。
+#
+# 低置信（confidence=low）的条目一律是「最小安全骨架」：回结构合法的空对象
+# `{}`（本批 requiredKeys 全空），**不编造任何字段值**，实机验证后再定形。
+
+
+def _mission_move_state_resp():
+    """回合/移动类端点的战场态响应（形状同 Mission/friendTeamMove）。
+
+    键集逐字取自 handlers.py:25144-25150（friendTeamMove 的 return，实抓形状），
+    六项都是战斗账本里的真值，不是构造值：
+      spot_act_info / new_spot_change / ally_instance_info / turn / ap / type5_score。
+    （2026-11-20 复核修正：初版漏了 turn，与「逐字取自」的声明不符，已补——
+    turn 同 friendTeamMove 取 _BATTLE.get("turn") or 1。）
+    """
+    return {"spot_act_info": _battle_spot_act(), "new_spot_change": [],
+            "ally_instance_info": _ally_instance_rows(),
+            "turn": _BATTLE.get("turn") or 1,
+            "ap": _BATTLE.get("ap") or 0,
+            "type5_score": _BATTLE.get("type5_score") or 0}
+
+
+def _mission_guide_sync(uid, req):
+    """Mission/guide 的 guide_info 落账，返回当前 guide 串。
+
+    形状与 Index/guide（handlers.py:37100-37136）完全一致：L1 guide_info =
+    {"user_id": <uid>, "guide": "<JSON 串>"}，设备样本里 guide 是**字符串**。
+    之所以复刻而不直接调用 index_guide：本 ask 不允许改既有代码，且这里需要
+    自己的日志标签（"Mission/guide"），避免与 Index/guide 的落账记录混淆。
+
+    只在请求真的带 `guide` 且**通过形状校验**时才写盘；缺键/形状不符时纯读，
+    不会因为该路由的请求体未实证而清掉玩家引导进度。
+
+    形状校验（2026-11-19 补，来自本轮教训）：本路由**没有响应处理方法**，
+    请求体键名也没有任何实证，所以「带 guide 键的任意请求」不能当作可信上报。
+    只有同时满足以下三条才落账，否则只写日志：
+      1. 值能 json.loads 成 **dict**（Index/guide 的实测形状，handlers.py:37107
+         记录 guide 串内容是 {"course":[...]}）；
+      2. 该 dict 含 `course` 且其值是 list；
+      3. 新串长度 >= 当前串长度（引导进度只前进不后退，短串必然是坏上报）。
+    这三条都不引入新字段值，只是「拒绝把玩家进度改小/改成异形」的守卫。
+    """
+    cur = ""
+    d = state.load()
+    gi = d.get("guide_info")
+    if isinstance(gi, dict):
+        cur = str(gi.get("guide") or "")
+
+    raw = req.get("guide")
+    if isinstance(raw, (dict, list)):
+        try:
+            raw = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = ""
+    if isinstance(raw, str) and raw and raw != cur:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        ok = (isinstance(parsed, dict)
+              and isinstance(parsed.get("course"), list)
+              and len(raw) >= len(cur))
+        if not ok:
+            state.log_note("Mission/guide 拒绝落账：形状/长度不符（%dB -> %dB）"
+                           % (len(cur), len(raw)))
+            return cur
+
+        def apply(l1d):
+            info = l1d.setdefault("guide_info", {})
+            if not isinstance(info, dict):
+                info = l1d["guide_info"] = {}
+            info["user_id"] = info.get("user_id") or state.ui(l1d).get("id")
+            info["guide"] = raw
+            return len(raw)
+
+        res = state.mutate(apply, "Mission/guide %dB" % len(raw))
+        state.log_note("Mission/guide 更新 %dB -> %s" % (len(raw), res))
+        cur = raw if isinstance(res, int) else cur
+    return cur
+
+
+@handler("Mission/abortBreakout")
+def mission_abort_breakout(uid, req):
+    """突破作战中止。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:519 `static+0x1040
+        slot=0x7aa75f0 'Mission/abortBreakout'`；0x1040/8 = 520 =
+        RequestUrls 字段 idx520 'BOBreakoutAbortMission'；
+      · 信封：类归属 RequestBOAbortMission（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData']，**无** SuccessHandleData）
+        ⇒ JSON 信封（'#'+gzip）；
+      · 请求键：keyscan 109262/109263 全空 ⇒ 无证据（requiredKeys 留空）。
+    请求键：无实证。这里按 mission_id 容错读一遍**只进日志**（写法参照
+      Mission/abortMission 的 mission_id 兜底链，handlers.py:24647），
+      但**不复用**它的胜负判定——突破作战的结算口径没有任何数据源。
+    响应键：无实证 ⇒ 回空对象 `{}`（结构合法的 JSON 字典；客户端若在取键前
+      带 Contains 守卫则不会 NRE）。不编造字段值。
+    落账：不动盘（没有突破作战会话账本）。
+    """
+    mid = _arg_int(req.get("mission_id"), 0) or 0
+    state.log_note("Mission/abortBreakout 请求（响应键未实证，回空对象）"
+                   "mission_id=%s req=%r"
+                   % (mid, json.dumps(req, ensure_ascii=False)[:200]))
+    return {}
+
+
+@handler("Mission/breakoutBattleWin")
+def mission_breakout_battle_win(uid, req):
+    """突破作战战斗胜利上报。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:517 `static+0x1030
+        slot=0x7ad11e0 'Mission/breakoutBattleWin'`；0x1030/8 = 518 =
+        RequestUrls 字段 idx518 'BOBreakoutBattleWin'；
+      · 信封：类归属 RequestBOBattleResult（findmethod.py --all →
+        ['get_playerData','Request','SuccessJsonHandleData','.ctor']，无
+        SuccessHandleData）⇒ JSON 信封；
+      · 请求键：keyscan 109265 只打出无关字面量（'FlightChessGame' 等，
+        属误归属）⇒ 无有效请求键。
+    请求键：无实证。按 battleFinish 同族字段容错读 spot_id / if_enemy_die
+      **只进日志**（写法参照 Mission/battleFinish 的 handlers.py:24276-24277），
+      **不复用它的结算逻辑**（breakout 的奖励/胜负数据源不存在）。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：不动盘。
+    """
+    spot = _arg_int(req.get("spot_id"), 0) or 0
+    enemy_died = bool(req.get("if_enemy_die"))
+    state.log_note("Mission/breakoutBattleWin 请求（响应键未实证，回空对象）"
+                   "spot_id=%s if_enemy_die=%s" % (spot, enemy_died))
+    return {}
+
+
+@handler("Mission/buildingSkillPerformOnDeath")
+def mission_building_skill_perform_on_death(uid, req):
+    """建筑技能「阵亡时触发」。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:214 `static+0x6b8
+        slot=0x79ca1b0 'Mission/buildingSkillPerformOnDeath'`；0x6b8/8 = 215 =
+        RequestUrls 字段 idx215 'BuildSkillOnDeath'（同名锚点；另 5 个锚点
+        0x10/0x648/0x658/0x6c0/0x6d8 验证 offset=index*8 成立）；
+      · 信封：类归属 RequestBuildSkillOnDeath（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData']）⇒ JSON 信封；
+      · 请求键：keyscan 109324 空 ⇒ 无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 直接复用同族 Mission/buildingSkillPerform 的实现
+      （handlers.py:25883-25896 mission_other_skill_perform：ap /
+      spot_act_info / fairy_effect，三项都取自战斗账本真值）。
+    落账：不落盘（技能效果由客户端本地结算，同族 handler 也只回态）。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/coinBattleFinish")
+def mission_coin_battle_finish(uid, req):
+    """金币关卡战斗结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:271 `static+0x880
+        slot=0x7b1f300 'Mission/coinBattleFinish'`；0x880/8 = 272 =
+        RequestUrls 字段 idx272 'CoinBattleFinish'；
+      · 类归属：遍历全部 382 个 Request* 类型名无 Coin 相关战斗类（只有
+        RequestGetBuildCoin 与 UI 类 UICoinBattleSetting）⇒ 信封未实证；
+      · 请求键：无对应方法可扫 ⇒ 无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 回空对象 `{}`，不编造字段值。
+    落账：不动盘（金币关的奖励表未实证，凭空发奖会污染账本）。
+    """
+    state.log_note("Mission/coinBattleFinish 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/coinTeam")
+def mission_coin_team(uid, req):
+    """金币关卡编队变更。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:270 `static+0x878
+        slot=0x7a3b688 'Mission/coinTeam'`；0x878/8 = 271 =
+        RequestUrls 字段 idx271 'CoinTeamChanged'；
+      · 类归属：同 Mission/coinBattleFinish，全 Request* 类型表遍历无命中
+        ⇒ 信封未实证；
+      · 请求键：无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：不动盘。
+    """
+    state.log_note("Mission/coinTeam 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/endOtherSideTurn")
+def mission_end_other_side_turn(uid, req):
+    """第三方（other side）回合结束。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:234 `static+0x758
+        slot=0x79e30d0 'Mission/endOtherSideTurn'`；0x758/8 = 235 =
+        RequestUrls 字段 idx235 'EndThirdTurn'；
+      · 注意 RequestOthersideTurnMove 对应的是 0x750（Mission/othersideTurnMove），
+        不是本条；本条无同名 Request* 类；
+      · 信封：无类归属 ⇒ 按同族 Mission/endEnemyTurn 判 JSON 信封。
+    请求键：无实证。
+    响应键：无实证 ⇒ 复用同族 Mission/endEnemyTurn（handlers.py:25899-25906）
+      的键集 spot_act_info / new_spot_change / type5_score，值取自战斗账本。
+      **不挂 _attach_mission_result**：本条路由的回合语义未实证，若在这里触发
+      整关结算，可能让一次未证实的动作提前判胜/判负（同族 endEnemyTurn 会挂，
+      但它有实抓证据）。结算仍由 battleFinish/abortMission 完成。
+    落账：不推进回合号、不落盘。
+    """
+    return {"spot_act_info": _battle_spot_act(), "new_spot_change": [],
+            "type5_score": _refresh_type5_score(
+                int(_BATTLE.get("mission_id") or 0))}
+
+
+@handler("Mission/enemyTurnMove")
+def mission_enemy_turn_move(uid, req):
+    """敌方回合移动。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:230 `static+0x738
+        slot=0x79c5c28 'Mission/enemyTurnMove'`；0x738/8 = 231 =
+        RequestUrls 字段 idx231 'EnemyTurnMove'；
+      · 信封：类归属 RequestEnemyTurnMove（findmethod.py --all →
+        ['Request','SuccessJsonHandleData','.ctor']，无 SuccessHandleData）
+        ⇒ JSON 信封；
+      · 响应形状：反汇编 SuccessJsonHandleData（midx 109490，VA 0x35a7d6c）
+        从响应 JsonData 偏移 0x30/0x38 各取一值、经两次 get 调用后
+        `orr w8,w0,w19; cmp w8,#0; cset w0,ne` 返回 bool —— 即响应必须是
+        **对象**且含两个可读的数值/布尔键；键名所在字面量槽
+        （0x7b51340 / 0x7992460）用 lit_slot 解析返回 None（metadata 已知
+        坏字面量段），故 requiredKeys 留空、键名未知。
+    请求键：无实证（requiredKeys 空）。
+    响应键：无实证 ⇒ 回同族 Mission/friendTeamMove 的战场态键集
+      （handlers.py:25149-25152），满足「必须是对象、键可读」这一条已实证
+      的约束，值全部来自战斗账本。
+    落账：**不移动敌方单位**——敌方位置账本的写入口径未实证，动它会让
+      客户端本地模拟与服务器下发不一致。请求里的 spot 只进日志。
+    """
+    frm = _arg_int(req.get("from_spot_id"), 0) or 0
+    to = _arg_int(req.get("to_spot_id") or req.get("target_spot_id"), 0) or 0
+    print("[battle] enemyTurnMove from=%s to=%s（未实证，只回态不移动）"
+          % (frm, to), flush=True)
+    return _mission_move_state_resp()
+
+
+@handler("Mission/guide")
+def mission_guide(uid, req):
+    """任务内引导进度同步。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:227 `static+0x720
+        slot=0x7aeea00 'Mission/guide'`；0x720/8 = 228 = RequestUrls 字段
+        idx228 'MissionGuide'（0x728 同槽位重名行疑为 cctor 寄存器复用，未采信）；
+      · 信封：类归属 RequestMissionGuide（findmethod.py --all → 仅
+        ['.ctor','Request']，**无 SuccessJsonHandleData 也无 SuccessHandleData**）；
+        Request 方法（midx 109883，VA 0x31bf1a4，0xa8B）是标准静态字段空检查
+        + 委托桩，keyscan 109882/109883 均空；真实构造在反作弊加密体里
+        （与 handlers.py:37104 已记录的 CommonGuideController::RequestSetGuideInfo
+        不可反汇编一致）。因无响应处理方法，客户端**不解析响应体**。
+      · 同语义参照：Index/guide（handlers.py:37100-37136），但**不是**同一路由。
+    请求键：无实证；按 Index/guide 的口径容错接受 `guide`（字符串/对象/数组），
+      缺键时纯读不写。
+    响应键：沿用 Index/guide 的 `{"guide": <当前串>}`（客户端不解析，多余键无害）。
+    落账：写 L1 guide_info.{user_id, guide}（与 Index/guide 同一块，见
+      _mission_guide_sync）；写入前过三道形状/长度守卫（见该函数 docstring），
+      不符只记日志、不改盘 —— 本路由请求键未实证，不能让任意 `guide` 键
+      覆盖玩家引导进度（2026-11-19 冒烟测试踩过：14B 坏值曾把 506B 进度冲掉）。
+    """
+    return {"guide": _mission_guide_sync(uid, req)}
+
+
+@handler("Mission/gunAllyBattleSkillSwitch")
+def mission_gun_ally_battle_skill_switch(uid, req):
+    """友军（gun ally）战斗技能开关。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:224 `static+0x708
+        slot=0x799ba10 'Mission/gunAllyBattleSkillSwitch'`；0x708/8 = 225 =
+        RequestUrls 字段 idx225 'AllyTeamSwitch'；
+      · 类归属：候选类 RequestAllySquadSkillSwitch（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData']）名称只匹配 ally+squadSkill，
+        与 gun+allyBattleSkill 不完全同名，属**同族推断非实证**；
+      · 请求键：keyscan 109244 空 ⇒ 无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 复用同族 Mission/*SkillPerform 的实现
+      （handlers.py:25883-25896 mission_other_skill_perform），该族已覆盖
+      *SkillPerform 与 *SkillSwitch 的语义。
+    落账：不落盘（开关状态由客户端本地维护，服务端无对应账本字段）。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/intelligencePoint")
+def mission_intelligence_point(uid, req):
+    """情报点（突破作战情报）。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:201 `static+0x650
+        slot=0x79d4798 'Mission/intelligencePoint'`；0x650/8 = 202 =
+        RequestUrls 字段 idx202，其 metadata 字段名是 'UnclockMission'
+        （与 URL 串不同名，属客户端命名不一致，不臆测语义）；
+      · 类归属：全 Request* 类型表遍历无 Intelligence 命中（仅 UI 类
+        BreakoutIntelligenceItem / BreakoutIntelligenceBoxController）
+        ⇒ 信封未实证；
+      · 请求键：无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：不动盘（情报点解锁/领取的资源口径无数据源）。
+    """
+    state.log_note("Mission/intelligencePoint 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/missionGroupReset")
+def mission_group_reset(uid, req):
+    """任务组重置。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:200 `static+0x648
+        slot=0x79dba48 'Mission/missionGroupReset'`；0x648/8 = 201 =
+        RequestUrls 字段 idx201 'ResetMissionGroup'（字段名与路由名直接对应，
+        且是 offset=index*8 的锚点之一）；
+      · 信封：类归属 RequestResetGroup（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData']，无 SuccessHandleData）
+        ⇒ JSON 信封；
+      · 请求键：keyscan 110005/110007 仅打出无关字面量，无有效请求键。
+    请求键：无实证（requiredKeys 空）。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：**不动盘**——重置后应回写的「今日重置次数」形状见
+      Mission/eventDraw 的 mission_group_today_reset_num（handlers.py:14631
+      起），但重置消耗/递减口径未实证，凭空改计数会让玩家白嫖或丢次数。
+    """
+    state.log_note("Mission/missionGroupReset 请求（响应键未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/myforceActiveSpecialSkill")
+def mission_myforce_active_special_skill(uid, req):
+    """我方（myforce）主动特殊技能。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:209 `static+0x690
+        slot=0x7a17ef8 'Mission/myforceActiveSpecialSkill'`；0x690/8 = 210 =
+        RequestUrls 字段 idx210 'BuffSangvischipSpecialSkill'；
+      · 类归属：候选类 RequestBuffSangvisChipSpecialSkill（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData','CheckAmmoMre',
+        '<SuccessJsonHandleData>b__9_0']）与 RequestSangvisChipSpecialSkill
+        均属 **sangvis 芯片技能**而非 myforce，属同族推断非实证；
+      · 请求键：无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 复用同族 Mission/myforceSkillPerform 的实现
+      （handlers.py:25883-25896 mission_other_skill_perform，该族已含
+      Mission/myforceSkillPerform 路由）。
+    落账：不落盘（同族 handler 也只回战场态）。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/noBattleMeet")
+def mission_no_battle_meet(uid, req):
+    """无战斗遭遇（不交战接触）。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:226 `static+0x718
+        slot=0x79e7508 'Mission/noBattleMeet'`；0x718/8 = 227 =
+        RequestUrls 字段 idx227 'AllyCuipiBattle'；
+      · 类归属：候选类 RequestAllyCuipiBattle（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData']）字段名与路由名不匹配
+        （AllyCuipiBattle vs noBattleMeet），仅为位置相邻推断；
+      · 请求键：keyscan 无命中。
+    请求键：无实证。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：不动盘。
+    """
+    state.log_note("Mission/noBattleMeet 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/no_skip_winter_activity")
+def mission_no_skip_winter_activity(uid, req):
+    """冬季活动「不可跳过」标记。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:26 `static+0xd8
+        slot=0x7b043c0 'Mission/no_skip_winter_activity'`（位于 cctor 早期段）；
+        0xd8/8 = 27 = RequestUrls 字段 idx27 'Credits' —— 字段名与路由名
+        完全不符，说明该行的 URL 串与字段名不对应（或该行是 cctor 早期
+        寄存器复用产物）；
+      · 类归属：全 Request* 类型表遍历无 Winter 相关类（仅 UniWebViewInterface
+        等无关命中）⇒ 信封未实证；
+      · 请求键：无证据。
+    请求键：无实证。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：不动盘。
+    """
+    state.log_note("Mission/no_skip_winter_activity 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/organizePackage")
+def mission_organize_package(uid, req):
+    """突破作战整理包（整备奖励包）。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由：tools/_simrecon_requrls_map.out:518 `static+0x1038
+        slot=0x7aa97c0 'Mission/organizePackage'`；0x1038/8 = 519 =
+        RequestUrls 字段 idx519 'BOBreakoutOrganizePackage'（类名与字段名一一对应）；
+      · 信封：类归属 RequestBOBreakoutOrganizePackage（findmethod.py --all →
+        ['.ctor','Request','SuccessJsonHandleData']，无 SuccessHandleData）
+        ⇒ JSON 信封；
+      · Request 方法（midx 109269，VA 0x34cec54，0x90B）：读 RequestUrls 静态根
+        → +0xb8 表 → +0x80 槽做空检查后委托，属标准桩；
+      · 请求键：keyscan 109269/109270 空 ⇒ 无证据。
+    请求键：无实证（requiredKeys 空）。
+    响应键：无实证 ⇒ 回空对象 `{}`。
+    落账：**不动盘**——整理包的奖励/消耗表在 data/stc/ 里没有对应行，
+      凭空发奖会污染玩家账本。
+    """
+    state.log_note("Mission/organizePackage 请求（响应键未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+# ================================================================ Mission-2 批
+# 契约来源：本批 15 条全部 envelope=json（类归属均带 SuccessJsonHandleData，
+# 无一条是 SuccessHandleData），故 plainAcks 为空、本段不调用 _ensure_plain_ack。
+# 信封判定依据见 handlers.py:40378-40383 的同一段说明（gfserver.py:2826-2834：
+# 不在 PLAIN_ACK_ROUTES 的路由自动走 '#'+gzip）。
+# 取证命令（契约逐条给出）：
+#   grep -n <route> tools/_simrecon_requrls_map.out   # `static+0xNNN slot=…`
+#   python tools/findmethod.py <RequestXxx> --all     # 类归属 / midx / VA
+#   python tools/clsfields.py --exact <RequestXxx>    # 请求字段表
+# offset/8 = RequestUrls 字段下标。low 条目一律是最小安全骨架：回结构合法的
+# 空对象 `{}` 或同族已实证键集，**不编造任何字段值**。
+
+
+def _mission_req_dict(req):
+    """请求体归一化成 dict（本批 low-confidence 端点用）。
+
+    本批多条路由的请求体是客户端内联 LitJson 构造、形状无实证，理论上可能
+    是裸数组；既有同族 handler（如 mission_team_move handlers.py:24130）
+    都直接 `req.get(...)`，遇数组会 AttributeError → 500。这里统一在入口
+    把非 dict 归一成空 dict（= 骨架行为），不改动任何既有 handler。
+    """
+    return req if isinstance(req, dict) else {}
+
+
+def _mission_fix_id_list(req, *keys):
+    """从修复类请求里收集待修实例 id（Mission/quickFix* 三条共用）。
+
+    形态容错（三种都吃，对应 mission_quick_fix_gun handlers.py:36619-36631 的
+    既有做法）：裸 id / 裸数组 / {id: 1} 形态的字典 / 含 id 键的对象数组。
+    `listGuns`（clsfields 里的字段名）既可能是 id 数组也可能是对象数组，
+    两种都按内层 id 键优先解析。返回纯十进制字符串列表，空/0 剔除。
+    """
+    out = []
+
+    def take(v):
+        if isinstance(v, dict):
+            inner = [v.get(k) for k in ("id", "gun_with_user_id",
+                                        "sangvis_with_user_id",
+                                        "vehicle_with_user_id")
+                     if v.get(k) not in (None, "")]
+            if inner:
+                out.extend(str(x) for x in inner)
+            else:
+                # fix_guns 形态 {实例id: 1}：键名就是 id。只认纯数字键——
+                # 否则 {vehicle: {...}} 这类「字段名当键」的对象会被误当 id。
+                out.extend(str(k) for k in v
+                           if str(k).lstrip("-").isdigit())
+        elif isinstance(v, list):
+            for x in v:
+                take(x)
+        elif v not in (None, ""):
+            out.append(str(v))
+
+    # 请求体可能是裸数组（内联 LitJson 构造，形状未实证）：数组按元素解析，
+    # 只有 dict 才按键取。避免 `key in req` 在数组上退化成元素相等匹配。
+    if isinstance(req, list):
+        take(req)
+        return [x for x in out if x and x != "0"]
+    if not isinstance(req, dict):
+        return []
+    for key in keys:
+        if key in req:
+            take(req.get(key))
+    return [x for x in out if x and x != "0"]
+
+
+def _mission_fix_state_resp():
+    """修复类端点的战场态响应（键集同 Mission/reinforceTeam）。
+
+    逐字取自 handlers.py:25161-25163（mission_reinforce_team 的 return，
+    四键全为战斗账本真值）：spot_act_info / new_spot_change / ap / type5_score。
+    修复端点不带 turn（修复不推进回合），故不用 _mission_move_state_resp
+    的六键版（handlers.py:40395）。
+    """
+    return {"spot_act_info": _battle_spot_act(), "new_spot_change": [],
+            "ap": _BATTLE.get("ap") or 0,
+            "type5_score": _BATTLE.get("type5_score") or 0}
+
+
+@handler("Mission/othersideTurnMove")
+def mission_otherside_turn_move(uid, req):
+    """第三方（other side）回合移动。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestOthersideTurnMove（tools/findmethod.py Otherside →
+        .Request midx=109908 / .SuccessJsonHandleData midx=109909；方法名以
+        SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact RequestOthersideTurnMove 只有 jsonData 一个业务字段
+        ⇒ 请求体由内联 LitJson 构造，键名无实证；
+      · 路由槽 tools/_simrecon_requrls_map.out:233 `static+0x750
+        'Mission/othersideTurnMove'` → RequestUrls 第 234 字段 ThirdTurnMove。
+    请求键：无实证（requiredKeys 空）。
+    响应键：复用同族 Mission/friendTeamTurn（handlers.py:25137-25147）的战场态
+      六键 spot_act_info / new_spot_change / ally_instance_info / turn / ap /
+      type5_score（helper 见 handlers.py:40395 `_mission_move_state_resp`）。
+    落账：**不移动第三方单位、不推进回合号**——同 Mission/enemyTurnMove
+      （handlers.py:40607-40635）的口径：第三方位置账本的写入口径未实证，
+      动它会让客户端本地模拟与服务器下发不一致。请求里的 from/to 只进日志。
+    """
+    frm = _arg_int(_mission_req_dict(req).get("from_spot_id"), 0) or 0
+    to = _arg_int(_mission_req_dict(req).get("to_spot_id")
+                  or _mission_req_dict(req).get("target_spot_id"), 0) or 0
+    print("[battle] othersideTurnMove from=%s to=%s（未实证，只回态不移动）"
+          % (frm, to), flush=True)
+    return _mission_move_state_resp()
+
+
+@handler("Mission/pauseTurnTime")
+def mission_pause_turn_time(uid, req):
+    """回合倒计时暂停。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由槽 tools/_simrecon_requrls_map.out:240 `static+0x788
+        'Mission/pauseTurnTime'`；0x788/8 = 241 = RequestUrls 字段 idx241
+        'PauseTurn'；
+      · 信封：python tools/findmethod.py Pause 与 clsfields PauseTurn 均无任何
+        Request* 类（客户端此处只做本地倒计时 UI，无 typed 请求类）⇒ 信封
+        无类归属可判，按同族回合类端点 mission_start_turn（handlers.py:24084）
+        / endTurn 均为 JSON 暂定；
+      · 请求键：无对应方法可扫 ⇒ 无证据（requiredKeys 空）。
+    请求键：无实证（只记日志，不解析）。
+    响应键：无实证 ⇒ 回空对象 `{}`（结构合法的 JSON 字典；客户端若在取键前
+      带 Contains 守卫则不会 NRE）。不编造字段值。
+    落账：不动盘（倒计时由客户端本地维护，服务端无暂停账本）。
+    """
+    state.log_note("Mission/pauseTurnTime 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/quickFixSangvis")
+def mission_quick_fix_sangvis(uid, req):
+    """战役内铁血（Sangvis）快速修复。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestMissionFixSangvis（tools/findmethod.py MissionFix →
+        .Request midx=109877 / .SuccessJsonHandleData midx=109878 ⇒ JSON 信封）；
+      · clsfields --exact RequestMissionFixSangvis 字段：spotId / teamId /
+        listGuns；
+      · 路由槽 tools/_simrecon_requrls_map.out:157 `static+0x4f0`。
+    请求键：spotId / teamId / listGuns（metadata 字段表；线上 JSON 键名是
+      snake_case 还是 PascalCase **未实抓**，故 list_guns 等写法一并容错）。
+    响应键：回同族 Mission/reinforceTeam 的四键（handlers.py:25161-25163，
+      helper `_mission_fix_state_resp`）——本路由响应键未实证，取已实证同族形状。
+    落账：按契约复用 gun_fix_guns 的 {if_quick:1, fix_guns:{id:1}} 口径
+      （同 quickFixGun handlers.py:36635-36636）。**边界**：gun_fix_guns 只扫
+      L1 gun_with_user_info（handlers.py:16811），铁血实例在
+      sangvis_with_user_info，id 不匹配时它静默不落账——铁血修复是否扣快速
+      修复契约、以及要写哪些字段都未实证，这里**不臆造**，只如实留痕。
+    """
+    ids = _mission_fix_id_list(req, "listGuns", "list_guns",
+                               "gun_with_user_id", "gun_id", "gun_ids")
+    if ids:
+        gun_fix_guns(uid, {"if_quick": 1, "fix_guns": {x: 1 for x in ids}})
+    else:
+        state.log_note("Mission/quickFixSangvis 无可解析实例 id（req=%r）" % (req,))
+    return _mission_fix_state_resp()
+
+
+@handler("Mission/quickFixSquad")
+def mission_quick_fix_squad(uid, req):
+    """战役内小队快速修复。**信封按 JSON 暂定 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由槽 tools/_simrecon_requrls_map.out:159 `static+0x500
+        'Mission/quickFixSquad'`；0x500/8 = 160 = RequestUrls 字段
+        'MissionFixSquad'；
+      · 但 python tools/findmethod.py MissionFix 只返回 RequestMissionFix /
+        RequestMissionFixVehicle / RequestMissionFixSangvis 三个类，**没有**
+        RequestMissionFixSquad（hits=11 全列已核）⇒ 信封无法由回调方法名定案。
+        候选两种口径冲突：quickFixGun 是明文 ack（handlers.py:36613-36614），
+        quickFixSangvis 是 JSON ⇒ 本单元按契约先按 JSON 实现。
+    请求键：无实证；按 mission_quick_fix_gun（handlers.py:36619-36631）的多键
+      容错解析 id（helper `_mission_fix_id_list`）。
+    响应键：同族 Mission/reinforceTeam 四键（helper `_mission_fix_state_resp`）。
+      **若实机证明是明文 ack**，本响应体必须改成 `return []` 并登记
+      PLAIN_ACK_ROUTES —— 本单元按 ask 规则 5 不改 gfserver.py。
+    落账：同 quickFixSangvis，复用 gun_fix_guns 的 {if_quick:1, fix_guns:{id:1}}。
+    """
+    ids = _mission_fix_id_list(req, "listGuns", "list_guns",
+                               "gun_with_user_id", "gun_id", "gun_ids")
+    if ids:
+        gun_fix_guns(uid, {"if_quick": 1, "fix_guns": {x: 1 for x in ids}})
+    else:
+        state.log_note("Mission/quickFixSquad 无可解析实例 id（req=%r）" % (req,))
+    return _mission_fix_state_resp()
+
+
+@handler("Mission/quickFixVehicle")
+def mission_quick_fix_vehicle(uid, req):
+    """战役内载具（机甲）快速修复。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestMissionFixVehicle（tools/findmethod.py MissionFix →
+        .Request midx=109880 / .SuccessJsonHandleData midx=109881 ⇒ JSON 信封）；
+      · clsfields --exact RequestMissionFixVehicle 字段：spotId / vehicle；
+      · 路由槽 tools/_simrecon_requrls_map.out:158 `static+0x4f8`。
+    请求键：spotId / vehicle（metadata 字段表；线上键名未实抓）。
+    响应键：同族 Mission/reinforceTeam 四键（helper `_mission_fix_state_resp`）。
+    落账：同 quickFixSangvis 口径复用 gun_fix_guns。**边界**：载具实例在 L1
+      vehicle_with_user_info（VEHICLE_INFO_KEY，handlers.py:1922），不在
+      gun_with_user_info，id 不匹配时**不落账、不臆造**载具修复字段
+      （载具的生命/修复列未实证）。
+    """
+    ids = _mission_fix_id_list(req, "vehicle", "vehicle_with_user_id")
+    if ids:
+        gun_fix_guns(uid, {"if_quick": 1, "fix_guns": {x: 1 for x in ids}})
+    else:
+        state.log_note("Mission/quickFixVehicle 无可解析实例 id（req=%r）" % (req,))
+    return _mission_fix_state_resp()
+
+
+@handler("Mission/reinforceSangvisTeam")
+def mission_reinforce_sangvis_team(uid, req):
+    """铁血队增援。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSangvisReinforce（tools/findmethod.py RequestSangvis →
+        .Request midx=110090 / .SuccessJsonHandleData midx=110091 ⇒ JSON 信封）；
+      · clsfields --exact RequestSangvisReinforce 字段：SangvisTeamId；
+      · 路由槽 tools/_simrecon_requrls_map.out:213 `static+0x6b0
+        'Mission/reinforceSangvisTeam'` → RequestUrls idx214
+        ReinforceSangvisTeam（名字完全吻合）。
+    请求键：SangvisTeamId（另容错读 sangvis_team_id）。
+    响应键：委托同族 Mission/reinforceTeam（handlers.py:25151-25163）。
+    落账：**不把 SangvisTeamId 传进 withdrawn_team_ids 比对**——
+      mission_reinforce_team 的撤退表存的是枪队 id（handlers.py:25157-25160，
+      写入点 handlers.py:24896），铁血 id 与枪队 id 是不同命名空间但都是小整数，
+      直接比对会撞号误拒（撤了梯队 1 就连带拒绝铁血队 1）。铁血撤退账本未单列，
+      本单元不新增；因此这里传空 req 只取同族响应形状。
+    """
+    tid = (_arg_int(_mission_req_dict(req).get("SangvisTeamId"), 0)
+           or _arg_int(_mission_req_dict(req).get("sangvis_team_id"), 0) or 0)
+    print("[battle] reinforceSangvisTeam sangvis_team_id=%s（不比对枪队撤退表）"
+          % tid, flush=True)
+    return mission_reinforce_team(uid, {})
+
+
+@handler("Mission/reinforceSquad")
+def mission_reinforce_squad(uid, req):
+    """小队增援。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSquadReinforce（tools/findmethod.py RequestSquad →
+        .Request midx=110283 / .SuccessJsonHandleData midx=110284 ⇒ JSON 信封）；
+      · clsfields --exact RequestSquadReinforce 字段：squad / spot；
+      · 路由槽 tools/_simrecon_requrls_map.out:211 `static+0x6a0` →
+        RequestUrls idx212 ReinforceSquadTeam（名字吻合）。
+    请求键：squad / spot。
+    响应键：委托同族 Mission/reinforceTeam（handlers.py:25151-25163）。
+    落账：squad 是枪队 id，与 withdrawn_team_ids 同一命名空间，故原样传给
+      mission_reinforce_team 走「已撤退梯队拒绝 + 其余回当前战场态」口径；
+      不新增增援落位账本（增援入场的点位/行形状未实证）。
+    """
+    tid = _arg_int(_mission_req_dict(req).get("squad"), 0) or 0
+    spot = _arg_int(_mission_req_dict(req).get("spot"), 0) or 0
+    if not tid:
+        return mission_reinforce_team(uid, {})
+    return mission_reinforce_team(uid, {"team_id": tid, "spot_id": spot})
+
+
+@handler("Mission/reinforceVehicle")
+def mission_reinforce_vehicle(uid, req):
+    """载具（机甲）增援。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestVehicleReinforce（tools/findmethod.py RequestVehicle →
+        .Request midx=110462 / .SuccessJsonHandleData midx=110463 ⇒ JSON 信封）；
+      · clsfields --exact RequestVehicleReinforce 字段：vehicle / spot；
+      · 路由槽 tools/_simrecon_requrls_map.out:212 `static+0x6a8` →
+        RequestUrls idx213 ReinforceVehicleTeam（名字吻合）。
+    请求键：vehicle / spot。
+    响应键：委托同族 Mission/reinforceTeam（handlers.py:25151-25163）。
+    落账：同 reinforceSangvisTeam，**不把 vehicle 传进枪队撤退表**（不同命名
+      空间、同为大整数/小整数会撞号）；载具撤退账本未单列，本单元不新增。
+    """
+    vid = _arg_int(_mission_req_dict(req).get("vehicle"), 0) or 0
+    print("[battle] reinforceVehicle vehicle=%s（不比对枪队撤退表）" % vid,
+          flush=True)
+    return mission_reinforce_team(uid, {})
+
+
+@handler("Mission/sangvisActiveSpecialSkill")
+def mission_sangvis_active_special_skill(uid, req):
+    """铁血芯片主动技能。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSangvisChipSpecialSkill（tools/findmethod.py
+        RequestSangvisChipSpecialSkill --all → .Request midx=110032 /
+        .SuccessJsonHandleData midx=110033 / <SuccessJsonHandleData>b__9_0
+        midx=110034 ⇒ JSON 信封）；
+      · clsfields --exact 字段 7 项：sangvisTeam / chipData /
+        sangvisTeamSpotAction / targetSpotAction / currentChipType /
+        rushsucess / jsonData；
+      · 路由槽 tools/_simrecon_requrls_map.out:208 `static+0x688` →
+        RequestUrls idx209 SangvisSpecialSkill（名字吻合）。
+    请求键：上述 6 项业务字段（线上键名未实抓；handler 不解析，只透传）。
+    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877
+      mission_other_skill_perform：ap / spot_act_info / fairy_effect，三项
+      全取战斗账本真值）。
+    落账：不落盘（技能效果由客户端本地结算，同族 handler 也只回态）。
+    说明：契约提到「可并入同一函数」，本单元**选择独立函数委托**而不是给
+      mission_other_skill_perform 追加装饰器——避免修改既有 handler（并行单元
+      可能同时在改它），行为与并入等价。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/sangvisAttackBuilding")
+def mission_sangvis_attack_building(uid, req):
+    """铁血队攻击建筑。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSangvisAttackBuild（tools/findmethod.py RequestSangvis →
+        .Request midx=110026 / .SuccessJsonHandleData midx=110027 ⇒ JSON 信封）；
+      · clsfields --exact 字段：sangvisTeam / buildAction / jsonData；
+      · 路由槽 tools/_simrecon_requrls_map.out:161 `static+0x510` →
+        RequestUrls idx162 SangvisAttackBuild（名字完全吻合）。
+    请求键：sangvisTeam / buildAction（handler 不解析，只透传）。
+    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877：
+      ap / spot_act_info / fairy_effect）。
+    落账：不落盘——建筑耐久/破坏状态在服务端没有账本字段，凭空写会与客户端
+      本地模拟不一致；建筑结果由客户端本地结算。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/sangvisBattleFinish")
+def mission_sangvis_battle_finish(uid, req):
+    """铁血队战斗结算。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 路由槽 tools/_simrecon_requrls_map.out:248 `static+0x7c8
+        'Mission/sangvisBattleFinish'` → RequestUrls idx249 battleSangvisFinish；
+      · 类归属：python tools/findmethod.py BattleFinish 只列出
+        RequestDefenseTrialBattleFinish / RequestTheaterBattleFinish /
+        RequestTheaterBossBattleFinish / RequestSangvisDuplicateBattleFinish，
+        **无**本路由 typed 类——战斗族请求按 docs/M5_battle_schema.md:5 是
+        DeploymentController 内联 LitJson 手写，无类属正常，信封按同族
+        Mission/battleFinish（handlers.py:24230）的 JSON 口径。
+    请求键：无实证（requiredKeys 空）；按 battleFinish 的键容错读
+      spot_id / if_enemy_die / guns。
+    响应键：委托同族 Mission/battleFinish（handlers.py:24290-24393 +
+      _attach_mission_result），即 spot_act_info / new_spot_change /
+      type5_score / ap 及 mission_win_result / mission_lose_result。
+    落账：复用 battleFinish 的全部记账（敌队清零、占领结算、每战 -2 弹药
+      -1 口粮、积分/灰域/模拟奖励）。**已知边界（刻意不改）**：
+      battleFinish 找 team_row 只认 team_id（handlers.py:24263-24265），铁血行
+      用 sangvis_team_id 标识，所以 if_enemy_die=false 分支不会摘掉铁血行——
+      这是保守行为（不误删），铁血判负撤场的口径未实证前不动。
+    """
+    return mission_battle_finish(uid, req)
+
+
+@handler("Mission/sangvisBattleSkillSwitch")
+def mission_sangvis_battle_skill_switch(uid, req):
+    """铁血战斗技能切换。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSangvisSkillSwitch（tools/findmethod.py RequestSangvis →
+        .Request midx=110105 / .SuccessJsonHandleData midx=110106 ⇒ JSON 信封）；
+      · clsfields --exact 字段：sangvisTeam / jsonData；
+      · 路由槽 tools/_simrecon_requrls_map.out:223 `static+0x700` →
+        RequestUrls idx224 SangvisTeamSwitch（语义吻合）。
+    请求键：sangvisTeam（handler 不解析，只透传）。
+    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877：
+      ap / spot_act_info / fairy_effect）；该族已覆盖 *SkillPerform 与
+      *SkillSwitch 的语义（另见 handlers.py:40664 gunAllyBattleSkillSwitch 同式）。
+    落账：不落盘（开关状态由客户端本地维护，服务端无对应账本字段）。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/sangvisMove")
+def mission_sangvis_move(uid, req):
+    """铁血队移动。**信封按 JSON 暂定 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由槽 tools/_simrecon_requrls_map.out:204 `static+0x668
+        'Mission/sangvisMove'` → RequestUrls idx205 MoveSangvisTeam；
+      · python tools/findmethod.py RequestMove / clsfields MoveSangvis 均无对应
+        Request 类（同族 teamMove 有 RequestTeamMove midx=11925）⇒ 请求体是
+        内联 LitJson，键名无实证；信封按同族 mission_team_move 的 JSON 口径。
+    请求键：无实证。按 mission_team_move（handlers.py:24130-24135）的
+      {person_type, person_id, from_spot_id, to_spot_id, move_type} 容错读，
+      person_type 强制 2（铁血，person_key=sangvis_team_id，见 handlers.py:24134）。
+    响应键：委托 mission_team_move，故与 teamMove 同（ap / type5_score /
+      new_spot_change，占领时 night_spots，必要时挂结算）。
+    落账：**仅在 to_spot_id 与 person_id 都可读时才委托**（否则只回同族
+      战场态 = 骨架行为），避免用全 0 请求去扣 AP / 改账本。AP 成本沿用
+      BATTLE_MOVE_COST（铁血移动是否有独立成本常量未实证）。
+    """
+    frm = _arg_int(_mission_req_dict(req).get("from_spot_id"), 0) or 0
+    to = _arg_int(_mission_req_dict(req).get("to_spot_id"), 0) or 0
+    pid = (_arg_int(_mission_req_dict(req).get("person_id"), 0)
+           or _arg_int(_mission_req_dict(req).get("sangvis_team_id"), 0) or 0)
+    if not to or not pid:
+        print("[battle] sangvisMove 缺 to/person_id（to=%s pid=%s req=%r），"
+              "只回态不移动" % (to, pid, req), flush=True)
+        return _mission_move_state_resp()
+    return mission_team_move(uid, {
+        "person_type": 2, "person_id": pid,
+        "from_spot_id": frm, "to_spot_id": to,
+        "move_type": _arg_int(_mission_req_dict(req).get("move_type"), 1) or 1})
+
+
+@handler("Mission/shoppingBreakout")
+def mission_shopping_breakout(uid, req):
+    """突破作战商店（购物）。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 类归属 RequestBOBreakoutShopping（tools/findmethod.py Shopping →
+        .ctor midx=109271/109272/109273、.Request midx=109274、
+        .SuccessJsonHandleData midx=109275 ⇒ JSON 信封）；
+      · clsfields --exact 字段 6 项业务：bagData / requestType / itemInfo /
+        item_index（另 3 个 ctor/Hotfix）；
+      · 路由槽 tools/_simrecon_requrls_map.out:521 `static+0x1050` →
+        RequestUrls idx522 BOBreakoutShopping（名字吻合）。
+    请求键：bagData / requestType / itemInfo / item_index（只记日志，不解析）。
+    响应键：无实证 ⇒ 回空对象 `{}`（**不回明文**：本路由类归属带
+      SuccessJsonHandleData）。不编造字段值。
+    落账：**不动盘**。服务端零同族（grep -n Breakout server/handlers.py 在
+      本单元开工前无命中，仅有 Mission/abortBreakout 等骨架）；l1 虽有
+      breakout_phase_with_user_info=12，但没有已建战斗态与商店库存表，
+      凭空发道具会污染账本。
+    """
+    state.log_note("Mission/shoppingBreakout 请求（契约未实证，回空对象）"
+                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/squadAttackBuilding")
+def mission_squad_attack_building(uid, req):
+    """小队攻击建筑。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSquadAttckBuild（tools/findmethod.py
+        RequestSquadAttckBuild --all → .ctor midx=110217 / .Request midx=110218 /
+        .SuccessJsonHandleData midx=110219 ⇒ JSON 信封；**类名拼写是 Attck**，
+        不是 Attack）；
+      · clsfields --exact 字段：squadTeam / buildAction / jsonData；
+      · 路由槽 tools/_simrecon_requrls_map.out:160 `static+0x508` →
+        RequestUrls idx161 SquadAttackBuild（名字完全吻合）。
+    请求键：squadTeam / buildAction（handler 不解析，只透传）。
+    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877：
+      ap / spot_act_info / fairy_effect）。
+    落账：不落盘——同 sangvisAttackBuilding，建筑耐久账本字段不存在，
+      结果由客户端本地结算。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+# ================================================================ Mission-3 批
+# 契约来源：本批 13 条全部 envelope=json（有类归属的 8 条回调名均以
+# SuccessJsonHandleData 结尾；无类归属的 5 条按同族战斗协议暂定 json），
+# 故 plainAcks 为空、本段不调用 _ensure_plain_ack、不回 `[]`。
+# 信封判定口径同 Mission-2 批（handlers.py:40378-40383 的信封判据说明，
+# 见 gfserver.py:2826-2834：不在 PLAIN_ACK_ROUTES 的路由自动走 '#'+gzip）。
+# 取证命令（逐条实跑于本单元）：
+#   grep -n <route> tools/_round2/_urls_full.txt      # `+0xNNN  Mission/xxx`
+#   grep -n <route> tools/_simrecon_requrls_map.out   # `static+0xNNN slot=…`
+#   python tools/findmethod.py <类名>                  # 类归属 / midx / meta
+#   python tools/clsfields.py --exact <RequestXxx>    # 请求字段表（字段名≠JSON 键）
+#   python tools/keyscan.py <midx>                    # 方法体字面量 / VA / size
+#   python tools/lit_slot.py --scan <midx>            # 方法体指令（密文时 0 条）
+# offset/8 = RequestUrls 字段下标。
+# 实机调用量（本单元开工前 server/logs/requests.log 实测，命令
+#   `grep -c "gw Mission/<route> " server/logs/requests.log`）：
+#   本批 13 条**全部为 0**；同表对照组 Mission/teamMove = 367、
+#   Mission/supplyTeam = 54 ⇒ 无一条有实抓请求体/响应样本可依据。
+# 因此本批一律不编造字段值：有同族实证键集的按同族键集回真值，无同族的
+# 回结构合法空对象 `{}`。low 条目按 ask 规则 3 只做「最小安全骨架」。
+
+
+def _mission_m3_req_dict(req):
+    """Mission-3 批的请求体归一化（非 dict 一律折成空 dict）。
+
+    本批多条路由无 typed Request 类（内联 LitJson 构造），请求体理论上可能是
+    裸数组；既有同族 handler 直接 `req.get(...)`，遇数组会 AttributeError。
+    这里在入口折成 dict = 骨架行为，不改动任何既有 handler。
+    （与 Mission-2 批的 _mission_req_dict handlers.py:40833 同口径，本批独立
+    定义以遵守「辅助函数放本模块段内」的约束。）
+    """
+    return req if isinstance(req, dict) else {}
+
+
+def _mission_m3_state_resp():
+    """Mission-3 批的战场态响应（四键，与补给族逐字同构）。
+
+    键集逐字取自 mission_supply_team 的 return（handlers.py:25399-25401）：
+    spot_act_info / new_spot_change / ap / type5_score，四项全为战斗账本真值，
+    不是构造值。mission_supply_team 已实证「不扣资源、不改 L1」即可让客户端
+    本地补给流程继续（handlers.py:25390-25392），本批同族端点沿用该口径。
+    """
+    return {"spot_act_info": _battle_spot_act(), "new_spot_change": [],
+            "ap": _BATTLE.get("ap") or 0,
+            "type5_score": _BATTLE.get("type5_score") or 0}
+
+
+def _mission_m3_mission_id(req):
+    """从无 typed 类的出击请求里取 mission_id（三种写法都试）。
+
+    clsfields --exact RequestBOBreakoutStartMission 的业务字段是 `missionid`
+    （无下划线），但字段名≠线上 JSON 键（同族 RequestTeamMove 的字段名与真实
+    键不符，handlers.py:24119-24121 有实证），所以 snake_case / camelCase 一并
+    容错。取不到回 0。
+    """
+    body = _mission_m3_req_dict(req)
+    for key in ("mission_id", "missionid", "missionId"):
+        val = _arg_int(body.get(key), 0)
+        if val:
+            return val
+    return 0
+
+
+@handler("Mission/squadBattleSkillSwitch")
+def mission_squad_battle_skill_switch(uid, req):
+    """小队战斗技能切换。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSquadSkillSwitch（python tools/findmethod.py SkillSwitch
+        → `.ctor midx=110288 va=0x32ffdb8` / `.Request midx=110289
+        va=0x32ffe28` / `.SuccessJsonHandleData midx=110290 va=0x32ffe98`；
+        方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact RequestSquadSkillSwitch 字段：squadTeam / jsonData
+        （+3 个 Hotfix 桩）⇒ 请求体由内联 LitJson 构造，**字段名≠JSON 键**，
+        不据此猜键；
+      · keyscan 110290 只打出 `== method 110290 va=0x32ffe98 size=0x80`
+        （无任何字面量行）；lit_slot --scan 110290 只打出固定前缀
+        `relocs in usage range: 249088`、无任何 adrp+ldr 键行；直接反汇编
+        midx 110290 得 **0 条指令**（方法体首字节是密文）⇒ 无响应键可提取；
+      · 路由：tools/_round2/_urls_full.txt:226 `+0x06f8
+        Mission/squadBattleSkillSwitch`；tools/_simrecon_requrls_map.out:222
+        `static+0x6f8 slot=0x7ab3d70`；0x6f8/8 = 223 = RequestUrls idx223。
+    请求键：无实证（requiredKeys 空；handler 不解析）。
+    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877
+      mission_other_skill_perform：ap / spot_act_info / fairy_effect，三项全取
+      战斗账本真值）。同族 sangvisBattleSkillSwitch（handlers.py:41174-41191）
+      已是同一写法。
+    落账：不落盘（技能开关状态由客户端本地维护，服务端无对应账本字段）。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/squadMove")
+def mission_squad_move(uid, req):
+    """小队移动。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_round2/_urls_full.txt:207 `+0x0660 Mission/squadMove`；
+        tools/_simrecon_requrls_map.out:203 `static+0x660 slot=0x79e2310`；
+        0x660/8 = 204 = RequestUrls idx204；
+      · python tools/findmethod.py squadMove / RequestSquadMove / MoveSquad /
+        SquadTeamMove 四条查询**全部 `# hits=0`**；clsfields Move 只列出
+        RequestTeamMove / RequestOthersideTurnMove / RequestEnemyTurnMove，
+        无 squad 版 ⇒ 无 typed 类，请求体形状与键名零证据；
+      · 信封：无类归属可判 ⇒ 按本项目战斗协议默认 json（明文 ack 需正证据，
+        本路由没有）。
+    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
+    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**，也不套用
+      teamMove 的响应（squad 移动是否扣 AP / 是否走 _move_person_spot 的
+      person_key 命名空间都无证据，套用会写坏梯队点位账本）。
+    落账：不动盘。
+    """
+    state.log_note("Mission/squadMove 请求（契约未实证，回空对象）req=%r"
+                   % (json.dumps(_mission_m3_req_dict(req),
+                                 ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/startBreakoutMission")
+def mission_start_breakout_mission(uid, req):
+    """突破作战出击（开战）。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestBOBreakoutStartMission（python tools/findmethod.py
+        BreakoutStart → `.ctor midx=109276 va=0x34cf2a4` / `.Request midx=109277
+        va=0x34cf34c` / `.SuccessJsonHandleData midx=109278 va=0x34cf3c4`；
+        方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact 字段：missionid / phaseId（+3 个 Hotfix 桩）；
+      · keyscan 109278 只打 `== method 109278 va=0x34cf3c4 size=0x7c` 无键；
+        lit_slot --scan 109276 只有固定前缀 `relocs in usage range: 249088`、
+        无键行；直接反汇编 midx 109276 得 **0 条指令**（方法体密文）
+        ⇒ ctor 拼的 JSON 键取不到，requiredKeys 留空；
+      · 路由：tools/_round2/_urls_full.txt:518 `+0x1028
+        Mission/startBreakoutMission`；tools/_simrecon_requrls_map.out:516
+        `static+0x1028 slot=0x7aceca8`；0x1028/8 = 517 = RequestUrls idx517；
+      · L1 侧确有 breakout_phase_with_user_info（server/content/player/l1.json
+        实测是 **dict 12 键**：breakout_item1_package / breakout_item3_package /
+        breakout_phase_order / last_battleinfo / mission_battleinfo / mission_id /
+        organize_package_order / resource / shopping_breakout_item / team /
+        tmp_package / user_id —— **不是 12 行数组**）。
+    请求键：无实证。用 _mission_m3_mission_id 从 mission_id / missionid /
+      missionId 三种写法容错读。
+    响应键：委托同族 mission_start（handlers.py:23748-24110，其响应键集来自
+      StartMissionHandle(0x209b32c) 反汇编 + 运行时字面量，handlers.py:23756-23766
+      有逐键说明）。本路由自身响应键未实证，故**只在能读出 mission_id>0 时
+      委托**；读不到（或为 0）时不委托——mission_start 会把 _BATTLE 整块复位成
+      mission_id=0 的空战斗（handlers.py:23943 写 mission_id、23957 起
+      _BATTLE.update 复位结算账本），拿未证实的请求
+      去触发会毁掉当前战斗态。此时回 _mission_m3_state_resp() 的四键骨架。
+    落账：仅委托路径走 mission_start 的既有记账；骨架路径不动盘。
+    """
+    mid = _mission_m3_mission_id(req)
+    if not mid:
+        state.log_note("Mission/startBreakoutMission 未读出 mission_id"
+                       "（契约未实证，回四键战场态骨架）req=%r"
+                       % (json.dumps(_mission_m3_req_dict(req),
+                                     ensure_ascii=False)[:200],))
+        return _mission_m3_state_resp()
+    body = dict(_mission_m3_req_dict(req))
+    body["mission_id"] = mid
+    print("[mission] startBreakoutMission mission=%s（委托 mission_start）" % mid,
+          flush=True)
+    return mission_start(uid, body)
+
+
+@handler("Mission/startOtherSideTurn")
+def mission_start_other_side_turn(uid, req):
+    """第三方（other side）回合开始。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_round2/_urls_full.txt:236 `+0x0748
+        Mission/startOtherSideTurn`；tools/_simrecon_requrls_map.out:232
+        `static+0x748 slot=0x7a7a5f0`；0x748/8 = 233 = RequestUrls idx233；
+      · python tools/findmethod.py startOtherSide / OtherSideStart / StartOther
+        **全部 `# hits=0`** ⇒ 无 typed 类；
+      · **不要错配**：RequestOthersideTurnMove（midx 109908/109909/109910）对应的是
+        同表相邻的 +0x0750 Mission/othersideTurnMove（tools/_round2/_urls_full.txt:237，
+        requrls_map.out:233），不是本条 +0x0748；另 RequestStartEnemyTurn 也不是
+        本路由的类；
+      · 信封：无类归属 ⇒ 按同族回合类端点（mission_start_enemy_turn 等均为 json）
+        暂定 json。
+    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
+    响应键：取同族 mission_start_enemy_turn（handlers.py:25467-25479）的键集，
+      但**去掉会产生创建语义的两项**：night_enemy 固定空数组（该字段的建队语义
+      见 handlers.py:25459-25464，只在敌方回合开始由客户端 AnalysisNightEnemy
+      以 true 消费，第三方回合重复下发可能重复建队），night_ally 同为空数组。
+      其余 change_belong1 / enemy_instance_info / ally_instance_info /
+      night_spots / fairy_effect / type5_score / spot_act_info /
+      new_spot_change 全取战斗账本真值。
+    落账：**不推进回合号、不落盘、不挂 _attach_mission_result**——本路由回合
+      语义未实证，在此触发整关结算会让一次未证实的动作提前判胜/判负（同族
+      Mission/endOtherSideTurn handlers.py:40583-40604 出于同一理由不挂）。
+      结算仍由 battleFinish / accountMission 完成。
+    """
+    mid = _BATTLE.get("mission_id") or 0
+    print("[battle] startOtherSideTurn（未实证，只回第三方回合态，不推进回合号）",
+          flush=True)
+    return {"change_belong1": [],
+            "enemy_instance_info": _enemy_instance_map(mid),
+            "ally_instance_info": _ally_instance_rows(),
+            # 契约未实证：不在第三方回合开始重复下发敌队创建行（见 docstring）。
+            "night_enemy": [],
+            "night_spots": _night_spots(mid, _BATTLE.get("spot_id") or 0),
+            "night_ally": [],
+            "fairy_effect": [],
+            "type5_score": _refresh_type5_score(mid),
+            "spot_act_info": _battle_spot_act(),
+            "new_spot_change": []}
+
+
+@handler("Mission/supplySangvis")
+def mission_supply_sangvis(uid, req):
+    """铁血（Sangvis）队补给。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSangvisSupply（python tools/findmethod.py RequestSangvis
+        → `.ctor midx=110110 va=0x355e140` / `.Request midx=110111
+        va=0x355e1e8` / `.SuccessJsonHandleData midx=110112 va=0x355e290`；
+        方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact 字段：teamid / spotId / jsonData（+3 个 Hotfix 桩）；
+      · keyscan 110112 无字面量行（只有 `== method 110112 va=0x355e290
+        size=0xa8`）；lit_slot --scan 110111 解出的是 UI 路径字面量
+        '.usm' / 'QuestPart/Quest'（不是响应键），110112 同类得
+        'QuestPart/Quest2' ⇒ requiredKeys 留空；
+      · 路由：tools/_round2/_urls_full.txt:224 `+0x06e8 Mission/supplySangvis`；
+        requrls_map.out:220 `static+0x6e8 slot=0x7a6b048`；0x6e8/8 = 221。
+    请求键：无实证。**不按字段名猜键**——同族 RequestTeamMove 的字段名与真实
+      JSON 键不符（handlers.py:24119-24121 实证）。本 handler 不解析请求。
+    响应键：委托同族 mission_supply_team（handlers.py:25385-25401，四键
+      spot_act_info / new_spot_change / ap / type5_score，全取账本真值）；
+      该同族实机有 54 次调用，其中 44 次已由本 handler 应答、10 次是加 handler
+      之前落「未注册兜底」（命令：`grep -c "gw Mission/supplyTeam "
+      server/logs/requests.log` = 54，再按 `[handler]` / `未注册兜底` 分组
+      得 44 / 10）；口径为「不扣资源、不改 L1」（handlers.py:25391）。
+    落账：不动盘（补给资源/弹药口粮公式未定案，同族也未扣）。
+    """
+    return mission_supply_team(uid, _mission_m3_req_dict(req))
+
+
+@handler("Mission/supplySquad")
+def mission_supply_squad(uid, req):
+    """小队补给。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestSquadSupply（python tools/findmethod.py Supply →
+        `.ctor midx=110297` / `.Request midx=110298 va=0x2dff580 size=0x180` /
+        `.SuccessJsonHandleData midx=110299 va=0x2dff700 size=0xb8`；方法名以
+        SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact 字段：squadInstanceId / spotId / jsonData（+3 Hotfix 桩）；
+      · keyscan 110299 输出仅 `== method 110299 va=0x2dff700 size=0xb8` 无键；
+        lit_slot --scan 110298 只有固定前缀 `relocs in usage range: 249088`、
+        无键行；直接反汇编 midx 110298 得 **0 条指令**（方法体密文）
+        ⇒ requiredKeys 留空；
+      · 路由：tools/_round2/_urls_full.txt:223 `+0x06e0 Mission/supplySquad`；
+        requrls_map.out:219 `static+0x6e0 slot=0x79f8350`；0x6e0/8 = 220。
+    请求键：无实证（不按字段名猜键，理由同上条）。
+    响应键：委托同族 mission_supply_team（handlers.py:25385-25401）：只回
+      spot_act_info / new_spot_change / ap / type5_score，**不扣资源**。
+    落账：不动盘。
+    """
+    return mission_supply_team(uid, _mission_m3_req_dict(req))
+
+
+@handler("Mission/teamBreakout")
+def mission_team_breakout(uid, req):
+    """突破作战梯队相关动作。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_round2/_urls_full.txt:522 `+0x1048 Mission/teamBreakout`；
+        tools/_simrecon_requrls_map.out:520 `static+0x1048 slot=0x7a47cc0`；
+        0x1048/8 = 521 = RequestUrls idx521；
+      · python tools/findmethod.py TeamBreakout / RequestTeamBreakout
+        **均 `# hits=0`**；最接近的 RequestBOBreakoutTeamPrepare
+        （`.ctor midx=109279 va=0x34cced8` / `.Request midx=109280
+        va=0x34cf440` / `.SuccessJsonHandleData midx=109281 va=0x39fe0d0`）
+        存在，但**端点→类映射未证**：URL 表里 organizePackage(+0x1038) 与
+        teamBreakout(+0x1048) 相邻，二者都可能对应该类；
+      · keyscan 109281 无字面量行；lit_slot --scan 109281 解出的唯一字面量是
+        'PlanArea/PlanDetail/PlanNode/PlanItemSquad'（UI 路径，非响应键）⇒ 无键；
+      · 信封：本路由**无类归属**（TeamBreakout / RequestTeamBreakout 均 0 命中；
+        RequestBOBreakoutTeamPrepare 与端点的映射未证）⇒ 按同族突破作战端点
+        （startBreakoutMission 走 RequestBOBreakoutStartMission 的 json 信封、
+        organizePackage handlers.py:40796-40819 同为 json）暂定 JSON。
+    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
+    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**。
+    落账：不动盘（突破作战没有会话账本；组包/整备流程的落账口径零证据）。
+    """
+    state.log_note("Mission/teamBreakout 请求（契约未实证，回空对象）req=%r"
+                   % (json.dumps(_mission_m3_req_dict(req),
+                                 ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/vehicleAttackBuilding")
+def mission_vehicle_attack_building(uid, req):
+    """载具（机甲）攻击建筑。**信封 = JSON（'#'+gzip）**；响应 = 空对象骨架。
+
+    证据来源：
+      · 类归属 RequestVehicleAttackBuild（python tools/findmethod.py AttackBuild
+        → `.ctor midx=110444 va=0x4c8a270 size=0x8` / `.ctor midx=110445
+        va=0x4c8a278 size=0x8` / `.Request midx=110446 va=0x4c8a280 size=0x8` /
+        `.SuccessJsonHandleData midx=110447 va=0x4c8a288 size=0x8`；方法名以
+        SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact 字段：vehicleTeam / allyTeam / buildAction / jsonData
+        （+2 ctor +2 Hotfix 桩）；
+      · keyscan 110447 输出 `== method 110447 va=0x4c8a288 size=0x8`；直接反汇编
+        midx 110447 得 `str x1,[x0,#0x40]; ret`（纯 setter，**不解析响应**）
+        ⇒ 无响应键；lit_slot --scan 110444 无键行，反汇编 midx 110444 得
+        `ldr x0,[x0,#0x38]; ret`（getter）；
+      · 路由：tools/_round2/_urls_full.txt:166 `+0x0518
+        Mission/vehicleAttackBuilding`；requrls_map.out:162 `static+0x518
+        slot=0x79dd438`；0x518/8 = 163。
+    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
+    响应键：**空对象 `{}`**。这不是猜的：回调方法体是 8 字节纯 setter，
+      客户端根本不读响应体（keyscan 110447 实证），空对象是最小安全值。
+      与同族 sangvisAttackBuilding（handlers.py:41128-41145）/ squadAttackBuilding
+      （handlers.py:41251-41272）不同：那两条回 SkillPerform 三键，是因为
+      它们各自有请求类但同样无响应键；本条的 setter 方法体给了更强的
+      「不解析响应」证据，故取更小的空对象。
+    落账：不落盘（建筑耐久/破坏状态在服务端无账本字段，结果由客户端本地结算）。
+    """
+    state.log_note("Mission/vehicleAttackBuilding 请求（回调为纯 setter，"
+                   "不解析响应，回空对象）req=%r"
+                   % (json.dumps(_mission_m3_req_dict(req),
+                                 ensure_ascii=False)[:200],))
+    return {}
+
+
+def _mission_m3_finish_or_state(uid, req, route):
+    """结算族（vehicleBattleFinish / vehicleRangeAtkFinish）共用的委托闸门。
+
+    为什么要有闸门：两条都是 confidence=low、复用 mission_battle_finish，而
+    mission_battle_finish 会**真记账**——if_enemy_die=false 分支会把该点位的
+    梯队行从 spot_act_info 摘掉（handlers.py:24296-24304）、guns[] 会扣
+    -2 弹药 -1 口粮（handlers.py:24307-24342）。拿一个键名未实证的请求去委托，
+    req.get("if_enemy_die") 缺键时 LitJson 给 False → 会误判负撤队。
+
+    闸门条件（两条都满足才委托）：
+      · spot_id 能读出非 0；
+      · 请求体里**显式带** `if_enemy_die` 键（说明客户端说的是 battleFinish
+        同一套键集——战斗族请求在 DeploymentController 里手写 LitJson、
+        无独立 Request 类，见 docs/M5_battle_schema.md:5-7；battleFinish 的
+        发送者 RequestBattleFinish(0x2155a64) 与键集见 handlers.py:24245-24247）。
+    任一不满足 ⇒ 回 _mission_m3_state_resp() 的四键骨架，**不记账**。
+    """
+    body = _mission_m3_req_dict(req)
+    spot = _arg_int(body.get("spot_id"), 0) or 0
+    if spot and "if_enemy_die" in body:
+        print("[battle] %s spot=%s if_enemy_die=%s（委托 battleFinish）"
+              % (route, spot, bool(body.get("if_enemy_die"))), flush=True)
+        return mission_battle_finish(uid, body)
+    state.log_note("%s 缺 spot_id/if_enemy_die（键集未实证，回四键战场态骨架，"
+                   "不记账）req=%r"
+                   % (route, json.dumps(body, ensure_ascii=False)[:200]))
+    return _mission_m3_state_resp()
+
+
+@handler("Mission/vehicleBattleFinish")
+def mission_vehicle_battle_finish(uid, req):
+    """载具（机甲）战斗结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_round2/_urls_full.txt:253 `+0x07d0
+        Mission/vehicleBattleFinish`；requrls_map.out:249 `static+0x7d0
+        slot=0x7a1bd98`；0x7d0/8 = 250；
+      · python tools/findmethod.py VehicleBattle / VehicleFinish /
+        BattleFinishVehicle / RequestVehicleBattle **均无本路由的类**；
+        VehicleFinish 只命中 RequestVehicleFinishFix（midx 110452/110453/110454，
+        回调名是 **SuccessHandleData**，那是 Vehicle/fixFinish 的维修完成，
+        且信封是明文 ack，与本条无关）；
+      · **重要校准**：`python tools/findmethod.py RequestBattleFinish` 也是
+        `# hits=0`，但 Mission/battleFinish 确实存在且由
+        GF.Battle.BattleController::RequestBattleFinish(0x2155a64) 手写 LitJson
+        （handlers.py:24245-24247 注释；手写 LitJson 无 Request 类的总体结论见
+        docs/M5_battle_schema.md:5-7）
+        ⇒ **无 Request 类不能证明无入口**；
+      · 信封：无类归属 ⇒ 按同族 Mission/battleFinish 的 json 口径暂定。
+    请求键：无实证（requiredKeys 空）。按 battleFinish 的键集容错读
+      spot_id / if_enemy_die（写法参照 handlers.py:24257-24258），但**只在
+      两者都读得出时才委托**（闸门见 _mission_m3_finish_or_state）。
+    响应键：委托路径 = battleFinish 同口径（spot_act_info / new_spot_change /
+      ap / type5_score + mission_win_result / mission_lose_result，
+      handlers.py:24390-24405）；骨架路径 = _mission_m3_state_resp() 四键。
+    落账：委托路径复用 battleFinish 全部记账；骨架路径**不记账**——载具战斗
+      的弹药/口粮口径（是否也 -2/-1、是否按 guns[] 扣）零证据，臆造会写坏
+      玩家 L1 账本。
+    """
+    return _mission_m3_finish_or_state(uid, req, "Mission/vehicleBattleFinish")
+
+
+@handler("Mission/vehicleBattleSkillSwitch")
+def mission_vehicle_battle_skill_switch(uid, req):
+    """载具（机甲）战斗技能切换。**信封 = JSON（'#'+gzip）**。
+
+    证据来源：
+      · 类归属 RequestVehicleSkillSwitch（python tools/findmethod.py SkillSwitch
+        → `.ctor midx=110470 va=0x4c8a6b8 size=0x90` / `.Request midx=110471
+        va=0x4c8a748 size=0xc` / `.SuccessJsonHandleData midx=110472
+        va=0x4c8a754 size=0x34`；方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact 字段：vehicleTeam / jsonData（+3 Hotfix 桩）；
+      · keyscan 110472 无字面量行（方法体 `strb wzr,[x19,#0x34]` 复位状态位后
+        虚调用 +0x188，纯状态复位）；lit_slot --scan 110470 只有固定前缀无键行
+        ⇒ requiredKeys 空；
+      · 路由：tools/_round2/_urls_full.txt:229 `+0x0710
+        Mission/vehicleBattleSkillSwitch`；requrls_map.out:225 `static+0x710
+        slot=0x7aa3610`；0x710/8 = 226。
+    请求键：无实证（handler 不解析，只透传）。
+    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877：
+      ap / spot_act_info / fairy_effect，全取账本真值）。
+    落账：不落盘（开关状态由客户端本地维护）。
+    """
+    return mission_other_skill_perform(uid, req)
+
+
+@handler("Mission/vehicleRangeAtk")
+def mission_vehicle_range_atk(uid, req):
+    """载具（机甲）远程攻击。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 类归属 RequestVehicleRangeAtk（python tools/findmethod.py RangeAtk →
+        `.ctor midx=110458 va=0x4c8a4cc size=0x34` / `.Request midx=110459
+        va=0x4c8a500 size=0x1c` / `.SuccessJsonHandleData midx=110460
+        va=0x4c8a51c size=0x38`；方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
+      · clsfields --exact 唯一数据字段 jsonData（其余为 ctor/Hotfix 桩）
+        ⇒ 请求体内联构造，键名零证据；
+      · keyscan 110460 无键；lit_slot --scan 110459 只有固定前缀、无键行。
+        直接反汇编：midx 110459 = `ldr x0,[x0,#0x18]` + `cbz` + `mov w1,#3` +
+        `b 0x4c69af0`（即调一个带枚举常量 3 的方法）；midx 110460 =
+        `ldr x0,[x19,#0x18]` + `bl 0x4c685c4` + `strb w8,[x19,#0x55]`
+        ⇒ 两者都无字面量键名可提取；
+      · 路由：tools/_round2/_urls_full.txt:250 `+0x07b8
+        Mission/vehicleRangeAtk`；requrls_map.out:246 `static+0x7b8
+        slot=0x7ab32a0`；0x7b8/8 = 247。
+    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
+    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**：远程攻击的
+      命中/伤害结算全在客户端本地（同族 battleFinish 注释 handlers.py:24241-24243
+      记录的「整场战斗客户端本地模拟」口径），服务端没有可回的真值。
+    落账：不动盘。
+    """
+    state.log_note("Mission/vehicleRangeAtk 请求（契约未实证，回空对象）req=%r"
+                   % (json.dumps(_mission_m3_req_dict(req),
+                                 ensure_ascii=False)[:200],))
+    return {}
+
+
+@handler("Mission/vehicleRangeAtkFinish")
+def mission_vehicle_range_atk_finish(uid, req):
+    """载具（机甲）远程攻击结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 路由：tools/_round2/_urls_full.txt:254 `+0x07d8
+        Mission/vehicleRangeAtkFinish`；requrls_map.out:250 `static+0x7d8
+        slot=0x7b146c8`；0x7d8/8 = 251；
+      · python tools/findmethod.py RangeAtkFinish / AtkFinish /
+        RequestRangeAtkFinish **全部 `# hits=0`**；唯一 RangeAtk 类
+        RequestVehicleRangeAtk 已占 +0x07b8 的 Mission/vehicleRangeAtk
+        （URL 表 +0x07b8 与 +0x07d8 是两条不同路由，tools/_round2/_urls_full.txt
+        第 250 与 254 行）⇒ 本条无 typed 类；
+      · 信封：无类归属 ⇒ 按同族战斗结算 Mission/battleFinish 的 json 口径暂定。
+    请求键：无实证（requiredKeys 空）。
+    响应键：委托路径 = battleFinish 同口径；骨架路径 = _mission_m3_state_resp()
+      四键（闸门与理由见 _mission_m3_finish_or_state）。
+    落账：委托路径复用 battleFinish 记账；骨架路径不记账（载具远程攻击的
+      弹药/口粮口径零证据）。
+    """
+    return _mission_m3_finish_or_state(uid, req,
+                                       "Mission/vehicleRangeAtkFinish")
+
+
+@handler("Mission/weakReset")
+def mission_weak_reset(uid, req):
+    """弱化/重置类战场动作。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+
+    证据来源：
+      · 类归属 RequestMissionWeakReset（python tools/findmethod.py WeakReset →
+        `.ctor midx=109884 va=0x31bf24c` / `.Request midx=109885 va=0x31bf2f4` /
+        `.SuccessJsonHandleData midx=109886 va=0x31bf39c`；方法名以
+        SuccessJsonHandleData 结尾 ⇒ **JSON 信封，非明文 ack**）；
+      · clsfields --exact 只显示 3 个 Hotfix 桩、**连 jsonData 都没有**
+        ⇒ 请求无业务键，requestKeys 留空；
+      · keyscan 109886 无键；lit_slot --scan 109886 只有固定前缀、无键行；
+        直接反汇编 midx 109886 得 **0 条指令**（VA 0x31bf39c 起方法体密文）
+        ⇒ requiredKeys 留空；
+      · 路由：tools/_round2/_urls_full.txt:291 `+0x0900 Mission/weakReset`；
+        requrls_map.out:287 `static+0x900 slot=0x79c84b0`；0x900/8 = 288。
+    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
+    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**。
+    落账：**不动盘**。无同族可参照：L1 里没有任何 weak 相关键
+      （server/content/player/l1.json 无 weak* 字段），服务端也没有弱化账本；
+      凭空写字段会污染玩家数据。若实机证明该动作要清某项状态，再按实抓定形。
+    """
+    state.log_note("Mission/weakReset 请求（契约未实证，回空对象）req=%r"
+                   % (json.dumps(_mission_m3_req_dict(req),
+                                 ensure_ascii=False)[:200],))
+    return {}
+
+
+

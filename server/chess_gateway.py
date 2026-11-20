@@ -777,6 +777,73 @@ def l1_player():
     return data
 
 
+# ------------------------------------------- 任务进度（对局结束记 chess）
+QUEST_PROGRESS_KEY = "quest_progress"
+
+
+def _bj_day_start(ts):
+    """北京时间当天 00:00 的时间戳（与 handlers._bj_day_start 同式）。"""
+    return ((int(ts) + 8 * 3600) // 86400) * 86400 - 8 * 3600
+
+
+def _quest_period_ends(now):
+    """(今日结束, 本周结束) 的 epoch 秒（北京时间周一 00:00 换周）。
+
+    与 handlers._quest_period_ends 逐行同式——两处必须一致，否则网关写下的
+    day/week 会被服务端读侧判成「跨周期」而整桶作废。
+    """
+    day_start = _bj_day_start(now)
+    day_end = day_start + 86400
+    days = (now + 8 * 3600) // 86400          # 1970-01-01 是周四
+    week_end = day_end + (6 - (days + 3) % 7) * 86400
+    return day_end, week_end
+
+
+def _quest_tick_local(*keys, n=1):
+    """给 L1 的 quest_progress 记账（与 handlers._quest_tick 同形状）。
+
+    只做「写」这一半：跨日/跨周时整桶重置（与 handlers 的写侧口径一致），
+    然后把每个 key 同时加进 daily 与 weekly 两个桶。
+    """
+    now = state.now()
+    day_end, week_end = _quest_period_ends(now)
+
+    def apply(d):
+        rec = d.get(QUEST_PROGRESS_KEY)
+        if not isinstance(rec, dict):
+            rec = d[QUEST_PROGRESS_KEY] = {}
+        try:
+            if int(rec.get("day") or 0) != int(day_end):
+                raise ValueError
+        except (TypeError, ValueError):
+            rec["day"] = int(day_end)
+            rec["daily"] = {}
+        try:
+            if int(rec.get("week") or 0) != int(week_end):
+                raise ValueError
+        except (TypeError, ValueError):
+            rec["week"] = int(week_end)
+            rec["weekly"] = {}
+        hit = []
+        for key in keys:
+            key = str(key or "").strip()
+            if not key:
+                continue
+            for bucket in ("daily", "weekly"):
+                b = rec.get(bucket)
+                if not isinstance(b, dict):
+                    b = rec[bucket] = {}
+                try:
+                    cur = int(b.get(key) or 0)
+                except (TypeError, ValueError):
+                    cur = 0
+                b[key] = cur + int(n)
+            hit.append(key)
+        return hit
+
+    return state.mutate(apply, "quest: chess 对局结束")
+
+
 def player_gun_ids():
     """玩家实际持有的枪 id（l1.json → gun_with_user_info[*].gun_id），升序去重。
 
@@ -1578,6 +1645,15 @@ class ChessRoom:
         self.broadcast(P_S_CHESS_WIN, enc_win(rank, game_time=self.turn_no))
         self.broadcast(P_S_GAME_STAGE_END, enc_stage_end(STAGE_END))
         self.say("对局结束：winner=%s rank=%s" % (self.winner.uid if self.winner else "-", rank))
+        # 任务进度（5189 chess「兵棋对局」）：账本在 L1 的 quest_progress，
+        # 与 handlers._quest_tick 同一形状（day/week 两个周期 epoch + daily/
+        # weekly 两个 {type: n} 桶）。网关是**独立进程**，这里刻意不 import
+        # handlers —— 那会触发它的模块级副作用（_load_battle_state /
+        # _clear_stale_resume_on_startup 可能写 L1，与 gfserver 的战斗态打架）。
+        try:
+            _quest_tick_local("chess")
+        except Exception as e:  # noqa: BLE001
+            log("任务进度 chess 记账失败：%r" % (e,))
 
 
 # ---------------------------------------------------------------- 网关

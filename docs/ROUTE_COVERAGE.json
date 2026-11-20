@@ -1,0 +1,249 @@
+{
+ "generated": "2026-11-20 09:47:47",
+ "counts": {
+  "static": 511,
+  "capture_routes": 83,
+  "log_routes": 90,
+  "handlers": 518,
+  "plain_ack": 121,
+  "inline": 6,
+  "observed": 142,
+  "matched": 138,
+  "alias": 3,
+  "s1": 0,
+  "s1_pc": 1,
+  "s2_routes": 0,
+  "s2_modules": 0,
+  "s3_routes": 29,
+  "s3_modules": 5,
+  "static_gap": 10,
+  "dead": 29
+ },
+ "aliases": [
+  {
+   "route": "Index/getResourceInMail",
+   "target": "Index/getMailResource",
+   "capture": 0,
+   "log": 2,
+   "history": 4
+  },
+  {
+   "route": "Gun/gunEquip",
+   "target": "Equip/gunEquip",
+   "capture": 0,
+   "log": 0,
+   "history": 1
+  },
+  {
+   "route": "Dorm/spare_modify",
+   "target": "Dorm/spare_name_modify",
+   "capture": 0,
+   "log": 0,
+   "history": 1
+  }
+ ],
+ "s1": [],
+ "s1_pc": [
+  {
+   "route": "Index/getUidPC",
+   "capture": 1,
+   "log": 0,
+   "history": 0
+  }
+ ],
+ "s2": [],
+ "s3": [
+  {
+   "module": "Bingo",
+   "routes": [
+    "Bingo/choose_num",
+    "Bingo/random_num",
+    "Bingo/tasklists",
+    "Bingo/user_bingo_info"
+   ],
+   "l1_total": 0,
+   "l1_note": "l1 无对应键"
+  },
+  {
+   "module": "Chess",
+   "routes": [
+    "Chess/getTeamList"
+   ],
+   "l1_total": 0,
+   "l1_note": "chess_team=0 chess_gasha_acquired=0 chess_ticket_daily=0"
+  },
+  {
+   "module": "Factory",
+   "routes": [
+    "Factory/complete",
+    "Factory/receive",
+    "Factory/unlockBuildSlot"
+   ],
+   "l1_total": 0,
+   "l1_note": "l1 无对应键"
+  },
+  {
+   "module": "Guild",
+   "routes": [
+    "Guild/applyForGuild",
+    "Guild/create",
+    "Guild/data",
+    "Guild/dismissGuild",
+    "Guild/find",
+    "Guild/handleApply",
+    "Guild/handleInvite",
+    "Guild/impeach",
+    "Guild/invite",
+    "Guild/leaveGuild",
+    "Guild/makeOver",
+    "Guild/recallApply",
+    "Guild/recallInvite",
+    "Guild/removeMember",
+    "Guild/rename",
+    "Guild/updateAnnouncement",
+    "Guild/updateFlag",
+    "Guild/updateGuildMemberIntro",
+    "Guild/updateUserLv",
+    "Guild/vicePresident"
+   ],
+   "l1_total": 0,
+   "l1_note": "l1 无对应键"
+  },
+  {
+   "module": "Manual",
+   "routes": [
+    "Manual/like"
+   ],
+   "l1_total": 0,
+   "l1_note": "未登记模块"
+  }
+ ],
+ "static_gap": [
+  {
+   "route": "Index/getUidEnMicaQueue",
+   "target": "Index/getUidEnMicaQueue",
+   "capture": 0,
+   "log": 150,
+   "history": 0
+  },
+  {
+   "route": "Index/version",
+   "target": "Index/version",
+   "capture": 1,
+   "log": 162,
+   "history": 0
+  },
+  {
+   "route": "Mission/endTurn",
+   "target": "Mission/endTurn",
+   "capture": 1,
+   "log": 0,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getAttendancePrize",
+   "target": "Returnback/getAttendancePrize",
+   "capture": 0,
+   "log": 6,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getAvgPrize",
+   "target": "Returnback/getAvgPrize",
+   "capture": 0,
+   "log": 4,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getInviteInfo",
+   "target": "Returnback/getInviteInfo",
+   "capture": 0,
+   "log": 2,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getInviteName",
+   "target": "Returnback/getInviteName",
+   "capture": 0,
+   "log": 2,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getInvitePrize",
+   "target": "Returnback/getInvitePrize",
+   "capture": 0,
+   "log": 4,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getQuestActivePrize",
+   "target": "Returnback/getQuestActivePrize",
+   "capture": 0,
+   "log": 6,
+   "history": 0
+  },
+  {
+   "route": "Returnback/getQuestPrize",
+   "target": "Returnback/getQuestPrize",
+   "capture": 0,
+   "log": 4,
+   "history": 0
+  }
+ ],
+ "dead": [
+  "Automission/abortAutoMission",
+  "Automission/quickAutoMission",
+  "Automission/startAutoMission",
+  "Equip/FinishAllDevelopEquip",
+  "Equip/FinishDevelopEquip",
+  "Equip/QuickEquipDevelop",
+  "Equip/StartEquipDevelop",
+  "Equip/startDevelop",
+  "EstablishUpgradeEnd",
+  "EstablishUpgradeStart",
+  "Gun/developMulti",
+  "Gun/finishAllDevelopGun",
+  "Gun/finishDevelopGun",
+  "Gun/finishSkillUpgrade",
+  "Gun/getAllDevelopGun",
+  "Gun/skillUpgradeFinish",
+  "Index/lockMail",
+  "Mission/friendTeamTurn",
+  "Sangvis/quickUpgrade",
+  "Squad/SquadChipStrengthen",
+  "Squad/SquadFinishSkill",
+  "Squad/SquadStrengthen",
+  "Squad/SquadTrainFinish",
+  "Squad/SquadTraining",
+  "Squad/SquadUpSkill",
+  "UnlockChip",
+  "UpgradeChip",
+  "UpgradeChipList",
+  "Vehicle/exchangeEnergyMission"
+ ],
+ "bare_handlers": [
+  "EstablishUpgradeEnd",
+  "EstablishUpgradeStart",
+  "UnlockChip",
+  "UpgradeChip",
+  "UpgradeChipList"
+ ],
+ "inline_acts": [
+  "crashLog",
+  "getUidEnMicaQueue",
+  "version",
+  "versionreq"
+ ],
+ "inputs": {
+  "static": "tools\\_simrecon_requrls_map.out",
+  "capture_glob": "D:\\claude\\gf\\gfserver\\.tmp\\routes\\*.json",
+  "captures": [
+   "routes-20261118-223505.json",
+   "routes-20261118-224522.json",
+   "routes-20261118-225038.json"
+  ],
+  "log": ".tmp\\dev\\requests.log",
+  "handlers": "server\\handlers.py",
+  "server": "server\\gfserver.py"
+ }
+}

@@ -1124,7 +1124,95 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     # （0x27E992C），不解析响应体 → 明文 ack（handler 回 []）。
                     # 同族 Sangvis/duplicateBattlefinish 走 Lua 热修的 JSON
                     # 解析（0x2825948 DelegateBridge 转发），不是明文 ack。
-                    "Sangvis/duplicateAward"}
+                    "Sangvis/duplicateAward",
+                    # 格纳库写操作 6 条（2026-11-19 契约批次+反汇编互验，
+                    # handler 见 handlers.py「格纳库写操作 10 条补齐」节）：
+                    #   Vehicle/setDormVehicle  RequestSetDormVehicle::
+                    #                           SuccessHandleData(0x262bfb8)
+                    #                           → get_text(0x262c03c) →
+                    #                           CheckONE(0x262c070)，响应
+                    #                           无键（格纳库「切换成机甲」
+                    #                           两条之一）
+                    #   Vehicle/fixFinish       RequestVehicleFinishFix::
+                    #                           SuccessHandleData(0x2376e84)
+                    #                           → get_text(0x2376f18) →
+                    #                           CheckONE(0x2376f4c)
+                    #   Vehicle/setVisit        RequestAllowVisitVehicleRoom::
+                    #                           SuccessHandleData(0x33714e8)
+                    #                           全程无 get_text/CheckONE/
+                    #                           JsonData（WWWResultHandler
+                    #                           明文 ack 族例）
+                    #   Vehicle/unlockTechTree  RequestUnlockTechTreeNode::
+                    #                           SuccessJsonHandleData
+                    #                           (0x2370d30) 不读响应体
+                    #   Vehicle/changeComponentLock
+                    #                           RequestLockHandle(0x328e418)
+                    #                           → get_text(0x328e4ac) →
+                    #                           CheckONE(0x328e4e0)
+                    #   Vehicle/disassembleComponent
+                    #                           RequestRetireComponents::
+                    #                           SuccessHandleData(0x281ffb4)
+                    #                           → get_text(0x2820060) →
+                    #                           CheckONE(0x2820094)
+                    # 漏注册 = '#'+gzip 信封解出非 "[]" → CheckONE 失败 →
+                    # 弹「程序运行错误！请重新登录！」。注意 Vehicle/fix
+                    # **不在**本集合：RequestVehicleStartFix::Request 构造
+                    # 的是 JsonWWWResultHandler（0x27b4620），走标准
+                    # '#'+gzip 信封，响应是 JSON 数组（handlers.vehicle_fix）。
+                    "Vehicle/setDormVehicle", "Vehicle/fixFinish",
+                    "Vehicle/setVisit", "Vehicle/unlockTechTree",
+                    "Vehicle/changeComponentLock",
+                    "Vehicle/disassembleComponent",
+                    # ---- 2026-11-19 批量补齐（按取证结论登记）---------------
+                    # 本批 61 条全部按既有取证结论（客户端 SuccessHandleData 走
+                    # WWW::get_text → ConnectionController::CheckONE，只认解密结果
+                    # "[]"，不解析响应体）登记为明文 ack；漏注册 = 回 '#'+gzip
+                    # 信封 → CheckONE 失败 → 弹「程序运行错误！请重新登录！」。
+                    # Gun/quickDevelop 此前已在集合内（见上方 2026-11-15 条目），
+                    # 故本批不含它。
+                    # Commander/ 指挥官形象与预设
+                    "Commander/changeDressed", "Commander/changeEmoji",
+                    "Commander/changeGender", "Commander/savePreset",
+                    "Commander/unClockEffect", "Commander/usePreset",
+                    # Dorm/ 宿舍
+                    "Dorm/data_analysis_finish_all", "Dorm/set_notice",
+                    "Dorm/squadGuideFinish",
+                    # Equip/ 装备研发采集
+                    "Equip/developCollectDel", "Equip/developLogCollect",
+                    "Equip/quickDevelop",
+                    # Fetter/ 好感度
+                    "Fetter/receiveBounty",
+                    # Gun/ 人形
+                    "Gun/applyShareTeam", "Gun/changeLock",
+                    "Gun/developCollectDel", "Gun/developLogCollect",
+                    "Gun/setCollect", "Gun/tagLike",
+                    # Index/ 主界面杂项
+                    "Index/antiIndulgenceChange", "Index/buyerAge",
+                    "Index/changeAdjutant", "Index/cheat",
+                    "Index/checkOrder", "Index/logCheatContent",
+                    "Index/modName", "Index/noticeRead", "Index/quickFix",
+                    "Index/setMailLock", "Index/tips", "Index/transferZone",
+                    # Outhouse/ 后勤建筑
+                    "Outhouse/establish_upgrade",
+                    # Returnback/ 回归活动
+                    "Returnback/lookVideo",
+                    # Sangvis/ 融合势力
+                    "Sangvis/applyShareTeam", "Sangvis/changeLock",
+                    "Sangvis/changeSkin", "Sangvis/fix", "Sangvis/fixFinish",
+                    "Sangvis/retireSangvis", "Sangvis/setCollect",
+                    "Sangvis/setPosition", "Sangvis/setSign", "Sangvis/trans",
+                    # Squad/ 重装部队（见上方 2026-10-12 硬约束条目）
+                    "Squad/fixFinish", "Squad/researchUp",
+                    # Targettrain/ 靶场训练
+                    "Targettrain/addCollect", "Targettrain/battleLog",
+                    "Targettrain/career", "Targettrain/delCollect",
+                    "Targettrain/endBattle", "Targettrain/lockCollect",
+                    "Targettrain/log",
+                    # Theater/ 战区
+                    "Theater/abortExercise", "Theater/finishExercise",
+                    "Theater/makeConstruction", "Theater/startTheaterBattle",
+                    "Theater/startTheaterExercise", "Theater/team",
+                    "Theater/teams", "Theater/vote", "Theater/withdrawExercise"}
 # 注：Dorm/get_data_cell **不在**上面——它的响应被 RequestDormGetDataCell.
 # SuccessJsonHandleData 当 JSON 解析（get_Item("base_cell") 等），必须走
 # 标准 '#'+gzip 信封；放 PLAIN_ACK 里会解出非 JSON → "Instance of JsonData
@@ -2574,6 +2662,14 @@ class Handler(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(body.decode("utf-8", "replace"))
         act = parts[-1] if len(parts) >= 3 else ""
         ctl = parts[1].lstrip("0123456789") if len(parts) >= 3 else ""
+        if not ctl and len(parts) >= 4:
+            # 两种 URL 形态都要认：
+            #   安卓客户端  /index.php/1000<Ctl>/<Act>   → parts[1] 去数字即 Ctl
+            #   PC 客户端    /index.php/1000/<Ctl>/<Act>  → parts[1] 是纯数字，
+            #                lstrip 后为空，Ctl 在 parts[2]。以前不兜这一条，
+            #                `Giftbox/open` 这类会退化成裸 key `open`，注册表里
+            #                永远匹配不到。
+            ctl = parts[2]
         key = "%s/%s" % (ctl, act) if ctl else act
         if act in ("version", "versionreq"):
             now = state.now()
@@ -2704,6 +2800,15 @@ class Handler(BaseHTTPRequestHandler):
             rb = handlers.settle_returnback_init_now()
             if rb:
                 logline("   -> 登录结算：回归活动初始化/状态修复")
+            # 制造状态对账：导入官方存档只带 develop_*_act_info，
+            # _*_build_pending 被导出清洗掉了 → 「领取全部」会把 act 里的
+            # 记录当成品白送。这里把 act 的产物 id 单向补进 pending，并把
+            # outhouse 101/102 的 build_num/build_starttime 对齐 act 条数
+            # （见 handlers.settle_develop_reconcile）。必须赶在 load_l1_text()
+            # 之前：客户端从这份 L1 原文读制造状态。
+            dr = handlers.settle_develop_reconcile_now()
+            if dr:
+                logline("   -> 登录结算：制造 act/pending 对账 %d 处" % dr)
             text = load_l1_text()
             if text is None:
                 logline("   !! content/player/l1.json 缺失，回 error:0")
@@ -2842,9 +2947,15 @@ class GfServer(ThreadingHTTPServer):
     # 超出部分的 SYN 直接被 RST，.NET 侧报 ConnectFailure (Connection refused)，
     # 表现为「检测到有资源需要更新」却永远下不下来。设备上 ss -lnt 实测 Send-Q=5。
     request_queue_size = 128
-    # Windows 的 SO_REUSEADDR 允许第二个进程绑定已被占用的端口，两个 gfserver
-    # 会同时监听 80/443、各写各的 l1.json。关掉复用，让重复启动在 bind 阶段失败。
-    allow_reuse_address = False
+    # 平台差异：
+    # - Windows 的 SO_REUSEADDR 允许第二个进程绑定已被占用的端口，两个 gfserver
+    #   会同时监听 80/443、各写各的 l1.json。关掉复用，让重复启动在 bind 阶段失败。
+    # - Linux/Android 的 SO_REUSEADDR 语义不同，只允许复用处于 TIME_WAIT 的端口，
+    #   不会让两个活着的进程共享同一端口。上一实例关闭后端口会卡在 TIME_WAIT
+    #   约 60 秒，若这里关掉复用，新实例 bind 直接失败（Android 上表现为
+    #   PyException: SystemExit: 2），所以非 Windows 必须打开。
+    allow_reuse_address = os.name != "nt"
+    # SO_REUSEPORT 两边都必须关：它才真会让两个进程同时监听同一端口。
     allow_reuse_port = False
 
     def get_request(self):
@@ -2876,15 +2987,46 @@ def _sni_log(sslsoc, sni, ctx):
     logline("   [tls hello sni=%r]" % sni)
 
 
+# 端口绑定的重试策略。Android 上前一个实例刚退出时，8080/8443 可能还在
+# TIME_WAIT（或刚被系统回收），bind 会短暂失败；原来一次失败就 sys.exit(2)，
+# 用户看到的就是 Chaquopy 抛的 "SystemExit: 2"。最多试 3 次、每次间隔 2 秒，
+# 仍失败才按原样报错退出。
+BIND_ATTEMPTS = 3
+BIND_RETRY_DELAY = 2.0
+
+
 def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     refresh_cdn_index()
     load_content_keys()
     load_dedup_alias()
-    try:
-        httpd = GfServer((BIND_HOST, PORT_HTTP), Handler)
-    except OSError as e:
-        print("端口 %d 绑定失败：%s" % (PORT_HTTP, e), file=sys.stderr, flush=True)
+    # 两个端口都绑成功后才起服务线程：https 失败时先把已建好的 httpd 关掉
+    # 再重试，这样每轮重试不会多留一个已 bind 的监听 socket。
+    httpd = httpsd = None
+    bind_err = (PORT_HTTP, "未执行绑定")
+    for attempt in range(1, BIND_ATTEMPTS + 1):
+        bind_err = None
+        try:
+            httpd = GfServer((BIND_HOST, PORT_HTTP), Handler)
+        except OSError as e:
+            bind_err = (PORT_HTTP, e)
+        else:
+            try:
+                httpsd = GfServer((BIND_HOST, PORT_HTTPS), Handler)
+            except OSError as e:
+                httpd.server_close()
+                httpd = None
+                bind_err = (PORT_HTTPS, e)
+        if bind_err is None:
+            break
+        if attempt < BIND_ATTEMPTS:
+            print("端口 %d 绑定失败（第 %d/%d 次）：%s，%.0f 秒后重试"
+                  % (bind_err[0], attempt, BIND_ATTEMPTS, bind_err[1],
+                     BIND_RETRY_DELAY), file=sys.stderr, flush=True)
+            time.sleep(BIND_RETRY_DELAY)
+    if httpd is None or httpsd is None:
+        port, e = bind_err
+        print("端口 %d 绑定失败：%s" % (port, e), file=sys.stderr, flush=True)
         print("已有 gfserver 在运行？先执行 stop_server.bat 再启动。",
               file=sys.stderr, flush=True)
         sys.exit(2)
@@ -2892,15 +3034,6 @@ def main():
     t.start()
     print("gfserver http  %s (bind %s:%d)" % (PUBLIC_BASE, BIND_HOST, PORT_HTTP), flush=True)
 
-    try:
-        httpsd = GfServer((BIND_HOST, PORT_HTTPS), Handler)
-    except OSError as e:
-        httpd.shutdown()
-        httpd.server_close()
-        print("端口 %d 绑定失败：%s" % (PORT_HTTPS, e), file=sys.stderr, flush=True)
-        print("已有 gfserver 在运行？先执行 stop_server.bat 再启动。",
-              file=sys.stderr, flush=True)
-        sys.exit(2)
     httpsd.daemon_threads = True
     httpsd.socket = make_tls_context().wrap_socket(httpsd.socket, server_side=True)
     t2 = threading.Thread(target=httpsd.serve_forever, daemon=True)
