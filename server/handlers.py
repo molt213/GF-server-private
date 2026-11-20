@@ -11310,7 +11310,9 @@ def _automission_settle(d, mid, number, team_ids):
     # 任务进度：自律作战完成（5188 auto_battle「自律作战」/bingo auto_mission
     # 「任意关卡完成自律作战」）。finishAutomission 与 quickAutoMission 共用本
     # 函数，两处入口都只在这一步之后才真正发奖，故在此记。
-    _quest_tick(d, "auto_battle")
+    # 按批次数记：一次结算 3 批 = 完成 3 次自律作战（batches 已在上面夹到
+    # >=1，max(1,…) 只是口径兜底）。
+    _quest_tick(d, "auto_battle", n=max(1, int(batches or 1)))
     # 资源 + 指挥官经验
     gain = {}
     for k in ("mp", "ammo", "mre", "part"):
@@ -12931,16 +12933,22 @@ def _develop_finished(kind, ident, start_time):
     （start_time/产物 id），私服内部键 _*_build_pending 在导出时被清洗掉，
     旧实现拿 pending ∪ act 的并集去领 → 把还在倒计时的槽也直接出货。
 
-    start_time 解析失败 / duration 查不到（0）时：start_time 有效就按
-    「已完成」处理（duration=0 的条目客户端本来也是立刻可领），start_time
-    无效则视为未完成（宁可少发，不白送）。
+    **start_time <= 0 一律视为已完成**（2026-11-20 实机定案）：客户端用
+    `剩余 = startTime + duration - now` 画倒计时，startTime=0 时算出来是负数，
+    UI 显示「00:00:00 制造完毕」。导入的官方存档里已完成槽正是这个形态。
+    改之前这里判 False → 服务端认为未完成、客户端认为可领，`finishAllDevelop`
+    全部跳过，客户端算出「需要 N 次快速制造」→ 弹「快速制造契约不足」。
+    空槽（act 行存在但产物 id 为 0）不靠时间过滤，由 _develop_collectible
+    的产物检查拦掉，所以这里放宽不会白送东西。
+
+    duration 查不到（0）时：start_time 有效即按已完成（客户端同样立刻可领）。
     """
     try:
         st = int(float(start_time or 0))
     except (TypeError, ValueError):
-        return False
+        return True
     if st <= 0:
-        return False
+        return True
     dur = int(_develop_duration(kind, ident) or 0)
     return st + dur <= state.now()
 
@@ -13021,8 +13029,11 @@ def _equip_acts(d):
 def _develop_collectible(d, kind, slot):
     """该槽的产物是否「已完成」（倒计时到 0，客户端显示可领取）。
 
-    返回 (ok, why)。未完成 → (False, "unfinished")；是否允许付费跳倒计时由
-    _collect_gate 判断，这里只看时间。
+    返回 (ok, why)。未完成 → (False, "unfinished")；**空槽**（act 行存在，
+    但产物 id 为 0 且没有 pending 记录，典型是官方模板行 `equip_id=""` /
+    `is_produce=0`）→ (False, "empty")：它既不是可领产物，也不该在
+    finishAllDevelop 的枚举里被当成「未完成槽」拖累整单。是否允许付费跳
+    倒计时由 _collect_gate 判断，这里只看产物与时间。
     """
     acts = dict(_act_rows_of(d, kind))
     row = acts.get(str(slot))
@@ -13031,6 +13042,11 @@ def _develop_collectible(d, kind, slot):
         # 视为已完成（产物 id 已在 pending，不是凭空生成）。
         return True, ""
     ident = _develop_ident(kind, row)
+    if ident <= 0:
+        pending = d.get(_pending_key(kind)) or {}
+        has_pending = isinstance(pending, dict) and pending.get(str(slot))
+        if not has_pending:
+            return False, "empty"
     if _develop_finished(kind, ident, row.get("start_time")):
         return True, ""
     return False, "unfinished"
@@ -19694,10 +19710,21 @@ def _battle_capture(spot_id):
     """队伍走上敌方/中立机场或指挥部即占领（GFL 口径：走到即换归属）。
 
     只改运行时归属表；AP 上限在**下回合开始**时按新归属重算（不即时加）。
+
+    目标点位上**还有守军**（任一行 enemy_team_id 非 0）时不占领：归属留原值、
+    不写 captured_spots。走到敌方指挥部 ≠ 占领指挥部 —— 归属由清敌后的
+    battleFinish/endTurn 走 `_settle_spot_capture` 落定；否则队伍一踩上去就
+    被记成「已占领」，胜利判定会变成「到达 HQ 就胜利」。
     """
     mid = _BATTLE.get("mission_id")
     if not mid or not spot_id:
         return
+    for row in _BATTLE.get("spot_act_info") or []:
+        if (int(row.get("spot_id") or 0) == int(spot_id)
+                and int(row.get("enemy_team_id") or 0)):
+            print("[battle] capture skipped spot %s (garrison remains)"
+                  % spot_id, flush=True)
+            return
     for sid, b, typ, _route, _enemy, _pkg in _map_spots(mid):
         if int(sid) != int(spot_id):
             continue
@@ -19798,8 +19825,11 @@ def _merge_spot_rows(rows):
 def _move_person_spot(rows, person_key, pid, frm, to):
     """把 `person_key=pid` 的行从 frm 搬到 to；目标已有行时并入（不重复建行）。
 
-    计划 3.3：teamMove 先移除出发点队伍行，再把队伍字段并入目标点原有行
-    （目标点是空行/敌行时尤为关键，否则同点会出现两行 SpotAction）。
+    计划 3.3：teamMove 把队伍字段并入目标点原有行（目标点是空行/敌行时尤为
+    关键，否则同点会出现两行 SpotAction），同时**在出发点留一条空行**：队伍
+    离开的点必须继续留在 spot_act_info 里，否则 `Mission/endTurn` 的
+    `_settle_spot_capture` 看不到它（回合结束不判该点归属），
+    `_all_enemy_cleared` 也会因为「该敌点没有行」永远返回 False。
     """
     pid = int(pid or 0)
     frm = int(frm or 0)
@@ -19814,6 +19844,39 @@ def _move_person_spot(rows, person_key, pid, frm, to):
             break
     if src is None:
         return False
+    if frm == to:
+        # 原地「移动」（客户端不该发，但别在这里凭空多出一行同点位空行）。
+        src["spot_id"] = to
+        src["belong"] = _spot_row_belong(
+            (_battle_belong() or {}).get(to, 0))
+        return True
+    # 出发点空行的归属：沿用该行移动前的 belong；行上没有这个键才退回运行时
+    # 归属表，再取不到由 _spot_row_belong 归一为 3（中立）。必须在改 spot_id
+    # 之前取，否则拿到的是目标点的值。
+    raw_belong = src.get("belong")
+    if raw_belong in (None, ""):
+        raw_belong = (_battle_belong() or {}).get(frm, 3)
+    frm_belong = _spot_row_belong(raw_belong)
+    # 出发点空行：与 _fill_missing_spot_rows 的空点位行同构 —— 没有队伍、
+    # 没有敌队，只保留点位自身的信息（人质/随机地格/补给/seed 等），这样
+    # 客户端仍能画/点这一格，而 _spot_has_friendly_units 不会把它当成有队伍。
+    left = dict(src)
+    # 三类己方单位字段全清零（不只是 person_key）：`_spot_has_friendly_units`
+    # 对三个字段逐一判非 0，留一个都会让出发点空行被当成「有队伍」。
+    for key in _BATTLE_PERSON_FIELDS:
+        left[key] = 0
+    left["spot_id"] = frm
+    left["belong"] = frm_belong
+    left["enemy_team_id"] = 0
+    left["enemy_instance_id"] = 0
+    left["boss_hp"] = 0
+    left["enemy_hp_percent"] = 0.0
+    left["enemy_ai"] = 0
+    left["enemy_ai_para"] = ""
+    # 队伍随身走的实例列表也清掉，否则同一批 id 会同时挂在出发点和目标点两行，
+    # 且 _spot_has_friendly_units 会把空行当「有队伍」。
+    left["ally_instance_ids"] = []
+    left["squad_instance_ids"] = []
     dst = None
     for row in rows:
         if row is src or int(row.get("spot_id") or 0) != to:
@@ -19831,12 +19894,16 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         src["spot_id"] = to
         _merge_spot_row_into(dst, src)
         dst["belong"] = prev
+        # 出发点不留空位：把 src 原地换成出发点空行（不删行）。
+        idx = next(i for i, r in enumerate(rows) if r is src)
         rows.remove(src)
+        rows.insert(idx, left)
     else:
         # 目标点原本没有行：用运行时归属表（缺省按中立）作为旧值。
         src["spot_id"] = to
         src["belong"] = _spot_row_belong(
             (_battle_belong() or {}).get(to, 0))
+        rows.append(left)
     return True
 
 
@@ -21645,8 +21712,13 @@ def _mission_win_check3(mid):
     """服务端胜利判定 → (True/False/None, reason)。
 
     规则顺序：
-      1. win_spot_id>0：该点位归属变我方（_battle_capture 走上即置 1）即胜
-         —— 1-1 mission 1 的 win_spot_id=7、1-1(5) 的 91 都是敌方指挥部。
+      1. win_spot_id>0：该点位**被占领**即胜 —— 1-1 mission 1 的
+         win_spot_id=7、1-1(5) 的 91 都是敌方指挥部。占领口径：
+         点位行 belong==1（我方）**且** enemy_team_id==0（守军已清），
+         或该点在 `captured_spots`（清敌后由 _battle_capture /
+         _settle_spot_capture 写入）。只要该点还有敌队就一律不算占领 ——
+        队伍踩上敌方指挥部但守军还在，不能判胜（旧实现只看「该点上有
+        我方 team_id」，于是「到达 HQ 就胜利」）。
       2. win_type 非空：按 5073 条件串求值（`|`=OR、`,`=AND，见
          `_win_type_eval3`）。False = 明确未达成；None = 至少一个条件
          无数据源/未知（客户端 CheckWinTypeOr/And 自己会判，服务端不猜）。
@@ -21659,17 +21731,25 @@ def _mission_win_check3(mid):
         return False, ""
     win_spot = _mi_int_first(row, "win_spot_id")
     if win_spot > 0:
+        rows = [r for r in _battle_spot_act()
+                if int(r.get("spot_id") or 0) == win_spot]
+        # 守军还在 = 没占领：该点任一行 enemy_team_id 非 0 就一律不算占领
+        # （「走到敌方指挥部」≠「占领指挥部」）。
+        garrison = any(int(r.get("enemy_team_id") or 0) for r in rows)
+        owned = any(_spot_row_belong(r.get("belong")) == 1 for r in rows)
+        on_spot = any(int(r.get("team_id") or 0) for r in rows)
         captured = win_spot in [int(x) for x in (_BATTLE.get("captured_spots") or [])]
-        on_spot = any(int(r.get("spot_id") or 0) == win_spot
-                      and int(r.get("team_id") or 0)
-                      for r in _battle_spot_act())
-        # 初始就站在 win_spot 上的图（4 张）不能第一回合白送胜利；
-        # 只有「战斗中占领」或「从别处走上来的队伍」才算。
-        if captured or (on_spot and not _BATTLE.get("win_spot_start_occupied")):
-            return True, "captureHQ"
-        # 初始就在 win_spot 的守点图：队伍离开后再回来也算达成。
-        if on_spot and _BATTLE.get("win_spot_left"):
-            return True, "captureHQ"
+        if not garrison:
+            # 占领 = 已在 captured_spots（清敌后由 _battle_capture /
+            # _settle_spot_capture 写入），或该点行 belong=1 且我方队伍在点上。
+            # 初始就站在 win_spot 上的图（4 张）不能第一回合白送胜利；
+            # 只有「战斗中占领」或「从别处走上来的队伍」才算。
+            if captured or (owned and on_spot
+                            and not _BATTLE.get("win_spot_start_occupied")):
+                return True, "captureHQ"
+            # 初始就在 win_spot 的守点图：队伍离开后再回来也算达成。
+            if owned and on_spot and _BATTLE.get("win_spot_left"):
+                return True, "captureHQ"
     win_type = _mi_str(row, "win_type").strip()
     if win_type:
         if not _mission_win_type_enabled():
@@ -22564,11 +22644,32 @@ def _settle_mission_win(mid, ctx):
         # 31/32/33 行），需要敌人构成；5016 没有可靠列（force_type 语义未定、
         # boss_team_id 在 2139 行都是 1），**判不准就不记**，只留泛键。
         mrow = _mission_row(mid) or {}
-        win_keys = ["win_normal", "win_enemy"]
+        # mission = 5188 identity=4「完成 N 次关卡」（type 列就是 mission，
+        # count=2）。2026-11-20 设备账本实证：当天抽中的 8 条里有 identity=4，
+        # 但 quest_progress 里从来没有 mission 键 —— 这条每日任务永远 0/2。
+        # 胜利即完成关卡，与 win_normal/win_enemy 同处记一次。
+        win_keys = ["win_normal", "win_enemy", "mission"]
         if int(rank) >= 5:
             win_keys.append("s_win")
         if _mi_int(mrow, "coin_type") > 0:
             win_keys.append("coin_mission")
+        # 击杀数只有「敌队数」口径（_battle_enemy_kills / ctx.enemydie_num），
+        # 不含兵种拆分，所以 win_robot / win_person / win_armorrobot /
+        # win_armorperson 仍然记不了（理由见上方注释）。唯一有可靠映射的是
+        # BOSS：5016.boss_team_id 就是本关 BOSS 敌队 id（446 行非 0/1，其中
+        # 364 行确实出现在该图点位的 enemy_team_id 里），battleFinish 的
+        # enemy_died 分支把被清空的敌队 id 记进 killed_enemy_teams；命中即
+        # 说明本局消灭了 BOSS 队，记一次（5189.win_boss count=1）。
+        # boss_team_id=1 是哨兵（2139 行全是 1，且这些图的点位从不含
+        # enemy_team_id=1），>1 才当真实 id。10106 是 '2152;0' 这种多值串，
+        # 与 win_spot_id 同形，用同一个「取首个正整数」的读法。
+        boss_tid = _mi_int_first(mrow, "boss_team_id")
+        if boss_tid > 1:
+            killed = [int(x) for x in
+                      (_BATTLE.get("killed_enemy_teams") or [])
+                      if str(x).lstrip("-").isdigit()]
+            if boss_tid in killed:
+                win_keys.append("win_boss")
         _quest_tick(d, *win_keys)
         # 活动关首胜奖励（邮件）：模拟作战 if_emergency==2 不发；幂等账本
         # mission_reward_ledger.json 保证同一 uid/同一关只发一次。
@@ -23260,6 +23361,10 @@ def _trial_sweep(d, count):
     pkg = _trial_reward_pkg(cur, count)
     _grant_package(d, pkg)
     _trial_advance(d, count)
+    # 任务进度：模拟作战（5189 combat_simulation「模拟作战 12 次」）。扫荡
+    # 一次 = 即时演习胜利 ×count，按场次记；放在发奖/推进之后，bp 不足在
+    # 上面已提前返回，走不到这里。
+    _quest_tick(d, "combat_simulation", n=max(1, int(count or 1)))
     return pkg
 
 
@@ -25464,7 +25569,82 @@ def mission_start_enemy_turn(uid, req):
     （2026-10-04 实机日志实证：startMission 后只有「当前设置下，不应该移动敌人」）。
     """
     mid = _BATTLE.get("mission_id") or 0
-    resp = {"change_belong1": [],
+    # ---- 回合开始的「合围」归属结算 ----
+    # 只在「回合开始」这一步发生（teamMove 里不做）。
+    # 邻接表 = STC 5002 的 route 列（server/data/map_spots.json 第 4 列，
+    # 逗号分隔的 spot_id），经 _map_spot_routes / _route_ids 读取，与
+    # _route_reachable 等既有用法同口径。
+    # 规则：某点的**全部**相邻点都属于同一方 → 该点易手给该方。
+    # 顺序：敌优先（先算敌方合围；我方合围跳过已被敌方占据的点）。
+    # 硬约束：**永不把 belong==1 改写成 2** —— _mission_lose_check 的
+    # hq_lost 分支按「我方指挥部 belong != 1」判负，1→2 会直接误判失败。
+    # 因此敌方合围不碰 belong==1 的点（已属于该方的点也不动）。
+    # 归属同步进 spot_act_info：客户端 SpotAction 按行内 belong 画色
+    # （DeploymentSpotController::UpdateColor 0x2861524），这是本端点唯一
+    # 实证被消费的归属通道。
+    #
+    # ---- change_belong1 / change_belong2 的格式与归属（已反汇编实证）----
+    # 消费点 DeploymentController::AnalysisDaySpot(0x20c74d4) 对传入的 JsonData
+    # 走 get_Keys() → 每个 key 用 System.Int32::Parse → json[key].get_Int()：
+    # 所以三者都是 **object，键 = 点位的十进制字符串，值 = int 归属**，
+    # 不是数组。三个键按「谁合围」分家（三个端点各读一个）：
+    #   · change_belong1 —— RequestEndAllFriendTurnHandle(0x20cd58c/0x20cd6e8)
+    #     调 AnalysisDaySpot(json, w2=1, ...) → **我方**合围；
+    #   · change_belong2 —— **本端点** RequestStartEnemyTurnHandle(0x20ced5c)
+    #     在 0x20cf1cc(夜战) / 0x20cf358(白天) 读，调 AnalysisDaySpot(json,
+    #     w2=2, ...) → **敌方**合围（w2==2 分支 0x20c8254 打 "添加合围信息"）；
+    #   · change_belong  —— RequestStartTurnHandle(0x20c6bf0) 等 w2=0 的通用路径。
+    # 本端点全函数（0x20ced5c-0x20cf7e4，运行时 dump tools/_depctl_mem.bin
+    # 解密段逐条扫字面量槽）读的是 spot_act_info / change_belong2 /
+    # enemy_instance_info / ally_instance_info，**不读 change_belong1**。
+    # 所以这里：敌方合围 → change_belong2；我方合围 → change_belong1（同格式，
+    # 供同族的我方回合端点复用）；两者都同步进 spot_act_info（客户端
+    # SpotAction 按行内 belong 画色，DeploymentSpotController::UpdateColor
+    # 0x2861524，是本端点唯一被无条件消费的归属通道）。
+    _enemy_hit = []
+    _friendly_hit = []
+    _rows = _BATTLE.get("spot_act_info") or []
+    _routes = _map_spot_routes(mid) if mid else {}
+    if _routes and _rows:
+        _bel = _battle_belong()
+        _norm = {}
+        for _sid in _routes:
+            _norm[int(_sid)] = _spot_row_belong(_bel.get(int(_sid), 0))
+        # 先敌方合围：目标非我方(1)、非敌方(2)，且全部邻居都是敌方。
+        for _sid in sorted(_routes):
+            _sid = int(_sid)
+            if _norm.get(_sid) in (1, 2):
+                continue
+            _nb = _routes.get(_sid) or ()
+            if _nb and all(_norm.get(int(_n)) == 2 for _n in _nb):
+                _bel[_sid] = 2
+                _norm[_sid] = 2
+                _enemy_hit.append(_sid)
+        # 再我方合围：敌优先 —— 已被敌方占据的点这一回合不再易手。
+        for _sid in sorted(_routes):
+            _sid = int(_sid)
+            if _norm.get(_sid) in (1, 2):
+                continue
+            _nb = _routes.get(_sid) or ()
+            if _nb and all(_norm.get(int(_n)) == 1 for _n in _nb):
+                _bel[_sid] = 1
+                _norm[_sid] = 1
+                _friendly_hit.append(_sid)
+        _hit = set(_enemy_hit) | set(_friendly_hit)
+        if _hit:
+            for _row in _rows:
+                try:
+                    _rid = int(_row.get("spot_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if _rid in _hit:
+                    _row["belong"] = _spot_row_belong(_bel.get(_rid, 0))
+            print("[battle] surround settle mid=%s enemy=%s friendly=%s"
+                  % (mid, _enemy_hit, _friendly_hit), flush=True)
+    resp = {"change_belong1": ({str(_s): 1 for _s in _friendly_hit}
+                               if _friendly_hit else []),
+            "change_belong2": ({str(_s): 2 for _s in _enemy_hit}
+                               if _enemy_hit else []),
             "enemy_instance_info": _enemy_instance_map(mid),
             "ally_instance_info": _ally_instance_rows(),
             # 出兵点刷敌：只有 GF_SUMMON_ENEMY=1 且本图 5002→5031→5030
@@ -30479,6 +30659,11 @@ def gun_like(uid, req):
     '#'+gzip 信封，解出来不是 "[]"）。
     点赞状态由客户端本地即时切换；私服不做榜单，Gun/likeList 仍回空对象。
     """
+    # 任务进度：5188 identity=16「点赞 N 次」（type=like, count=5）。
+    # 只记 like 为真的请求（取消点赞不计）。响应形状不变，仍回明文 []。
+    like = req.get("like") if isinstance(req, dict) else None
+    if like is True or str(like).strip().lower() in ("1", "true"):
+        state.mutate(lambda d: _quest_tick(d, "like"), "Gun/like 点赞任务进度")
     return []
 
 
@@ -33199,7 +33384,11 @@ def gun_retire(uid, req):
         if total_core:
             state.add_res(d, core=total_core)
         if removed:
-            _quest_tick(d, "retire_gun", n=removed)
+            # retire_gun 是 41 键里的历史键，5188/5189 两张表都没有任何行引用
+            # 它（对比 _quest_type_keys(5188/5189) 全集）；每日任务 identity=8
+            # 的 type 是 **recycle**（「资源回收」=拆解）。两个都记：recycle 让
+            # 任务真正前进，retire_gun 保持旧口径不倒退。
+            _quest_tick(d, "retire_gun", "recycle", n=removed)
         return "removed=%d %s core=%d" % (removed, total, total_core)
 
     res = state.mutate(apply, "Gun/retireGun %s" % ids)
@@ -33366,6 +33555,9 @@ def dorm_gift_to_gun(uid, req):
                 _sync_blackcard_mirror(d)
             else:
                 state.add_skin(d, skin)
+        # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
+        # 走到这里是「库存已扣 + 好感已加」的成功分支；num 是个数，任务按次记。
+        _quest_tick(d, "gift")
         return gun
 
     out = state.mutate(apply, "Dorm/giftToGun gun=%s item=%d num=%d add=%d"
@@ -33684,6 +33876,9 @@ def dorm_gift_to_sangvis(uid, req):
             exp_now = int(row.get("sangvis_exp") or 0)
         except (TypeError, ValueError):
             exp_now = 0
+        # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
+        # 与 Dorm/giftToGun 同口径；铁血送礼也算「送礼」。
+        _quest_tick(d, "gift")
         return {"favor": favor_now, "exp": exp_now, "add": add}
 
     out = state.mutate(apply, "Dorm/giftToSangvis sv=%s item=%d num=%d add=%d exp=%d"
@@ -36719,6 +36914,10 @@ def equip_retire(uid, req):
             removed += 1
         if refund:
             state.add_wallet(d, **refund)
+        if removed:
+            # 任务进度：5188 identity=8「资源回收 N 次」（type=recycle, count=3）。
+            # 与 Gun/retireGun 同键；装备解体也算资源回收。
+            _quest_tick(d, "recycle", n=removed)
         return "removed=%d %s" % (removed, refund)
 
     res = state.mutate(apply, "Equip/retire %s" % keys)
@@ -41496,7 +41695,58 @@ def mission_start_other_side_turn(uid, req):
     mid = _BATTLE.get("mission_id") or 0
     print("[battle] startOtherSideTurn（未实证，只回第三方回合态，不推进回合号）",
           flush=True)
-    return {"change_belong1": [],
+    # 第三方回合开始也走一次「合围」归属结算（与 mission_start_enemy_turn
+    # 同规则、同顺序、同硬约束；不共享 helper —— 两处各自内联，见本函数
+    # 上方「不落账」的说明，这里同样只改内存态，不落盘、不推进回合号）。
+    # 邻接表 = STC 5002 的 route 列（server/data/map_spots.json 第 4 列）。
+    # 敌方合围不碰 belong==1（否则 _mission_lose_check 的 hq_lost 误判失败）。
+    # change_belong1 / change_belong2 都是 object{点id字符串: int 归属}
+    # （AnalysisDaySpot 0x20c74d4 实证，详见 mission_start_enemy_turn 注释）；
+    # 敌方合围走 change_belong2，我方合围走 change_belong1，两者同步进
+    # spot_act_info。第三方回合不读 change_belong* 的实证（本路由无 typed 类），
+    # 故这两个键在此仅作同族兼容下发，真实归属仍以 spot_act_info 为准。
+    _enemy_hit = []
+    _friendly_hit = []
+    _rows = _BATTLE.get("spot_act_info") or []
+    _routes = _map_spot_routes(mid) if mid else {}
+    if _routes and _rows:
+        _bel = _battle_belong()
+        _norm = {}
+        for _sid in _routes:
+            _norm[int(_sid)] = _spot_row_belong(_bel.get(int(_sid), 0))
+        for _sid in sorted(_routes):          # 敌优先
+            _sid = int(_sid)
+            if _norm.get(_sid) in (1, 2):
+                continue
+            _nb = _routes.get(_sid) or ()
+            if _nb and all(_norm.get(int(_n)) == 2 for _n in _nb):
+                _bel[_sid] = 2
+                _norm[_sid] = 2
+                _enemy_hit.append(_sid)
+        for _sid in sorted(_routes):          # 再我方合围
+            _sid = int(_sid)
+            if _norm.get(_sid) in (1, 2):
+                continue
+            _nb = _routes.get(_sid) or ()
+            if _nb and all(_norm.get(int(_n)) == 1 for _n in _nb):
+                _bel[_sid] = 1
+                _norm[_sid] = 1
+                _friendly_hit.append(_sid)
+        _hit = set(_enemy_hit) | set(_friendly_hit)
+        if _hit:
+            for _row in _rows:
+                try:
+                    _rid = int(_row.get("spot_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if _rid in _hit:
+                    _row["belong"] = _spot_row_belong(_bel.get(_rid, 0))
+            print("[battle] surround settle (other side) mid=%s enemy=%s friendly=%s"
+                  % (mid, _enemy_hit, _friendly_hit), flush=True)
+    return {"change_belong1": ({str(_s): 1 for _s in _friendly_hit}
+                               if _friendly_hit else []),
+            "change_belong2": ({str(_s): 2 for _s in _enemy_hit}
+                               if _enemy_hit else []),
             "enemy_instance_info": _enemy_instance_map(mid),
             "ally_instance_info": _ally_instance_rows(),
             # 契约未实证：不在第三方回合开始重复下发敌队创建行（见 docstring）。

@@ -1,6 +1,6 @@
 # 路由覆盖审计（客户端 × 服务端）
 
-> 自动生成于 2026-11-20 09:47:47。重跑：`python tools/route_audit.py`
+> 自动生成于 2026-11-20 14:23:43。重跑：`python tools/route_audit.py`
 
 ## 输入
 

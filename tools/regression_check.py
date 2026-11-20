@@ -1,0 +1,392 @@
+"""回归门：把 2026-11-20 这一轮定案的行为钉死。
+
+用法::
+
+    python tools/regression_check.py        # 严格模式：任一断言失败 exit 1
+    python tools/regression_check.py -v     # 顺带打印通过的条目
+
+为什么存在
+----------
+这个项目是单文件服务端（server/handlers.py，4 万行、500+ 端点、大量共享
+helper）。历史上多次出现「为了修 A 改了共享函数，把已经验过的 B 砸了」，
+而当时的验收只有 py_compile + 路由覆盖审计 —— 这两项都不检查行为。
+
+所以这里把每个修过的行为写成断言：**断言描述的是「正确的用户可见行为」，
+不是实现细节**。任何人（包括自动化工作流）改动 handlers.py 之后跑一遍，
+改坏了就会红。
+
+约定
+----
+* 新修一个 bug，就在这里加一条断言，并在 docstring 里写清「为什么」。
+* 断言尽量走**公开函数**；必须碰内部函数时用 monkeypatch，并在 finally 里还原。
+* 不要为了让断言通过而改断言 —— 断言红说明行为回退了。
+"""
+import inspect
+import os
+import re
+import sys
+import traceback
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HANDLERS_PY = os.path.join(ROOT, "server", "handlers.py")
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+try:
+    import handlers  # noqa: E402  (import 必须在 sys.path 调整之后)
+except Exception:  # pragma: no cover - 连 import 都失败时直接报出来
+    print("!! import server/handlers.py 失败：")
+    traceback.print_exc()
+    sys.exit(2)
+
+
+PASSED = []
+FAILED = []
+
+
+def check(name, fn):
+    try:
+        fn()
+        PASSED.append(name)
+    except AssertionError as exc:
+        FAILED.append((name, str(exc)))
+    except Exception as exc:  # noqa: BLE001 - 断言里任何异常都算失败
+        FAILED.append((name, "%s: %s" % (type(exc).__name__, exc)))
+
+
+def eq(actual, expected, label=""):
+    if actual != expected:
+        raise AssertionError("%s 期望 %r，实际 %r" % (label, expected, actual))
+
+
+def read_source():
+    with open(HANDLERS_PY, encoding="utf-8") as fh:
+        return fh.read()
+
+
+# ------------------------------------------------------------------ 结构
+
+def t_routes_unique():
+    keys = re.findall(r'^@handler\("([^"]+)"', read_source(), re.M)
+    seen = {}
+    for key in keys:
+        seen[key] = seen.get(key, 0) + 1
+    dups = sorted(k for k, n in seen.items() if n > 1)
+    eq(dups, [], "@handler 重复注册")
+    if len(keys) < 518:
+        raise AssertionError(
+            "路由数掉到 %d（2026-11-19 定案时是 518）" % len(keys))
+
+
+def t_critical_routes_present():
+    required = [
+        "Equip/finishAllDevelop", "Equip/quickDevelop", "Equip/finishDevelop",
+        "Gun/finishAllDevelop", "Gun/finishDevelop",
+        "Fairy/finishAllDevelop", "Fairy/finishDevelop",
+        "Mission/battleFinish", "Mission/abortMission", "Mission/endTurn",
+        "Index/Quest", "Index/accomplishDailyQuest",
+        "Index/accomplishWeeklyQuest", "Index/accomplishAllQuests",
+    ]
+    missing = [r for r in required if r not in handlers.HANDLERS]
+    eq(missing, [], "关键路由缺失")
+
+
+def t_quest_progress_keys_known():
+    keys = set(re.findall(r'_quest_tick\(\s*[^,]+,\s*"([a-z_0-9]+)"',
+                          read_source()))
+    if not keys:
+        raise AssertionError("handlers.py 里一条 _quest_tick 都找不到")
+    known = set(handlers._WEEKLY_PROGRESS_KEYS)
+    # 2026-11-20 修正判据：_WEEKLY_PROGRESS_KEYS 是官方 **weekly** 样本的
+    # 41 键快照，**不含每日表 5188 独有的 type**（mission / like / gift /
+    # recycle / rescue / upgrade_equip …）。客户端 get_IsAccomplished 查的是
+    # 任务行的 type 本身，而 _daily_row 下发的键集是
+    # `_quest_type_keys(5188) ∪ _WEEKLY_PROGRESS_KEYS` —— 所以判据必须是
+    # 「41 键 ∪ 5188 type ∪ 5189 type」。旧判据会把正确的每日键判成非法。
+    for tid in (5188, 5189):
+        known |= set(handlers._quest_type_keys(tid))
+    unknown = sorted(keys - known)
+    eq(unknown, [], "任务进度用了官方 type 之外的键（客户端查不到）")
+
+
+# 5188/5189 表里有行、但**确实没有可用数据源**的 type（不是忘了埋）。
+# 每补上一条，就要同时从这里删掉，并把证据写进入口处的注释。
+_NO_HOOK_KNOWN = {
+    "rescue": "救援次数：无独立端点，战斗内救援也不回报条数",
+    "get_vehicle_component": "载具部件：Vehicle/* 17 条路由无「获得部件」语义",
+    "upgrade_value": "强化值：Squad/strengthen 是梯队强化，与人形强化值不同源",
+    "upgrade_equip": "装备强化：Equip/ 29 条路由里没有强化端点",
+    "borrow_friend_team": "借好友梯队：Mission/reinforceFriendTeam 语义未取证",
+    "heart_collect": "收心：Index/heartBeat 语义未取证",
+    # 派生键：值由 _quest_progress_out 的 complete_key 现算，不落账本、不 tick。
+    "weekly_complete": "派生值：_weekly_row 用 _quest_complete_count 现算已完成条数",
+    "daily_complete": "派生值：_daily_row 用 _quest_complete_count 现算已完成条数",
+}
+
+
+def _ticked_keys():
+    src = read_source()
+    keys = set(re.findall(r'_quest_tick\([^)]*?"([a-z_0-9]+)"', src))
+    for m in re.findall(r'win_keys\s*=\s*\[([^\]]*)\]', src):
+        keys |= set(re.findall(r'["\']([a-z_0-9]+)["\']', m))
+    for m in re.findall(r'win_keys\.append\("([a-z_0-9]+)"\)', src):
+        keys.add(m)
+    return keys
+
+
+def t_quest_tables_have_hooks():
+    """5188/5189 里每个 type 要么有埋点，要么明确列在无数据源白名单里。
+
+    「有任务行、没埋点」= 玩家永远做不完那条任务。2026-11-20 实机账本
+    （.tmp/e2e/daily_quest_state.json）抽中 identity 4/11/17，对应
+    mission / upgrade_equip / borrow_friend_team 三个 type，进度全是 0，
+    正是用户报的「其他任务都没法推进」。
+    """
+    ticked = _ticked_keys()
+    missing = []
+    for tid in (5188, 5189):
+        for key in handlers._quest_type_keys(tid):
+            if key not in ticked and key not in _NO_HOOK_KNOWN:
+                missing.append("%s(%s)" % (key, tid))
+    eq(missing, [], "表里有任务行但完全没有埋点（玩家永远做不完）")
+
+
+def t_mission_hook_on_win():
+    """通关类每日任务（5188 identity=4, type=mission）必须随胜利记账。"""
+    src = inspect.getsource(handlers._settle_mission_win)
+    if '"mission"' not in src:
+        raise AssertionError(
+            "_settle_mission_win 不再记 mission —— 每日「完成 N 次关卡」永远 0/N")
+
+
+def t_recycle_hook_on_retire():
+    """拆解类每日任务（5188 identity=8, type=recycle）必须随拆解记账。"""
+    for fn in (handlers.gun_retire, handlers.equip_retire):
+        if '"recycle"' not in inspect.getsource(fn):
+            raise AssertionError(
+                "%s 没记 recycle —— 每日「资源回收」推不动" % fn.__name__)
+
+
+def t_gift_hook_on_gift():
+    """送礼类每日任务（5188 identity=21, type=gift）两个人形/铁血入口都要记。"""
+    for fn in (handlers.dorm_gift_to_gun, handlers.dorm_gift_to_sangvis):
+        if '"gift"' not in inspect.getsource(fn):
+            raise AssertionError(
+                "%s 没记 gift —— 每日「赠送礼物」推不动" % fn.__name__)
+
+
+def t_like_hook_only_on_like_true():
+    """点赞类每日任务（5188 identity=16, type=like）只在 like 为真时记。"""
+    src = inspect.getsource(handlers.gun_like)
+    if '"like"' not in src:
+        raise AssertionError("Gun/like 没记 like —— 每日「点赞」推不动")
+    if "is True" not in src:
+        raise AssertionError(
+            "Gun/like 没判 like 真假 —— 取消点赞也会记进度")
+
+
+
+# ------------------------------------------------------------------ 工厂制造
+
+def _fake_equip_l1(acts, pending=None, items=None):
+    return {
+        "develop_equip_act_info": acts,
+        "_equip_build_pending": {} if pending is None else pending,
+        "item_with_user_info": [] if items is None else items,
+    }
+
+
+def t_develop_start_time_zero_is_finished():
+    """start_time=0 必须算「已完成」。
+
+    客户端倒计时 = startTime + duration - now；startTime=0 时算出来是负数，
+    UI 显示「00:00:00 制造完毕」。服务端若判未完成，finishAllDevelop 会跳过，
+    客户端就弹「快速制造契约不足」——2026-11-20 实机回归。
+    """
+    eq(handlers._develop_finished("equip", 77, 0), True, "int 0")
+    eq(handlers._develop_finished("equip", 77, "0"), True, "字符串 0")
+    eq(handlers._develop_finished("equip", 77, None), True, "None")
+    eq(handlers._develop_finished("equip", 77, ""), True, "空串")
+
+
+def t_develop_running_is_not_finished():
+    now = handlers.state.now()
+    eq(handlers._develop_finished("equip", 77, now), False, "刚开工")
+    eq(handlers._develop_finished("equip", 77, now - 10000), True,
+       "840 秒前开工应当完成")
+
+
+def t_empty_slot_is_not_collectible():
+    """空槽（官方模板行）不能被当成「可领」，也不能拖累 finishAllDevelop。"""
+    l1 = _fake_equip_l1({"1": {"equip_id": "", "build_slot": 1,
+                               "start_time": 0, "is_produce": 0}})
+    eq(handlers._develop_collectible(l1, "equip", "1"), (False, "empty"),
+       "空槽")
+
+
+def t_finished_slot_is_collectible():
+    l1 = _fake_equip_l1({"1": {"equip_id": "77", "build_slot": 1,
+                               "start_time": 0}})
+    ok, why = handlers._develop_collectible(l1, "equip", "1")
+    eq((ok, why), (True, ""), "start_time=0 的成品槽")
+
+
+def t_gate_finished_costs_nothing():
+    l1 = _fake_equip_l1({"1": {"equip_id": "77", "build_slot": 1,
+                               "start_time": 0}})
+    eq(handlers._collect_gate(l1, "equip", "1", False), (True, False),
+       "已完成领取不得扣快速契约")
+
+
+def t_gate_running_requires_quick():
+    now = handlers.state.now()
+    l1 = _fake_equip_l1({"1": {"equip_id": "77", "build_slot": 1,
+                               "start_time": now}})
+    eq(handlers._collect_gate(l1, "equip", "1", False), (False, False),
+       "未完成且没要快速时不能领")
+
+
+# ------------------------------------------------------------------ 占领
+
+def t_move_keeps_all_spot_rows():
+    """移动之后 spot_act_info 不能少行。
+
+    旧实现会把出发点的行整条 remove 掉，于是队伍离开的点从
+    spot_act_info 里消失 —— 回合结束的占领结算看不到它，
+    `_all_enemy_cleared` 也会因为「该敌点没有行」而永远失败。
+    """
+    rows = [
+        {"spot_id": 5, "team_id": 1, "belong": 1},
+        {"spot_id": 6, "team_id": 0, "belong": 2},
+    ]
+    before = len(rows)
+    handlers._move_person_spot(rows, "team_id", 1, 5, 6)
+    if len(rows) < before:
+        raise AssertionError(
+            "移动后点位行从 %d 降到 %d —— 出发点会从 spot_act_info 消失"
+            % (before, len(rows)))
+    left = [r for r in rows if int(r.get("spot_id") or 0) == 5]
+    if not left:
+        raise AssertionError("出发点 5 没有任何行了")
+
+
+# ------------------------------------------------------------------ 战斗胜负
+
+MISSION_ROW_HQ = {
+    "win_spot_id": "7", "win_type": "", "win_step": "",
+    "turn_limit": "0", "expect_enemy_die_num": "0",
+    "lose_type": "", "event_score": "", "exp_parameter": "48",
+}
+
+
+def _with_battle(row, spot_rows, battle_extra=None, fn=None):
+    """临时替换战斗态相关函数，跑完还原。"""
+    saved = (handlers._BATTLE, handlers._mission_row,
+             handlers._battle_spot_act)
+    try:
+        handlers._BATTLE = {"captured_spots": [], "turn": 1,
+                           "win_spot_start_occupied": False,
+                           "win_spot_left": False}
+        if battle_extra:
+            handlers._BATTLE.update(battle_extra)
+        handlers._mission_row = lambda mid: row
+        handlers._battle_spot_act = lambda: spot_rows
+        return fn()
+    finally:
+        (handlers._BATTLE, handlers._mission_row,
+         handlers._battle_spot_act) = saved
+
+
+def t_hq_with_garrison_is_not_victory():
+    """队伍踩在**还有守军**的指挥部上，不能判胜。
+
+    旧实现只看「该点上有 team_id」，不看清没清敌 —— 于是「到达即胜利」，
+    而真正的条件是「占领」（belong=1 且敌队清零）。
+    """
+    spot_rows = [{"spot_id": 7, "team_id": 1, "enemy_team_id": 222,
+                  "belong": 2}]
+    ok, why = _with_battle(MISSION_ROW_HQ, spot_rows,
+                           fn=lambda: handlers._mission_win_check3(1))
+    if ok is True:
+        raise AssertionError("仍有守军却判胜（reason=%s）" % why)
+
+
+def t_hq_captured_is_victory():
+    """清敌 + 归属变我方 → 必须判胜（不依赖 captured_spots 缓存）。"""
+    spot_rows = [{"spot_id": 7, "team_id": 1, "enemy_team_id": 0,
+                  "belong": 1}]
+    ok, why = _with_battle(MISSION_ROW_HQ, spot_rows,
+                           fn=lambda: handlers._mission_win_check3(1))
+    eq(ok, True, "已占领 HQ 却没判胜（reason=%r）" % (why,))
+
+
+# ------------------------------------------------------------------ 任务领奖
+
+def t_quest_claim_returns_already():
+    src = inspect.getsource(handlers._quest_claim_run)
+    if "return made, total, already" not in src:
+        raise AssertionError(
+            "_quest_claim_run 不再返回三元组 —— 重复领取时客户端拿不到"
+            "「已处理」回执，界面会停在「可领取」")
+
+
+def t_weekly_accumulation_ack():
+    for fn in (handlers.index_accomplish_daily_quest,
+               handlers.index_accomplish_weekly_quest):
+        src = inspect.getsource(fn)
+        if "weekly_accumulation" not in src:
+            raise AssertionError(
+                "%s 没有下发 weekly_accumulation —— 客户端不会调"
+                " AddComppleteQuest，任务永远显示可领取" % fn.__name__)
+
+
+# ------------------------------------------------------------------ 主流程
+
+CHECKS = [
+    ("路由唯一且不少于 518 条", t_routes_unique),
+    ("关键路由齐全", t_critical_routes_present),
+    ("任务进度只用官方 type 键", t_quest_progress_keys_known),
+    ("任务表每个 type 都有埋点或白名单", t_quest_tables_have_hooks),
+    ("通关记 mission", t_mission_hook_on_win),
+    ("拆解记 recycle", t_recycle_hook_on_retire),
+    ("送礼记 gift", t_gift_hook_on_gift),
+    ("点赞记 like 且只记正向", t_like_hook_only_on_like_true),
+    ("start_time=0 视为制造完成", t_develop_start_time_zero_is_finished),
+    ("在造槽位不算完成", t_develop_running_is_not_finished),
+    ("空槽不可领取", t_empty_slot_is_not_collectible),
+    ("成品槽可领取", t_finished_slot_is_collectible),
+    ("已完成领取不扣契约", t_gate_finished_costs_nothing),
+    ("未完成必须走快速", t_gate_running_requires_quick),
+    ("移动后点位行不丢失", t_move_keeps_all_spot_rows),
+    ("踩守军指挥部不判胜", t_hq_with_garrison_is_not_victory),
+    ("占领指挥部判胜", t_hq_captured_is_victory),
+    ("领奖返回已处理回执", t_quest_claim_returns_already),
+    ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
+]
+
+
+def main(argv):
+    verbose = "-v" in argv or "--verbose" in argv
+    for name, fn in CHECKS:
+        check(name, fn)
+        if verbose and not FAILED:
+            print("  ok   %s" % name)
+    if verbose:
+        print()
+    print("=" * 58)
+    print("回归门：%d 通过 / %d 失败 / 共 %d"
+          % (len(PASSED), len(FAILED), len(CHECKS)))
+    if FAILED:
+        print("-" * 58)
+        for name, why in FAILED:
+            print("  FAIL  %s" % name)
+            print("        %s" % why)
+        print("-" * 58)
+        print("这些是已经定案的行为；红了说明改动把它改回去了，"
+              "不要改断言来让它变绿。")
+        return 1
+    print("全部通过。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
