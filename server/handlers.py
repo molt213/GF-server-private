@@ -19963,6 +19963,73 @@ def _night_capture_rows(spots):
     return out
 
 
+def _settle_surround(mid):
+    """回合级「合围」归属结算：某点全部邻居都属于同一方 → 该点易手给该方。
+
+    邻接表 = STC 5002 的 route 列（server/data/map_spots.json 第 4 列，逗号
+    分隔的 spot_id），经 `_map_spot_routes(mid)` 读取，与 `_route_reachable`
+    等既有用法同口径。
+
+    规则（与 2026-11-20 在 mission_start_enemy_turn 里落地的版本逐字一致）：
+      · 敌优先：先算敌方合围，再算我方合围；
+      · 已属于任一方的点（belong in (1,2)）不再易手；
+      · **永不把 belong==1 改写成 2** —— `_mission_lose_check` 的 hq_lost 分支
+        按「我方指挥部 belong != 1」判负，1→2 会直接误判失败；
+      · 结果同步进 `_BATTLE["spot_act_info"]`（客户端 SpotAction 按行内 belong
+        画色，DeploymentSpotController::UpdateColor 0x2861524 是唯一被无条件
+        消费的归属通道）。
+
+    返回 `(enemy_hit, friendly_hit)`，供调用方拼 change_belong1 /
+    change_belong2（object{点位id字符串: int归属}，AnalysisDaySpot 0x20c74d4
+    实证）。
+
+    2026-11-20 从两个回合切换 handler 的内联块提取成共享函数：battleFinish
+    打完敌人后必须**当场**重算一次，否则「打掉 90 → 只与 90 相邻的 91 应被
+    包围」要等下一回合开始才生效，期间客户端拿不到胜利，玩家只能撤退被判负
+    （l1.changes.log:1476-1478）。
+    """
+    enemy_hit = []
+    friendly_hit = []
+    rows = _BATTLE.get("spot_act_info") or []
+    routes = _map_spot_routes(mid) if mid else {}
+    if not routes or not rows:
+        return enemy_hit, friendly_hit
+    bel = _battle_belong()
+    norm = {}
+    for sid in routes:
+        norm[int(sid)] = _spot_row_belong(bel.get(int(sid), 0))
+    for sid in sorted(routes):          # 敌优先
+        sid = int(sid)
+        if norm.get(sid) in (1, 2):
+            continue
+        nb = routes.get(sid) or ()
+        if nb and all(norm.get(int(n)) == 2 for n in nb):
+            bel[sid] = 2
+            norm[sid] = 2
+            enemy_hit.append(sid)
+    for sid in sorted(routes):          # 再我方合围
+        sid = int(sid)
+        if norm.get(sid) in (1, 2):
+            continue
+        nb = routes.get(sid) or ()
+        if nb and all(norm.get(int(n)) == 1 for n in nb):
+            bel[sid] = 1
+            norm[sid] = 1
+            friendly_hit.append(sid)
+    hit = set(enemy_hit) | set(friendly_hit)
+    if hit:
+        for row in rows:
+            try:
+                rid = int(row.get("spot_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if rid in hit:
+                row["belong"] = _spot_row_belong(bel.get(rid, 0))
+        print("[battle] surround settle mid=%s enemy=%s friendly=%s"
+              % (mid, enemy_hit, friendly_hit), flush=True)
+    return enemy_hit, friendly_hit
+
+
 _ENEMY_AI_CACHE = {}
 
 
@@ -22310,6 +22377,7 @@ def _finish_battle(mid):
         "win_spot_left": False, "gundie_num": 0,
         "mysquad_die_num": 0, "sangvisdie_num": 0, "battle_gun_ids": [],
         "started": False, "had_teams": False, "result_sent": True,
+        "win_settled": False,
         # 支援限流账本必须随战斗一起清：否则下一局部署阶段的
         # allyMysideSet 会按上一局的 support_available 放行/拒绝。
         "support_limit": -1, "support_team_ids": [], "support_result": {},
@@ -24086,7 +24154,7 @@ def mission_start(uid, req):
         # 返回 None，11482 这类 1402/1303 可判定关卡赢不了。
         "started": bool(teams or vehicles or ally_state),
         "had_teams": any(tid for tid, _sid in teams),
-        "result_sent": False, "req_win_type_ids": [],
+        "result_sent": False, "win_settled": False, "req_win_type_ids": [],
         # 夜战视野（照明技能记录）/ 妖精技能冷却（mission_skill_config_id → 回合）
         "night_vision_spots": [], "fairy_cd": {},
         # 随机地格资源事件的幂等键（mission:spot:team），每场新战斗复位。
@@ -24394,6 +24462,10 @@ def mission_battle_finish(uid, req):
             _BATTLE["enemy_kills"] = _battle_enemy_kills() + 1
         # 胜利后结算占领（plan 3.3）：击破点上的己方梯队把该点归 1。
         night_changed = _settle_spot_capture(mid)
+        # 合围：打掉邻点后，只与该点相邻的敌方要点应**立刻**被包围夺下。
+        # 不在这里重算就得等下一回合 startEnemyTurn（2026-11-20 mid=5：
+        # win_spot_id=91，spot 91 只与 90 相邻，打掉 90 后应判胜）。
+        _settle_surround(mid)
         changed = list(night_changed)
         print("[battle] battleFinish spot=%s enemy_died=true team_row=%s"
               % (spot, "kept" if team_row else "missing"), flush=True)
@@ -24505,7 +24577,26 @@ def mission_battle_finish(uid, req):
         resp["night_spots"] = _night_capture_rows(night_changed)
     # 整关结算：最后一队阵亡 → mission_lose_result；敌全灭/占点/回合条件 →
     # mission_win_result。单场记账仍只在本 handler 做，整关只由这里/accountMission 落账。
-    return _attach_mission_result(resp)
+    if enemy_died and not _BATTLE.get("win_settled"):
+        # 2026-11-20 实机定案：mid=5 的 win_spot_id=91，spot 91 只与 90 相邻。
+        # 打掉 spot 90 后旧实现只做 _settle_spot_capture，既不重算合围也不判胜
+        # —— 客户端当场拿不到胜利，玩家只能点撤退，撤退走 abort 路径判 False
+        # （l1.changes.log:1478 `Mission/lose reason=abort`）。所以这里补一次
+        # 「清敌 → 合围 → 判胜」，判胜就把结果写进 last_result，交给下面的
+        # _attach_mission_result 附到本次响应上（响应键 mission_win_result）。
+        _settle_surround(mid)
+        _win3, _win_reason = _mission_win_check3(mid)
+        if _win3 is True:
+            _BATTLE["win_settled"] = True
+            _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
+            print("[battle] battleFinish 当场判胜 mid=%s reason=%s"
+                  % (mid, _win_reason), flush=True)
+    _out = _attach_mission_result(resp)
+    if _BATTLE.get("win_settled"):
+        # 结果已随本响应下发：立刻清战场，否则后续 teamMove/startTurn 还会
+        # 再附加一次（_settle_mission_win 没有幂等保护，会重复加经验）。
+        _finish_battle(mid)
+    return _out
 
 
 def _ally_ai_move_codes():
@@ -37088,8 +37179,85 @@ def equip_produce_develop(uid, req):
     制造契约、Roll 5038 装备、写 develop_equip_act_info 槽位。直接转调，
     保持两个入口落账口径一致（响应形状也随之为 _equip_result）。
     客户端若走「立即生产」分支，另见 Equip/produceRecover（已有实现）。
+
+    **批量制造（2026-11-20 实机定案）**：客户端的「批量制造」按钮发的就是
+    本端点，请求形如 `{"build_slots":[1,3,5,7],"recommended_formula_id":21,
+    "if_quick":1}` —— **没有** mp/ammo/mre/part/build_slot。旧实现无条件
+    转调单件入口，于是四项成本读成 0、槽位读成 1：
+      · 成本 0 → `_formula_5068_match` 的四元组精确匹配必然落空 → 回退随机池，
+        玩家看到「点批量制造跑到重型制造」；
+      · 完全不扣资源却照样出货（l1.changes.log:1492-1495 实证
+        `slot=1 mp=0 ammo=0 mre=0 part=0 -> equip=70 / equip=29`）。
+    修法：识别 build_slots 数组形态，从 5068 的 recommended_formula_id 行取
+    真实成本，逐槽各造一件——每槽仍走 start_equip_develop，所以扣款、制造
+    契约、任务进度的口径与单件完全一致。
     """
-    return start_equip_develop(uid, req)
+    slots = req.get("build_slots") if isinstance(req, dict) else None
+    formula_id = (_arg_int(req.get("recommended_formula_id"), 0)
+                  if isinstance(req, dict) else 0)
+    if not isinstance(slots, list) or not slots or formula_id <= 0:
+        return start_equip_develop(uid, req)
+
+    def _reject(note):
+        state.log_note("Equip/produceDevelop %s，整单拒绝" % note)
+        resp = _equip_result(state.load())
+        resp.update({"equip_id": 0, "fairy_id": 0, "type": 0,
+                     "passive_skill": 0, "quality_lv": 0})
+        return resp
+
+    row = None
+    for r in _formula_5068_rows():
+        if str(r.get("id")) == str(formula_id):
+            row = r
+            break
+    clean = []
+    for s in slots:
+        try:
+            clean.append(int(s))
+        except (TypeError, ValueError):
+            continue
+    if row is None:
+        return _reject("未知 recommended_formula_id=%r（5068 无该行）" % formula_id)
+    if not clean:
+        return _reject("build_slots 无法解析 %r" % (slots,))
+    mp, ammo, mre, part = _formula_5068_quad(row)
+    if min(mp, ammo, mre, part) <= 0:
+        return _reject("5068 id=%s 成本异常 %s" % (formula_id, (mp, ammo, mre, part)))
+
+    # 栏位占用：装备与妖精共用同一批制造栏位（见 Equip/developMulti 的
+    # docstring），先整体检查再动手，避免造一半才发现某个槽被占。
+    d0 = state.load()
+    used = set(str(x) for x in _equip_acts(d0).keys())
+    used |= set(str(x) for x in (d0.get("_fairy_build_pending") or {}).keys())
+    fairy_acts = d0.get("develop_fairy_act_info")
+    if isinstance(fairy_acts, dict):
+        used |= set(str(x) for x in fairy_acts.keys())
+    elif isinstance(fairy_acts, list):
+        for fr in fairy_acts:
+            if isinstance(fr, dict):
+                used.add(str(fr.get("build_slot")))
+    busy = [s for s in clean if str(s) in used]
+    if busy:
+        return _reject("槽位被占用 %s" % busy)
+
+    last = None
+    for s in clean:
+        sub = dict(req)
+        sub["build_slot"] = s
+        sub["mp"] = mp
+        sub["ammo"] = ammo
+        sub["mre"] = mre
+        sub["part"] = part
+        last = start_equip_develop(uid, sub)
+    state.log_note("Equip/produceDevelop 批量 formula=%s slots=%s 单件成本=%s"
+                   % (formula_id, clean, (mp, ammo, mre, part)))
+    if _arg_int(req.get("if_quick"), 0):
+        # 勾了「使用快速制造契约」：造完立刻领取。复用 finishAllDevelop 的
+        # quick=True 口径（同一条 _collect_equip / _collect_gate 链），所以
+        # 扣的契约数与客户端本地扣款一致。旧实现**完全忽略 if_quick**，
+        # 请求落在制造队列里、玩家看到的是「扣了资源、装备不进包」。
+        return finish_all_develop_equip(uid, {"is_cost_item3": 1})
+    return last
 
 
 def _quest_claim_run(uid, req, kind, claim_all=False):

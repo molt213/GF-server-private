@@ -187,6 +187,51 @@ def t_like_hook_only_on_like_true():
 
 # ------------------------------------------------------------------ 工厂制造
 
+def t_produce_develop_reads_build_slots():
+    """批量制造必须识别 build_slots 数组，并从 5068 的推荐配方取成本。
+
+    2026-11-20 实机：客户端「批量制造」发的是
+    `{"build_slots":[1,3,5,7],"recommended_formula_id":21,"if_quick":1}`，
+    旧实现无条件转调单件入口 start_equip_develop，后者只读 build_slot(单数)
+    与 mp/ammo/mre/part —— 全部读不到，于是：
+      · 成本按 0 计，`_formula_5068_match` 的四元组精确匹配必然落空，
+        回退随机池（玩家看到「点批量制造跑到重型制造」）；
+      · 完全不扣资源仍出货（l1.changes.log:1492-1495 实证
+        `slot=1 mp=0 ammo=0 mre=0 part=0 -> equip=70 / equip=29`）。
+    """
+    src = inspect.getsource(handlers.equip_produce_develop)
+    for needle, why in (
+        ("build_slots", "不读 build_slots —— 批量制造会退化成 0 成本单件"),
+        ("recommended_formula_id", "不读 recommended_formula_id —— 成本无从取值"),
+        ("_formula_5068_quad", "没有从 5068 行取成本"),
+    ):
+        if needle not in src:
+            raise AssertionError("%s（缺少 %s）" % (why, needle))
+
+
+def t_produce_develop_rejects_unknown_formula():
+    """5068 里没有该配方时必须整单拒绝，不许退化成 0 成本出货。"""
+    src = inspect.getsource(handlers.equip_produce_develop)
+    if "_reject" not in src:
+        raise AssertionError("没有统一的拒绝分支")
+    if "min(mp, ammo, mre, part) <= 0" not in src:
+        raise AssertionError("没有校验 5068 行的成本为正数")
+
+
+def t_produce_develop_honors_if_quick():
+    """if_quick=1 时必须造完立刻领取。
+
+    2026-11-20 实机：`{"build_slots":[1,3,5,7],"recommended_formula_id":21,
+    "if_quick":1}` —— 玩家勾了「使用快速制造契约」。旧实现忽略 if_quick，
+    请求落进制造队列，玩家看到「只扣资源、装备不进包」。
+    """
+    src = inspect.getsource(handlers.equip_produce_develop)
+    if "if_quick" not in src:
+        raise AssertionError("不读 if_quick —— 勾了快速制造也不会直接出货")
+    if "finish_all_develop_equip" not in src:
+        raise AssertionError("没有复用 finishAllDevelop 的领取链")
+
+
 def _fake_equip_l1(acts, pending=None, items=None):
     return {
         "develop_equip_act_info": acts,
@@ -387,6 +432,9 @@ CHECKS = [
     ("送礼记 gift", t_gift_hook_on_gift),
     ("点赞记 like 且只记正向", t_like_hook_only_on_like_true),
     ("start_time=0 视为制造完成", t_develop_start_time_zero_is_finished),
+    ("批量制造读 build_slots", t_produce_develop_reads_build_slots),
+    ("未知配方整单拒绝", t_produce_develop_rejects_unknown_formula),
+    ("批量制造响应 if_quick", t_produce_develop_honors_if_quick),
     ("在造槽位不算完成", t_develop_running_is_not_finished),
     ("空槽不可领取", t_empty_slot_is_not_collectible),
     ("成品槽可领取", t_finished_slot_is_collectible),
