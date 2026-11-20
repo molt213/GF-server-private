@@ -319,6 +319,42 @@ def t_hq_captured_is_victory():
     eq(ok, True, "已占领 HQ 却没判胜（reason=%r）" % (why,))
 
 
+def t_battle_finish_settles_win():
+    """battleFinish 清敌后必须**当场**判胜并返回 mission_win_result。
+
+    2026-11-20 实机（mid=5，win_spot_id=91，spot 91 的唯一邻居是 90）：
+    14:36:58 打掉 spot 90 → battleFinish 只跑了 `_settle_spot_capture`，
+    既不调 `_mission_win_check3`、也不跑合围结算 → 客户端拿不到胜利，
+    玩家只能点撤退；撤退走 abort 路径 → win3=False → `Mission/lose
+    reason=abort`（l1.changes.log:1478 实证）。第 1 局侥幸在 turn 2 开始时
+    合围把 91 判给我方才赢了（l1.changes.log:1470 Mission/win）。
+
+    所以这条钉的是：battleFinish 的胜利分支必须自己完成判胜，不能依赖
+    下一次回合开始。
+    """
+    src = inspect.getsource(handlers.mission_battle_finish)
+    if "_mission_win_check3" not in src:
+        raise AssertionError(
+            "battleFinish 不判胜 —— 打完敌人客户端拿不到胜利，只能撤退判负")
+    if "mission_win_result" not in src:
+        raise AssertionError(
+            "battleFinish 响应不含 mission_win_result —— 客户端不会切结算")
+
+
+def t_surround_runs_after_battle():
+    """合围必须在 battleFinish 之后立刻重算，而不是只等回合开始。
+
+    spot 90 打掉后 90 归我方 ⇒ 只与 90 相邻的 91 被包围 ⇒ 应判胜。
+    合围现在内联在 `mission_start_enemy_turn` / `mission_start_other_side_turn`
+    两个 handler 体内，battleFinish 拿不到。这条要求 battleFinish 的
+    enemy_died 分支里出现合围结算（共享函数或内联均可）。
+    """
+    src = inspect.getsource(handlers.mission_battle_finish)
+    if not re.search(r"surround|_settle_surround|_apply_surround", src):
+        raise AssertionError(
+            "battleFinish 后不重算合围 —— 打掉邻点后包围要点要等下一回合才生效")
+
+
 # ------------------------------------------------------------------ 任务领奖
 
 def t_quest_claim_returns_already():
@@ -359,6 +395,8 @@ CHECKS = [
     ("移动后点位行不丢失", t_move_keeps_all_spot_rows),
     ("踩守军指挥部不判胜", t_hq_with_garrison_is_not_victory),
     ("占领指挥部判胜", t_hq_captured_is_victory),
+    ("battleFinish 当场判胜", t_battle_finish_settles_win),
+    ("battleFinish 后重算合围", t_surround_runs_after_battle),
     ("领奖返回已处理回执", t_quest_claim_returns_already),
     ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
 ]
