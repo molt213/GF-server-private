@@ -187,49 +187,56 @@ def t_like_hook_only_on_like_true():
 
 # ------------------------------------------------------------------ 工厂制造
 
-def t_produce_develop_reads_build_slots():
-    """批量制造必须识别 build_slots 数组，并从 5068 的推荐配方取成本。
+def t_equip_finish_all_wraps_equip_with_user():
+    """领取全部的 add_list 元素必须包一层 `equip_with_user`。
 
-    2026-11-20 实机：客户端「批量制造」发的是
-    `{"build_slots":[1,3,5,7],"recommended_formula_id":21,"if_quick":1}`，
-    旧实现无条件转调单件入口 start_equip_develop，后者只读 build_slot(单数)
-    与 mp/ammo/mre/part —— 全部读不到，于是：
-      · 成本按 0 计，`_formula_5068_match` 的四元组精确匹配必然落空，
-        回退随机池（玩家看到「点批量制造跑到重型制造」）；
-      · 完全不扣资源仍出货（l1.changes.log:1492-1495 实证
-        `slot=1 mp=0 ammo=0 mre=0 part=0 -> equip=70 / equip=29`）。
+    meta 94925（RequestGetAllDevelopEquipment::SuccessJsonHandleData）逐元素
+    `if (!e.Contains("equip_with_user")) continue;` 才 `Equip::.ctor(e["equip_with_user"])`。
+    裸装备行在 Contains 处被跳过，而 `cost_item3_num` 的扣减
+    （`set_quickDevelop(quick - cost_item3_num)`）在循环**之前**无条件执行。
+    2026-11-20 实测现象：勾「使用快速制造契约」点领取全部 → 契约扣了、装备
+    一件不进包。
     """
-    src = inspect.getsource(handlers.equip_produce_develop)
-    for needle, why in (
-        ("build_slots", "不读 build_slots —— 批量制造会退化成 0 成本单件"),
-        ("recommended_formula_id", "不读 recommended_formula_id —— 成本无从取值"),
-        ("_formula_5068_quad", "没有从 5068 行取成本"),
-    ):
-        if needle not in src:
-            raise AssertionError("%s（缺少 %s）" % (why, needle))
+    src = inspect.getsource(handlers.finish_all_develop_equip)
+    if '"equip_with_user"' not in src:
+        raise AssertionError(
+            "add_list 元素没有包 equip_with_user —— 客户端 Contains 为假会"
+            "逐件 continue，契约白扣、装备不进包")
 
 
-def t_produce_develop_rejects_unknown_formula():
-    """5068 里没有该配方时必须整单拒绝，不许退化成 0 成本出货。"""
-    src = inspect.getsource(handlers.equip_produce_develop)
-    if "_reject" not in src:
-        raise AssertionError("没有统一的拒绝分支")
-    if "min(mp, ammo, mre, part) <= 0" not in src:
-        raise AssertionError("没有校验 5068 行的成本为正数")
+def t_multi_slots_falls_back_to_any_free():
+    """批量制造不能在「slot 1 被占」时整单拒绝。
 
-
-def t_produce_develop_honors_if_quick():
-    """if_quick=1 时必须造完立刻领取。
-
-    2026-11-20 实机：`{"build_slots":[1,3,5,7],"recommended_formula_id":21,
-    "if_quick":1}` —— 玩家勾了「使用快速制造契约」。旧实现忽略 if_quick，
-    请求落进制造队列，玩家看到「只扣资源、装备不进包」。
+    客户端批量请求（RequestBatchDevelopEquipment meta 94921）**没有
+    build_slot**，start 恒兜底 1；客户端点确认前不查空槽，且
+    SuccessJsonHandleData（94922）无条件本地扣 build_multi 份资源。
+    只试连续槽 → 槽 1 被占就 slot-range → 玩家只扣资源不出货
+    （l1.changes.log:1551 实证 `未落账 原因=slot-range`）。
     """
-    src = inspect.getsource(handlers.equip_produce_develop)
-    if "if_quick" not in src:
-        raise AssertionError("不读 if_quick —— 勾了快速制造也不会直接出货")
-    if "finish_all_develop_equip" not in src:
-        raise AssertionError("没有复用 finishAllDevelop 的领取链")
+    src = inspect.getsource(handlers._multi_slots)
+    if "free" not in src:
+        raise AssertionError("_multi_slots 只试连续槽 —— 槽 1 被占即 slot-range")
+    if "hi <= 0" not in src:
+        raise AssertionError("没有处理 max_slot 未知的兜底路径")
+
+
+def t_build_heavy_is_boolean():
+    """`build_heavy` 是布尔（0 普通 / 1 重型），不是面板 type 原值。
+
+    94921 `Request` @0x27dbe14：`w8=[x19+0x4c]`（type），
+    `w8==3 → 写 1`、`w8==1 → 写 0`、其它 → 不写键。
+    旧实现按 type 原值判 `heavy == 3`，永不成立 → 重型任务进度不加、
+    快速契约 qi 永远按 1 扣。
+    """
+    src = inspect.getsource(handlers.equip_develop_multi)
+    # 只查代码体：docstring 里会引用「旧写法 heavy == 3」作为历史说明
+    parts = src.split('"""')
+    code = parts[-1] if len(parts) >= 3 else src
+    if "heavy == 1" not in code:
+        raise AssertionError("没有按布尔判 build_heavy（应为 heavy == 1）")
+    for bad in ("heavy == 3", "heavy >= 3"):
+        if bad in code:
+            raise AssertionError("仍按 type 原值判重型（%s）" % bad)
 
 
 def _fake_equip_l1(acts, pending=None, items=None):
@@ -432,9 +439,9 @@ CHECKS = [
     ("送礼记 gift", t_gift_hook_on_gift),
     ("点赞记 like 且只记正向", t_like_hook_only_on_like_true),
     ("start_time=0 视为制造完成", t_develop_start_time_zero_is_finished),
-    ("批量制造读 build_slots", t_produce_develop_reads_build_slots),
-    ("未知配方整单拒绝", t_produce_develop_rejects_unknown_formula),
-    ("批量制造响应 if_quick", t_produce_develop_honors_if_quick),
+    ("领取全部包 equip_with_user", t_equip_finish_all_wraps_equip_with_user),
+    ("批量制造任意空槽", t_multi_slots_falls_back_to_any_free),
+    ("build_heavy 是布尔", t_build_heavy_is_boolean),
     ("在造槽位不算完成", t_develop_running_is_not_finished),
     ("空槽不可领取", t_empty_slot_is_not_collectible),
     ("成品槽可领取", t_finished_slot_is_collectible),

@@ -11885,12 +11885,43 @@ def _wallet_payable(d, cost):
 
 
 def _multi_slots(d, start, num, max_slot, occupied):
-    """从 start 起连续 num 个槽；越界/占用 → None（整单拒绝用）。"""
-    slots = [start + i for i in range(max(1, int(num or 1)))]
-    for s in slots:
-        if s < 1 or (max_slot > 0 and s > max_slot) or str(s) in occupied:
-            return None
-    return slots
+    """挑 num 个空槽：优先从 start 起连续；不满足则在整个区间挑任意空槽。
+
+    为什么不能只认「从 start 连续」（2026-11-20 反汇编 + 实机定案）：
+      · 客户端批量制造请求 `RequestBatchDevelopEquipment`（meta 94921）
+        **没有 build_slot 字段**，所以本函数收到的 start 恒为兜底值 1；
+      · 客户端点「开始制造」之前**不做空槽检查**（`FactoryResourceController::
+        BatchDevelop` meta 79019 只查床位/核心/装备表容量）；
+      · 客户端在 `SuccessJsonHandleData`（meta 94922）里**无条件**按
+        build_multi 扣四资源（0x27dc8e8 起 `msub` → `set_mp`，同款四处）。
+    所以「槽 1 被占就整单拒绝」= 玩家只扣资源不出货。设备
+    l1.changes.log:1551 实证：
+        15:11:17 Equip/developMulti n=1 quick=True -> 未落账 原因=slot-range
+
+    槽号最终由服务端决定 —— 客户端只读响应里的 slot（94922 equip_ids[i].slot）。
+    max_slot<=0（存档没读到栏位数）时退回旧口径：只试连续，不好就拒绝。
+    """
+    n = max(1, int(num or 1))
+    base = int(start or 1)
+    try:
+        hi = int(max_slot or 0)
+    except (TypeError, ValueError):
+        hi = 0
+    want = []
+    for i in range(n):
+        s = base + i
+        if s < 1 or (hi > 0 and s > hi) or str(s) in occupied:
+            want = []
+            break
+        want.append(s)
+    if want:
+        return want
+    if hi <= 0:
+        return None
+    free = [s for s in range(1, hi + 1) if str(s) not in occupied]
+    if len(free) < n:
+        return None
+    return free[:n]
 
 
 @handler("Gun/getAllDevelopGun")
@@ -18657,7 +18688,19 @@ def finish_all_develop_equip(uid, req):
     state.log_note("Equip/finishAllDevelop quick=%s -> n=%s paid_item3=%s"
                    % (quick, len(rows or []), paid_total))
     d = state.load()
-    return _equip_result(d, rows or [], cost_item3=paid_total)
+    # meta 94925（RequestGetAllDevelopEquipment::SuccessJsonHandleData）：
+    #   e = equip_with_user_add_list[i]
+    #   if (!e.Contains("equip_with_user")) continue;      // 0x2e8ac5c
+    #   Equip::.ctor(e.get_Item("equip_with_user"), 1, 0)  // 0x2e8ac7c/0x2e8aca8
+    # 裸装备行在 Contains 处就被 continue 掉了；而 cost_item3_num 的扣减
+    # （set_quickDevelop(quick - cost_item3_num)，0x2e8ac00）在循环**之前**
+    # 无条件执行。所以元素必须包一层 equip_with_user，否则「领取全部 + 使用
+    # 快速制造契约」= 契约扣了、装备一件不进包（用户 2026-11-20 实测现象）。
+    # 人形/妖精的领取全部**不用**包：94916 无 Contains（直读 gun_id），
+    # 95214 查的是 fairy_id / fairy_with_user_id（裸行字段）。
+    wrapped = [{"equip_with_user": r} for r in (rows or [])
+               if isinstance(r, dict)]
+    return _equip_result(d, wrapped, cost_item3=paid_total)
 
 
 @handler("Equip/developMulti")
@@ -18673,10 +18716,17 @@ def equip_develop_multi(uid, req):
     w21` → set_mp，其余三项同款；quick/非 quick 两分支循环退出后都落到
     0x27dc848 同一段扣款），请求体不乘。
 
-    build_heavy 在装备批量里 = 客户端面板 type 原值（94921 直接写
-    [x19+0x4c]，0x27dbe00）：普通=1、重型=3（94922 按 `cmp w8,#3` 分重型
-    成本与快速契约档，0x27dc054）。故快速扣 qi 用 `heavy == 3` 判——区别
-    于人形批量的 0/1 口径（Gun 94912 里 type==2 派生为 1/0）。
+    build_heavy 是**布尔**，不是 type 原值（2026-11-20 逐指令复核 94921
+    `Request` @0x27dbe14）：
+        w8 = [x19+0x4c]                ; = 面板 type
+        if (w8 == 3)      Write(1)     ; 重型
+        else if (w8 == 1) Write(0)     ; 普通
+        else              /* 不写该键 */
+    即 0=普通、1=重型、缺键=其它 type（妖精/精密/人形 0、2）。实抓的
+    Equip/developMulti 全是 `build_heavy:0`（type=1 普通装备批量）。
+    旧注释把 0/1 误当成 type 原值 1/3，于是 `heavy == 3` 永不成立：
+    重型批量的任务进度不加、快速契约 qi 永远按 1 扣（客户端按
+    special_equip_quickinput 扣）。
 
     从 build_slot 起连续占 N 个空槽；越界/占用整单拒绝。装备与妖精**共用
     同一批制造栏位**（同 max_equip_build_slot 空间）：占用集合并上妖精侧
@@ -18792,7 +18842,7 @@ def equip_develop_multi(uid, req):
         # build_heavy 在装备批量里 = 客户端面板 type 原值（普通=1、重型=3，
         # 见本函数 docstring 与下方 qi 判定 0x27dc054），所以只有 3 才算重型。
         _quest_tick(d, "develop_equip", "develop_all", n=num)
-        if heavy >= 3:
+        if heavy == 1:
             _quest_tick(d, "special_develop_equip", n=num)
         qrows = []
         if quick:
@@ -18811,7 +18861,7 @@ def equip_develop_multi(uid, req):
             # （94922 0x27dc054/0x27dc428）。服务端只在存档里已有该字段时
             # 同步扣（缺字段不凭空造，口径同 Gun/developMultiGun）。
             qi = _game_config_int("special_develop_quickInput", 10) \
-                if heavy == 3 else 1
+                if heavy == 1 else 1
             u = state.ui(d)
             if u.get("quickDevelop") is not None:
                 try:
@@ -37173,91 +37223,19 @@ def equip_change_lock(uid, req):
 
 @handler("Equip/produceDevelop")
 def equip_produce_develop(uid, req):
-    """装备生产（RequestEquipProduceDevelop::SuccessJsonHandleData midx 109494）。
+    """装备生产（**客户端不发送此端点**，保留仅为兼容）。
 
-    与 Equip/develop（startDevelop，同族制造入口）语义重合：扣四资源 +
-    制造契约、Roll 5038 装备、写 develop_equip_act_info 槽位。直接转调，
-    保持两个入口落账口径一致（响应形状也随之为 _equip_result）。
-    客户端若走「立即生产」分支，另见 Equip/produceRecover（已有实现）。
+    2026-11-20 反汇编取证（见 docs/CLIENT_FACTORY_LOGIC.md）：客户端里
+    没有任何请求类指向 `produceDevelop` —— 装备批量制造实为
+    `Equip/developMulti`（`RequestBatchDevelopEquipment`，meta 94921），
+    单件是 `Equip/develop`（`DevelopEquipmentController::
+    RequestStartDevelopEquipment`）。设备 requests.log 里 `Equip/produceDevelop`
+    出现 0 次。
 
-    **批量制造（2026-11-20 实机定案）**：客户端的「批量制造」按钮发的就是
-    本端点，请求形如 `{"build_slots":[1,3,5,7],"recommended_formula_id":21,
-    "if_quick":1}` —— **没有** mp/ammo/mre/part/build_slot。旧实现无条件
-    转调单件入口，于是四项成本读成 0、槽位读成 1：
-      · 成本 0 → `_formula_5068_match` 的四元组精确匹配必然落空 → 回退随机池，
-        玩家看到「点批量制造跑到重型制造」；
-      · 完全不扣资源却照样出货（l1.changes.log:1492-1495 实证
-        `slot=1 mp=0 ammo=0 mre=0 part=0 -> equip=70 / equip=29`）。
-    修法：识别 build_slots 数组形态，从 5068 的 recommended_formula_id 行取
-    真实成本，逐槽各造一件——每槽仍走 start_equip_develop，所以扣款、制造
-    契约、任务进度的口径与单件完全一致。
+    上一版按 `build_slots / recommended_formula_id / if_quick` 实现的批量
+    分支来自误读的日志，已整体删除；本 handler 只做单件透传。
     """
-    slots = req.get("build_slots") if isinstance(req, dict) else None
-    formula_id = (_arg_int(req.get("recommended_formula_id"), 0)
-                  if isinstance(req, dict) else 0)
-    if not isinstance(slots, list) or not slots or formula_id <= 0:
-        return start_equip_develop(uid, req)
-
-    def _reject(note):
-        state.log_note("Equip/produceDevelop %s，整单拒绝" % note)
-        resp = _equip_result(state.load())
-        resp.update({"equip_id": 0, "fairy_id": 0, "type": 0,
-                     "passive_skill": 0, "quality_lv": 0})
-        return resp
-
-    row = None
-    for r in _formula_5068_rows():
-        if str(r.get("id")) == str(formula_id):
-            row = r
-            break
-    clean = []
-    for s in slots:
-        try:
-            clean.append(int(s))
-        except (TypeError, ValueError):
-            continue
-    if row is None:
-        return _reject("未知 recommended_formula_id=%r（5068 无该行）" % formula_id)
-    if not clean:
-        return _reject("build_slots 无法解析 %r" % (slots,))
-    mp, ammo, mre, part = _formula_5068_quad(row)
-    if min(mp, ammo, mre, part) <= 0:
-        return _reject("5068 id=%s 成本异常 %s" % (formula_id, (mp, ammo, mre, part)))
-
-    # 栏位占用：装备与妖精共用同一批制造栏位（见 Equip/developMulti 的
-    # docstring），先整体检查再动手，避免造一半才发现某个槽被占。
-    d0 = state.load()
-    used = set(str(x) for x in _equip_acts(d0).keys())
-    used |= set(str(x) for x in (d0.get("_fairy_build_pending") or {}).keys())
-    fairy_acts = d0.get("develop_fairy_act_info")
-    if isinstance(fairy_acts, dict):
-        used |= set(str(x) for x in fairy_acts.keys())
-    elif isinstance(fairy_acts, list):
-        for fr in fairy_acts:
-            if isinstance(fr, dict):
-                used.add(str(fr.get("build_slot")))
-    busy = [s for s in clean if str(s) in used]
-    if busy:
-        return _reject("槽位被占用 %s" % busy)
-
-    last = None
-    for s in clean:
-        sub = dict(req)
-        sub["build_slot"] = s
-        sub["mp"] = mp
-        sub["ammo"] = ammo
-        sub["mre"] = mre
-        sub["part"] = part
-        last = start_equip_develop(uid, sub)
-    state.log_note("Equip/produceDevelop 批量 formula=%s slots=%s 单件成本=%s"
-                   % (formula_id, clean, (mp, ammo, mre, part)))
-    if _arg_int(req.get("if_quick"), 0):
-        # 勾了「使用快速制造契约」：造完立刻领取。复用 finishAllDevelop 的
-        # quick=True 口径（同一条 _collect_equip / _collect_gate 链），所以
-        # 扣的契约数与客户端本地扣款一致。旧实现**完全忽略 if_quick**，
-        # 请求落在制造队列里、玩家看到的是「扣了资源、装备不进包」。
-        return finish_all_develop_equip(uid, {"is_cost_item3": 1})
-    return last
+    return start_equip_develop(uid, req)
 
 
 def _quest_claim_run(uid, req, kind, claim_all=False):
