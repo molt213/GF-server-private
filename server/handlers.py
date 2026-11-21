@@ -18767,6 +18767,17 @@ def finish_all_develop_equip(uid, req):
     # build_slot 用收集时的槽号（_new_equip_row 23 键里没有这个字段）。
     # 人形/妖精的领取全部**不用**包：94916 无 Contains（直读 gun_id），
     # 95214 查的是 fairy_id / fairy_with_user_id（裸行字段）。
+    #
+    # **每件装备发两个元素**（2026-11-21 R6 定案）：上面两条分支互斥，
+    # 所以单个元素无论怎么拼都只能命中一条——
+    #   · 只带 equip_with_user → 入包，但 Find+Remove 不执行，卡片留着；
+    #   · 只带 equip_id/build_slot → 清卡片，但装备不进包。
+    # 发两个元素后，两种契约解释下都成立：
+    #   · 互斥（if/else-if）：元素1 入包、查 equip_id 时缺键即止；
+    #                        元素2 缺 equip_with_user → 落第二分支清卡片。
+    #   · fallthrough（if 后无 else）：元素1 入包后查 equip_id 缺失即止；
+    #                        元素2 跳过入包 → 清卡片。
+    # 两个元素都是非空 dict，不会命中「元素为 null」的 null 检查。
     wrapped = []
     for s, r in (pairs or []):
         if not isinstance(r, dict):
@@ -18778,14 +18789,14 @@ def finish_all_develop_equip(uid, req):
         try:
             slot = int(s)
         except (TypeError, ValueError):
-            # 槽号读不出数字：整元素跳过，不静默写 build_slot=0——94925
+            # 槽号读不出数字：只发入包元素，不写 build_slot=0——94925
             # 会拿 0 建 DevelopAction（slot=0 找不到对应房间的制造卡片，
             # Find+Remove 也永远对不上 → 客户端留幽灵卡）。行已落服务端
-            # 存档（下次全量同步可见），只是本单响应不带给它。
+            # 存档（下次全量同步可见），只是本单响应不带清理元素。
+            wrapped.append({"equip_with_user": r})
             continue
-        wrapped.append({"equip_with_user": r,
-                        "equip_id": eid,
-                        "build_slot": slot})
+        wrapped.append({"equip_with_user": r})
+        wrapped.append({"equip_id": eid, "build_slot": slot})
     return _equip_result(d, wrapped, cost_item3=paid_total)
 
 

@@ -170,13 +170,27 @@ w21 = json["cost_item3_num"].get_Int()
 set_quickDevelop(get_quickDevelop() - w21)              ; ← 无条件先扣
 for i in 0..x20.Count:
     e = x20.get_Item(i)
-    if (!e.Contains("equip_with_user")) continue         ; ← 裸行在这里被丢掉
-    Equip::.ctor(e.get_Item("equip_with_user"), 1, 0)
+    if (e.Contains("equip_with_user")) {                ; 0x2e8ac5c
+        Equip::.ctor(e.get_Item("equip_with_user"), 1, 0)  ; 0x2e8ac7c/0x2e8aca8
+    } else if (!e.Contains("equip_id")) continue        ; 0x2e8ad48 第二分支
+    else {                                              ; 0x2e8ad9c/0x2e8adec
+        eid = e["equip_id"].get_Int()
+        slot = e["build_slot"].get_Int()
+        <List<DevelopAction> 0x3d0>.Find(谓词) → Remove ; 0x596a21c/0x596b5b0
+    }
 ```
 
-**`equip_with_user_add_list` 的每个元素必须是 `{"equip_with_user": <装备全键行>}`。**
-给裸装备行 → `Contains` 为假 → 每件都被 `continue` 跳过，而 `cost_item3_num`
-已经在循环前扣掉了。
+两条分支互斥：含 `equip_with_user` 的元素入包后不走第二分支；裸装备行落进
+第二分支，连 `equip_id` 都没有才被 `continue` 丢掉（本节伪代码 2026-11-21
+订正：早先版本把 `continue` 写在第一分支、后面又接 else-if，互斥矛盾；
+if/else-if 结构与第二分支的存在由「只带 equip_with_user 能入包但卡片不清」
+的复核结论反推，见 `tools/regression_check.py::t_finish_all_equip_carries_slot_fields`）。
+
+**`equip_with_user_add_list` 的每个元素必须是
+`{"equip_with_user": <装备全键行>, "equip_id": int, "build_slot": int}`。**
+给裸装备行 → 落第二分支且无 `equip_id` → 被 `continue` 跳过，而
+`cost_item3_num` 已经在循环前扣掉了。只包 `equip_with_user` → 装备入包但
+`Find+Remove` 不执行，制造卡片永远留在列表（2026-11-20 独立复核 R4）。
 
 ### 4.3 `RequestGetAllDevelopFairy::SuccessJsonHandleData`（meta 95214）
 
@@ -217,7 +231,7 @@ for i: e = array[i]
 | `Equip/developMulti` (94922) 非快速 | dict | `equip_ids[]` | `{slot, info{5 键}}` |
 | `Equip/developMulti` (94922) 快速 | array | — | `{equip_with_user:{...}}` |
 | `Equip/finishDevelop` (78521) | dict | `equip_with_user` | 单行（非数组） |
-| `Equip/finishAllDevelop` (94925) | dict | `equip_with_user_add_list[]`、`cost_item3_num` | **`{equip_with_user:{...}}`** |
+| `Equip/finishAllDevelop` (94925) | dict | `equip_with_user_add_list[]`、`cost_item3_num` | **每件装备两个元素**：`{equip_with_user:{...}}` 负责 `Equip::.ctor` 入包；`{equip_id:int, build_slot:int}` 负责 `Find+Remove` 清制造卡片。两条分支互斥，单个元素只能命中一条 |
 | `Gun/finishAllDevelop` (94916) | dict | `gun_with_user_add_list[]`、`cost_item3_num` | 裸行（`gun_id`/`gun_with_user_id`） |
 | `Fairy/finishAllDevelop` (95214) | dict | `fairy_with_user_add_list[]`、`cost_item3_num` | 裸行（`fairy_id`/`fairy_with_user_id`） |
 | `Gun/developMultiGun` (94913) 非快速 | dict | `gun_ids[]` | `{id, slot}` |
@@ -239,9 +253,9 @@ for i: e = array[i]
 
 ## 6. 已确认的服务端偏差
 
-### D1. `Equip/finishAllDevelop` 的 add_list 元素少了 `equip_with_user` 包装
+### D1. `Equip/finishAllDevelop` 的 add_list 元素少了 `equip_with_user` 包装（已修）
 
-`server/handlers.py:18660`
+初版实现（当时 `server/handlers.py` 的 finish_all_develop_equip）：
 ```python
 return _equip_result(d, rows or [], cost_item3=paid_total)
 ```
@@ -250,9 +264,32 @@ return _equip_result(d, rows or [], cost_item3=paid_total)
 
 **用户现象**：「点领取全部，打算使用快速制造契约也没有反应」（契约扣了、装备没到）。
 
-### D2. `_multi_slots` 要求「从 start 连续」
+**当前实现（pairs/wrapped，`finish_all_develop_equip`）**：`apply` 收集
+`(slot, row)` pairs；响应构造**每件装备发两个元素**——94925 的两条分支互斥，
+单个元素无论怎么拼都只能命中一条（只带 `equip_with_user` → 卡片留着；
+只带 `equip_id`/`build_slot` → 装备不进包）：
 
-`server/handlers.py:11887`
+```python
+wrapped.append({"equip_with_user": r})                  # 分支1：Equip::.ctor 入包
+wrapped.append({"equip_id": eid, "build_slot": slot})   # 分支2：Find+Remove 清卡片
+...
+return _equip_result(d, wrapped, cost_item3=paid_total)
+```
+
+两种契约解释下都成立：
+- **互斥**（`if Contains("equip_with_user") { ctor } else if Contains("equip_id")
+  { Find+Remove }`，0x2e8ac5c / 0x2e8ad48）：元素1 入包、查 `equip_id` 缺失即止；
+  元素2 缺 `equip_with_user` → 落第二分支清卡片
+- **fallthrough**（`if` 后无 `else`）：元素1 入包后查 `equip_id` 缺失即止；
+  元素2 跳过入包 → 清卡片
+
+两个元素都是非空 dict，不会命中「元素为 null → null 检查抛异常」。
+槽号按**数值**排序（字符串序会把 `"10"` 排在 `"2"` 前）；读不出数字的脏槽号
+只发入包元素、不写 `build_slot=0`（0 会让客户端建 slot=0 的幽灵 DevelopAction）。
+
+### D2. `_multi_slots` 要求「从 start 连续」（已修）
+
+初版实现：
 ```python
 def _multi_slots(d, start, num, max_slot, occupied):
     slots = [start + i for i in range(max(1, int(num or 1)))]
@@ -271,6 +308,21 @@ def _multi_slots(d, start, num, max_slot, occupied):
 
 而客户端在 `SuccessJsonHandleData` 里**无条件**按 `build_multi` 扣四资源
 （`0x27dc8e8` 起 `msub` → `set_mp`，四资源同款）→ **只扣资源、不出货**。
+
+**当前实现（`partial` / `hard_cap`）**：
+
+- 优先从 `start` 起连续；不满足则在 `1..cap` 里挑任意空槽。
+- `partial=True`（**只有** `Equip/developMulti` 传）凑不满 `num` 时返回实有空槽
+  —— 客户端已无条件扣款，整单拒绝就是白扣。人形 `Gun/developMulti` 与妖精
+  `Fairy/develop` 保持 `partial=False`：两条链的响应按实际数组长度处理
+  （94913 循环 `gun_ids`），拒绝只是「这次没造」，不存在白扣。
+- `hard_cap` 由调用方传：装备/妖精 8（`max_equip_build_slot` 正常值），
+  人形 6（`max_build_slot` 正常值）。三条链共用一个常量会把 7/8 号槽漏给人形。
+- `max_slot<=0`（**官方 baseline 的 `max_equip_build_slot` 就是空串**）时用
+  `hard_cap` 当搜索上界；`partial=True` 继续降级，不再无条件 `return None`。
+- 响应里 `made < num` 的占位元素用 `slot=0`、`equip_id=0`，不再用 `start+i`
+  （会与本次实造槽重复，或落出 `1..cap`）；`add_list` 只取实造槽的 act 行，
+  不会把别单落在同槽号的旧「制造中」行当成本次新增。
 
 ### D3. `build_heavy` 被当成 type 原值（3/1），实际是布尔（0/1）
 

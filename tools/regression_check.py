@@ -264,6 +264,23 @@ def t_finish_all_equip_carries_slot_fields():
                 "包装元素缺 %s —— 94925 的入包/清卡片分支走不通" % key)
 
 
+def t_finish_all_equip_sends_two_elements():
+    """每件装备必须发两个元素：一个入包、一个清卡片。
+
+    94925 的两条分支互斥（`if Contains("equip_with_user") { ctor } else if
+    Contains("equip_id") { Find+Remove }`），所以单个元素无论怎么拼都只能
+    命中一条：只带 equip_with_user → 卡片留着；只带 equip_id/build_slot
+    → 装备不进包（2026-11-21 复核 R6）。
+    """
+    src = inspect.getsource(handlers.finish_all_develop_equip)
+    parts = src.split('"""')
+    code = parts[-1] if len(parts) >= 3 else src
+    if code.count("wrapped.append(") < 2:
+        raise AssertionError(
+            "只发了一个元素 —— 94925 的入包/清卡片分支只能命中一条，"
+            "另一半永远不执行")
+
+
 def t_build_heavy_is_boolean():
     """`build_heavy` 是布尔（0 普通 / 1 重型），不是面板 type 原值。
 
@@ -487,6 +504,7 @@ CHECKS = [
     ("批量制造任意空槽", t_multi_slots_falls_back_to_any_free),
     ("空槽不足降级为实有空槽", t_multi_slots_partial_degrades),
     ("领取全部带 equip_id/build_slot", t_finish_all_equip_carries_slot_fields),
+    ("领取全部发两个元素", t_finish_all_equip_sends_two_elements),
     ("build_heavy 是布尔", t_build_heavy_is_boolean),
     ("在造槽位不算完成", t_develop_running_is_not_finished),
     ("空槽不可领取", t_empty_slot_is_not_collectible),
