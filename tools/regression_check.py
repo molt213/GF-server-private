@@ -220,6 +220,50 @@ def t_multi_slots_falls_back_to_any_free():
         raise AssertionError("没有处理 max_slot 未知的兜底路径")
 
 
+def t_multi_slots_partial_degrades():
+    """空槽不足 n 时装备批量必须「有几个造几个」，不能整单拒绝。
+
+    只在「槽1被占」这一种情形上回退还不够：玩家先造了几个没领、再点批量
+    制造 N 件而只剩 M<N 个空槽时，旧逻辑仍返回 None → 整单不落账；而
+    客户端 94922 已经无条件按 build_multi 本地扣了四资源 = 白扣。
+    partial=True 只给 `Equip/developMulti` 用；人形/妖精的响应按实际长度
+    处理（94913），保持整单拒绝。
+    """
+    src = inspect.getsource(handlers._multi_slots)
+    if "partial=False" not in src:
+        raise AssertionError("_multi_slots 没有 partial 开关")
+    if "return free or None" not in src:
+        raise AssertionError("空槽不足 n 时没有降级为「有几个给几个」")
+    body = inspect.getsource(handlers.equip_develop_multi)
+    parts = body.split('"""')
+    code = parts[-1] if len(parts) >= 3 else body
+    if "partial=True" not in code:
+        raise AssertionError("Equip/developMulti 没有开 partial")
+    if "made = len(slots)" not in code:
+        raise AssertionError("没有按实有空槽数算 made")
+    if "-made)" not in code:
+        raise AssertionError("扣费仍按名义 num 而不是实造 made")
+    if "n=made" not in code:
+        raise AssertionError("任务埋点仍按名义 num 而不是实造 made")
+
+
+def t_finish_all_equip_carries_slot_fields():
+    """领取全部的包装元素必须同时带 equip_with_user 与顶层 equip_id/build_slot。
+
+    94925 两条分支：`Contains("equip_with_user")` 命中 → Equip::.ctor 入包；
+    未命中落到 0x2e8ad48，`Contains("equip_id")` 命中才按 (equip_id,
+    build_slot) 到 DevelopAction 列表 Find+Remove。只包 equip_with_user 时
+    装备能进包但制造卡片永远不消失（2026-11-20 独立复核 R4）。
+    """
+    src = inspect.getsource(handlers.finish_all_develop_equip)
+    parts = src.split('"""')
+    code = parts[-1] if len(parts) >= 3 else src
+    for key in ('"equip_with_user": r', '"equip_id": eid', '"build_slot": slot'):
+        if key not in code:
+            raise AssertionError(
+                "包装元素缺 %s —— 94925 的入包/清卡片分支走不通" % key)
+
+
 def t_build_heavy_is_boolean():
     """`build_heavy` 是布尔（0 普通 / 1 重型），不是面板 type 原值。
 
@@ -441,6 +485,8 @@ CHECKS = [
     ("start_time=0 视为制造完成", t_develop_start_time_zero_is_finished),
     ("领取全部包 equip_with_user", t_equip_finish_all_wraps_equip_with_user),
     ("批量制造任意空槽", t_multi_slots_falls_back_to_any_free),
+    ("空槽不足降级为实有空槽", t_multi_slots_partial_degrades),
+    ("领取全部带 equip_id/build_slot", t_finish_all_equip_carries_slot_fields),
     ("build_heavy 是布尔", t_build_heavy_is_boolean),
     ("在造槽位不算完成", t_develop_running_is_not_finished),
     ("空槽不可领取", t_empty_slot_is_not_collectible),

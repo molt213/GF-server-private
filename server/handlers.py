@@ -11699,6 +11699,11 @@ def _new_gun_row(d, gun_id):
 
 
 QUICK_DEVELOP_ITEM = 3       # 快速制造契约（5000 行 3 code="Quick_Develop"）
+# 制造栏位数：装备与妖精共用 max_equip_build_slot（正常存档 8），人形用
+# max_build_slot（正常 6）。存档读不到该键时 `_multi_slots` 用它当硬上界，
+# 防 start>1 落出越界槽号；硬上界**按调用方传**（装备/妖精用这里的默认
+# 8，人形链显式传 6），避免字段缺失时人形借装备的 8 接受槽 7/8。
+_MULTI_SLOTS_HARD_CAP = 8
 
 
 def _pay_quick_item(d, need):
@@ -11832,11 +11837,13 @@ def _gun_develop_resp(d, add_list=None, cost_item3=0, single=None):
     return resp
 
 
-def _multi_costs(req, num):
+def _multi_costs(req):
     """批量制造请求 → 每单位 {mp,ammo,mre,part}（缺键回 0）。
 
     `costs` 形状未实抓（ask unresolved）：字典按单件处理；列表取第一条作
-    单件（若长度 == num 且各条一致，等价）；最后回退到顶层 mp/ammo/mre/part。
+    单件；costs 里**明确缺的键**才从顶层 mp/ammo/mre/part 回填——明确给了
+    0 的键是合法单件成本，不能被顶层值覆盖（否则 `costs={"part":0}` 会被
+    顶层 part 回填放大）。请求没有 costs 键时整体回退到顶层四键。
     """
     keys = ("mp", "ammo", "mre", "part")
     out = {k: 0 for k in keys}
@@ -11854,12 +11861,19 @@ def _multi_costs(req, num):
                 out[k] = max(0, int(src.get(k) or 0))
             except (TypeError, ValueError):
                 pass
+        # 只有 costs 明确缺的键才回填顶层；明确给了 0 的是合法单件成本
+        for k in keys:
+            if k not in src:
+                try:
+                    out[k] = max(0, int(req.get(k) or 0))
+                except (TypeError, ValueError):
+                    pass
+        return out
     for k in keys:
-        if not out[k]:
-            try:
-                out[k] = max(0, int(req.get(k) or 0))
-            except (TypeError, ValueError):
-                pass
+        try:
+            out[k] = max(0, int(req.get(k) or 0))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -11884,8 +11898,18 @@ def _wallet_payable(d, cost):
     return True, ""
 
 
-def _multi_slots(d, start, num, max_slot, occupied):
-    """挑 num 个空槽：优先从 start 起连续；不满足则在整个区间挑任意空槽。
+def _multi_slots(d, start, num, max_slot, occupied, partial=False,
+                 hard_cap=_MULTI_SLOTS_HARD_CAP):
+    """挑空槽：优先从 start 起连续；不满足则在整个区间挑任意空槽。
+
+    partial（2026-11-20 复核补）：
+      · False（默认）必须凑满 num 个，凑不满返回 None，调用方整单拒绝
+        —— 人形 `Gun/developMulti` 与妖精 `Fairy/develop` 走这个口径：
+        两条链的响应按实际数组长度处理（94913 循环 `gun_ids`），拒绝只是
+        「这次没造」，不存在「白扣」。
+      · True 凑不满就返回实有空槽（有几个给几个），一个都没有才 None
+        —— 只有装备批量 `Equip/developMulti` 用：客户端在 94922 里
+        **无条件**按 build_multi 本地扣四资源，整单拒绝 = 玩家白扣。
 
     为什么不能只认「从 start 连续」（2026-11-20 反汇编 + 实机定案）：
       · 客户端批量制造请求 `RequestBatchDevelopEquipment`（meta 94921）
@@ -11899,7 +11923,13 @@ def _multi_slots(d, start, num, max_slot, occupied):
         15:11:17 Equip/developMulti n=1 quick=True -> 未落账 原因=slot-range
 
     槽号最终由服务端决定 —— 客户端只读响应里的 slot（94922 equip_ids[i].slot）。
-    max_slot<=0（存档没读到栏位数）时退回旧口径：只试连续，不好就拒绝。
+    max_slot<=0（存档没读到栏位数）时用 hard_cap 当搜索上界继续找：整单拒绝
+    口径（partial=False）仍返回 None；partial=True（装备批量）降级为实有空
+    槽——官方 baseline（`max_equip_build_slot=''`）下客户端已无条件扣款，
+    提前拒绝 = 白扣。
+    hard_cap：max_slot 缺失时的兜底上界，**按调用方传**——装备/妖精共用
+    max_equip_build_slot（默认 8），人形链必须传 6（max_build_slot 正常值），
+    否则字段缺失时人形会接受槽 7/8。
     """
     n = max(1, int(num or 1))
     base = int(start or 1)
@@ -11907,21 +11937,38 @@ def _multi_slots(d, start, num, max_slot, occupied):
         hi = int(max_slot or 0)
     except (TypeError, ValueError):
         hi = 0
+    try:
+        cap_floor = int(hard_cap or 0)
+    except (TypeError, ValueError):
+        cap_floor = 0
+    if cap_floor <= 0:
+        cap_floor = _MULTI_SLOTS_HARD_CAP
+    # hi<=0（存档没读到栏位数）时不能把上界检查整段关掉：那样 start>1 会
+    # 落出 99/100 这种越界槽号（2026-11-20 独立复核 R3）。用调用方传的
+    # 标准栏位数当硬上界；正常的装备/妖精存档这个键恒为 8，人形侧恒为 6
+    # （人形调用点显式传 hard_cap=6），所以只在字段缺失的异常存档上生效。
+    # 客户端批量请求不带 build_slot、start 恒 1，该分支实际不可达，这里
+    # 只是兜住「存档坏了别写脏数据」。
+    cap = hi if hi > 0 else cap_floor
     want = []
     for i in range(n):
         s = base + i
-        if s < 1 or (hi > 0 and s > hi) or str(s) in occupied:
+        if s < 1 or s > cap or str(s) in occupied:
             want = []
             break
         want.append(s)
     if want:
         return want
-    if hi <= 0:
+    # hi<=0：partial=False（人形/妖精整单拒绝口径）维持拒绝；partial=True
+    # （装备批量，客户端已无条件扣款）继续用 cap 搜 free 槽并降级。
+    if hi <= 0 and not partial:
         return None
-    free = [s for s in range(1, hi + 1) if str(s) not in occupied]
-    if len(free) < n:
+    free = [s for s in range(1, cap + 1) if str(s) not in occupied]
+    if len(free) >= n:
+        return free[:n]
+    if not partial:
         return None
-    return free[:n]
+    return free or None
 
 
 @handler("Gun/getAllDevelopGun")
@@ -12068,7 +12115,7 @@ def gun_develop_multi(uid, req):
         start = int(req.get("build_slot") or 1)
     except (TypeError, ValueError):
         start = 1
-    per = _multi_costs(req, num)
+    per = _multi_costs(req)
     total = {k: v * num for k, v in per.items()}
     lv = _formula_input_level(req)
     heavy = int(req.get("build_heavy") or 0)
@@ -12083,7 +12130,9 @@ def gun_develop_multi(uid, req):
         for a in d.get("develop_act_info") or []:
             if isinstance(a, dict):
                 occupied.add(str(a.get("build_slot") or a.get("slot") or ""))
-        slots = _multi_slots(d, start, num, max_slot, occupied)
+        # 人形硬上界独立传 6（max_build_slot 正常值）：max_build_slot 缺失
+        # 时不能借装备/妖精的默认 8 接受槽 7/8。
+        slots = _multi_slots(d, start, num, max_slot, occupied, hard_cap=6)
         if slots is None:
             return {"why": "slot-range", "ids": []}
         # 四资源按 costs×N 扣：余额不足/负数同样整单拒绝（与 developMultiGun
@@ -13635,7 +13684,7 @@ def develop_multi_gun(uid, req):
     if num is None:
         num = 1
     num = max(1, min(10, num))
-    per = _multi_costs(req, num)
+    per = _multi_costs(req)
     total = {k: v * num for k, v in per.items()}
     lv = _arg_int(req.get("input_level"), 0)
     lv = 0 if lv is None else max(0, lv)
@@ -18668,38 +18717,75 @@ def finish_all_develop_equip(uid, req):
     def apply(d):
         slots = set((d.get("_equip_build_pending") or {}).keys())
         slots |= set(_equip_acts(d).keys())
-        rows = []
+        pairs = []
         paid_total = 0
         skipped = 0
-        for s in sorted(slots):
+
+        def _slot_order(v):
+            # 数值排序（字符串序会把 "10" 排在 "2" 前）；读不出数字的脏键
+            # 垫底 (1, 0)——仍会走领取闸门（闸门自己拒），只是排最后。
+            try:
+                return (0, int(v))
+            except (TypeError, ValueError):
+                return (1, 0)
+
+        for s in sorted(slots, key=_slot_order):
             # 领取闸门在 _collect_equip 内部（_collect_gate）
             r, paid = _collect_equip(d, s, quick)
             paid_total += paid
             if r:
-                rows.append(r)
+                pairs.append((s, r))
             else:
                 skipped += 1
         if skipped:
             state.log_note("Equip/finishAllDevelop 跳过未完成槽 %d 个" % skipped)
-        return rows, paid_total
+        return pairs, paid_total
 
-    rows, paid_total = state.mutate(
+    pairs, paid_total = state.mutate(
         apply, "Equip/finishAllDevelop quick=%s" % quick)
     state.log_note("Equip/finishAllDevelop quick=%s -> n=%s paid_item3=%s"
-                   % (quick, len(rows or []), paid_total))
+                   % (quick, len(pairs or []), paid_total))
     d = state.load()
     # meta 94925（RequestGetAllDevelopEquipment::SuccessJsonHandleData）：
     #   e = equip_with_user_add_list[i]
-    #   if (!e.Contains("equip_with_user")) continue;      // 0x2e8ac5c
-    #   Equip::.ctor(e.get_Item("equip_with_user"), 1, 0)  // 0x2e8ac7c/0x2e8aca8
-    # 裸装备行在 Contains 处就被 continue 掉了；而 cost_item3_num 的扣减
-    # （set_quickDevelop(quick - cost_item3_num)，0x2e8ac00）在循环**之前**
-    # 无条件执行。所以元素必须包一层 equip_with_user，否则「领取全部 + 使用
-    # 快速制造契约」= 契约扣了、装备一件不进包（用户 2026-11-20 实测现象）。
+    #   if (e.Contains("equip_with_user")) {                // 0x2e8ac5c
+    #     Equip::.ctor(e.get_Item("equip_with_user"), 1, 0) // 0x2e8ac7c/0x2e8aca8
+    #   } else if (!e.Contains("equip_id")) continue;       // 0x2e8ad48 第二分支
+    #   else { eid = e["equip_id"].get_Int();               //   0x2e8ad9c
+    #          slot = e["build_slot"].get_Int();            //   0x2e8adec
+    #          <List<DevelopAction> 0x3d0>.Find(谓词) → Remove }   // 0x596a21c/0x596b5b0
+    # 两条分支互斥：第一分支（含 equip_with_user）进包后**不**走第二分支；
+    # 裸装备行落进第二分支，连 equip_id 都没有才被 continue 掉。（旧伪代码
+    # 把 continue 写进第一分支、下面又接 else if，continue 与 else-if 互斥
+    # ——已按 R4 复核结论订正为上面的 if/else-if 结构。）而 cost_item3_num
+    # 的扣减（set_quickDevelop(quick - cost_item3_num)，0x2e8ac00）在循环
+    # **之前**无条件执行。所以元素必须包一层 equip_with_user，否则「领取
+    # 全部 + 使用快速制造契约」= 契约扣了、装备一件不进包（用户 2026-11-20
+    # 实测现象）。第二分支同样必填：只带 equip_with_user 时装备能进包，但
+    # Find+Remove 不执行 → 制造卡片永远留在列表里（2026-11-20 独立复核 R4）。
+    # equip_id 走 get_Int，裸行里是 str，这里转 int（数字串 Int32::Parse 可过）；
+    # build_slot 用收集时的槽号（_new_equip_row 23 键里没有这个字段）。
     # 人形/妖精的领取全部**不用**包：94916 无 Contains（直读 gun_id），
     # 95214 查的是 fairy_id / fairy_with_user_id（裸行字段）。
-    wrapped = [{"equip_with_user": r} for r in (rows or [])
-               if isinstance(r, dict)]
+    wrapped = []
+    for s, r in (pairs or []):
+        if not isinstance(r, dict):
+            continue
+        try:
+            eid = int(r.get("equip_id") or 0)
+        except (TypeError, ValueError):
+            eid = 0
+        try:
+            slot = int(s)
+        except (TypeError, ValueError):
+            # 槽号读不出数字：整元素跳过，不静默写 build_slot=0——94925
+            # 会拿 0 建 DevelopAction（slot=0 找不到对应房间的制造卡片，
+            # Find+Remove 也永远对不上 → 客户端留幽灵卡）。行已落服务端
+            # 存档（下次全量同步可见），只是本单响应不带给它。
+            continue
+        wrapped.append({"equip_with_user": r,
+                        "equip_id": eid,
+                        "build_slot": slot})
     return _equip_result(d, wrapped, cost_item3=paid_total)
 
 
@@ -18775,8 +18861,7 @@ def equip_develop_multi(uid, req):
         start = int(req.get("build_slot") or 1)
     except (TypeError, ValueError):
         start = 1
-    per = _multi_costs(req, num)
-    total = {k: v * num for k, v in per.items()}
+    per = _multi_costs(req)
     lv = _formula_input_level(req)
     heavy = int(req.get("build_heavy") or 0)
     try:
@@ -18802,20 +18887,27 @@ def equip_develop_multi(uid, req):
         for a in d.get("develop_fairy_act_info") or []:
             if isinstance(a, dict):
                 occupied.add(str(a.get("build_slot") or ""))
-        slots = _multi_slots(d, start, num, max_slot, occupied)
+        slots = _multi_slots(d, start, num, max_slot, occupied, partial=True)
         if slots is None:
             return {"why": "slot-range", "ids": [], "slots": [], "qrows": []}
+        # 空槽不足 num 时按实有空槽数制造（partial=True）：客户端 94922 在
+        # 两个分支汇合处**无条件**按 build_multi 本地扣四资源，整单拒绝
+        # 只会让玩家白扣。响应仍按 num 填满（多余项 equip_id=0），客户端
+        # 的 equip_ids 循环不会越界（上界是请求数）。所有扣费/埋点/契约都
+        # 按 made 算，不按名义 num。
+        made = len(slots)
+        total = {k: v * made for k, v in per.items()}
         ok, why = _wallet_payable(d, total)
         if not ok:
             return {"why": why, "ids": [], "slots": slots, "qrows": []}
-        # 装备制造契约 item 2 × num：不足整单拒绝（旧实现直接扣成负数）
-        cok, cwhy = _contract_payable(d, EQUIP_CONTRACT_ITEM, num)
+        # 装备制造契约 item 2 × made：不足整单拒绝（旧实现直接扣成负数）
+        cok, cwhy = _contract_payable(d, EQUIP_CONTRACT_ITEM, made)
         if not cok:
             return {"why": cwhy, "ids": [], "slots": slots, "qrows": []}
-        # 快速分支要扣 item 3 × num 才直接出货：整单先预检，不足不落账。
-        if quick and not _develop_quick_ok(d, num):
+        # 快速分支要扣 item 3 × made 才直接出货：整单先预检，不足不落账。
+        if quick and not _develop_quick_ok(d, made):
             return {"why": "no-quick-contract:%d>%d"
-                           % (num, _item_num(d, QUICK_DEVELOP_ITEM)),
+                           % (made, _item_num(d, QUICK_DEVELOP_ITEM)),
                     "ids": [], "slots": slots, "qrows": []}
         ids = []
         pending = d.setdefault("_equip_build_pending", {})
@@ -18836,14 +18928,14 @@ def equip_develop_multi(uid, req):
                             "core": 0, "item_num": 0, "is_produce": 1}
         state.add_wallet(d, mp=-total["mp"], ammo=-total["ammo"],
                          mre=-total["mre"], part=-total["part"])
-        state.add_item(d, EQUIP_CONTRACT_ITEM, -num)
+        state.add_item(d, EQUIP_CONTRACT_ITEM, -made)
         _sync_outhouse_build(d, "102")
-        # 任务进度：装备批量制造（与单件 start_equip_develop 同口径）。
-        # build_heavy 在装备批量里 = 客户端面板 type 原值（普通=1、重型=3，
-        # 见本函数 docstring 与下方 qi 判定 0x27dc054），所以只有 3 才算重型。
-        _quest_tick(d, "develop_equip", "develop_all", n=num)
+        # 任务进度：装备批量制造（与单件 start_equip_develop 同口径），按
+        # 实造件数记；build_heavy 是布尔（见 docstring 94921 Request 逐指令
+        # 复核），只有 1 才算重型。
+        _quest_tick(d, "develop_equip", "develop_all", n=made)
         if heavy == 1:
-            _quest_tick(d, "special_develop_equip", n=num)
+            _quest_tick(d, "special_develop_equip", n=made)
         qrows = []
         if quick:
             # 快速分支（94922 isQuick==1）：客户端直接按响应建 Equip 入包，
@@ -18854,8 +18946,8 @@ def equip_develop_multi(uid, req):
                 qrows.append((s, erow))
                 pending.pop(str(s), None)
                 acts.pop(str(s), None)
-            # 契约已在整单预检时确认够扣 num 张（见上方 no-quick-contract 分支）
-            paid, _ok = _pay_quick_item(d, num) if qrows else (0, True)
+            # 契约已在整单预检时确认够扣 made 张（见上方 no-quick-contract 分支）
+            paid, _ok = _pay_quick_item(d, made) if qrows else (0, True)
             # 客户端本地 set_quickDevelop(quick - developNum*qi)：qi 在
             # type==3（重型）时取 special_develop_quickInput，否则 1
             # （94922 0x27dc054/0x27dc428）。服务端只在存档里已有该字段时
@@ -18868,21 +18960,35 @@ def equip_develop_multi(uid, req):
                     cur = int(u.get("quickDevelop") or 0)
                 except (TypeError, ValueError):
                     cur = 0
-                u["quickDevelop"] = str(max(0, cur - num * qi))
+                u["quickDevelop"] = str(max(0, cur - made * qi))
             return {"why": "", "ids": ids, "slots": slots, "qrows": qrows,
-                    "paid_item3": paid, "qi": qi}
-        return {"why": "", "ids": ids, "slots": slots, "qrows": []}
+                    "paid_item3": paid, "qi": qi, "made_total": total}
+        return {"why": "", "ids": ids, "slots": slots, "qrows": [],
+                "made_total": total}
 
-    res = state.mutate(apply, "Equip/developMulti start=%s n=%s costs=%s "
-                       "quick=%s heavy=%s"
-                       % (start, num, total, quick, heavy))
+    # mutate 备注：note 在 apply 跑之前就得成形，实造 made 那时未知，所以
+    # 这里只报**请求口径**（名义 n + 单件 per），不报会撒谎的 nominal total；
+    # 实扣 made 口径 total 由 apply 带回（res["made_total"]），落在下方
+    # print / log_note。
+    res = state.mutate(apply, "Equip/developMulti start=%s n=%s "
+                       "costs(单件per)=%s quick=%s heavy=%s"
+                       % (start, num, per, quick, heavy))
     if not isinstance(res, dict):
         res = {"why": "err", "ids": [], "slots": [], "qrows": []}
+    # 落账口径 total：apply 内按实造 made 重算带回；缺键（未落账路径）时
+    # 按实选槽 len(res["slots"]) 函数外重算——不再用名义 num 的 total。
+    made_total = res.get("made_total")
+    if not isinstance(made_total, dict):
+        made_total = {k: v * len(res.get("slots") or [])
+                      for k, v in per.items()}
     if res.get("why"):
-        state.log_note("Equip/developMulti 未落账 start=%s n=%s 原因=%s"
-                       % (start, num, res["why"]))
+        state.log_note("Equip/developMulti 未落账 start=%s n=%s 实选槽=%d "
+                       "made 口径 costs=%s 原因=%s"
+                       % (start, num, len(res.get("slots") or []),
+                          made_total, res["why"]))
     print("[develop] Equip/developMulti start=%s n=%s costs=%s ids=%s %s"
-          % (start, num, total, res.get("ids"), res.get("why")), flush=True)
+          % (start, num, made_total, res.get("ids"), res.get("why")),
+          flush=True)
     d = state.load()
     ids = res.get("ids") or []
     slots = res.get("slots") or []
@@ -18905,14 +19011,23 @@ def equip_develop_multi(uid, req):
     # 失败（why 非空）也必须填满 num 个合法元素，否则 get_Item(Int32) 越界。
     items = []
     adds = []
+    slot_set = set(slots)
     for i in range(num):
-        s = slots[i] if i < len(slots) else (start + i)
+        # 实造槽只覆盖前 made 个元素，其余是纯占位（equip_id=0）。占位槽号
+        # 不能再用 start+i 兜底：那是请求里的名义起点，会与实造槽/已占用槽
+        # 重复（客户端按 slot 建 DevelopAction，重复槽会盖掉真实制造）或落
+        # 出 1..cap 越界；占位给 0 —— 不落在任何真实槽位上（94922 循环1
+        # 只 get_Int 不查表，0 不会与任何房间对上）。
+        s = slots[i] if i < len(slots) else 0
         eid = ids[i] if i < len(ids) else 0
         items.append({"slot": int(s),
                       "info": {"equip_id": int(eid or 0), "fairy_id": 0,
                                "type": 1, "passive_skill": 0,
                                "quality_lv": 1}})
-        arow = acts.get(str(s))
+        # add_list 只收本次实造 made 槽新建的 act 行：占位槽不查 acts，
+        # 否则 acts.get(str(start+i)) 会捞到别单落在同槽号的旧「制造中」行，
+        # 客户端把它当本次新增重复显示。
+        arow = acts.get(str(s)) if s in slot_set else None
         if isinstance(arow, dict):
             adds.append(arow)          # 本次新增的「制造中」act 行
     resp = _equip_result(d, add_list=adds)
@@ -19103,13 +19218,16 @@ def equip_develop_equip(uid, req):
     EquipmentDevelop 只回 RequestStartEquipmentDevelop 三方法），故请求/响应
     契约按同族 Equip/developMulti 定：
     请求键 = mp/ammo/mre/part/input_level/build_quick/build_heavy（meta 94921
-    复核键序，见 handlers.py:18673-18675）+ build_slot；
+    复核键序，见 equip_develop_multi docstring 开头）+ build_slot；
     响应 = meta 94922 契约（equip_ids 每元素 {slot, info{equip_id, fairy_id,
-    type, passive_skill, quality_lv}}，见 handlers.py:18702-18720）+
-    _equip_result 的 equip_with_user_add_list / equip_with_user_info /
-    develop_equip_act_info / cost_item3_num（handlers.py:18531-18539）。
-    落账：直接转调 equip_develop_multi（handlers.py:18669），两者落账口径
-    一致（四资源×N、契约 item2×N、逐槽写 act/pending）。
+    type, passive_skill, quality_lv}}，见 equip_develop_multi docstring
+    「响应（meta 94922 …）」段）+ _equip_result（docstring 列四键）的
+    equip_with_user_add_list / equip_with_user_info /
+    develop_equip_act_info / cost_item3_num。
+    落账：直接转调 equip_develop_multi（本文件内同名 @handler 函数），两者
+    落账口径一致（四资源×N、契约 item2×N、逐槽写 act/pending）。
+    （交叉引用一律写函数名不写 handlers.py:NNNN：行号随插入/删改漂移，
+    旧的四处行号引用已实测漂移失准。）
     """
     return equip_develop_multi(uid, req)
 
