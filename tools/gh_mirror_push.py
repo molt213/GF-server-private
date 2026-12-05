@@ -157,7 +157,7 @@ def mirror_commit(gh, repo_api, c, parent_remote, branch, dry):
     author, committer, msg = commit_meta(c)
     items = change_list(c)
     if parent_remote:
-        base_tree = gh.call("GET", "/git/commits/" + parent_remote)["tree"]["sha"]
+        base_tree = gh.call("GET", repo_api + "/git/commits/" + parent_remote)["tree"]["sha"]
     else:
         base_tree = None
     entries = []
