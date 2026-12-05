@@ -59,8 +59,23 @@ def eq(actual, expected, label=""):
 
 
 def read_source():
+    """handlers.py（facade）+ handlers_impl/*.py 的全部源码。
+
+    2026-11-21 路由注册与业务函数按域拆进了 handlers_impl/ 包，facade 只
+    保留 re-export；单文件时代的文本断言（@handler 计数、_quest_tick 键集）
+    改为扫整个包，检查语义不变且覆盖面更全。
+    """
+    import glob as _glob
+    parts = []
     with open(HANDLERS_PY, encoding="utf-8") as fh:
-        return fh.read()
+        parts.append(fh.read())
+    impl_dir = os.path.join(os.path.dirname(HANDLERS_PY), "handlers_impl")
+    for path in sorted(_glob.glob(os.path.join(impl_dir, "*.py"))):
+        if os.path.basename(path) == "__init__.py":
+            continue
+        with open(path, encoding="utf-8") as fh:
+            parts.append(fh.read())
+    return "\n".join(parts)
 
 
 # ------------------------------------------------------------------ 结构
@@ -392,21 +407,27 @@ MISSION_ROW_HQ = {
 
 
 def _with_battle(row, spot_rows, battle_extra=None, fn=None):
-    """临时替换战斗态相关函数，跑完还原。"""
-    saved = (handlers._BATTLE, handlers._mission_row,
-             handlers._battle_spot_act)
+    """临时替换战斗态相关函数，跑完还原。
+
+    被测函数 2026-11-21 拆包后定义在 handlers_impl.* 里，函数体读的是其
+    **定义模块**的全局名；patch 必须打到那个模块的命名空间才生效（单文件
+    时代打进 handlers 模块即可）。patch 的名字、值与还原逻辑不变。
+    """
+    mod = sys.modules[handlers._mission_win_check3.__module__]
+    saved = (mod._BATTLE, mod._mission_row,
+             mod._battle_spot_act)
     try:
-        handlers._BATTLE = {"captured_spots": [], "turn": 1,
-                           "win_spot_start_occupied": False,
-                           "win_spot_left": False}
+        mod._BATTLE = {"captured_spots": [], "turn": 1,
+                       "win_spot_start_occupied": False,
+                       "win_spot_left": False}
         if battle_extra:
-            handlers._BATTLE.update(battle_extra)
-        handlers._mission_row = lambda mid: row
-        handlers._battle_spot_act = lambda: spot_rows
+            mod._BATTLE.update(battle_extra)
+        mod._mission_row = lambda mid: row
+        mod._battle_spot_act = lambda: spot_rows
         return fn()
     finally:
-        (handlers._BATTLE, handlers._mission_row,
-         handlers._battle_spot_act) = saved
+        (mod._BATTLE, mod._mission_row,
+         mod._battle_spot_act) = saved
 
 
 def t_hq_with_garrison_is_not_victory():

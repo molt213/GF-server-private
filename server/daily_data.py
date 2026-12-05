@@ -98,10 +98,46 @@ _ALT_ROUTES = {}
 
 
 # ================================================================= 开关
+# 启用标记的持久化配置文件（2026-11-27 第 18 轮新增）。
+# 背景：GF_DAILY 只认环境变量，而 APK 端服务端进程（ServerService/MainActivity）
+# **没有任何注入点**（宿主 start_server.bat:33 有 set GF_DAILY=1，APK 侧没有），
+# 于是设备端 Daily/index 恒回 177B 空壳，客户端「灰域探查」入口
+# DailyExploreUIController.InitDifficultyUI 拿不到难度数据 → prefab null →
+# Instantiate 抛 ArgumentException → 整条 C5b/C6 取证通道被堵死
+# （第 17 轮验收员实测：requests.log `-> 200 gw Daily/index resp=177B`）。
+# 修复：环境变量优先，**其次读持久化配置文件** —— 不依赖任何进程启动方式，
+# 只要文件存在就启用。文件格式 `{"enabled": true}`，路径
+# <server>/data/daily_enabled.json（与其它运行时数据同目录，可随时删）。
+_DAILY_FLAG_PATH = os.path.join(BASE, "data", "daily_enabled.json")
+
+
+def _flag_file_enabled():
+    """读持久化启用标记；文件缺失/损坏一律回 False（不影响环境变量路径）。"""
+    try:
+        with open(_DAILY_FLAG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("enabled"))
+
+
 def enabled():
-    """GF_DAILY=1 才启用灰域数据层（默认关闭，未设置时走降级空壳）。"""
+    """灰域数据层是否启用。
+
+    判定顺序（任一命中即启用）：
+      1) 环境变量 GF_DAILY 为真值（宿主 start_server.bat 用这条）；
+      2) 持久化标记文件 <server>/data/daily_enabled.json 的 enabled=true
+         （APK 端没有环境变量注入点，用这条兜底）。
+    GF_DAILY=0/false/off 时**显式关闭**（连标记文件也不看），保留运维开关。
+    """
     v = (os.environ.get("GF_DAILY") or "").strip().lower()
-    return v not in ("", "0", "false", "no", "off")
+    if v in ("0", "false", "no", "off"):
+        return False
+    if v:
+        return True
+    return _flag_file_enabled()
 
 
 def _disabled(reason="GF_DAILY 未开启"):

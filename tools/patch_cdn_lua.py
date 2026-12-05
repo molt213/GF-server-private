@@ -139,7 +139,27 @@ def update_manifest(dry):
     hit["sizeOriginal"] = size
     hit["sizeCompress"] = size
     sc["resVison"] = str(int(sc["resVison"]) + 1)
-    new_raw = tm.serialize(head, sc, lists, enc) + raw[tail_off:]
+    # 【第 45 轮】防第 34 轮 tail=0 事故复发：serialize 出的建模区长度必须与
+    # 基底 tail_off 完全相等，才能安全拼接 raw[tail_off:] 那段尾部。
+    # 历史事故：update_manifest 只做 `serialize(...) + raw[tail_off:]`，
+    # 一旦 serialize 输出长度与基底不等（改条目顺序/字段增删/编码变化），
+    # 拼接点就会偏移 → tail 变成 0、对象变长、obj#3 读不出 →
+    # 客户端 CAB corrupted / Position out of bounds / SIGTRAP（9/9 必崩）。
+    model = tm.serialize(head, sc, lists, enc)
+    delta = len(model) - tail_off
+    log("  serialize model len=%d base tail_off=%d delta=%d"
+        % (len(model), tail_off, delta))
+    if delta != 0:
+        raise SystemExit(
+            "serialize 长度与基底 tail_off 不等（delta=%d），拒绝拼接——"
+            "这会导致清单包结构损坏（第 34 轮 tail=0 事故）" % delta)
+    if tail_off <= 0 or len(raw) - tail_off <= 0:
+        raise SystemExit(
+            "基底 tail 区异常（tail_off=%d, raw=%d），拒绝写盘——"
+            "基底本身可能已被写坏，请换结构完好的备份" % (tail_off, len(raw)))
+    new_raw = model + raw[tail_off:]
+    log("  new object len=%d (expect %d)"
+        % (len(new_raw), len(model) + len(raw) - tail_off))
     target.set_raw_data(new_raw)
     (CDN / SHELL.name).write_bytes(env.file.save(packer="lz4"))
     log("  清单已写：resVison=%s" % sc["resVison"])

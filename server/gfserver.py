@@ -2894,6 +2894,19 @@ class Handler(BaseHTTPRequestHandler):
                         f.write("[resp %s] %s\n%s\n%s\n" % (
                             time.strftime("%m-%d %H:%M:%S"), key, body_out,
                             "-" * 60))
+            if key.startswith("Mission/") and '"win_type_ids"' in payload:
+                # 验收取证（第 65 轮）：此前 mission_bodies.log 只落 Gun/Fairy
+                # 响应，验收员无法从该文件复核判胜/判负的顶层 win_type_ids
+                # （实测 grep 'resp=' / 'win_type_ids' 均为 0，只能回退到
+                # stdout）。这里补落「载荷里真的带判胜字段」的 Mission/* 响应
+                # 原文（明文 payload，便于 grep）；普通 startTurn/endTurn/
+                # teamMove 响应不满足条件，日志体积可控。
+                with _log_lock:
+                    with open(os.path.join(LOG_DIR, "mission_bodies.log"),
+                              "a", encoding="utf-8") as f:
+                        f.write("[resp %s] %s\n%s\n%s\n" % (
+                            time.strftime("%m-%d %H:%M:%S"), key, payload,
+                            "-" * 60))
             return self._send(200, body_out)
         if (form.get("a") or [""])[0] in ("bannerAndSpot", "banner", "spot"):
             # 首页「小电视」横幅 + 据点图位（transit 域，明文表单）。数据在
