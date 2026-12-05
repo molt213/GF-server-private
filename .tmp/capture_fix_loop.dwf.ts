@@ -438,6 +438,13 @@ async function pushRound(round: number, changedFiles: string[]): Promise<string>
     for (const ch of GIT_CHANNELS) {
       const probe = await gitRun(ch.cfg.concat(GH_AUTH, ["ls-remote", "origin", "refs/heads/main"]), 1000, ch.timeoutMs);
       if (probe === null || probe.exitCode !== 0 || !probe.stdout.includes("refs/heads/main")) continue;
+      // 之前经 API 镜像推过的仓库，远端历史与本地已分叉（内容一致、提交指纹不同），直推会被拒：直接走镜像。
+      const remoteSha = probe.stdout.split(/\s+/)[0];
+      const ancestor = await gitRun(["merge-base", "--is-ancestor", remoteSha, "HEAD"], 200, 30000);
+      if (ancestor === null || ancestor.exitCode !== 0) {
+        pushLog.push("第 " + round + " 轮：github.com 能连上，但远端历史与本地已分叉（之前经 API 镜像推送过），改走镜像通道");
+        break;
+      }
       const pushed = await gitRun(ch.cfg.concat(GH_AUTH, ["push", "origin", "HEAD:refs/heads/main"]), 3000, 120000);
       if (pushed !== null && pushed.exitCode === 0) {
         pushLog.push("第 " + round + " 轮：" + (committed ? "已提交并" : "无新提交，") + "经 git push（" + ch.name + "）推到私有库 " + headSha);
@@ -594,21 +601,45 @@ const MAX_ROUNDS = 150;
 let fixer: Agent = agent("修复手", { system: FIXER_SYS });
 let fixerGen = 1;
 
-async function fixerAsk<T>(round: number, text: string): Promise<T> {
+// 修复手的会话可能出故障（上下文过长、请求被拒）：换一位新修复手接手，交待它先看历史再继续。
+const HANDOVER = "你是接替前任的新修复手。先用 git log -12 --stat 与 git status --short 了解已经发生的改动，再处理下面的任务。\n";
+
+function rebuildFixer(round: number, e: unknown): void {
+  log("修复手会话出故障（" + String(e).replace(/\s+/g, " ").slice(0, 300) + "），换一位新修复手接手");
+  fixer = agent("修复手·接替" + round + "-" + fixerGen, { system: FIXER_SYS });
+  fixerGen++;
+}
+
+async function fixerFix(round: number, text: string): Promise<FixReport> {
   try {
-    return await fixer.ask<T>(text);
+    return await fixer.ask<FixReport>(text);
   } catch (e) {
-    const why = String(e).replace(/\s+/g, " ").slice(0, 300);
-    log("修复手会话出故障（" + why + "），换一位新修复手接手");
-    fixer = agent("修复手·接替" + round + "-" + fixerGen, { system: FIXER_SYS });
-    fixerGen++;
-    return await fixer.ask<T>("你是接替前任的新修复手。先用 git log -12 --stat 与 git status --short 了解已经发生的改动，再处理下面的任务。\n" + text);
+    rebuildFixer(round, e);
+    return await fixer.ask<FixReport>(HANDOVER + text);
   }
 }
 
-async function verifyOne<T extends Verdict>(name: string, text: string): Promise<{ v: T | null; error: string }> {
+async function fixerDeploy(round: number, text: string): Promise<DeployReport> {
   try {
-    const v = await agent(name, { system: VERIFIER_SYS }).ask<T>(text);
+    return await fixer.ask<DeployReport>(text);
+  } catch (e) {
+    rebuildFixer(round, e);
+    return await fixer.ask<DeployReport>(HANDOVER + text);
+  }
+}
+
+async function fixerPlain(round: number, text: string): Promise<string> {
+  try {
+    return await fixer.ask<string>(text);
+  } catch (e) {
+    rebuildFixer(round, e);
+    return await fixer.ask<string>(HANDOVER + text);
+  }
+}
+
+async function verifyOne(name: string, text: string): Promise<{ v: Verdict | null; error: string }> {
+  try {
+    const v = await agent(name, { system: VERIFIER_SYS }).ask<Verdict>(text);
     return { v, error: "" };
   } catch (e) {
     return { v: null, error: String(e).replace(/\s+/g, " ").slice(0, 300) };
@@ -642,7 +673,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   const intro = round === 1
     ? "修复前基线已经由开路员在两关上实测记录：普通 1-1 见 " + base5.evidenceDir + "，紧急 1-1 见 " + base6.evidenceDir + "；导航手册 " + base5.playbookPath + "。基线摘要（普通）：" + base5.baseline.slice(0, 2500) + "\n基线摘要（紧急）：" + base6.baseline.slice(0, 2500) + "\n地图事实（普通）：" + base5.mapFacts.slice(0, 1500) + "\n地图事实（紧急）：" + base6.mapFacts.slice(0, 1500)
     : "上一轮实机验收没通过，失败详情：" + lastFailures;
-  const fix = await fixerAsk<FixReport>(round, [
+  const fix = await fixerFix(round, [
     "第 " + round + " 轮修复。本轮只改代码、不部署（修法审查与回归门通过之后，工作流会再叫你部署）。",
     intro,
     "按系统说明里的任务清单与工作顺序，做一个主题、做透。改完跑自检（py_compile、改过 Lua 必跑 lua_vararg_check）。汇报 FixReport：changes / generality / changedFiles / selfCheck / expectsFix；generality 里对每个撤销的热修说明原生恢复后当初的报错是否复现、根因与修法。",
@@ -661,7 +692,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
     violations = rv.violations;
     if (approved) break;
     log("第 " + round + " 轮修法审查未通过（第 " + attempt + " 审），退回修复手");
-    await fixerAsk<string>(round, "修法审查未通过。违规清单：\n" + violations.join("\n").slice(0, 4000) + "\n请逐条改正（仍然只改不部署），改完重新自检，再用一段话说明每条违规是怎么改掉的。");
+    await fixerPlain(round, "修法审查未通过。违规清单：\n" + violations.join("\n").slice(0, 4000) + "\n请逐条改正（仍然只改不部署），改完重新自检，再用一段话说明每条违规是怎么改掉的。");
   }
   if (!approved) {
     const rb = await world.run("python", ["-c", RESTORE_PY, snapDir], { timeoutMs: 300000, output: { tail: 1000 } });
@@ -676,7 +707,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   let gate = await runGate();
   if (!gate.ok) {
     log("第 " + round + " 轮回归门红，退回修复手返修一次");
-    await fixerAsk<string>(round, "回归门红了。输出如下：\n" + gate.text.slice(-5000) + "\n回归门的既有断言只读，不许改；请修代码让它回绿（仍然只改不部署），改完说明原因。");
+    await fixerPlain(round, "回归门红了。输出如下：\n" + gate.text.slice(-5000) + "\n回归门的既有断言只读，不许改；请修代码让它回绿（仍然只改不部署），改完说明原因。");
     gate = await runGate();
   }
   if (!gate.ok) {
@@ -725,7 +756,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   phase("修复手部署到设备并自证");
   let deploy: DeployReport = { ok: false, evidence: "" };
   for (let attempt = 1; attempt <= 2 && !deploy.ok; attempt++) {
-    deploy = await fixerAsk<DeployReport>(round, attempt === 1
+    deploy = await fixerDeploy(round, attempt === 1
       ? "修法审查与回归门都通过了，改动也已提交留底。现在按部署 SOP 把本轮改动部署到设备（Python 改了就推 Python；Lua 改了就重新生成热修包并推那四个文件；然后重启服务端），并自证：每个改动文件双端 sha256 一致、服务端 8080 / 8443 双端口在监听、改过 Lua 时设备端清单已更新。输出 DeployReport。"
       : "上一次部署没有自证通过：" + deploy.evidence.slice(0, 2000) + "\n请查清原因（adb 连接、文件路径、权限、服务端启动日志），修好再部署一次，输出 DeployReport。");
   }
@@ -743,12 +774,12 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   const dir6 = ".tmp/evidence/r" + round + "_m6";
   const dir5r = ".tmp/evidence/r" + round + "_m5_recheck";
   const dir6r = ".tmp/evidence/r" + round + "_m6_recheck";
-  const r5 = await verifyOne<Verdict>("第" + round + "轮验收员·普通", verifyAsk(round, "普通 1-1", 5, dir5, ".tmp/evidence/baseline_m5"));
+  const r5 = await verifyOne("第" + round + "轮验收员·普通", verifyAsk(round, "普通 1-1", 5, dir5, ".tmp/evidence/baseline_m5"));
   let v5: Verdict | null = r5.v;
   let v6: Verdict | null = null;
   if (v5 !== null && v5.pass) {
     phase("独立验收员实机打紧急 1-1");
-    const r6 = await verifyOne<Verdict>("第" + round + "轮验收员·紧急", verifyAsk(round, "紧急 1-1", 6, dir6, ".tmp/evidence/baseline_m6"));
+    const r6 = await verifyOne("第" + round + "轮验收员·紧急", verifyAsk(round, "紧急 1-1", 6, dir6, ".tmp/evidence/baseline_m6"));
     v6 = r6.v;
   }
 
@@ -792,13 +823,13 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   if (wrongMission) failedNames.push("进错了关卡（普通应为 5、紧急应为 6，实际见 missionId）");
   if (v5.pass && v6 !== null && v6.pass && hardFails.length === 0 && !wrongMission) {
     phase("请另一位验收员独立复测普通 1-1");
-    const rc5 = await verifyOne<Verdict>("第" + round + "轮复核员·普通", recheckAsk(round, "普通 1-1", 5, dir5r));
+    const rc5 = await verifyOne("第" + round + "轮复核员·普通", recheckAsk(round, "普通 1-1", 5, dir5r));
     let c5: Verdict | null = rc5.v;
     let c6: Verdict | null = null;
     let rcError = c5 === null ? rc5.error : "";
     if (c5 !== null && c5.pass) {
       phase("请另一位验收员独立复测紧急 1-1");
-      const rc6 = await verifyOne<Verdict>("第" + round + "轮复核员·紧急", recheckAsk(round, "紧急 1-1", 6, dir6r));
+      const rc6 = await verifyOne("第" + round + "轮复核员·紧急", recheckAsk(round, "紧急 1-1", 6, dir6r));
       c6 = rc6.v;
       if (c6 === null) rcError = rc6.error;
     }
