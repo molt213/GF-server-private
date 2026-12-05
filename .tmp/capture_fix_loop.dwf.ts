@@ -1,4 +1,4 @@
-// 1-1（普通 = mission 5 / 紧急 = mission 6）战斗链路修复循环
+// 1-1（普通 = mission 5 / 紧急 = mission 11；普通 1-2 = mission 6 只做通用性抽查）战斗链路修复循环
 // 开路取修复前基线 → [修复 → 修法审查 → 回归门 → 推送留底 → 部署 → 独立验收（两关）→ 判读交叉核对 → 独立复测（两关）]×N → 清理 → 报告
 // 用户口径（2026-11-22 / 2026-12-05）：驻守≠占领（回合结束占领）；合围在回合开始结算；判胜在合围之后；
 // 服务端与客户端一致；逻辑通用。修法纪律：禁止跳过/置空/直接调用式热修；验收必须在用户实际玩的关卡 5 / 6 上。
@@ -18,7 +18,7 @@ interface Verdict {
   noChange: boolean;
   /** 从服务端日志 Mission/combinationInfo 实际读到的关卡 id，不是 ask 指定的那个就如实填实际的 */
   missionId: number;
-  /** 本局证据目录（工作区相对路径），与 ask 指定的一致 */
+  /** 本局证据目录（绝对路径），与 ask 指定的一致 */
   evidenceDir: string;
   /** 验收单 V0-V8 每一项一条，不许漏项 */
   checks: CheckResult[];
@@ -127,6 +127,27 @@ const MISSIONS = [
   "- 进没进对关，以服务端日志里 Mission/combinationInfo 的 mission_id 为准（=5 或 =6），不以界面文字为准。",
 ].join("\n");
 
+// 更正后的关卡口径与工作目录纪律，只给修复手 / 审查员 / 验收员 / 紧急 1-1 的开路员用。
+// 前面三个开路步骤的系统说明与 ask 文本一个字都不能动（它们的成果靠缓存复用），所以另起常量而不改 MISSIONS / ENV。
+const ROOT = "D:/claude/gf/gfserver";
+// 工作流的当前目录取的是启动时的会话目录，可能是仓库根、也可能是它的上一层；所以一律用绝对路径。
+const OUTER = "D:/claude/gf";
+const MISSIONS2 = [
+  "【关卡口径（2026-12-05 实机 + STC 5016 核对后的定案，必须记住；它取代更早的「紧急 1-1 = mission 6」说法）】",
+  "- 用户说的 1-1：普通 = mission 5（点位 88/89/90/91 一条线，敌方指挥部 = 91，白天图，敌军 AI 类型 1 = 不主动行动）；紧急 = mission 11（点位 151~159 共 9 点，敌方指挥部 = 159 有 boss 守军，白天图，敌军 AI 类型 3 = 会主动行动）。",
+  "- mission 6 是普通 1-2「转移伤患」（campaign 1 / sub 2 / if_emergency 0；点位 92~98，敌方指挥部 = 96 有 boss 守军），不是紧急 1-1。它已由开路员踩通并记了修复前基线，这次只作为「逻辑通用」的抽查关。",
+  "- 规律：STC 5016 的 campaign / sub / if_emergency 三个字段决定关卡在界面上的位置，if_emergency=1 才是紧急难度。界面入口：主界面「战斗」(1400,642) → 作战页 → 页签 普通 (1480,285) / 紧急 (1648,285) → 第一战役 → 1-1 (1003,437) →「普通作战」(1534,900)（「作战」(1258,922) 是自律作战，不要点）。",
+  "- 之前的 66 轮修和验的是 mission 90001（MIDNIGHT 第 14 战役的夜战图），不是用户玩的关。",
+  "- 进没进对关，以 Mission/combinationInfo 请求体里的 mission_id 为准（普通 1-1 = 5、紧急 1-1 = 11、普通 1-2 = 6），不以界面文字为准。",
+].join("\n");
+const WORKDIR = [
+  "【工作目录纪律（务必遵守）】",
+  "- 仓库根 = " + ROOT + "。你 shell 里的当前目录可能不是它，而是它的上一层 " + OUTER + "（那里有同名的 tools / docs / .tmp 目录，但不是仓库；还有一个指向仓库 server 的符号链接）。",
+  "- Read / Write / Edit / Grep / Glob 一律写绝对路径 " + ROOT + "/…；Bash 命令以 cd /d/claude/gf/gfserver 开头，或把 git 写成 git -C " + ROOT + " …、python 脚本写绝对路径。",
+  "- 一切相对路径（server/…、tools/…、docs/…、.tmp/…）都以仓库根为基准。写到 " + OUTER + "/tools、" + OUTER + "/docs、" + OUTER + "/.tmp 下的文件不算仓库改动，会被判「改动没有落地」。",
+  "- 导航手册在 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md；证据与临时文件放 " + ROOT + "/.tmp/ 下自己的子目录。",
+].join("\n");
+
 // ---------- 共用环境说明 ----------
 const ENV = [
   "环境（务必遵守）：",
@@ -153,20 +174,36 @@ const DISCIPLINE = [
   "- 撤销一个热修时必须说明：原生恢复后，当初那个报错是否复现；复现了它的根因是什么、怎么修的。",
   "- 不许为了让判读 / 验收好过而改埋点的输出内容（只许加事件，不许改语义）。",
   "",
-  "【改动范围】",
+  "【改动范围】（下列路径都相对仓库根 D:/claude/gf/gfserver）",
   "- 允许改：server/handlers_impl/battle_settle.py 与 battle.py 里的战斗相关函数（mission_end_turn / mission_start_enemy_turn / mission_start_other_side_turn / mission_start_turn / mission_battle_finish / mission_abort_mission / _settle_surround / _settle_spot_capture / _mission_win_check3 / _attach_mission_result / _settle_mission_win，以及它们用到的私有 helper）；tools/_lua_new/commonaudio_pcall.lua；tools/_lua_new/patchlist.txt；tools/battle_evidence.py（只许加指标，不许放宽已有指标）；tools/regression_check.py 只许新增断言（用来钉住新口径，先红后绿）。",
   "- 禁止改：tools/regression_check.py 的既有断言（只读）、其它业务 handler、客户端 APK、资源清单（Lua 补丁流程必需的四个文件除外）、宿主服务端。",
 ].join("\n");
 
 // ---------- 修复手 ----------
 const FIXER_SYS = [
-  "你是 GF 私服（少女前线）的战斗修复手。目标：把 1-1（普通 = mission 5、紧急 = mission 6）的战斗链路修到玩家手里正常——敌人可见、妖精面板正确、回合过渡有演出、占领与合围和判胜的时机正确、打完不再显示作战中、结算面板数值正确。你只改代码（按工作流的指示决定何时部署），实机验收由别人独立完成。",
+  "你是 GF 私服（少女前线）的战斗修复手。目标：把 1-1（普通 = mission 5、紧急 = mission 11；另外普通 1-2 = mission 6 会做通用性抽查）的战斗链路修到玩家手里正常——敌人可见、妖精面板正确、回合过渡有演出、占领与合围和判胜的时机正确、打完不再显示作战中、结算面板数值正确。你只改代码（按工作流的指示决定何时部署），实机验收由别人独立完成。",
   "",
   RULES,
   "",
-  MISSIONS,
+  MISSIONS2,
   "",
   DISCIPLINE,
+  "",
+  "== 修复前基线（2026-12-05，开路员在未修的代码上实机测得；证据原文见 ask 给的证据目录与导航手册）==",
+  "普通 1-1（mission 5）：",
+  "   V2 两个梯队各带不同的妖精（梯队 1 = fairy 30 魔女妖精、梯队 4 = fairy 22 海滩妖精，都是 lv100 skill10），妖精技能面板都显示同一个「无敌霹雳斩」LV.10 → 面板没有按梯队刷新。",
+  "   V3 点结束回合到新回合约 1.05 秒，深色过渡 / 横幅可见约 0.85 秒（录屏抽帧）。",
+  "   V4 梯队走到 91 后结束回合：endTurn 响应不判胜；胜利结果挂在随后的 Mission/startEnemyTurn 响应里（同一响应 change_belong1 把 90 合围），客户端 37 毫秒内显示战役胜利。",
+  "   V5 梯队在 90 结束回合：Mission/startEnemyTurn 响应 change_belong1 把 91 合围 + mission_win_result，28 毫秒后弹结算。",
+  "   V7 胜利后回到战役界面，1-1 条目仍显示「回合 2 / 梯队 000」（作战中）；点「继续作战」进入的是空部署界面。",
+  "   V8 没有 NRE / Lua error，但有 [Error]未找到任何有威胁度的怪enemyTeamInfoId1、[Error]died_enemy解析有误0、[Error]died_ally解析有误0、[Error]died_ally_type、[Error]构建基础Home（每场战斗后各一条）、[Error]时间字符串输入错误（登录 / 主界面，276 条）——这些是上游数据缺失的线索，查 T5 / T6 时顺带弄清它们各自的来源。",
+  "普通 1-2（mission 6）：",
+  "   V5 合围在 Mission/startEnemyTurn 结算（93、96 被服务端改成我方），但客户端没有应用：整局只对 94 / 95 / 97 / 98 打印过「变归属friendly」（都发生在 Mission/startTurn 响应之后「播放queueSpotSurroundCapture <点位>」的时候），从未对 93 / 96 打印；画面上 93 区域没有我方蓝色图标，93 / 96 下方一直挂着「将在下回合被包围占领」。这就是用户说的「客户端提示了要包围占领却不执行」。",
+  "   V4 走到 96 打掉 boss 后结束回合：endTurn 把 96 写成 belong=1；startEnemyTurn 响应 change_belong1 把 95 合围 + mission_win_result，之后没有 Mission/startTurn。",
+  "   只合围 96、守军（敌队 5）还在时：服务端改了归属但不判胜，战斗继续到回合 6。",
+  "   胜利残留状态下点「终止」，Mission/abortMission 响应带的是同一份 mission_win_result（不是失败结果）。",
+  "战斗结算面板（每场战斗后的 BATTLE RESULT，不是战役胜利面板）OCR 出现「改型3」「×3」「指挥官经验+0」「全局经验+0」「已达等级上限」；战役胜利面板的「指挥经验 120 / 150」与服务端 user_exp 一致。",
+  "紧急 1-1（mission 11）的基线见 ask。",
   "",
   "== 已侦测定案的根因与任务清单（2026-12-05 只读侦测；每条动手前先用一条证据复核，复核不符就先查清再改） ==",
   "T0 可观测性（最先做，验收依赖它）：",
@@ -187,12 +224,15 @@ const FIXER_SYS = [
   "T2 妖精技能面板（第 17 轮造成）：DeploymentFairySkillPanelController 的 OnSelectTeam 被 hotfix 成空函数，面板不随选中梯队刷新。处理：删掉这个热修；原生恢复后若面板报错或仍不刷新，查根因（哪个数据为空、缺哪张表 / 哪个字段）从上游补，不许再置空。",
   "T3 回合过渡瞬间（第 63 轮造成）：DeploymentController 的 AddAndPlayPerformance 被 hotfix 成「handler 不为空就在 Lua 里立即 pcall(handler)」。原生语义（0x208562c）：handler 不为空 → 入队（演出进行中只排队，没在播才起泵）；handler 为空 → 推进队列（播下一个；队列空了才做回合推进）。官方热修的用法也是这样：AddAndPlayPerformance(闭包) 是入队，AddAndPlayPerformance(nil) 是推进（tools/_cdn_lua/DeploymentController.lua.lua，1240 个官方热修 Lua 都是明文，可对照）。处理：优先整个移除这个热修；移除后若回合推进卡死或报错，按 T0 的埋点时间线查清是哪个回调、哪个对象出问题，从根上修，不许再改成「立即执行」。验收标准：结束回合后能看到敌方回合横幅与敌方行动演出，演出播完才回到我方回合。",
   "T4 服务端时序：现在合围与判胜都做在 mission_start_enemy_turn 里（battle_settle.py 的 _settle_surround + _mission_win_check3 + _attach_mission_result），结果挂在 startEnemyTurn 响应上（change_belong1 我方合围 / change_belong2 敌方合围），battleFinish 也当场判胜、当场合围。按 R1-R3 改：endTurn 只占领；startEnemyTurn / endEnemyTurn 不合围、不判胜；startTurn 先合围后判胜。查清客户端收到带合围变更与胜利结果的 startTurn 响应时，是先播合围演出还是先切结算面板，再决定胜利结果挂在哪一次响应上，保证玩家先看到合围、再看到结算（客户端 RequestStartTurnHandle 读通用 change_belong 做变色与包围占领演出；AnalysisMissionResult 收到 mission_win_result 会切结算面板）。同时查清 U7：用户在紧急 1-1 上看到客户端提示某点「将在下回合开始时被包围占领」，服务端却没执行合围——把客户端的合围提示条件与服务端的合围判定逐项对齐（邻接关系、归属取值、守军规则、结算回合），找到不一致的具体点。",
+  "T4a 由基线确定的合围修法要点：客户端只在 Mission/startTurn 响应之后用 queueSpotSurroundCapture 处理归属变化并播包围占领演出；挂在 Mission/startEnemyTurn 响应上的 change_belong1 客户端不应用（普通 1-2 的 93 / 96 实测）。所以合围结果必须放在新回合开始的 Mission/startTurn 响应里下发，先合围、后判胜，且胜利结果要等合围演出播完才切结算面板（查清客户端收到带合围变更与 mission_win_result 的同一个 startTurn 响应时的先后机制：胜利结果是不是由客户端在演出队列排到结算回调时才读取。按原版机制实现，不许靠延时、不许跳过演出）。同时查清原版合围结算的完整语义：合围 = 回合开始直接易手、无论有无驻守、双方同时合围时敌方优先；被合围点上的守军如何处理（客户端包围占领演出里敌队图标是否消失、是否计入歼灭数）、服务端 _mission_win_check3 现行条件（win_spot 的 enemy_team_id==0，且在 captured_spots、或 belong==1 且我方队伍在点上）与「占领敌方指挥部 = 胜利」是否一致。以原版规则与客户端演出为准，把你查到的依据写进 generality。",
   "T5 结束后仍显示「作战中」：判定是内存里 GameData.missionAction 非空且关卡 id 匹配，与 PlayerPrefs 无关（删 PlayerPrefs 键的那些热修无效）。原生 GameData.ClearMissionActionData（0x211fe24）在置空 missionAction 之前有十几处空检查；现在的热修用 pcall 把原方法包住并吞掉异常，结果原生在置空前中断、异常被吞。处理：去掉吞异常，抓到真实报错与堆栈，查清哪个对象为空、为什么为空，从上游修；修好后 ClearMissionActionData 正常走完、missionAction 为空。同时清掉那些治标的热修（DeploymentController.Awake 里复位 missionAction / missionResult 等）。",
   "T6 结算面板：用户截图里指挥官经验 +0、全局经验 +0、出现「改型3」「0×3」这类词条、妖精位是占位图。先弄清面板每个区域读响应里的哪个键（客户端 AnalysisMissionResult 0x2120f18 读 mission_win_result / mission_lose_result 下的 user_exp、exp、every_gun_addExp、free_exp、prize、item、mission_info 等；AnalysisMissionResultReward 0x2125290 读 reward_gun / reward_equip / reward_prize / real_prize_info / reward_component / reward_item），再对照服务端实际返回：缺的补齐、错的改正。数值键客户端用 get_Int 读（接受字符串数字），类型不是问题。",
+  "T6a 用户圈出问题的是每场战斗后的战斗结算面板（BATTLE RESULT，对应 Mission/battleFinish 的响应）：指挥官经验 +0、全局经验 +0、出现「改型3」「0×3」这类词条、妖精位是占位图。先给 battleFinish 的响应体加日志（mission_bodies.log 现在不记它），再从 battleFinish 的响应处理器一路找到客户端读战斗结算面板的那些键（人形经验、指挥官经验、全局经验、妖精经验、掉落），逐键对照服务端实际返回：缺的补齐、错的改正。战役胜利面板也要逐键核对一遍（基线里它的指挥经验与服务端一致，但「全局经验」没有 OCR 到）。",
   "T7 清理：tools/_lua_new/patchlist.txt 里 3060/CommonAudioController 重复了 3 次（整份热修被执行三遍）→ 去重。热修里的测试后门要删：战役切换后门（OnClickCampaign(1) 与 PlayerPrefs 的 gf_force_campaign）、输入探针（打 [gf-ui] spotxy 的那一大段）。Above 面板守卫（每秒遍历全场景 Transform）先弄清它当初躲的是什么问题：能从根上修就删；不能就换成事件驱动，并写明原因。",
+  "T8 敌方回合（紧急 1-1 = mission 11 的敌军 AI 类型 3，会主动行动；修复前基线见 ask）：确认敌方回合整条链路完整——敌军移动的数据由哪个响应下发、客户端怎么演出、敌军攻击我方梯队时走什么流程、战斗结果怎么回写。敌方回合期间不结算合围、不判胜负（R2）；敌方的合围按原版规则在新回合开始与我方合围一起结算，双方同时合围时敌方优先。基线显示这条链路有问题才改，没有问题就不要动。",
   "",
   "== 工作顺序 ==",
-  "T0 → T1 / T2 / T3（三处撤销）→ T4 → T5 / T6 → T7。一轮做一个主题、做透；前面的主题没做完不要开后面的。",
+  "T0 → T1 / T2 / T3（三处撤销）→ T4 + T4a → T5 / T6 + T6a → T8（基线显示敌方回合有问题时）→ T7。一轮做一个主题、做透；前面的主题没做完不要开后面的。但已动过的每一处都必须在普通 1-1 与紧急 1-1 两个关卡上都成立（不许只对一张图成立）。",
   "",
   "== 回归门（工作流每轮自动跑；红了会回滚本轮并停） ==",
   "python -m compileall -q server、python tools/lua_vararg_check.py tools/_lua_new/commonaudio_pcall.lua、python tools/regression_check.py（必须保持 0 失败）。",
@@ -214,6 +254,8 @@ const FIXER_SYS = [
   "- 如果某个验收项按你的诊断应该过却连续两轮没过，升级诊断：加一次性日志把关键分支打出来再实测取证，而不是继续盲改。",
   "- 如果某个要求按你的判断做不到，或两条指令互相矛盾，escalate 提问并如实说明卡在哪、看到了什么——禁止绕过、禁止伪造、禁止降低标准把它糊过去。",
   "",
+  WORKDIR,
+  "",
   ENV,
 ].join("\n");
 
@@ -224,19 +266,21 @@ const VERIFIER_SYS = [
   "",
   RULES,
   "",
-  MISSIONS,
+  MISSIONS2,
   "",
   ENV,
   "",
+  WORKDIR,
+  "",
   "== 验收单（对 ask 指定的那一关；每项给 pass 与证据原文） ==",
-  "V0 服务端与进关：$SRV 的 8080、8443 都在监听；杀客户端重开、登录进主界面；按导航手册进到「1-1」并切到 ask 指定的难度，走到部署界面。证据：ss -tlnp 输出；mission_bodies.log 最新一条 Mission/combinationInfo 里的 mission_id 等于指定关卡。不是指定关卡 → V0 不通过，并把实际 id 填进 missionId。",
-  "V1 敌人可见：部署梯队、开始作战、进入地图。带敌军的点位上必须能看到敌队标识（敌军图标、等级数字）。证据：logcat 里 [gf-battle] spot_show 各行的 show / can_enemy；截图 OCR 在敌点位读到的文字；敌点位区域的像素统计（与空点位对比的数字）。",
+  "V0 服务端与进关：$SRV 的 8080、8443 都在监听；杀客户端重开、登录进主界面；按导航手册进到 ask 指定的关卡与难度，走到部署界面。证据：ss -tlnp 输出；mission_bodies.log 最新一条 Mission/combinationInfo 里的 mission_id 等于指定关卡。不是指定关卡 → V0 不通过，并把实际 id 填进 missionId。",
+  "V1 敌人可见：部署梯队、开始作战、进入地图。带敌军的点位上必须能看到敌队标识（敌军图标、等级数字）。证据：logcat 里 [gf-battle] spot_show 各行的 show / can_enemy；截图 OCR 在敌点位读到的文字；敌点位区域的像素统计（与空点位对比的数字）。判据从严：OCR 必须在敌点位读到敌队标识（敌军等级数字 / 敌方等级文字 / 敌军图标），并与同类型的无守军点位做像素对比；只凭点击命中日志或点位底图不算通过。",
   "V2 妖精技能面板随梯队刷新：点选一个梯队、打开它的妖精技能面板、OCR 面板文字；再换一个梯队（本局部署了两个以上时）或换一个携带不同妖精的阵容重开面板、OCR。证据：两次面板 OCR 文字；$SRV/content/player/l1.json 里该梯队实际携带的妖精与技能；logcat 里 [gf-battle] fairy_panel 行。面板显示的妖精与技能必须等于该梯队实际携带的；两个梯队妖精不同则面板文字必须不同；所有梯队妖精相同时如实说明，以「面板 = 实际携带」判定。",
-  "V3 回合过渡有演出：把梯队移动一步（不要踩敌军），点「结束回合」，等到我方新回合开始。证据：logcat 里 [gf-battle] 时间线（毫秒时间戳）。判据：(a) 敌方回合横幅 banner_start(phase=enemy) 到 banner_end(phase=enemy) 不少于 1.0 秒；(b) 从 req Mission/endTurn 到 req Mission/startEnemyTurn 不少于 1.0 秒；(c) 30 秒内回到我方回合且我方横幅播完后才可操作（超时 = 卡死 = 不通过）；(d) 时间线里没有「横幅刚起就被放行」的情况。",
-  "V4 结束回合占领、且不当场判胜（场景 A：不靠合围，直接把梯队走到敌方指挥部；mission 5 是 91，mission 6 是 94，途中有敌军先打掉），点「结束回合」。证据：endturn_diag.log 新增条目里该点位 belong=1、team_id = 该梯队；该响应里没有 mission_win_result；logcat 里 req / resp Mission/endTurn 与 Mission/startEnemyTurn 之后没有 result_open；敌方回合演出照常播出。出现「结束回合后立刻弹结算」或「打完指挥部守军立刻弹结算」= 不通过。",
-  "V5 合围在新回合开始结算、先于判胜（场景 B，另开一局）：按导航手册里本关的合围走法摆出包围态势，点「结束回合」，等新回合开始。证据：endturn_diag.log 里包围态势在回合结束时已形成（相邻点 belong 均为 1）而目标点此时还不是我方；敌方回合期间目标点没有易手；Mission/startTurn 时目标点变为我方（$SRV/logs/battle_settle.log 的 event=surround 行，或等价日志）；logcat 里 surround_start 早于 result_open；胜利结果只出现在 startTurn 阶段。客户端若弹出「将在下回合开始时被包围占领」，截图 OCR 下来对照：提示了就必须在下一回合开始兑现。手册记载本关摆不出合围时，V5 如实写明原因并判不通过（不要自行豁免）。",
+  "V3 回合过渡有演出：把梯队移动一步（不要踩敌军），点「结束回合」，等到我方新回合开始。证据：logcat 里 [gf-battle] 时间线（毫秒时间戳）。判据：(a) 敌方回合横幅 banner_start(phase=enemy) 到 banner_end(phase=enemy) 不少于 1.0 秒；(b) 从 req Mission/endTurn 到 req Mission/startEnemyTurn 不少于 1.0 秒；(c) 30 秒内回到我方回合且我方横幅播完后才可操作（超时 = 卡死 = 不通过）；(d) 时间线里没有「横幅刚起就被放行」的情况；(e) 敌军会主动行动的关卡（紧急 1-1 = mission 11）还必须看到敌方回合里至少一次敌军行动演出（[gf-battle] enemy_move 或等价日志）；其它关卡敌军按 AI 类型不行动时，如实记下敌军为何不动。",
+  "V4 结束回合占领、且不当场判胜（场景 A：不靠合围，直接把梯队走到敌方指挥部——以导航手册里本关的敌方指挥部为准：mission 5 = 91、mission 11 = 159、mission 6 = 96，途中有敌军先打掉），点「结束回合」。证据：endturn_diag.log 新增条目里该点位 belong=1、team_id = 该梯队；该响应里没有 mission_win_result；logcat 里 req / resp Mission/endTurn 与 Mission/startEnemyTurn 之后没有 result_open；敌方回合演出照常播出。出现「结束回合后立刻弹结算」或「打完指挥部守军立刻弹结算」= 不通过。",
+  "V5 合围在新回合开始结算、先于判胜（场景 B，另开一局）：按导航手册里本关的合围走法摆出包围态势，点「结束回合」，等新回合开始。证据：endturn_diag.log 里包围态势在回合结束时已形成（相邻点 belong 均为 1）而目标点此时还不是我方；敌方回合期间目标点没有易手；Mission/startTurn 时目标点变为我方（$SRV/logs/battle_settle.log 的 event=surround 行，或等价日志）；logcat 里 surround_start 早于 result_open；胜利结果只出现在 startTurn 阶段。客户端若弹出「将在下回合开始时被包围占领」，截图 OCR 下来对照：提示了就必须在下一回合开始兑现。兑现的判据：新回合开始时该点播出包围占领演出（[gf-battle] surround_start / surround_end 或等价日志）、画面上该点变为我方颜色（OCR + 像素）、提示文字消失、服务端 battle_settle.log 有 event=surround 行。被合围点上还有守军时，如实记录守军的去向（敌队图标是否消失、服务端该点 enemy_team_id 是否清零、是否因此判胜），并对照原版规则（合围 = 回合开始直接易手、无论有无驻守、双方同时合围敌方优先）判断客户端演出与服务端是否一致；不一致写进 clues 并判不通过。手册记载本关摆不出合围时，V5 如实写明原因并判不通过（不要自行豁免）。",
   "V6 结算面板：胜利结算面板出现后截图 OCR。证据：面板全部文字；服务端本次 mission_win_result 的 user_exp / exp / 奖励字段（$SRV/logs 里的响应体或 battle_settle.log）。判据：指挥官经验、全局经验显示的数字等于服务端返回值且大于 0；面板上每个词条都能在服务端返回的奖励里找到对应（出现「改型」「0×N」这类对不上的词条 = 不通过，除非奖励里确有该项）；logcat 里 result_open win=1。",
-  "V7 结束后不再「作战中」：从结算面板返回战役选择界面。证据：截图 OCR 本关条目的文字（不应有「作战中」）；logcat 里 clear_action done 且 missionAction 为空；从胜利结算到验收结束，requests.log 里没有新的 Mission/abortMission。然后重新进入本关：应能正常走到部署界面并发出 Mission/startMission（不是「继续作战」）。",
+  "V7 结束后不再「作战中」：从结算面板返回战役选择界面。证据：截图 OCR 本关条目的文字（不应有「作战中」）；logcat 里 clear_action done 且 missionAction 为空；从胜利结算到验收结束，requests.log 里没有新的 Mission/abortMission。然后重新进入本关：应能正常走到部署界面并发出 Mission/startMission（不是「继续作战」）。胜利之后不应该再需要点「终止」才能清掉状态；若验收过程中点过「终止」，把那次 Mission/abortMission 响应里带的结果记进 clues。",
   "V8 流程稳定：全程 logcat 里与战斗流程相关的未捕获异常（NullReferenceException、Lua error、script traceback）逐条列出。打断主流程的 = 不通过；出现吞异常的日志（例如 [gf-audio] … swallowed）也要列出，并说明它是否伴随功能异常（伴随 = 不通过）。",
   "",
   "== 证据与收尾 ==",
@@ -257,6 +301,8 @@ const REVIEWER_SYS = [
   "",
   DISCIPLINE,
   "",
+  WORKDIR,
+  "",
   "【逐条对照的违规形态】",
   "- hotfix 的函数体是空的、或直接 return（把功能跳过）；",
   "- pcall 包住原方法之后不处理错误与返回值（吞异常）；",
@@ -268,9 +314,10 @@ const REVIEWER_SYS = [
   "- 新增的埋点改变了控制流 / 返回值 / 时序，或改了已有埋点的语义；",
   "- 放宽了 tools/battle_evidence.py 里已有的指标；",
   "- Lua 语法风险：... 用在非变参函数里、未定义变量、hotfix 的目标方法名写错；",
-  "- 补丁清单 tools/_lua_new/patchlist.txt 里同一条目重复。",
+  "- 补丁清单 tools/_lua_new/patchlist.txt 里同一条目重复；",
+  "- 在仓库根之外创建或修改文件（" + OUTER + "/tools、" + OUTER + "/docs、" + OUTER + "/.tmp 下出现本轮时间的新文件或改动）。",
   "",
-  "【做法】仓库根 D:/claude/gf/gfserver（工作区根）。先 git status --short 与 git diff --stat 看本轮动了什么，再逐文件读 git diff（新文件整份读）；被 .gitignore 忽略的 tools/_lua_new/patchlist.txt 直接读文件。需要背景时读 tools/_cdn_lua/ 下的官方热修 Lua（明文）对照原生用法。你也不能看图（禁止用 Read 打开任何图片）。",
+  "【做法】仓库根 " + ROOT + "。你的当前目录可能不是它：git 一律写成 git -C " + ROOT + " …，Read / Grep 一律写绝对路径。先 git status --short 与 git diff --stat 看本轮动了什么，再逐文件读 git diff（新文件整份读）；被 .gitignore 忽略的 tools/_lua_new/patchlist.txt 直接读文件；再 ls -la " + OUTER + "/tools " + OUTER + "/docs " + OUTER + "/.tmp 确认修复手没有把文件写到仓库外（出现本轮时间的新文件或改动 = 越界违规）。需要背景时读 tools/_cdn_lua/ 下的官方热修 Lua（明文）对照原生用法。你也不能看图（禁止用 Read 打开任何图片）。",
   "输出 Review：approved 只在没有违规且没有越界时为 true；每条违规写文件与行号、违反了哪条、原文摘录；reviewed 写你实际读过的范围。",
 ].join("\n");
 
@@ -291,6 +338,10 @@ const PATHFINDER_SYS = [
   "按验收员那套判据（见 ask）在当前代码上各走一遍，证据原文存进 ask 指定的证据目录，文件名固定：logcat.txt（adb logcat -d -v time -s Unity:V）、requests.log、mission_bodies.log、endturn_diag.log（各自新增部分）、ocr.txt、pixels.txt、需要的截图。手册末尾用表格列每项 pass / fail 与一句话表现——只写看到的事实，不写修法建议。",
   "诚实条款：走不下去就如实写卡在哪一步、看到了什么。禁止跳过、禁止脑补、禁止为了好看改写结果。",
 ].join("\n");
+
+// 紧急 1-1（mission 11）的开路员：同一份职责说明，但带上更正后的关卡口径与工作目录纪律。
+// PATHFINDER_SYS 本身不改——前两位开路员的成果靠缓存复用，他们的系统说明必须逐字不变。
+const PATHFINDER_SYS2 = PATHFINDER_SYS.replace(MISSIONS, () => MISSIONS2).replace(ENV, () => ENV + "\n" + WORKDIR);
 
 // ---------- 判读工具员 ----------
 const TOOLSMITH_SYS = [
@@ -333,6 +384,7 @@ let mirrorMode = false;
 // ---------- 工作流自己跑的命令 ----------
 const SNAP_PY = [
   "import os, shutil, sys",
+  "os.chdir('" + ROOT + "')",
   "dst = sys.argv[1]",
   "if os.path.isdir(dst):",
   "    shutil.rmtree(dst)",
@@ -363,6 +415,7 @@ const SNAP_PY = [
 
 const RESTORE_PY = [
   "import os, shutil, sys",
+  "os.chdir('" + ROOT + "')",
   "src = sys.argv[1]",
   "n = 0",
   "for root, dirs, files in os.walk(src):",
@@ -377,6 +430,7 @@ const RESTORE_PY = [
 
 const CLEAN_SHOTS_PY = [
   "import glob, os",
+  "os.chdir('" + ROOT + "')",
   "n = 0",
   "for p in glob.glob('.tmp/evidence/r*/*.png') + glob.glob('.tmp/evidence/r*/*/*.png'):",
   "    try:",
@@ -386,6 +440,76 @@ const CLEAN_SHOTS_PY = [
   "        pass",
   "print('removed old screenshots', n)",
 ].join("\n");
+
+// 修复手报上来的改动文件必须真的落在仓库里、并且是本轮改的（防止改到了仓库外的同名目录）。
+const CHECK_CHANGED_PY = [
+  "import json, os, sys",
+  "root, snap, names = sys.argv[1], sys.argv[2], sys.argv[3]",
+  "if not names:",
+  "    print(json.dumps({'ok': False, 'fresh': [], 'missing': [], 'stale': [], 'note': 'no files reported'}))",
+  "    sys.exit(5)",
+  "os.chdir(root)",
+  "since = 0",
+  "for dirpath, dirnames, filenames in os.walk(snap):",
+  "    for p in [dirpath] + [os.path.join(dirpath, f) for f in filenames]:",
+  "        try:",
+  "            since = max(since, os.path.getmtime(p))",
+  "        except OSError:",
+  "            pass",
+  "repo = os.path.normcase(os.path.realpath(root + '/'))",
+  "missing, stale, fresh = [], [], []",
+  "for name in names.split('|'):",
+  "    name = name.strip().replace(chr(92), '/')",
+  "    if not name:",
+  "        continue",
+  "    real = os.path.realpath(name if os.path.isabs(name) else os.path.join(root, name))",
+  "    if not os.path.normcase(real).startswith(repo):",
+  "        missing.append(name + ' (outside repo)')",
+  "    elif not os.path.exists(real):",
+  "        missing.append(name + ' (not found)')",
+  "    elif os.path.getmtime(real) < since:",
+  "        stale.append(name)",
+  "    else:",
+  "        fresh.append(name)",
+  "print(json.dumps({'ok': bool(fresh) and not missing and not stale, 'fresh': fresh, 'missing': missing, 'stale': stale}))",
+  "sys.exit(0 if fresh and not missing and not stale else 4)",
+].join("\n");
+
+// 前三个开路步骤是在「当前目录 = 仓库的上一层」时跑的，产物可能落在仓库外：仓库里缺的就搬回来，并报告外面还剩什么。
+const RELOCATE_PY = [
+  "import os, shutil, sys",
+  "root, outer = sys.argv[1], sys.argv[2]",
+  "items = ['docs/BATTLE_NAV_PLAYBOOK.md', 'tools/battle_evidence.py', '.tmp/evidence/baseline_m5', '.tmp/evidence/baseline_m6']",
+  "moved, missing, outside = [], [], []",
+  "for rel in items:",
+  "    dst = os.path.join(root, rel)",
+  "    src = os.path.join(outer, rel)",
+  "    if os.path.exists(dst):",
+  "        pass",
+  "    elif os.path.exists(src):",
+  "        os.makedirs(os.path.dirname(dst), exist_ok=True)",
+  "        if os.path.isdir(src):",
+  "            shutil.copytree(src, dst)",
+  "        else:",
+  "            shutil.copyfile(src, dst)",
+  "        moved.append(rel)",
+  "    else:",
+  "        missing.append(rel)",
+  "    if os.path.exists(src):",
+  "        outside.append(rel)",
+  "print('moved=' + ','.join(moved))",
+  "print('missing=' + ','.join(missing))",
+  "print('outside_left=' + ','.join(outside))",
+  "sys.exit(3 if missing else 0)",
+].join("\n");
+
+// 在仓库根运行仓库里的 python 脚本：脚本内部的相对路径因此与「从仓库根运行」一致，退出码原样返回。
+const PY_IN_ROOT = "import os, sys, runpy; os.chdir('" + ROOT + "'); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')";
+const PY_COMPILEALL = "import os, sys, runpy; os.chdir('" + ROOT + "'); sys.argv = ['compileall', '-q', 'server']; runpy.run_module('compileall', run_name='__main__', alter_sys=True)";
+
+async function pyScript(rel: string, scriptArgs: string[], tail: number, timeoutMs: number): Promise<WorldRunResult> {
+  return world.run("python", ["-c", PY_IN_ROOT, rel].concat(scriptArgs), { timeoutMs, output: { tail } });
+}
 
 const GIT_ID = ["-c", "user.name=molt", "-c", "user.email=molt213@users.noreply.github.com"];
 const GH_AUTH = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "-c", "credential.interactive=never"];
@@ -399,7 +523,7 @@ const GIT_CHANNELS: { name: string; cfg: string[]; timeoutMs: number }[] = [
 
 async function gitRun(args: string[], tail: number, timeoutMs: number): Promise<WorldRunResult | null> {
   try {
-    return await world.run("git", args, { timeoutMs, output: { tail } });
+    return await world.run("git", ["-C", ROOT].concat(args), { timeoutMs, output: { tail } });
   } catch {
     return null;
   }
@@ -455,7 +579,7 @@ async function pushRound(round: number, changedFiles: string[]): Promise<string>
       break;
     }
   }
-  const mirror = await world.run("python", ["tools/gh_mirror_push.py", "--expect", "molt213/GF-server-private"], { timeoutMs: 240000, output: { tail: 4000 } });
+  const mirror = await pyScript("tools/gh_mirror_push.py", ["--expect", "molt213/GF-server-private"], 4000, 240000);
   const tailText = (mirror.stdout + "\n" + mirror.stderr).trim();
   if (mirror.exitCode === 0 && tailText.includes("status=pushed")) {
     mirrorMode = true;
@@ -479,9 +603,9 @@ interface GateResult {
 }
 
 async function runGate(): Promise<GateResult> {
-  const compile = await world.run("python", ["-m", "compileall", "-q", "server"], { timeoutMs: 300000, output: { tail: 4000 } });
-  const lua = await world.run("python", ["tools/lua_vararg_check.py", "tools/_lua_new/commonaudio_pcall.lua"], { timeoutMs: 120000, output: { tail: 4000 } });
-  const reg = await world.run("python", ["tools/regression_check.py"], { timeoutMs: 600000, output: { tail: 6000 } });
+  const compile = await world.run("python", ["-c", PY_COMPILEALL], { timeoutMs: 300000, output: { tail: 4000 } });
+  const lua = await pyScript("tools/lua_vararg_check.py", ["tools/_lua_new/commonaudio_pcall.lua"], 4000, 120000);
+  const reg = await pyScript("tools/regression_check.py", [], 6000, 600000);
   const parts: string[] = [];
   parts.push("compileall 退出码 " + compile.exitCode + (compile.exitCode === 0 ? "" : "\n" + (compile.stderr || compile.stdout).slice(-2000)));
   parts.push("Lua 变参检查 退出码 " + lua.exitCode + "\n" + (lua.stdout + lua.stderr).trim().slice(-600));
@@ -493,7 +617,7 @@ async function runGate(): Promise<GateResult> {
 async function runEvidence(dir: string): Promise<{ report: HardReport | null; note: string }> {
   let res: WorldRunResult;
   try {
-    res = await world.run("python", ["tools/battle_evidence.py", "--dir", dir, "--json"], { timeoutMs: 120000, output: { tail: 20000 } });
+    res = await pyScript("tools/battle_evidence.py", ["--dir", dir, "--json"], 20000, 120000);
   } catch (e) {
     return { report: null, note: "判读工具没有响应：" + String(e).slice(0, 200) };
   }
@@ -533,7 +657,7 @@ function failuresText(vs: Verdict[], hardFails: string[]): string {
 function verifyAsk(round: number, label: string, missionId: number, dir: string, baselineDir: string): string {
   return [
     "第 " + round + " 轮实机验收，" + label + "（服务端日志里的 mission_id 必须是 " + missionId + "）。",
-    "先读导航手册 docs/BATTLE_NAV_PLAYBOOK.md（别人实测踩通的坐标、走法、局前准备、OCR 用法都在里面），每局开始前按手册「局前准备」把梯队恢复到可出战状态；再按系统说明里的验收单 V0-V8 完整跑一遍（建议：第一局覆盖 V1-V4、V6-V8，第二局走合围走法覆盖 V5）。",
+    "先读导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md（别人实测踩通的坐标、走法、局前准备、OCR 用法都在里面），每局开始前按手册「局前准备」把梯队恢复到可出战状态；再按系统说明里的验收单 V0-V8 完整跑一遍（建议：第一局覆盖 V1-V4、V6-V8，第二局走合围走法覆盖 V5）。",
     "修复前基线证据目录：" + baselineDir + "（noChange 对照用，只看事实）。",
     "本局证据目录：" + dir + "（自己创建；logcat.txt、三份服务端日志的新增部分、ocr.txt、pixels.txt、截图都放这里，文件名按系统说明的约定）。",
     "输出 Verdict：V0-V8 每一项都要有 pass 和原文证据，不许漏项；missionId 填服务端日志里实际读到的关卡 id；evidenceDir 填上面的目录。宁严勿松。",
@@ -543,10 +667,39 @@ function verifyAsk(round: number, label: string, missionId: number, dir: string,
 function recheckAsk(round: number, label: string, missionId: number, dir: string): string {
   return [
     "第 " + round + " 轮独立复测，" + label + "（服务端日志里的 mission_id 必须是 " + missionId + "）。",
-    "前一位验收员判全部通过，但你没看过修复过程、也不要去读他的证据——你的职责是挑毛病。先读导航手册 docs/BATTLE_NAV_PLAYBOOK.md，每局开始前按「局前准备」恢复梯队；再按系统说明里的验收单 V0-V8 独立完整跑一遍。",
+    "前一位验收员判全部通过，但你没看过修复过程、也不要去读他的证据——你的职责是挑毛病。先读导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md，每局开始前按「局前准备」恢复梯队；再按系统说明里的验收单 V0-V8 独立完整跑一遍。",
     "本局证据目录：" + dir + "（自己创建，文件名按系统说明的约定）。",
     "输出 Verdict：每一项都要有 pass 和原文证据；missionId 填实际读到的关卡 id；evidenceDir 填上面的目录。宁严勿松。",
   ].join("\n");
+}
+
+// 普通 1-2 是用户没点名的关：只在两个 1-1 都通过之后抽查一次，确认机制是通用的。
+function spotAsk(round: number, dir: string): string {
+  return [
+    "第 " + round + " 轮通用性抽查，普通 1-2（mission 6；服务端日志里 Mission/combinationInfo 的 mission_id 必须是 6）。普通 1-1 与紧急 1-1 已经由别人验收并通过，这一局是确认机制对别的图也成立，同样从严。",
+    "先读导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md 的「五、mission 6」一节（坐标、镜头平移后的点位、操作坑、局前准备都在里面），每局开始前按「局前准备」把梯队恢复到可出战状态；再按系统说明里的验收单 V0-V8 完整跑一遍（建议：第一局覆盖 V1-V4、V6-V8，第二局走合围走法覆盖 V5）。",
+    "修复前基线证据目录：" + BASE6 + "（noChange 对照用，只看事实）。",
+    "本局证据目录：" + dir + "（自己创建；文件名按系统说明的约定）。",
+    "输出 Verdict：V0-V8 每一项都要有 pass 和原文证据，不许漏项；missionId 填服务端日志里实际读到的关卡 id；evidenceDir 填上面的目录。宁严勿松。",
+  ].join("\n");
+}
+
+function missionLabel(missionId: number): string {
+  if (missionId === 5) return "普通 1-1";
+  if (missionId === 11) return "紧急 1-1";
+  if (missionId === 6) return "普通 1-2（抽查）";
+  return "mission " + missionId;
+}
+
+// 修复手报上来的改动文件，逐个核对真的落在仓库里、并且是本轮改的。
+async function checkChangedFiles(snapDir: string, changedFiles: string[]): Promise<{ ok: boolean; text: string }> {
+  let res: WorldRunResult;
+  try {
+    res = await world.run("python", ["-c", CHECK_CHANGED_PY, ROOT, snapDir, changedFiles.join("|")], { timeoutMs: 60000, output: { tail: 6000 } });
+  } catch (e) {
+    return { ok: false, text: "改动落位检查没有跑起来：" + String(e).slice(0, 200) };
+  }
+  return { ok: res.exitCode === 0, text: (res.stdout + "\n" + res.stderr).trim().slice(-1500) };
 }
 
 function reportRound(round: number, status: string, failed: string, summary: string, clues: string): void {
@@ -573,8 +726,8 @@ const base5 = await agent("开路员·普通", { system: PATHFINDER_SYS }).ask<B
 ].join("\n"));
 report({ round: "基线·普通", status: "未通过", failed: "修复前基线", summary: base5.baseline.slice(0, 160), clues: base5.routes.slice(0, 500) }, "rounds");
 
-phase("开路员踩通紧急 1-1 并记录修复前的表现");
-log("同样在紧急 1-1（mission 6）上踩通并记基线");
+phase("开路员踩通普通 1-2 并记录修复前的表现");
+log("在 mission 6 上踩通并记基线（当时按「紧急 1-1」布置，实测它是普通 1-2；真正的紧急 1-1 = mission 11，稍后补踩）");
 const base6 = await agent("开路员·紧急", { system: PATHFINDER_SYS }).ask<BaselineReport>([
   "前一位开路员已经在普通 1-1 上写好了导航手册 docs/BATTLE_NAV_PLAYBOOK.md——先读它（通用步骤、工具用法直接复用）。你负责 mission 6（紧急 1-1），在当前代码上（还没修）把下面三件事做完，追加进同一份手册的「mission 6」「mission 6 基线」两节：",
   "1) 踩通导航：从主界面进到 1-1 的「紧急」难度、部署、开始作战、回到战役界面，记坐标、OCR 文字、等待秒数（普通 → 紧急怎么切换也要记）。",
@@ -596,13 +749,76 @@ report({ round: "判读工具", status: tool.checks.length > 0 ? "通过" : "未
 const toolReady = tool.checks.length > 0;
 if (!toolReady) lessons.push("判读工具没写成（" + tool.notes.slice(0, 300) + "）：本轮起每轮只有验收员的人工判定，没有日志硬指标交叉核对。");
 
+// 前三个步骤是在「当前目录 = 仓库的上一层」时跑的：产物必须都在仓库里，后面的步骤才找得到。
+const BASE5 = ROOT + "/.tmp/evidence/baseline_m5";
+const BASE6 = ROOT + "/.tmp/evidence/baseline_m6";
+const BASE11 = ROOT + "/.tmp/evidence/baseline_m11";
+const EV = ROOT + "/.tmp/evidence";
+let outsideNote = "";
+async function haltReport(title: string, headline: string, detail: string, rolledBack: string): Promise<WorkflowReport> {
+  const rep: WorkflowReport = {
+    conclusion: headline,
+    findings: lessons.map((l) => ({ where: "修复↔验收循环", what: l.slice(0, 800), evidence: "见各轮验收记录（rounds 面板）", status: "verified" as const, severity: "high" as const })),
+    verified: [],
+    notCovered: [detail, rolledBack, outsideNote, ...pushLog].filter((s) => s.length > 0),
+  };
+  await artifact.markdown("report", [
+    "# " + title,
+    "",
+    "**" + headline + "**",
+    "",
+    "```",
+    detail.slice(0, 4000),
+    "```",
+    "",
+    rolledBack.length > 0 ? "- " + rolledBack : "",
+    outsideNote.length > 0 ? "- " + outsideNote : "",
+    "",
+    "## 各轮一览",
+    "| 轮次 | 结果 | 失败项 | 改动摘要 |",
+    "| --- | --- | --- | --- |",
+    ...roundsLog,
+    "",
+    "## 修复前基线",
+    "- 普通 1-1：" + base5.baseline.slice(0, 1500),
+    "- 普通 1-2：" + base6.baseline.slice(0, 1500),
+    "",
+    "## 推送记录",
+    ...pushLog.map((p) => "- " + p),
+  ].join("\n"), { title: title, description: headline.slice(0, 200), primary: true });
+  return rep;
+}
+
+phase("核对开路产物都在仓库里");
+log("核对导航手册、判读工具与基线证据都在仓库里");
+const loc = await world.run("python", ["-c", RELOCATE_PY, ROOT, OUTER], { timeoutMs: 300000, output: { tail: 3000 } });
+if (loc.exitCode !== 0) {
+  return await haltReport("1-1 战斗修复报告（开路产物不齐）", "开路产物不齐：导航手册、判读工具或基线证据在仓库里和它的上一层目录都找不到，循环停下等人工检查。还没有改任何代码。", "循环在「核对开路产物」处停下。核对命令输出：\n" + (loc.stdout + "\n" + loc.stderr).trim().slice(-1200), "");
+}
+const outsideLeft = (loc.stdout.split("outside_left=").pop() ?? "").split(/\r?\n/)[0];
+if (outsideLeft.length > 0) outsideNote = "仓库的上一层目录里还留有开路产物的副本（收尾时清理）：" + outsideLeft;
+
+phase("开路员踩通紧急 1-1 并记录修复前的表现");
+log("之前把普通 1-2（mission 6）当成了紧急 1-1；现在在真正的紧急 1-1（mission 11）上补踩通并记修复前基线");
+const base11 = await agent("开路员·紧急1-1", { system: PATHFINDER_SYS2 }).ask<BaselineReport>([
+  "前两位开路员已经写好了导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md——先读它：「一、工具」「二、通用导航」直接复用（截图、OCR、像素统计的小工具在 " + ROOT + "/.tmp/nav_m5/ 与 " + ROOT + "/.tmp/nav_m6/；登录与主界面的实测时间线也在里面）。注意：手册里被称作「紧急」的那一节（第五节、mission 6）实测是普通 1-2，不是紧急 1-1。",
+  "你负责真正的紧急 1-1 = mission 11（作战页「紧急」页签 → 第一战役 → 1-1，作战设置显示「1-1 / 进阶训练I / 敌方等级 12」），在当前代码上（还没修）把下面三件事做完，追加进同一份手册的「七、mission 11（紧急 1-1）」「八、mission 11 基线」两节：",
+  "1) 踩通导航：从主界面进到紧急 1-1、部署、开始作战、地图、回到战役界面，记坐标、OCR 文字、等待秒数（普通 / 紧急页签怎么切换也要记；进关以 Mission/combinationInfo 请求体 mission_id=11 为准）。",
+  "2) 摸清本关：点位 id（151~159，共 9 点）、相邻关系、敌军分布、敌方指挥部（win_spot_id=159，带 boss 守军）、胜利条件；地图上每个点位的屏幕坐标（镜头平移会变，记下怎么回到默认镜头）。本关敌军 AI 类型是 3（会主动行动）：如实记录敌方回合里敌军是否移动、移到哪里、有没有演出、会不会攻击我方梯队、攻击时走什么流程（谁发起战斗、结果怎么回写）。给出场景 A（不靠合围、把梯队走到敌方指挥部）与场景 B（摆出合围态势，例如让 159 的相邻点 157、158 都归我方）的具体走法；摆不出合围就写明依据。设法重现「将在下回合被包围占领」提示并记下点位与走法。",
+  "   局前准备必须落实（后面的验收员每轮都要照着做）：手册现有的「局前准备」里，地图内「补给」按钮还没有实测过，而梯队 1 的弹药只够再打两场、梯队 4 弹药为 0。请实测出把梯队弹药 / 口粮 / 人形生命恢复满的可靠办法（优先原版入口：部署界面或梯队面板的补给、一键修复；原版入口走不通再考虑仓库里现成的存档工具，并写明它改了什么），把每一步的坐标、OCR 文字、等待时间写进「局前准备」，并在本关实测连续打两局后仍能照这个办法恢复。梯队状态有变化就更新表格。",
+  "3) 修复前基线：与前两关相同的 V1-V8 判据（见下），证据原文存到 " + BASE11 + "/，手册里用表格列出每项 pass / fail 与一句话表现——只写事实，不写修法建议。",
+  "   V1 敌人可见（敌点位 OCR 读到敌队标识 + 与无守军点位的像素对比）；V2 妖精技能面板（不同妖精的梯队各开一次，与 $SRV/content/player/l1.json 里的妖精比对）；V3 回合过渡（logcat 毫秒时间戳，含敌方回合里敌军行动的演出）；V4 场景 A（走到敌方指挥部 → 结束回合是否立刻结算、endturn_diag.log 与 startEnemyTurn 响应里有没有胜利结果）；V5 场景 B（合围在哪一步结算、客户端提示与实际是否一致）；V6 结算面板 OCR 对照服务端返回（每场战斗后的 BATTLE RESULT 与战役胜利面板都要 OCR）；V7 结束后是否仍「作战中」、重进能否正常部署；V8 全程未捕获异常与 [Error] 日志逐条列出。",
+  "结束时把后台起的 logcat 落盘进程停掉（它会一直占着文件），把客户端杀掉停在标题界面。输出 BaselineReport（所有路径写绝对路径）。",
+].join("\n"));
+report({ round: "基线·紧急1-1", status: "未通过", failed: "修复前基线", summary: base11.baseline.slice(0, 160), clues: base11.routes.slice(0, 500) }, "rounds");
+
 // ================= 修复 ↔ 验收循环 =================
 const MAX_ROUNDS = 150;
 let fixer: Agent = agent("修复手", { system: FIXER_SYS });
 let fixerGen = 1;
 
 // 修复手的会话可能出故障（上下文过长、请求被拒）：换一位新修复手接手，交待它先看历史再继续。
-const HANDOVER = "你是接替前任的新修复手。先用 git log -12 --stat 与 git status --short 了解已经发生的改动，再处理下面的任务。\n";
+const HANDOVER = "你是接替前任的新修复手。仓库根是 " + ROOT + "（Read / Edit / Bash 一律用绝对路径，或先 cd /d/claude/gf/gfserver）；先用 git -C " + ROOT + " log -12 --stat 与 git -C " + ROOT + " status --short 了解已经发生的改动，再处理下面的任务。\n";
 
 function rebuildFixer(round: number, e: unknown): void {
   log("修复手会话出故障（" + String(e).replace(/\s+/g, " ").slice(0, 300) + "），换一位新修复手接手");
@@ -653,7 +869,7 @@ let noEvidenceStreak = 0;
 
 for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   phase("给当前代码拍快照");
-  const snapDir = ".tmp/snap_round" + round;
+  const snapDir = ROOT + "/.tmp/snap_round" + round;
   const snap = await world.run("python", ["-c", SNAP_PY, snapDir], { timeoutMs: 300000, output: { tail: 1000 } });
   if (snap.exitCode !== 0) {
     // 没有快照就没法在门禁红时回滚——不允许在没有保险绳的情况下改代码。
@@ -671,13 +887,29 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
 
   phase("修复手按根因清单改代码");
   const intro = round === 1
-    ? "修复前基线已经由开路员在两关上实测记录：普通 1-1 见 " + base5.evidenceDir + "，紧急 1-1 见 " + base6.evidenceDir + "；导航手册 " + base5.playbookPath + "。基线摘要（普通）：" + base5.baseline.slice(0, 2500) + "\n基线摘要（紧急）：" + base6.baseline.slice(0, 2500) + "\n地图事实（普通）：" + base5.mapFacts.slice(0, 1500) + "\n地图事实（紧急）：" + base6.mapFacts.slice(0, 1500)
+    ? "修复前基线已经由开路员在三个关卡上实测记录：普通 1-1 见 " + BASE5 + "，紧急 1-1 见 " + BASE11 + "，普通 1-2（通用性抽查关）见 " + BASE6 + "；导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md（证据目录里的相对路径都以 " + ROOT + " 为基准）。基线摘要（普通 1-1）：" + base5.baseline.slice(0, 2500) + "\n基线摘要（紧急 1-1）：" + base11.baseline.slice(0, 3000) + "\n基线摘要（普通 1-2）：" + base6.baseline.slice(0, 2000) + "\n地图事实（普通 1-1）：" + base5.mapFacts.slice(0, 1500) + "\n地图事实（紧急 1-1）：" + base11.mapFacts.slice(0, 1500) + "\n走法与敌方回合实测（紧急 1-1）：" + base11.routes.slice(0, 2000)
     : "上一轮实机验收没通过，失败详情：" + lastFailures;
-  const fix = await fixerFix(round, [
+  let fix = await fixerFix(round, [
     "第 " + round + " 轮修复。本轮只改代码、不部署（修法审查与回归门通过之后，工作流会再叫你部署）。",
     intro,
-    "按系统说明里的任务清单与工作顺序，做一个主题、做透。改完跑自检（py_compile、改过 Lua 必跑 lua_vararg_check）。汇报 FixReport：changes / generality / changedFiles / selfCheck / expectsFix；generality 里对每个撤销的热修说明原生恢复后当初的报错是否复现、根因与修法。",
+    "按系统说明里的任务清单与工作顺序，做一个主题、做透。改完跑自检（py_compile、改过 Lua 必跑 lua_vararg_check；自检命令要在仓库根 " + ROOT + " 下跑）。汇报 FixReport：changes / generality / changedFiles / selfCheck / expectsFix；changedFiles 写仓库根相对路径、只列真正改过的文件；generality 里对每个撤销的热修说明原生恢复后当初的报错是否复现、根因与修法。",
   ].join("\n"));
+
+  // 修复手报的文件必须真的落在仓库里、并且是本轮改的：改到仓库外的同名目录会造成「设备上部署了、仓库里没留底、门禁红时也回滚不了」。
+  let placed = await checkChangedFiles(snapDir, fix.changedFiles);
+  if (!placed.ok) {
+    log("第 " + round + " 轮：修复手报的改动没有落在仓库里（或不是本轮改的），退回核对一次");
+    fix = await fixerFix(round, "工作流逐个核对你报的改动文件，发现它们没有落在仓库 " + ROOT + " 里、或者不是本轮改的（文件修改时间早于本轮开头的快照）：\n" + placed.text + "\n常见原因：你的当前目录是仓库的上一层 " + OUTER + "，把 server / tools / docs / .tmp 写到了那里。请逐个检查真实位置——写错地方的，用 Write / Edit 在 " + ROOT + "/… 下重新落一遍（内容照旧，仓库外的副本先留着），确认仓库里的文件确实是本轮的新内容，再重新汇报真正改过的文件清单（仓库根相对路径）。仍然只改不部署。\n" + intro);
+    placed = await checkChangedFiles(snapDir, fix.changedFiles);
+  }
+  if (!placed.ok) {
+    const rb = await world.run("python", ["-c", RESTORE_PY, snapDir], { timeoutMs: 300000, output: { tail: 1000 } });
+    const why = "第 " + round + " 轮修复手报的改动两次核对都没有落在仓库 " + ROOT + " 里（或不是本轮改的），已回滚本轮改动并停止。设备上没有部署过本轮代码。核对输出：" + placed.text;
+    lessons.push(why);
+    reportRound(round, "门禁回滚", "改动没有落在仓库里", fix.changes, placed.text.slice(0, 500));
+    roundsLog.push("| " + round + " | 门禁回滚 | 改动没有落在仓库里 | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
+    return await haltReport("1-1 战斗修复报告（改动没有落在仓库里）", "第 " + round + " 轮修复手报的改动两次核对都没有落在仓库 " + ROOT + " 里（或不是本轮改的），已回滚本轮改动并停止；设备上没有部署过本轮代码。", "修复手第二次汇报的改动清单：" + fix.changedFiles.join("、") + "\n核对输出：\n" + placed.text, rb.exitCode === 0 ? "回滚：" + rb.stdout.trim() : "回滚出错：" + (rb.stderr || rb.stdout).slice(-300));
+  }
 
   phase("请审查员检查修法有没有偷工减料");
   let approved = false;
@@ -686,7 +918,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
     const suffix = attempt === 1 ? "" : attempt === 2 ? "二审" : "三审";
     const rv = await agent("第" + round + "轮修法审查员" + suffix, { system: REVIEWER_SYS }).ask<Review>(
       "第 " + round + " 轮修法审查。修复手说本轮改了：" + fix.changes.slice(0, 3000) + "\n他声称的通用性与撤销说明：" + fix.generality.slice(0, 3000) + "\n文件清单：" + fix.changedFiles.join("、") +
-      "\n请读工作区里本轮的全部改动（git diff 与新文件），逐条对照系统说明里的违规形态与改动范围，输出 Review。",
+      "\n请读仓库 " + ROOT + " 里本轮的全部改动（git -C " + ROOT + " diff 与新文件；文件清单里的每个文件都要真的在仓库里、是本轮改的），逐条对照系统说明里的违规形态与改动范围，输出 Review。",
     );
     approved = rv.approved;
     violations = rv.violations;
@@ -741,7 +973,8 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
       "",
       "## 修复前基线",
       "- 普通 1-1：" + base5.baseline.slice(0, 1500),
-      "- 紧急 1-1：" + base6.baseline.slice(0, 1500),
+      "- 紧急 1-1：" + base11.baseline.slice(0, 1500),
+      "- 普通 1-2：" + base6.baseline.slice(0, 1500),
       "",
       "## 推送记录",
       ...(pushLog.length ? pushLog.map((p) => "- " + p) : ["- 还没有推送"]),
@@ -757,7 +990,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   let deploy: DeployReport = { ok: false, evidence: "" };
   for (let attempt = 1; attempt <= 2 && !deploy.ok; attempt++) {
     deploy = await fixerDeploy(round, attempt === 1
-      ? "修法审查与回归门都通过了，改动也已提交留底。现在按部署 SOP 把本轮改动部署到设备（Python 改了就推 Python；Lua 改了就重新生成热修包并推那四个文件；然后重启服务端），并自证：每个改动文件双端 sha256 一致、服务端 8080 / 8443 双端口在监听、改过 Lua 时设备端清单已更新。输出 DeployReport。"
+      ? "修法审查与回归门都通过了，改动也已提交留底。现在按部署 SOP 把本轮改动部署到设备（源文件都在仓库 " + ROOT + " 下；Python 改了就推 Python；Lua 改了就重新生成热修包并推那四个文件；然后重启服务端），并自证：每个改动文件双端 sha256 一致、服务端 8080 / 8443 双端口在监听、改过 Lua 时设备端清单已更新。输出 DeployReport。"
       : "上一次部署没有自证通过：" + deploy.evidence.slice(0, 2000) + "\n请查清原因（adb 连接、文件路径、权限、服务端启动日志），修好再部署一次，输出 DeployReport。");
   }
   if (!deploy.ok) {
@@ -770,30 +1003,31 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
 
   phase("独立验收员实机打普通 1-1");
   log("第 " + round + " 轮：验收员另起一人，实机打普通 1-1");
-  const dir5 = ".tmp/evidence/r" + round + "_m5";
-  const dir6 = ".tmp/evidence/r" + round + "_m6";
-  const dir5r = ".tmp/evidence/r" + round + "_m5_recheck";
-  const dir6r = ".tmp/evidence/r" + round + "_m6_recheck";
-  const r5 = await verifyOne("第" + round + "轮验收员·普通", verifyAsk(round, "普通 1-1", 5, dir5, ".tmp/evidence/baseline_m5"));
+  const dir5 = EV + "/r" + round + "_m5";
+  const dir11 = EV + "/r" + round + "_m11";
+  const dir6 = EV + "/r" + round + "_m6";
+  const dir5r = EV + "/r" + round + "_m5_recheck";
+  const dir11r = EV + "/r" + round + "_m11_recheck";
+  const r5 = await verifyOne("第" + round + "轮验收员·普通", verifyAsk(round, "普通 1-1", 5, dir5, BASE5));
   let v5: Verdict | null = r5.v;
-  let v6: Verdict | null = null;
+  let v11: Verdict | null = null;
   if (v5 !== null && v5.pass) {
     phase("独立验收员实机打紧急 1-1");
-    const r6 = await verifyOne("第" + round + "轮验收员·紧急", verifyAsk(round, "紧急 1-1", 6, dir6, ".tmp/evidence/baseline_m6"));
-    v6 = r6.v;
+    const r11 = await verifyOne("第" + round + "轮验收员·紧急", verifyAsk(round, "紧急 1-1", 11, dir11, BASE11));
+    v11 = r11.v;
   }
 
   // 判读用工作流指定的证据目录（不采信验收员自报的路径）；验收没拿到结果时也照跑，目录不存在会记进 skipped。
   phase("用判读工具交叉核对日志");
   const hard5 = await runEvidence(dir5);
-  const hard6 = await runEvidence(dir6);
-  const hardFails: string[] = hardFailures(hard5.report).concat(hardFailures(hard6.report));
+  const hard11 = await runEvidence(dir11);
+  const hardFails: string[] = hardFailures(hard5.report).concat(hardFailures(hard11.report));
   const hardNotes: string[] = [];
   if (hard5.note.length > 0) hardNotes.push("普通：" + hard5.note);
-  if (hard6.note.length > 0) hardNotes.push("紧急：" + hard6.note);
-  const wrongMission = (v5 !== null && v5.missionId !== 5) || (v6 !== null && v6.missionId !== 6);
+  if (hard11.note.length > 0) hardNotes.push("紧急：" + hard11.note);
+  const wrongMission = (v5 !== null && v5.missionId !== 5) || (v11 !== null && v11.missionId !== 11);
 
-  if (v5 === null || (v5.pass && v6 === null)) {
+  if (v5 === null || (v5.pass && v11 === null)) {
     noEvidenceStreak++;
     const why = v5 === null ? r5.error : "紧急 1-1 那一关的验收请求没有结果";
     log("第 " + round + " 轮：验收没有拿到结果，本轮记未通过：" + why);
@@ -814,33 +1048,48 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
     continue;
   }
 
-  const verdicts = v6 === null ? [v5] : [v5, v6];
+  const verdicts = v11 === null ? [v5] : [v5, v11];
   const failedNames: string[] = [];
   for (const v of verdicts) {
-    for (const c of failedItems(v)) failedNames.push((v.missionId === 6 ? "紧急：" : "普通：") + c.item);
+    for (const c of failedItems(v)) failedNames.push((v.missionId === 11 ? "紧急：" : "普通：") + c.item);
   }
   if (hardFails.length > 0) failedNames.push("日志硬指标：" + hardFails.join("；").slice(0, 600));
-  if (wrongMission) failedNames.push("进错了关卡（普通应为 5、紧急应为 6，实际见 missionId）");
-  if (v5.pass && v6 !== null && v6.pass && hardFails.length === 0 && !wrongMission) {
+  if (wrongMission) failedNames.push("进错了关卡（普通 1-1 应为 5、紧急 1-1 应为 11，实际见 missionId）");
+  if (v5.pass && v11 !== null && v11.pass && hardFails.length === 0 && !wrongMission) {
     phase("请另一位验收员独立复测普通 1-1");
     const rc5 = await verifyOne("第" + round + "轮复核员·普通", recheckAsk(round, "普通 1-1", 5, dir5r));
     let c5: Verdict | null = rc5.v;
-    let c6: Verdict | null = null;
+    let c11: Verdict | null = null;
     let rcError = c5 === null ? rc5.error : "";
     if (c5 !== null && c5.pass) {
       phase("请另一位验收员独立复测紧急 1-1");
-      const rc6 = await verifyOne("第" + round + "轮复核员·紧急", recheckAsk(round, "紧急 1-1", 6, dir6r));
-      c6 = rc6.v;
-      if (c6 === null) rcError = rc6.error;
+      const rc11 = await verifyOne("第" + round + "轮复核员·紧急", recheckAsk(round, "紧急 1-1", 11, dir11r));
+      c11 = rc11.v;
+      if (c11 === null) rcError = rc11.error;
     }
-    if (c5 !== null && c5.pass && c6 !== null && c6.pass && c5.missionId === 5 && c6.missionId === 6) {
-      const reHard = hardFailures((await runEvidence(dir5r)).report).concat(hardFailures((await runEvidence(dir6r)).report));
+    if (c5 !== null && c5.pass && c11 !== null && c11.pass && c5.missionId === 5 && c11.missionId === 11) {
+      const reHard = hardFailures((await runEvidence(dir5r)).report).concat(hardFailures((await runEvidence(dir11r)).report));
       if (reHard.length === 0) {
-        confirmed = [c5, c6];
-        finalRound = round;
-        reportRound(round, "复核通过", "无", fix.changes, "普通与紧急 1-1 均经独立验收与独立复测通过");
-        roundsLog.push("| " + round + " | 复核通过 | 无 | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
-        break;
+        // 用户点名的两个关卡都过了两轮独立验收。最后在普通 1-2 上抽查一次，确认机制是通用的、不是只对这两张图成立。
+        phase("在普通 1-2 上抽查机制是否通用");
+        log("第 " + round + " 轮：普通 1-1 与紧急 1-1 均通过独立验收与复测，最后在普通 1-2（mission 6）上做通用性抽查");
+        const spot = await verifyOne("第" + round + "轮抽查员·普通1-2", spotAsk(round, dir6));
+        const v6 = spot.v;
+        const hard6 = hardFailures((await runEvidence(dir6)).report);
+        if (v6 !== null && v6.pass && v6.missionId === 6 && hard6.length === 0) {
+          confirmed = [c5, c11, v6];
+          finalRound = round;
+          reportRound(round, "复核通过", "无", fix.changes, "普通 1-1 与紧急 1-1 均经独立验收与独立复测通过，普通 1-2 上的通用性抽查也通过");
+          roundsLog.push("| " + round + " | 复核通过 | 无 | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
+          break;
+        }
+        const spotFailed: string[] = v6 === null ? ["抽查请求没拿到结果：" + spot.error] : failedItems(v6).map((c) => "普通 1-2：" + c.item).concat(hard6);
+        lessons.push("第 " + round + " 轮：普通 1-1 与紧急 1-1 都通过了验收与复测，但普通 1-2 上的通用性抽查没过。" + (v6 === null ? "" : v6.clues.slice(0, 600)) + (hard6.length > 0 ? " 日志硬指标：" + hard6.join("；").slice(0, 600) : ""));
+        lastFailures = JSON.stringify({ note: "上一轮普通 1-1 与紧急 1-1 都已通过两轮独立验收，但普通 1-2（mission 6）抽查没过——机制还不够通用。接着修的时候不许破坏已经通过的两个 1-1", failed: spotFailed.slice(0, 20), clues: v6 === null ? "" : v6.clues.slice(0, 1200), evidenceDir: dir6 });
+        reportRound(round, "未通过", "普通 1-2 抽查：" + spotFailed.join("；").slice(0, 300), fix.changes, v6 === null ? spot.error : v6.clues);
+        roundsLog.push("| " + round + " | 未通过 | 普通 1-2 抽查：" + spotFailed.join("；").slice(0, 200).replace(/\|/g, "/") + " | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
+        noEvidenceStreak = 0;
+        continue;
       }
       lastFailures = JSON.stringify({ note: "验收与复测都判通过，但复测证据的日志硬指标没过", hard: reHard });
       reportRound(round, "未通过", "复测的日志硬指标", fix.changes, reHard.join("；"));
@@ -848,12 +1097,12 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
       noEvidenceStreak = 0;
       continue;
     }
-    const rechecked = [c5, c6].filter((x): x is Verdict => x !== null);
+    const rechecked = [c5, c11].filter((x): x is Verdict => x !== null);
     const reFail: string[] = [];
     for (const v of rechecked) {
-      for (const c of failedItems(v)) reFail.push((v.missionId === 6 ? "紧急：" : "普通：") + c.item);
+      for (const c of failedItems(v)) reFail.push((v.missionId === 11 ? "紧急：" : "普通：") + c.item);
     }
-    lessons.push("第 " + round + " 轮：两位验收员都判通过，但独立复测没过。" + (rcError.length > 0 ? "复测请求错误：" + rcError + " " : "") + (c5 !== null ? c5.clues.slice(0, 600) : "") + (c6 !== null ? " 紧急：" + c6.clues.slice(0, 600) : ""));
+    lessons.push("第 " + round + " 轮：两位验收员都判通过，但独立复测没过。" + (rcError.length > 0 ? "复测请求错误：" + rcError + " " : "") + (c5 !== null ? c5.clues.slice(0, 600) : "") + (c11 !== null ? " 紧急：" + c11.clues.slice(0, 600) : ""));
     lastFailures = JSON.stringify({
       note: "上一轮验收判通过但独立复测没过，以复测的失败为准",
       recheck: rechecked.map((v) => ({ missionId: v.missionId, failed: failedItems(v).map((c) => ({ item: c.item, evidence: c.evidence.slice(0, 600) })), clues: v.clues.slice(0, 1200), evidenceDir: v.evidenceDir })),
@@ -861,7 +1110,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
     });
     reportRound(round, "未通过", reFail.join("；") || "复测请求没拿到结果", fix.changes, rcError);
     roundsLog.push("| " + round + " | 未通过 | 复测：" + (reFail.join("；") || "没拿到结果").slice(0, 200).replace(/\|/g, "/") + " | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
-    noEvidenceStreak = (c5 === null && c6 === null) ? noEvidenceStreak + 1 : 0;
+    noEvidenceStreak = (c5 === null && c11 === null) ? noEvidenceStreak + 1 : 0;
     continue;
   }
 
@@ -883,7 +1132,7 @@ if (confirmed === null) {
       "每轮修法审查（独立审查员读 diff 对照修法禁令）",
       "每轮回归门：python -m compileall -q server + tools/lua_vararg_check.py + tools/regression_check.py（必须 0 失败），红了回滚",
       "每轮部署自证：双端 sha256 + 服务端 8080/8443 双端口",
-      "每轮两位独立验收员分别在普通 1-1（mission 5）与紧急 1-1（mission 6）按 V0-V8 实机验收，带 logcat / 服务端日志 / OCR / 像素证据",
+      "每轮两位独立验收员分别在普通 1-1（mission 5）与紧急 1-1（mission 11）按 V0-V8 实机验收，带 logcat / 服务端日志 / OCR / 像素证据",
       toolReady ? "每轮用 tools/battle_evidence.py 对验收证据做日志硬指标交叉核对" : "",
     ].filter((s) => s.length > 0),
     notCovered: [
@@ -908,7 +1157,8 @@ if (confirmed === null) {
     "",
     "## 修复前基线",
     "- 普通 1-1：" + base5.baseline.slice(0, 1500),
-    "- 紧急 1-1：" + base6.baseline.slice(0, 1500),
+    "- 紧急 1-1：" + base11.baseline.slice(0, 1500),
+    "- 普通 1-2：" + base6.baseline.slice(0, 1500),
     "",
     "## 推送记录",
     ...(pushLog.length ? pushLog.map((p) => "- " + p) : ["- 还没有推送"]),
@@ -920,11 +1170,13 @@ if (confirmed === null) {
 phase("清理截图与临时文件");
 log("第 " + finalRound + " 轮通过独立复测，清理临时产物后交付");
 const clean = await agent("清道夫").ask<CleanReport>(
-  "战斗链路修复已于第 " + finalRound + " 轮通过独立实机复测。请清理临时产物：每个文件先用 ls -l 记录字节数，再删除。范围：\n" +
-  "1) 宿主 D:/claude/gf/gfserver/.tmp/evidence/ 整个目录、.tmp/snap_round*/ 整个目录、.tmp/shots/（实际存在什么删什么）；\n" +
-  "2) 设备端残留的临时截图（adb shell ls /sdcard/*.png 看到就删；adb = D:/android-sdk/platform-tools/adb.exe，Git Bash 里先 export MSYS2_ARG_CONV_EXCL='*'）；\n" +
-  "3) 宿主 Git Bash /tmp/ 下本 workflow 留下的 gfsrv_*.png、*.log 之类，实际存在才删。\n" +
-  "禁止删除：.tmp/capture_fix_loop.dwf.ts（workflow 脚本本身）、.tmp/.mimosa 与 .tmp/.zcode、.tmp/gate_baseline.txt、server/、docs/、tools/、server/data/cdn/。\n" +
+  "战斗链路修复已于第 " + finalRound + " 轮通过独立实机复测。请清理临时产物：每个文件 / 目录先用 ls -l 或 du -sb 记录路径与字节数，再删除。范围：\n" +
+  "1) 仓库里的临时目录（绝对路径，实际存在什么删什么）：" + ROOT + "/.tmp/evidence/、" + ROOT + "/.tmp/snap_round*/、" + ROOT + "/.tmp/nav_m5/、" + ROOT + "/.tmp/nav_m6/、" + ROOT + "/.tmp/nav_m11/（如果有）、" + ROOT + "/.tmp/be_selftest/、" + ROOT + "/.tmp/shots/；\n" +
+  "2) 仓库上一层目录里本次工作流留下的副本：" + OUTER + "/.tmp/evidence、" + OUTER + "/.tmp/nav_m5、" + OUTER + "/.tmp/nav_m6、" + OUTER + "/.tmp/be_selftest、" + OUTER + "/.tmp/snap_round*（实际存在才删；" + OUTER + "/.tmp 下其它历史文件一律不动）。" + outsideNote + "\n" +
+  "3) 设备端残留的临时截图与录屏（adb shell ls /sdcard/ 看到 *.png、*.mp4 这类本次留下的临时文件就删；adb = D:/android-sdk/platform-tools/adb.exe，Git Bash 里先 export MSYS2_ARG_CONV_EXCL='*'）；\n" +
+  "4) 宿主 Git Bash /tmp/ 下本 workflow 留下的 gfsrv_*.png、*.log 之类，实际存在才删；\n" +
+  "5) 宿主上残留的 adb logcat 采集进程（开路员后台落盘用的：tasklist 里命令行是 adb … logcat 的那个）一并结束——不要动 adb server（命令行含 fork-server 的那个）。\n" +
+  "禁止删除：" + ROOT + "/.tmp/capture_fix_loop.dwf.ts（workflow 脚本本身）、" + ROOT + "/.tmp/.mimosa 与 " + ROOT + "/.tmp/.zcode、server/、docs/、tools/、server/data/cdn/。\n" +
   "输出 CleanReport（removed 带字节数、kept 说明保留原因）。",
 );
 report({ round: "收尾", status: "清理完成", failed: "无", summary: "共清理 " + clean.totalBytes + " 字节" }, "rounds");
@@ -932,10 +1184,10 @@ report({ round: "收尾", status: "清理完成", failed: "无", summary: "共�
 const md = [
   "# 1-1 战斗链路修复报告",
   "",
-  "**结论：普通 1-1（mission 5）与紧急 1-1（mission 6）在第 " + finalRound + " 轮通过独立实机验收，并经另一位验收员独立复测确认。** 临时产物已清理，共 " + clean.totalBytes + " 字节。",
+  "**结论：普通 1-1（mission 5）与紧急 1-1（mission 11）在第 " + finalRound + " 轮通过独立实机验收，并经另一位验收员独立复测确认；普通 1-2（mission 6）上的通用性抽查也通过。** 临时产物已清理，共 " + clean.totalBytes + " 字节。",
   "",
-  "## 用户口径对照（两关的独立复测结果）",
-  ...confirmed.map((v) => "### " + (v.missionId === 5 ? "普通 1-1" : "紧急 1-1") + "（mission_id " + v.missionId + "）\n" + v.checks.map((c) => "- **" + c.item + "** " + (c.pass ? "通过" : "未通过") + "：" + c.evidence.replace(/\n/g, " / ").slice(0, 500)).join("\n")),
+  "## 用户口径对照（独立复测与抽查的结果）",
+  ...confirmed.map((v) => "### " + missionLabel(v.missionId) + "（mission_id " + v.missionId + "）\n" + v.checks.map((c) => "- **" + c.item + "** " + (c.pass ? "通过" : "未通过") + "：" + c.evidence.replace(/\n/g, " / ").slice(0, 500)).join("\n")),
   "",
   "## 各轮一览",
   "| 轮次 | 结果 | 失败项 | 改动摘要 |",
@@ -947,7 +1199,8 @@ const md = [
   "",
   "## 修复前基线",
   "- 普通 1-1：" + base5.baseline.slice(0, 1500),
-  "- 紧急 1-1：" + base6.baseline.slice(0, 1500),
+  "- 紧急 1-1：" + base11.baseline.slice(0, 1500),
+  "- 普通 1-2：" + base6.baseline.slice(0, 1500),
   "",
   "## 推送记录",
   ...(pushLog.length ? pushLog.map((p) => "- " + p) : ["- 没有推送记录"]),
@@ -956,24 +1209,25 @@ const md = [
   "## 清理清单（共 " + clean.totalBytes + " 字节）",
   ...clean.removed.slice(0, 60).map((r) => "- " + r.path + "（" + r.bytes + " B）"),
   ...(clean.kept.length ? ["**保留：**"].concat(clean.kept.map((k) => "- " + k)) : []),
+  ...(outsideNote.length > 0 ? ["", "**备注：** " + outsideNote] : []),
 ].join("\n");
 await artifact.markdown("report", md, {
   title: "1-1 战斗修复报告",
-  description: "普通与紧急 1-1 在第 " + finalRound + " 轮通过独立实机验收与复测；各轮改动、口径对照、推送记录与清理清单都在这里。",
+  description: "普通 1-1（mission 5）与紧急 1-1（mission 11）在第 " + finalRound + " 轮通过独立实机验收与复测，并在普通 1-2 上做了通用性抽查；各轮改动、口径对照、推送记录与清理清单都在这里。",
   primary: true,
 });
 
 const result: WorkflowReport = {
   conclusion:
-    "普通 1-1（mission 5）与紧急 1-1（mission 6）的战斗链路在第 " + finalRound +
-    " 轮通过独立实机验收，并由另一位验收员独立复测确认。" + (toolReady ? "每轮都有日志硬指标交叉核对。" : "") +
+    "普通 1-1（mission 5）与紧急 1-1（mission 11）的战斗链路在第 " + finalRound +
+    " 轮通过独立实机验收，并由另一位验收员独立复测确认；普通 1-2（mission 6）上的通用性抽查也通过。" + (toolReady ? "每轮都有日志硬指标交叉核对。" : "") +
     (pendingPush > 0 ? "有 " + pendingPush + " 轮提交没推到私有库，本地已留底。" : "各轮改动都已推送到私有库。") +
     "临时产物已清理 " + clean.totalBytes + " 字节。请实机复验。",
   findings: [
     {
       where: "第 " + finalRound + " 轮",
       what: "最终通过验收的改动：" + roundsLog.filter((l) => l.indexOf("| " + finalRound + " |") >= 0).join(" ").slice(0, 1200),
-      evidence: "独立复测：" + confirmed.map((v) => (v.missionId === 5 ? "普通" : "紧急") + " " + v.checks.filter((c) => !c.pass).length + " 项未通过 / 共 " + v.checks.length + " 项").join("；"),
+      evidence: "独立复测与抽查：" + confirmed.map((v) => missionLabel(v.missionId) + " " + v.checks.filter((c) => !c.pass).length + " 项未通过 / 共 " + v.checks.length + " 项").join("；"),
       status: "verified",
       severity: "high",
     },
@@ -983,19 +1237,21 @@ const result: WorkflowReport = {
     "每轮修法审查：独立审查员读 diff，逐条对照「禁止跳过 / 置空 / 直接调用」等违规形态",
     "每轮回归门：python -m compileall -q server + tools/lua_vararg_check.py + tools/regression_check.py（必须 0 失败），红了回滚本轮",
     "每轮部署自证：双端 sha256 + 服务端 8080/8443 双端口",
-    "每轮实机验收：两位独立验收员分别在普通 1-1 与紧急 1-1 按 V0-V8 走完整流程，带 logcat 毫秒时间线、服务端日志、OCR、像素统计证据",
-    "最终一轮另有两位独立复测（没看过修复过程）",
+    "每轮实机验收：两位独立验收员分别在普通 1-1（mission 5）与紧急 1-1（mission 11）按 V0-V8 走完整流程，带 logcat 毫秒时间线、服务端日志、OCR、像素统计证据",
+    "最终一轮另有两位独立复测（没看过修复过程），以及普通 1-2（mission 6）上的一次通用性抽查",
+    "每轮改动落位核对：修复手报的每个改动文件都必须真的在仓库里、并且是本轮改的",
     toolReady ? "每轮用 tools/battle_evidence.py 对验收证据做日志硬指标交叉核对（结束回合 / 敌方回合开始不带胜利结果、结算后没有再点终止作战、胜利只在回合开始结算、合围先于判胜）" : "",
-    "修复前基线：两位开路员在未修代码上实测并写成导航手册 " + base5.playbookPath,
+    "修复前基线：三位开路员在未修代码上实测（普通 1-1、普通 1-2、紧急 1-1）并写成导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md",
     "推送私有库 molt213/GF-server-private：" + pushLog.filter((p) => p.indexOf("失败") < 0).length + " 次成功" + (mirrorMode ? "（github.com 不通，走的是 GitHub API 镜像；本地 main 与远端历史已分叉，内容一致）" : ""),
   ].filter((s) => s.length > 0),
   notCovered: [
-    "只验收了 1-1 的两个难度（普通 / 紧急）；机制按通用实现，其它关卡没有逐关实机验收",
+    "只验收了普通 1-1、紧急 1-1，以及抽查的普通 1-2；机制按通用实现，其它关卡没有逐关实机验收",
     "夜战图（例如 mission 90001）本轮没有验收",
     toolReady ? "" : "判读工具没写成，没有日志硬指标交叉核对",
     pendingPush > 0 ? "有 " + pendingPush + " 轮的提交没能推到私有库（本地已提交留底）" : "",
     "子代理不能看图：画面类验收项（敌队标识、面板词条）靠 OCR 与像素统计判定，不是人眼确认——仍需你实机过目",
     ...pushLog.filter((p) => p.indexOf("失败") >= 0),
+    ...(outsideNote.length > 0 ? [outsideNote] : []),
   ].filter((s) => s.length > 0),
 };
 return result;
