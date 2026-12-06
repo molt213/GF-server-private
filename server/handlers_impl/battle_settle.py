@@ -10,6 +10,7 @@ import state
 
 from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
 from .common import _ensure_plain_ack, _arg_int, _package, _grant_package, mails_content, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR
+from .battle import _battle_settle_log
 
 
 # ---------------------------------------------------------------- 任务胜负/结算（CBT-01..06）
@@ -1726,7 +1727,7 @@ def _grant_mission_rewards(d, mid, now):
     return granted
 
 
-def _settle_mission_win(mid, ctx):
+def _settle_mission_win(mid, ctx, endpoint=""):
     """胜利结算：经验入账（指挥官/枪/妖精/全局经验）+ mission 行升榜。"""
     # 积分关：结算定分——重算一次并把最终分写进 ctx（下方 _mission_exp/
     # payload/mission_with_user_info.type5_score 累加都用这个口径）。
@@ -1844,12 +1845,14 @@ def _settle_mission_win(mid, ctx):
                  % (mid, rank, exp.get("user_exp"), exp.get("free_exp")))
     payload = _mission_payload(mid, "win", ctx, exp=exp, rank=rank,
                                gun_rows=gun_rows, fairy_rows=fairy_rows)
+    _battle_settle_log("win", mid, endpoint, [], "win_rank_%s_%s"
+                       % (rank, (ctx or {}).get("reason") or ""))
     _remember_mission_result(mid, "win", payload)
     _finish_battle(mid)
     return payload
 
 
-def _settle_mission_lose(mid, ctx):
+def _settle_mission_lose(mid, ctx, endpoint=""):
     """失败结算：只 counter+1；不加经验、不加 win_counter、不升榜。"""
     def apply(d):
         row = _mission_user_row(d, mid)
@@ -1859,12 +1862,14 @@ def _settle_mission_lose(mid, ctx):
     state.mutate(apply, "Mission/lose mid=%s reason=%s"
                  % (mid, (ctx or {}).get("reason")))
     payload = _mission_payload(mid, "lose", ctx or {})
+    _battle_settle_log("lose", mid, endpoint, [],
+                       "lose_%s" % ((ctx or {}).get("reason") or ""))
     _remember_mission_result(mid, "lose", payload)
     _finish_battle(mid)
     return payload
 
 
-def _attach_mission_result(resp, uid=None):
+def _attach_mission_result(resp, uid=None, endpoint=""):
     """给 startTurn/startEnemyTurn/endEnemyTurn/teamMove 的响应挂结算块。
 
     结算对象之外**必须在响应顶层补齐** `win_type_ids` / `guns`：
@@ -1887,9 +1892,9 @@ def _attach_mission_result(resp, uid=None):
     gun_ids = [str(x) for x in (_BATTLE.get("battle_gun_ids") or [])]
     _turn_before = _BATTLE.get("turn")
     if kind == "win":
-        payload = _settle_mission_win(mid, ctx)
+        payload = _settle_mission_win(mid, ctx, endpoint)
     else:
-        payload = _settle_mission_lose(mid, ctx)
+        payload = _settle_mission_lose(mid, ctx, endpoint)
     resp["mission_win_result" if kind == "win" else "mission_lose_result"] = payload
     try:
         resp.update(_abort_top_level_keys(payload, gun_ids))
@@ -3561,7 +3566,7 @@ def mission_start_other_side_turn(uid, req):
     # 副本；这里同样只改内存态，不落盘、不推进回合号）。
     # 第三方回合不读 change_belong*（本路由无 typed 类），故这两个键在此
     # 仅作同族兼容下发，真实归属仍以 spot_act_info 为准。
-    _enemy_hit, _friendly_hit = _settle_surround(mid)
+    _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startOtherSideTurn")
     return {"change_belong1": ({str(_s): 1 for _s in _friendly_hit}
                                if _friendly_hit else []),
             "change_belong2": ({str(_s): 2 for _s in _enemy_hit}
@@ -4633,6 +4638,10 @@ def mission_start(uid, req):
               flush=True)
     except Exception as _e:  # 诊断日志绝不能打断业务
         print("[battle] startMission diag error: %s" % _e, flush=True)
+    # T0 可观测性：进关一行（endpoint 固定 Mission/startMission，spots=本图
+    # 实际下发的点位行；不改变响应内容）。
+    _battle_settle_log("start", mid, "Mission/startMission",
+                       [r.get("spot_id") for r in rows], "-")
     # night_spots：**special_type==1 任务的唯一 SpotAction 来源**（见 _night_spots）。
     # 夜战（specialType==1）即使没有己方梯队也必须给全图点位；白天图客户端忽略；
     # special_type=9 剧情点**绝不能**套夜战模板（否则就是空夜战图）。
@@ -4714,12 +4723,12 @@ def mission_start_turn(uid, req):
     # 兜底结算一次占领（plan 3.3）：客户端可能在 endTurn 之后才补报移动，
     # 这里保证开局/续战时的己方点位归属也能落成 1。
     mid = int(_BATTLE.get("mission_id") or 0)
-    changed = _settle_spot_capture(mid)
+    changed = _settle_spot_capture(mid, "Mission/startTurn")
     # 回合开始合围结算（GFL 规则「合围=回合开始全邻易手（敌优先）」）；
     # 我方合围可夺取敌方据点（2→1 包围占领）。易手结果随 change_belong
     # 下发（RequestStartTurnHandle 0x20c6c34 → AnalysisDaySpot → UpdateColor
     # 重画 + 「包围占领胜利」演出），并写 captured_spots 供判胜。
-    _enemy_hit, _friendly_hit = _settle_surround(mid)
+    _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startTurn")
     if _friendly_hit:
         _cap3 = _BATTLE.setdefault("captured_spots", [])
         for _sid3 in _friendly_hit:
@@ -4768,7 +4777,7 @@ def mission_start_turn(uid, req):
         print("[battle] startTurn 当场判胜 mid=%s reason=%s"
               % (mid, _win_reason), flush=True)
     # 回合推进到 N 即触发 keepTurn/turn_limit 类胜利（14-1 的 13501=1402:2）。
-    resp = _attach_mission_result(resp)
+    resp = _attach_mission_result(resp, endpoint="Mission/startTurn")
     # battleFinish 当场结算后的回放（第 23 轮）：RequestBattleFinishHandle 不调
     # AnalysisMissionResult（battle_research §1.1），判胜/判负块要等下一帧
     # startTurn 才被消费——mid 已清场时从这里补挂（详见 helper docstring）。
@@ -4914,7 +4923,7 @@ def mission_team_move(uid, req):
         # 客户端全按字符串读，这里统一下发字符串形态。
         resp.update({k: str(v) for k, v in ev.items()})
     # 走上 win_spot_id（1-1 的指挥部）或 1303 条件点位即结算胜利。
-    resp = _attach_mission_result(resp)
+    resp = _attach_mission_result(resp, endpoint="Mission/teamMove")
     # 第 24 轮：清场后（mid=0）的脱节回放——RequestMoveTeamHandle 也是
     # AnalysisMissionResult 的消费者（find_callers 实证），脱节客户端解锁输入
     # 后的第一个请求可能是移动。
@@ -5146,7 +5155,7 @@ def mission_battle_finish(uid, req):
             _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
             print("[battle] battleFinish 当场判胜 mid=%s reason=%s"
                   % (mid, _win_reason), flush=True)
-    _out = _attach_mission_result(resp)
+    _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
     if _BATTLE.get("win_settled"):
         # 结果已随本响应下发：立刻清战场，否则后续 teamMove/startTurn 还会
         # 再附加一次（_settle_mission_win 没有幂等保护，会重复加经验）。
@@ -5477,10 +5486,10 @@ def mission_abort(uid, req):
         # 胜利必须回 mission_win_result（否则就是「胜利判负」）。
         res = _mission_result(mid)
         if res and res[0] == "win":
-            payload = _settle_mission_win(mid, res[1])
+            payload = _settle_mission_win(mid, res[1], "Mission/abortMission")
             return _abort_resp("win", payload)
         if res and res[0] == "lose":
-            payload = _settle_mission_lose(mid, res[1])
+            payload = _settle_mission_lose(mid, res[1], "Mission/abortMission")
             return _abort_resp("lose", payload)
         # battleFinish 可能已经先结算过（实机序列 battleFinish →
         # combinationInfo → abortMission）：此时 _BATTLE 已清空，
@@ -5519,13 +5528,13 @@ def mission_abort(uid, req):
         lost_now, lost_reason = _mission_lose_check(mid)
         if lost_now:
             payload = _settle_mission_lose(
-                mid, _battle_ctx(mid, lost_reason))
+                mid, _battle_ctx(mid, lost_reason), "Mission/abortMission")
             return _abort_resp("lose", payload)
         # 区分「胜利条件明确未达成」与「未知/无数据源」。
         win3, win_reason = _mission_win_check3(mid)
         if win3 is True:
             payload = _settle_mission_win(
-                mid, _battle_ctx(mid, win_reason))
+                mid, _battle_ctx(mid, win_reason), "Mission/abortMission")
             return _abort_resp("win", payload)
         if win3 is None:
             # 5073 未知 type / 缺行（或 1404 未上报、1405 无补给线计数器
@@ -5543,7 +5552,8 @@ def mission_abort(uid, req):
             return _abort_resp("win", payload)
         # 到这里：失败条件未命中、胜利条件明确未达成 → 手动撤退，按失败结算
         # （只 counter+1，不加经验/不加 win_counter）。
-        payload = _settle_mission_lose(mid, _battle_ctx(mid, "abort"))
+        payload = _settle_mission_lose(mid, _battle_ctx(mid, "abort"),
+                                       "Mission/abortMission")
     else:
         # 无条件清 L1：服务端重启后 _BATTLE 可能已丢（mid=0），但 L1 里仍可能
         # 留着上一次的 mission_act_info。
@@ -5650,9 +5660,9 @@ def mission_account(uid, req):
         # （win_type/win_step 未校准、或结算已被 battleFinish 做掉）时按胜利算。
         kind, ctx = "win", _battle_ctx(mid, "accountMission")
     if kind == "win":
-        payload = _settle_mission_win(mid, ctx)
+        payload = _settle_mission_win(mid, ctx, "Mission/accountMission")
     else:
-        payload = _settle_mission_lose(mid, ctx)
+        payload = _settle_mission_lose(mid, ctx, "Mission/accountMission")
     return _account_resp(kind, payload)
 
 
@@ -5708,7 +5718,7 @@ def mission_withdraw_team(uid, req):
             "type5_score": _BATTLE.get("type5_score") or 0}
     if changed:
         resp["new_spot_change"] = changed
-    return _attach_mission_result(resp)
+    return _attach_mission_result(resp, endpoint="Mission/withdrawTeam")
 
 
 @handler("Mission/withdrawAlly")
@@ -6252,7 +6262,7 @@ def mission_save_hostage(uid, req):
     resp = {"spot_act_info": _battle_spot_act(), 
             "hostage_info": {"hostage_id": hid, "spot_id": spot,
                              "hostage_hp": 1, "hostage_max_hp": 1}}
-    return _attach_mission_result(resp)
+    return _attach_mission_result(resp, endpoint="Mission/saveHostage")
 
 
 @handler("Mission/endTurn")
@@ -6264,7 +6274,7 @@ def mission_end_turn(uid, req):
     （belong 为字符串，见 _night_spots 的 AnalysisNightSpots 口径）。
     """
     mid = int(_BATTLE.get("mission_id") or 0)
-    changed = _settle_spot_capture(mid)
+    changed = _settle_spot_capture(mid, "Mission/endTurn")
     # 回合结束补给（2026-11-25 第 9 轮）：停在己方机场/指挥部上的梯队自动补满
     # 弹药口粮（GFL 口径；实机证明 90001 客户端从不发 Mission/supplyTeam，见
     # battle.py::_auto_supply_on_supply_spots 的取证）。放在占领结算之后：
@@ -6362,7 +6372,7 @@ def mission_start_enemy_turn(uid, req):
     # 合围结算统一走 _settle_surround（规则正本：我方合围可夺取敌方据点
     # 2→1、敌方合围不碰 belong==1；行同步与日志在 helper 内部）。
     # v4 起敌回合与 startTurn 同规则，消除「特定回合不同行为」。
-    _enemy_hit, _friendly_hit = _settle_surround(mid)
+    _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startEnemyTurn")
     if _friendly_hit:
         _cap4 = _BATTLE.setdefault("captured_spots", [])
         for _sid4 in _friendly_hit:
@@ -6429,7 +6439,7 @@ def mission_start_enemy_turn(uid, req):
                  len(resp.get("night_spots") or [])), flush=True)
     except Exception as _e5:  # noqa: BLE001 —— 取证日志失败不阻断响应
         print("[battle] startEnemyTurn resp log error: %s" % _e5, flush=True)
-    return _attach_mission_result(resp)
+    return _attach_mission_result(resp, endpoint="Mission/startEnemyTurn")
 
 
 def _ally_team_has_guns(atid):

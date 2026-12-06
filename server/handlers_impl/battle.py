@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 import state
@@ -817,7 +818,45 @@ def _move_person_spot(rows, person_key, pid, frm, to):
     return True
 
 
-def _settle_spot_capture(mid=None):
+def _battle_settle_log(event, mid, endpoint, spots=None, result=""):
+    """T0 可观测性：把进关/占领/合围/判胜/判负追加到 logs/battle_settle.log。
+
+    格式（工作流 T0 契约，tools/battle_evidence.py 按此解析）：
+      [YYYY-MM-DD HH:MM:SS] event=start|capture|surround|win|lose
+      mid=N turn=T endpoint=<触发端点> spots=[点位…] result=<胜/负及原因>
+    只写文件、不改任何战斗状态；任何异常都被吞掉且只打一行 print，绝不影响
+    业务（日志失败不能打断回合）。
+    """
+    try:
+        if spots is None:
+            spots = []
+        norm = []
+        for sid in spots:
+            try:
+                norm.append(int(sid))
+            except (TypeError, ValueError):
+                continue
+        spots_text = "[" + ",".join(str(s) for s in norm) + "]"
+        result_text = str(result if result not in (None, "") else "-")
+        # key=value 解析按空白分词，result 里的空格换成下划线。
+        result_text = "_".join(result_text.split())
+        line = ("[%s] event=%s mid=%s turn=%s endpoint=%s spots=%s result=%s\n"
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), str(event),
+                   int(mid or 0), int(_BATTLE.get("turn") or 0),
+                   str(endpoint or "-"), spots_text, result_text))
+        log_dir = os.path.join("logs")
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+        except OSError:
+            pass
+        with open(os.path.join(log_dir, "battle_settle.log"), "a",
+                  encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception as _e:  # noqa: BLE001 —— 观测日志失败不阻断战斗
+        print("[battle] settle log error: %s" % _e, flush=True)
+
+
+def _settle_spot_capture(mid=None, endpoint=""):
     """回合/移动后结算点位占领 → 本次「非 1 → 1」的 spot_id 列表。
 
     口径（计划 3.3）：先按 spot_id 合并 spot_act_info 行；有己方单位且
@@ -893,6 +932,7 @@ def _settle_spot_capture(mid=None):
             if sid not in pend:
                 pend.append(sid)
         print("[battle] capture settle mid=%s spots=%s" % (mid, changed), flush=True)
+        _battle_settle_log("capture", mid, endpoint, changed, "-")
     return changed
 
 
@@ -1000,7 +1040,7 @@ def _night_spots_state(mid):
     return _night_spots(int(mid or 0), int(_BATTLE.get("spot_id") or 0))
 
 
-def _settle_surround(mid):
+def _settle_surround(mid, endpoint=""):
     """回合级「合围」归属结算：某点全部邻居都属于同一方 → 该点易手给该方。
 
     邻接表 = STC 5002 的 route 列（server/data/map_spots.json 第 4 列，逗号
@@ -1067,6 +1107,7 @@ def _settle_surround(mid):
                 row["belong"] = _spot_row_belong(bel.get(rid, 0))
         print("[battle] surround settle mid=%s enemy=%s friendly=%s"
               % (mid, enemy_hit, friendly_hit), flush=True)
+        _battle_settle_log("surround", mid, endpoint, hit, "-")
     return enemy_hit, friendly_hit
 
 
@@ -2628,4 +2669,4 @@ def mission_end_enemy_turn(uid, req):
     resp = {"spot_act_info": _battle_spot_act(),
             "type5_score": _refresh_type5_score(
                 int(_BATTLE.get("mission_id") or 0))}
-    return _attach_mission_result(resp)
+    return _attach_mission_result(resp, endpoint="Mission/endEnemyTurn")

@@ -40,6 +40,151 @@ local function note(where, name, err)
 		.. ' / ' .. tostring(err))
 end
 
+-- ===== 2026-12-06 第 1 轮 T0：战斗可观测性（[gf-battle]，只读埋点）=====
+-- 契约（工作流 T0）：统一格式 `[gf-battle] <事件名> key=value …`，只加日志，
+-- 不改控制流 / 返回值 / 时序。事件名固定，判读工具与验收员按名字解析：
+--   endturn_click / req <端点> / resp <端点> / banner_start / banner_end /
+--   perf_enqueue / perf_play / perf_done / enemy_move / surround_start /
+--   surround_end / result_open / clear_action / spot_show / fairy_panel
+-- 挂点选择原则（第 10 轮实机教训，见本文件 1480 段注释）：
+--   · **不 hotfix 任何 C# 委托/UnityEvent 的目标**（OnClickXxx / TriggerXxx /
+--     Handle 形态的委托目标），否则监听器链会在进入 Lua 前断掉；
+--   · 优先挂「C# 内部直接调用、且官方 CDN 热修没有覆盖」的方法；
+--   · 会被后续官方热修覆盖的方法（RequestStartMission / RequestStartTurn /
+--     RequestEndEnemyTurn / RequestEndAllFriendTurnHandle /
+--     RequestStartEnemyTurnHandle / RequestStartMissionHandle）一律不挂 ——
+--     覆盖它们会把官方行为整段顶掉。
+-- 通用：不写死关卡 id / 点位 id / 路径。
+local GF_BATTLE_LOG_CAP = 5000
+local gf_battle_log_count = 0
+
+local function gfb_log(event, fields)
+	if gf_battle_log_count >= GF_BATTLE_LOG_CAP then
+		return
+	end
+	gf_battle_log_count = gf_battle_log_count + 1
+	local line = '[gf-battle] ' .. tostring(event)
+	if fields ~= nil and tostring(fields) ~= '' then
+		line = line .. ' ' .. tostring(fields)
+	end
+	pcall(function()
+		CS.UnityEngine.Debug.Log(line)
+	end)
+end
+
+local function gfb_turn()
+	local t = 0
+	pcall(function()
+		local ma = CS.GameData.missionAction
+		if ma ~= nil then
+			t = tonumber(ma.turn) or 0
+		end
+	end)
+	return t
+end
+
+local function gfb_bool(v)
+	if v == true or v == 1 then
+		return '1'
+	end
+	return '0'
+end
+
+local function gfb_num(v)
+	local n = tonumber(v)
+	if n == nil then
+		return '0'
+	end
+	return tostring(math.floor(n))
+end
+
+-- 只记战斗七端点，避免登录/主界面的请求刷屏。
+local GF_BATTLE_ENDPOINTS = {
+	['Mission/endTurn'] = true,
+	['Mission/startEnemyTurn'] = true,
+	['Mission/endEnemyTurn'] = true,
+	['Mission/startTurn'] = true,
+	['Mission/battleFinish'] = true,
+	['Mission/startMission'] = true,
+	['Mission/abortMission'] = true,
+}
+
+local gf_pending_req = ''
+local gf_resp_done = {}
+local function gfb_req(ep)
+	if ep == nil or ep == '' or not GF_BATTLE_ENDPOINTS[ep] then
+		return
+	end
+	gf_pending_req = ep
+	gf_resp_done[ep] = false
+	gfb_log('req ' .. ep, 'turn=' .. gfb_turn())
+end
+
+local function gfb_resp(ep)
+	if ep == nil or ep == '' or not GF_BATTLE_ENDPOINTS[ep] then
+		return
+	end
+	if gf_resp_done[ep] then
+		return
+	end
+	gf_resp_done[ep] = true
+	gfb_log('resp ' .. ep, 'turn=' .. gfb_turn())
+end
+
+local gf_banner_phase = nil
+local function gfb_banner_start(phase)
+	if gf_banner_phase == phase then
+		return
+	end
+	gf_banner_phase = phase
+	gfb_log('banner_start', 'phase=' .. phase .. ' turn=' .. gfb_turn())
+end
+
+local function gfb_banner_end(phase)
+	if gf_banner_phase == nil then
+		return
+	end
+	if phase ~= nil and gf_banner_phase ~= phase then
+		return
+	end
+	local cur = gf_banner_phase
+	gf_banner_phase = nil
+	gfb_log('banner_end', 'phase=' .. cur .. ' turn=' .. gfb_turn())
+end
+
+-- enemy_move：解析 night_enemy 行，只在真正换点（to>0 且 to≠from）时打一行。
+-- from==to 是「本回合不动」，不是行动演出（见 battle.py::_night_enemy_rows）。
+local function gfb_enemy_move_rows(jsonData)
+	pcall(function()
+		if jsonData == nil then
+			return
+		end
+		local body = jsonData
+		pcall(function()
+			if body.jsonData ~= nil then
+				body = body.jsonData
+			end
+		end)
+		if body == nil or not body:Contains('night_enemy') then
+			return
+		end
+		local arr = body:GetValue('night_enemy')
+		if arr == nil then
+			return
+		end
+		for i = 0, arr.Count - 1 do
+			local row = arr[i]
+			local from, to = 0, 0
+			pcall(function() from = row:GetValue('from_spot_id').Int end)
+			pcall(function() to = row:GetValue('to_spot_id').Int end)
+			if from > 0 and to > 0 and to ~= from then
+				gfb_log('enemy_move', 'from=' .. from .. ' to=' .. to
+					.. ' turn=' .. gfb_turn())
+			end
+		end
+	end)
+end
+
 local SoundSourcePlay = function(self, audioName, sourceWrapper)
 	local ok, err = pcall(function()
 		self:SoundSourcePlay(audioName, sourceWrapper)
@@ -759,7 +904,16 @@ local okSettle, errSettle = pcall(function()
 	-- +0x3c0 赋值发生在 NRE 之前（0x181E3FDC2），所以 pcall 结束后字段已就绪，
 	-- ShowCommonBattleSettlement 的后半段检查能通过，面板正常显示。
 	local orig_ClearMissionActionData = CS.GameData.ClearMissionActionData
+	-- T0 埋点：该方法在一次 startMission 响应里会被调上百次（见下方原注释），
+	-- 逐次打日志会显著改变时序，所以按「每秒首次」节流；结算收尾那次必打。
+	local gf_clear_last_sec = -1
 	xlua.hotfix(CS.GameData, 'ClearMissionActionData', function()
+		local now_sec = os.time()
+		local emit = (now_sec ~= gf_clear_last_sec)
+		if emit then
+			gf_clear_last_sec = now_sec
+			gfb_log('clear_action', 'enter turn=' .. gfb_turn())
+		end
 		-- 该方法在一次 startMission 响应里会被调上百次，成功时不再打日志
 		-- （2026-11-22 实测刷屏 198 条）。
 		local ok, err = pcall(orig_ClearMissionActionData)
@@ -770,6 +924,14 @@ local okSettle, errSettle = pcall(function()
 		-- （0x2096c88→0x2096ca4），该分支不排队结算演出。记下来给 abort 守卫用。
 		if gf_in_abort_handle then
 			gf_abort_cleared = true
+		end
+		if emit then
+			local ma_nil = true
+			pcall(function()
+				ma_nil = (CS.GameData.missionAction == nil)
+			end)
+			gfb_log('clear_action', 'done ma_nil=' .. tostring(ma_nil)
+				.. ' turn=' .. gfb_turn())
 		end
 	end)
 
@@ -895,6 +1057,12 @@ end
 local okAAPP, errAAPP = pcall(function()
 	xlua.private_accessible(CS.DeploymentController)
 	util.hotfix_ex(CS.DeploymentController, 'AddAndPlayPerformance', function(self, handler)
+		-- T0 埋点（只读）：nil=推进队列（泵），非 nil=入队一个演出回调。
+		if handler == nil then
+			gfb_log('perf_play', 'name=pump turn=' .. gfb_turn())
+		else
+			gfb_log('perf_enqueue', 'name=action turn=' .. gfb_turn())
+		end
 		-- ===== 第 29 轮修正（第 28 轮直返造成客户端 UI 死锁）=====
 		-- 重新精读反汇编 0x208562c：
 		--   0x20856ec  cbnz x19, #0x2085904   → **handler 非 nil** 才走
@@ -963,8 +1131,7 @@ local okAAPP, errAAPP = pcall(function()
 				okNil, errNil = pcall(function()
 					self:AddAndPlayPerformance(nil)
 				end)
-			else
-				-- 【第 51 轮：missionAction==null 也要彻底不走原生 NRE 路径】
+			else				-- 【第 51 轮：missionAction==null 也要彻底不走原生 NRE 路径】
 				-- 验收员第 50 轮实测：AddAndPlayPerformance 仍抛 252 次 NRE。
 				-- 反汇编 0x208562c 的 handler==nil 分支在队列链为 null 时会沿
 				-- 0x2085848 / 0x2085854（读 missionAction 本体的 [x19]）
@@ -991,6 +1158,8 @@ local okAAPP, errAAPP = pcall(function()
 				okNil, errNil = true, nil
 			end
 			aapp_depth = aapp_depth - 1
+			gfb_log('perf_done', 'name=pump turn=' .. gfb_turn()
+				.. ' ok=' .. tostring(okNil))
 			if not okNil then
 				note('AddAndPlayPerformance.nil', '', errNil)
 				pcall(function()
@@ -1005,7 +1174,10 @@ local okAAPP, errAAPP = pcall(function()
 		if not perf_queue_ready() then
 			-- 演出队列未初始化/MissionAction 已清空：旧兜底等价路径。
 			if handler ~= nil then
+				gfb_log('perf_play', 'name=action turn=' .. gfb_turn())
 				local ok0, err0 = pcall(handler)
+				gfb_log('perf_done', 'name=action turn=' .. gfb_turn()
+					.. ' ok=' .. tostring(ok0))
 				if not ok0 then
 					note('AddAndPlayPerformance.handler', '', err0)
 				end
@@ -1034,8 +1206,11 @@ local okAAPP, errAAPP = pcall(function()
 		--   · 顺带消除 `AddAndPlayPerformance swallowed` 这条（不再把 handler 交给原生）。
 		-- 通用：任何关卡结算、任何演出 Action 都走这条，不针对 90001。
 		aapp_depth = aapp_depth + 1
+		gfb_log('perf_play', 'name=action turn=' .. gfb_turn())
 		local ok, err = pcall(handler)
 		aapp_depth = aapp_depth - 1
+		gfb_log('perf_done', 'name=action turn=' .. gfb_turn()
+			.. ' ok=' .. tostring(ok))
 		if not ok then
 			note('AddAndPlayPerformance.handler', '', err)
 		end
@@ -1239,6 +1414,8 @@ print('[gf-ui] settlement hotfix ok=' .. tostring(okSettle) .. '/' .. tostring(o
 local okAbortFix, errAbortFix = pcall(function()
 	xlua.private_accessible(CS.DeploymentController)
 	util.hotfix_ex(CS.DeploymentController, 'RequestAbortMissionHandle', function(self, jsonData)
+		-- T0：终止作战响应开始处理（该 Handler 由官方网络回调直接调用，非 UnityEvent 目标）。
+		gfb_resp('Mission/abortMission')
 		-- 第 66 轮：终止作战 / 重新作战共用的响应处理，到这里一局已经结束。
 		-- 先立「已结束」标记（重新作战的原生 GotoScene(Deployment) 是异步的，
 		-- 场景 Awake 发生在本函数返回之后），并开始观察原生 lose 分支的清理。
@@ -1510,9 +1687,25 @@ local okSurroundCap, errSurroundCap = pcall(function()
 	xlua.private_accessible(CS.MissionAction)
 	xlua.private_accessible(CS.GameData)
 	util.hotfix_ex(CS.DeploymentController, 'PlaySpotSurroundCapture', function(self)
+		-- T0：包围占领演出开始 / 结束（一次处理队列首项；取队首 spot_id）。
+		local sid = 0
+		pcall(function()
+			local ma = CS.GameData.missionAction
+			if ma ~= nil and ma.queueSpotSurroundCapture ~= nil
+				and ma.queueSpotSurroundCapture.Count > 0 then
+				local rec = ma.queueSpotSurroundCapture[0]
+				if rec ~= nil and rec.spotAction ~= nil
+					and rec.spotAction.spotInfo ~= nil then
+					sid = tonumber(rec.spotAction.spotInfo.id) or 0
+				end
+			end
+		end)
+		gfb_log('surround_start', 'spots=[' .. sid .. '] turn=' .. gfb_turn())
 		local ok, err = pcall(function()
 			self:PlaySpotSurroundCapture()
 		end)
+		gfb_log('surround_end', 'spots=[' .. sid .. '] turn=' .. gfb_turn()
+			.. ' ok=' .. tostring(ok))
 		if ok then
 			return
 		end
@@ -3654,3 +3847,192 @@ local okCampaignGuard, errCampaignGuard = pcall(function()
 end)
 print('[gf-ui] campaign guard ok=' .. tostring(okCampaignGuard)
 	.. ' err=' .. tostring(okCampaignGuard and '' or errCampaignGuard))
+
+-- ============================================================================
+-- 2026-12-06 第 1 轮 T0：战斗链路只读埋点（[gf-battle]）
+-- ----------------------------------------------------------------------------
+-- 挂点全部选「C# 内部直接调用、官方 CDN 热修未覆盖、且不是 UnityEvent/
+-- 委托目标」的方法；覆盖不到的点（见下方逐条注释）宁可留空也不覆盖官方
+-- 行为。事件名与字段格式按工作流 T0 契约，判读侧只读 logcat，不改业务。
+-- ============================================================================
+local okGfBattleT0, errGfBattleT0 = pcall(function()
+	xlua.private_accessible(CS.Request)
+	xlua.private_accessible(CS.DeploymentController)
+	xlua.private_accessible(CS.MissionAction)
+	xlua.private_accessible(CS.GameData)
+	xlua.private_accessible(CS.DeploymentSpotController)
+	xlua.private_accessible(CS.DeploymentFairySkillPanelController)
+	xlua.private_accessible(CS.DeploymentTurnAnimationController)
+	pcall(function() xlua.private_accessible(CS.GF.Battle.BattleController) end)
+
+	local function hook(cls, method, fn)
+		local ok, err = pcall(function()
+			util.hotfix_ex(cls, method, fn)
+		end)
+		if not ok then
+			print('[gf-battle] hook fail ' .. tostring(method) .. ': ' .. tostring(err))
+		end
+		return ok
+	end
+
+	-- ---- req <端点>：Request.CreateRequset 是每个请求在主线程（CheckRequest
+	-- 协程）里创建时必经的方法（实机栈 Request:CreateRequset ← CheckRequest），
+	-- 官方热修未覆盖。functionName 即端点字面量（Enqueue 日志同源）。
+	hook(CS.Request, 'CreateRequset', function(self)
+		pcall(function() gfb_req(tostring(self.functionName or '')) end)
+		return self:CreateRequset()
+	end)
+	hook(CS.Request, 'CreateRequsetNoCallBack', function(self)
+		pcall(function() gfb_req(tostring(self.functionName or '')) end)
+		return self:CreateRequsetNoCallBack()
+	end)
+
+	-- ---- endturn_click：玩家点结束回合 → RequestEndAllFriendTurn（官方未覆盖，
+	-- 由 HUD 按钮的 C# 逻辑直接调用，不是委托目标本身）。
+	hook(CS.DeploymentController, 'RequestEndAllFriendTurn', function(self)
+		gfb_log('endturn_click', 'phase=friend turn=' .. gfb_turn())
+		return self:RequestEndAllFriendTurn()
+	end)
+
+	-- ---- resp <端点>：只挂官方未覆盖的响应入口。
+	-- startTurn：RequestStartTurnHandle（官方只覆盖了 RequestStartTurn 请求，
+	-- 没有覆盖 Handle；实机一次响应会多次进入本方法，用 req 代际去重）。
+	hook(CS.DeploymentController, 'RequestStartTurnHandle', function(self, data)
+		gfb_resp('Mission/startTurn')
+		return self:RequestStartTurnHandle(data)
+	end)
+	-- endEnemyTurn：RequestEndEnemyTurnHandle（官方覆盖的是请求 RequestEndEnemyTurn）。
+	hook(CS.DeploymentController, 'RequestEndEnemyTurnHandle', function(self, data)
+		gfb_resp('Mission/endEnemyTurn')
+		return self:RequestEndEnemyTurnHandle(data)
+	end)
+	-- startMission：CheckStartMissionEnemyData 在 startMission 响应处理末尾被调
+	-- （官方覆盖的是 RequestStartMission/Handle，不覆盖它）。
+	hook(CS.DeploymentController, 'CheckStartMissionEnemyData', function(self, jsonData)
+		gfb_resp('Mission/startMission')
+		return self:CheckStartMissionEnemyData(jsonData)
+	end)
+	-- battleFinish：GF.Battle.BattleController.RequestBattleFinishHandle（官方未覆盖）。
+	pcall(function()
+		hook(CS.GF.Battle.BattleController, 'RequestBattleFinishHandle', function(self, json)
+			gfb_resp('Mission/battleFinish')
+			return self:RequestBattleFinishHandle(json)
+		end)
+	end)
+	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖；
+	-- 用 AnalysisDaySpot（官方未覆盖）在响应带归属变化时补一条 resp（以最近一次
+	-- 请求代际去重）。纯无变化回合不会触发，属于已知缺口，留给部署后按日志补。
+	hook(CS.DeploymentController, 'AnalysisDaySpot', function(self, data, currentBelong, isSurround)
+		local ep = gf_pending_req
+		if ep == 'Mission/endTurn' or ep == 'Mission/startEnemyTurn' then
+			gfb_resp(ep)
+		end
+		return self:AnalysisDaySpot(data, currentBelong, isSurround)
+	end)
+
+	-- ---- banner_start / banner_end：DeploymentTurnAnimationController 的
+	-- ToSFTurn（敌方）/ ToGKTurn（我方）是 C# 内部直接调用；DisactiveMain 是
+	-- 动画收尾。官方热修未覆盖该类。
+	hook(CS.DeploymentTurnAnimationController, 'ToSFTurn', function(self)
+		gfb_banner_start('enemy')
+		return self:ToSFTurn()
+	end)
+	hook(CS.DeploymentTurnAnimationController, 'ToGKTurn', function(self)
+		gfb_banner_start('friend')
+		return self:ToGKTurn()
+	end)
+	hook(CS.DeploymentTurnAnimationController, 'PlayTurnAnimation', function(self)
+		-- 兜底：个别回合只走 PlayTurnAnimation 不走 ToSxTurn；只有当前没有
+		-- 活动横幅时才用 currentTurnBelong 推断相位，避免把敌方横幅误报成我方。
+		if gf_banner_phase == nil then
+			local phase = 'friend'
+			pcall(function()
+				local ma = CS.GameData.missionAction
+				if ma ~= nil then
+					local tb = ma.currentTurnBelong
+					if tb == CS.TurnBelong.EnemyTurnStart
+						or tb == CS.TurnBelong.EnemyTurnEnd then
+						phase = 'enemy'
+					end
+				end
+			end)
+			gfb_banner_start(phase)
+		end
+		return self:PlayTurnAnimation()
+	end)
+	hook(CS.DeploymentTurnAnimationController, 'DisactiveMain', function(self)
+		gfb_banner_end(nil)
+		return self:DisactiveMain()
+	end)
+
+	-- ---- spot_show：每个 DeploymentSpotController 的 Start 跑一次（主线程）。
+	-- show 读原生字段（不经 get_Show hotfix），can_enemy 读 CanShowEnemyTeam 属性。
+	hook(CS.DeploymentSpotController, 'Start', function(self)
+		local ret = self:Start()
+		local sid, show, can_enemy = 0, false, false
+		pcall(function() sid = tonumber(self:GetID()) or 0 end)
+		pcall(function() show = self.show end)
+		pcall(function() can_enemy = self.CanShowEnemyTeam end)
+		gfb_log('spot_show', 'spot=' .. gfb_num(sid) .. ' show=' .. gfb_bool(show)
+			.. ' can_enemy=' .. gfb_bool(can_enemy))
+		return ret
+	end)
+
+	-- ---- fairy_panel：面板刷新后读「当前实际显示的妖精/技能」。
+	-- RefreshPanel 是 C# 内部调用，官方未覆盖；currentFairy 在该方法之后已更新。
+	hook(CS.DeploymentFairySkillPanelController, 'RefreshPanel', function(self)
+		local ret = self:RefreshPanel()
+		local team_id, fairy_id, skill_id = 0, 0, 0
+		pcall(function()
+			if self.currentSelectedTeam ~= nil then
+				team_id = tonumber(self.currentSelectedTeam.teamId) or 0
+			end
+		end)
+		pcall(function()
+			local f = self.currentFairy
+			if f ~= nil then
+				fairy_id = tonumber(f.id) or 0
+				local ms = f.mainSkill
+				if ms ~= nil then
+					if type(ms) == 'number' then
+						skill_id = ms
+					else
+						pcall(function() skill_id = tonumber(ms.id) or 0 end)
+					end
+				end
+			end
+		end)
+		gfb_log('fairy_panel', 'team=' .. gfb_num(team_id)
+			.. ' fairy=' .. gfb_num(fairy_id) .. ' skill=' .. gfb_num(skill_id))
+		return ret
+	end)
+
+	-- ---- enemy_move：夜战敌队由 AnalysisNightEnemy 建/移；白天敌回合移动由
+	-- RequestEnemyTurnMoveHandle 消费。只记真正换点的行（from≠to）。
+	hook(CS.DeploymentController, 'AnalysisNightEnemy', function(self, data, playEnemyMove)
+		gfb_enemy_move_rows(data)
+		return self:AnalysisNightEnemy(data, playEnemyMove)
+	end)
+	hook(CS.DeploymentController, 'RequestEnemyTurnMoveHandle', function(self, data)
+		gfb_enemy_move_rows(data)
+		return self:RequestEnemyTurnMoveHandle(data)
+	end)
+
+	-- ---- result_open：GameData.AnalysisMissionResult 是整关结算面板入口
+	-- （官方热修未覆盖；static 方法用 xlua.hotfix + 先取原引用，见第 5 轮模式）。
+	local orig_AnalysisMissionResult = CS.GameData.AnalysisMissionResult
+	if orig_AnalysisMissionResult ~= nil then
+		xlua.hotfix(CS.GameData, 'AnalysisMissionResult', function(jsonData, checkWin)
+			local ret = orig_AnalysisMissionResult(jsonData, checkWin)
+			if checkWin then
+				gfb_log('result_open', 'win=' .. gfb_bool(ret) .. ' turn=' .. gfb_turn())
+			end
+			return ret
+		end)
+	else
+		print('[gf-battle] hook skip AnalysisMissionResult (nil value)')
+	end
+end)
+print('[gf-battle] t0 instrument ok=' .. tostring(okGfBattleT0)
+	.. ' err=' .. tostring(okGfBattleT0 and '' or errGfBattleT0))
+
