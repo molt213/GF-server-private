@@ -509,6 +509,32 @@ def t_weekly_accumulation_ack():
                 " AddComppleteQuest，任务永远显示可领取" % fn.__name__)
 
 
+def t_battle_hotfix_removals():
+    """1-1/1-2 的三处客户端热修必须保持撤销状态（2026-12-06 第 2 轮 T1/T2/T3）。
+
+    这三处都是「跳过/置空/绕过演出」式修法，用户严令禁止：
+      · DeploymentSpotController.get_Show（白天 show 恒 false → 敌人隐身）
+      · DeploymentFairySkillPanelController.OnSelectTeam（空实现 → 妖精面板不刷新）
+      · DeploymentController.AddAndPlayPerformance（立即执行/绕过队列 → 回合演出错乱）
+    判定按**去掉 Lua 注释后的可执行文本**做子串匹配：注释里的「原注册段保留」
+    不算执行；若下一轮把 --[[ ]] 打开，匹配就会命中并变红。
+    """
+    path = os.path.join(ROOT, "tools", "_lua_new", "commonaudio_pcall.lua")
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    # 先去块注释，再去行注释（保留字符串；这里的 needle 都在单引号串里，
+    # 行注释里不会出现完整 needle，足够可靠且不依赖 Lua 解析器）。
+    src = re.sub(r"--\[\[.*?\]\]", "", src, flags=re.S)
+    src = re.sub(r"--[^\n]*", "", src)
+    for needle in (
+        "util.hotfix_ex(CS.DeploymentSpotController, 'get_Show'",
+        "util.hotfix_ex(CS.DeploymentFairySkillPanelController, 'OnSelectTeam'",
+        "util.hotfix_ex(CS.DeploymentController, 'AddAndPlayPerformance'",
+    ):
+        if needle in src:
+            raise AssertionError("热修应已撤销但仍有可执行的注册调用：%s" % needle)
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -537,6 +563,7 @@ CHECKS = [
     ("占领指挥部判胜", t_hq_captured_is_victory),
     ("battleFinish 当场判胜", t_battle_finish_settles_win),
     ("battleFinish 后重算合围", t_surround_runs_after_battle),
+    ("战斗三处客户端热修保持撤销", t_battle_hotfix_removals),
     ("领奖返回已处理回执", t_quest_claim_returns_already),
     ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
 ]

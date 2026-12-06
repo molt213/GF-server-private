@@ -45,7 +45,12 @@ end
 -- 不改控制流 / 返回值 / 时序。事件名固定，判读工具与验收员按名字解析：
 --   endturn_click / req <端点> / resp <端点> / banner_start / banner_end /
 --   perf_enqueue / perf_play / perf_done / enemy_move / surround_start /
---   surround_end / result_open / clear_action / spot_show / fairy_panel
+--   surround_end / result_open / clear_action / spot_show / spot_state / fairy_panel
+-- 第 2 轮说明：spot_show 保持第 1 轮原语义（Start + self.show + 每次输出）；
+-- 新增 spot_state 事件（CheckTeam 后、get_Show/CanShowEnemyTeam、按值去重），
+-- 用于观察数据就绪后的点位状态，不改变 spot_show 的任何输出。
+-- T3 撤销 AddAndPlayPerformance 热修后，perf_* 事件随该热修一起移除（原生
+-- 队列没有安全的 Lua 侧挂点）；result_open 改由 ShowSettlement 实例通道输出。
 -- 挂点选择原则（第 10 轮实机教训，见本文件 1480 段注释）：
 --   · **不 hotfix 任何 C# 委托/UnityEvent 的目标**（OnClickXxx / TriggerXxx /
 --     Handle 形态的委托目标），否则监听器链会在进入 Lua 前断掉；
@@ -111,6 +116,7 @@ local GF_BATTLE_ENDPOINTS = {
 
 local gf_pending_req = ''
 local gf_resp_done = {}
+local gf_spot_state = {}
 local function gfb_req(ep)
 	if ep == nil or ep == '' or not GF_BATTLE_ENDPOINTS[ep] then
 		return
@@ -447,19 +453,23 @@ print('[gf-ui] moving option show guard ok=' .. tostring(okMovingOpt)
 -- 发 Mission/teamMove，梯队永远不动（2026-10-28 实机 17:10/17:13/17:14 栈）。
 -- 面板刷新失败不该掐断选中链路，兜住。
 --
--- 2026-11-27 第 17 轮：**改为跳过**。第 16 轮验收员实测
--- `[gf-ui] SelectTeam entered team=true` 打印但 swallowed=0，且 NRE 栈第二帧恒为
--- `GF1.LogFile.LogCallback`（Unity 日志回调）——C# 内部 NRE 被日志回调吞掉，
--- **不会转成 Lua error**，pcall 机制上收不到（见下方 CheckCanUseBuild 段的
--- 详细说明）。而 `OnSelectTeam → RefreshPanel → UpdateSinglePanelInfo` 这条链
--- 也在抛 NRE（13:23:49.524/529）。该方法职责只是**刷新战斗妖精面板 UI**，
--- 与选中/移动逻辑无关 → 直接跳过（空实现），彻底消除 NRE 源。
-local FairyOnSelectTeam = function(self, team)
-	-- 空实现：妖精面板刷新失败不影响选中/移动链路。
-	return
-end
-
-util.hotfix_ex(CS.DeploymentFairySkillPanelController, 'OnSelectTeam', FairyOnSelectTeam)
+-- ===== 2026-12-06 第 2 轮 T2：**撤销** OnSelectTeam 空实现 =====
+-- 第 17 轮把它改成空函数后，妖精技能面板不再随选中梯队刷新（V2 实机：
+-- 梯队 1 fairy_id=30 与梯队 4 fairy_id=22 都显示「无敌霹雳斩」LV.10，
+-- `[gf-battle] fairy_panel` 一行都没有——因为 RefreshPanel 根本没被调）。
+-- 空实现属于用户严令禁止的「置空/跳过」式修法，本轮删除，恢复原生
+-- `OnSelectTeam → RefreshPanel → UpdateSinglePanelInfo`。
+-- 当初的空实现是为了躲「OnSelectTeam(nil) 时面板内部解引用空对象」的 NRE；
+-- 该 NRE 发生在灰域战斗的 OnSelectTeamSkillUI 收到 team=nil 时。本轮先恢复
+-- 原生（普通关卡选中梯队时 team 非 nil）；若灰域/空选中路径再次出现 NRE，
+-- 按「从上游补 team 数据/面板判空」处理，绝不再把方法置空。
+--
+-- **撤销后的报错复现状态：未验证（本轮只改代码、未部署）。** 仓库里没有第 2 轮
+-- 实机日志，因此不能声称「未复现」。部署后的第一步必须 grep logcat：
+--   · `OnSelectTeam` 相关 NullReferenceException / `[Error]LuaException`；
+--   · `[gf-battle] fairy_panel` 是否出现且 team/fairy/skill 随梯队变化。
+-- 若 NRE 复现，根因仍是 team=nil 被传进面板；修法是让事件源不传 nil / 面板
+-- 在上游判空，而不是把 OnSelectTeam 写成空函数。
 
 -- ===== 2026-11-26 第 14 轮：SelectTeamEventHandler 其余两个订阅者的 NRE =====
 -- 实机 logcat（第 13 轮 lc_tail 14:30:09）完整栈：
@@ -996,6 +1006,26 @@ end)
 -- 这里在调原生前先探测队列：队列为 nil（或 MissionAction 已清空）就直接
 -- 走旧兜底的等价路径（立即执行 handler），**不再触发/记录异常**；
 -- 队列存在时行为与原版完全一致。不新建队列对象（避免改变演出排队语义）。
+-- ===== 2026-12-06 第 2 轮 T3：**撤销** AddAndPlayPerformance 热修 =====
+-- 第 22~63 轮为了躲 `missionAction.queuePerformanceHandler == nil` 的 NRE，
+-- 把 AddAndPlayPerformance 改成多种兜底（立即 pcall(handler)、Lua 等价泵、
+-- null-skip）。用户严令禁止这类「跳过/置空/绕过演出队列」的修法；且第 1 轮
+-- 实机证明它并没有带来稳定回合：endTurn 后仍抛 LuaException（经定案来自
+-- static AnalysisMissionResult 递归，与本段无关），回合不推进。
+-- 本轮整段撤销，恢复原生语义：
+--   handler ~= nil → 入队（演出进行中只排队，没在播才起泵）；
+--   handler == nil → 推进队列（播下一个；队列空了才做回合推进）。
+-- 若原生恢复后复现 queuePerformanceHandler NRE，按 T0 时间线定位是哪个
+-- 回调/对象在 missionAction 已清空后仍调用它，从上游补，绝不再改成立即执行。
+-- **撤销后的报错复现状态：未验证（本轮只改代码、未部署）。** 仓库里没有第 2 轮
+-- 实机日志，不能声称「未复现」；部署后第一步 grep logcat：
+--   · `queuePerformanceHandler` / `AddAndPlayPerformance` 的 NRE、
+--   · `[gf-battle] banner_start/banner_end` 是否按回合成对出现、
+--   · `Mission/startEnemyTurn` / `Mission/startTurn` 是否恢复发送。
+-- 若 NRE 复现，根因是「missionAction/队列已清空后仍有回调调用 AAPP」，按时间线
+-- 定位调用者后从上游修（例如结算收尾顺序），不再用立即执行/空实现兜底。
+-- 原注册段整体注释保留（便于对照），不再执行。
+--[[
 local okMAQ = pcall(function()
 	xlua.private_accessible(CS.MissionAction)
 end)
@@ -1216,7 +1246,11 @@ local okAAPP, errAAPP = pcall(function()
 		end
 	end)
 end)
-print('[gf-ui] AAPP hotfix ok=' .. tostring(okAAPP) .. ' err=' .. tostring(errAAPP))
+]]
+-- T3 之后 AddAndPlayPerformance 走原生；保留两个探针计数器名（值恒 0），
+-- 供文件后段 [gf-probe] P3 日志继续读取，避免探针因未定义变量报错。
+local aapp_reentered = 0
+local aapp_null_skips = 0
 
 -- ===== 2026-11-24 第 7 轮：整关结算演出资源缺失 NRE 兜底 =====
 -- 实机 logcat（2026-11-24 14:41:27）：
@@ -1908,137 +1942,16 @@ end)
 print('[gf-ui] team data read guard ok=' .. tostring(okTeamDataRead)
 	.. ' err=' .. tostring(okTeamDataRead and '' or errTeamDataRead))
 
--- ===== 2026-11-26 第 13 轮：夜战「视野闸门」旁路（C5b/C6 的共同拦路虎）=====
--- 现象（第 12 轮验收员实测）：mission 90001（夜战）里 1349/1352/1351 三个点位
--- **完全不渲染、零命中盒**（99 点网格扫描只命中 1309/1310），而 1308/1350/1353
--- 正常。这不是服务端数据差异：1308 与 1352 的 spot_act_info 行**完全同构**
--- （enemy_team_id=551、belong=2、字段集逐键相同），一个渲染一个不渲染。
---
--- 根因（docs/M5.5_spotaction_breakthrough.md §7.2 逆向结论）：
---   夜战图 `DeploymentSpotController.get_Show()`(0x2859d04) 在战斗阶段返回
---   `self.show`(+0x171)，而 `show` 全二进制只有一个写入点 `set_Show`，
---   唯一调用者 `DeploymentController.CheckSpotsShow`(0x20dba70) **只在
---   `RequestMissionCombinationHandle`（作战准备面板打开时）被调一次**。
---   那一刻队伍还没落位 ⇒ 可见集合为空 ⇒ 全图 show=false；之后客户端
---   **不再重算**。于是点相邻点位命中 ClickSpot 的 `!get_Show()` 分支 →
---   提示「夜战中非视野单位不可部署！」→ 取消选中，队伍动不了。
---   文档实测「我方梯队 team+0x26c(nightEffect)=1 —— 视野本来就够，只是没人在
---   队伍落位后重算」。
---
--- 修复：hotfix `DeploymentSpotController.get_Show`，**只在夜战且当前处于战斗
--- 阶段**时恒返回 true，让视野闸门失效。与既有的 NIGHT_VISION_BYPASS
--- （把 specialType 报成 0）不同：那条会把夜战敌队（AnalysisNightEnemy）与
--- 夜战材质一起关掉，破坏 C5a 已验证的 night_enemy 链路；这里只放开「点位是否
--- 可显示/可点」这一个闸门，夜战敌队/材质/重画通道全部保留。
---
--- 安全性（为什么不影响白天图）：
---   · 先判 `specialType == 1`（Night）——白天图直接走原函数，行为零改变；
---   · 再判战斗阶段（`missionAction ~= nil` 且 turn > 0）——准备面板阶段
---     missionAction 尚未建立，仍走原函数，避免影响部署前的正常流程；
---   · 原函数在非夜战/非战斗阶段照常调用，失败时 pcall 兜住并退回原值。
--- 通用：任何夜战图、任何点位都适用，不针对 90001 或某个 spot_id。
-local okNightShow, errNightShow = pcall(function()
-	xlua.private_accessible(CS.DeploymentSpotController)
-	xlua.private_accessible(CS.GameData)
-	xlua.private_accessible(CS.MissionAction)
-	-- 【第 58 轮】原 in_night_battle() 已删除：新版 get_Show 按原生反汇编直接
-	-- 判 specialType==1 && isDeplyment && CanDeploy(spot)，不再依赖
-	-- missionAction.missionInfo 这个在脱节态会失效的引用。
-	-- 【第 58 轮重写：按原生反汇编完整复刻，杜绝自递归】
-	-- 上一版在 hotfix 体内用 `self.Show` 读「原值」——但 `Show` 正是被 hotfix
-	-- 替换的属性，Lua 侧读它又会回调到本 hotfix，形成自递归（或读到桥接桩的
-	-- 未初始化值）。这是验收员第 57 轮「170+ 次网格 tap 只命中 1309/1310」
-	-- 的第一嫌疑：nightEffect 闸门根本没被正确放开。
-	--
-	-- 原生 get_Show @0x2859d04（capstone 实测）逻辑完整还原如下：
-	--   if (GameData.currentSelectedMissionInfo.specialType == 1       // 夜战
-	--       && DeploymentController.isDeplyment
-	--       && DeploymentController.CanDeploy(this))                  // 0x2090d60
-	--       return true;
-	--   return this.show;                    // [this+0x171]，**字段**不是属性
-	-- 对应反汇编片段：
-	--   0x2859da0 bl GameData::get_currentSelectedMissionInfo
-	--   0x2859da8 cbnz x20 / 0x2859dac bl 0x1d37280   ; NRE if null
-	--   0x2859db8 bl MissionInfo::get_specialType / 0x2859dbc cmp w0,#1
-	--   0x2859de8 bl DeploymentController::get_isDeplyment
-	--   0x2859e14 bl DeploymentController::CanDeploy
-	--   0x2859e1c mov w0,#1  (return true)
-	--   0x2859e24 ldrb w8,[x19,#0x171] / 0x2859e2c cset w0,ne
-	--
-	-- 这样写的好处：
-	--   · 夜战 + 部署中 ⇒ 恒 true（**不判 CanDeploy**）；
-	--   · 其余情况返回**字段** show 的原值（private_accessible 后可读，
-	--     不经过属性 getter，不会递归）；
-	--   · 读不到字段时保守返回 false（而不是上一版的 return true ——
-	--     那样会把白天图也全天候放开）。
-	--
-	-- 【第 59 轮修正：去掉 CanDeploy 判据】
-	-- 第 58 轮按原生反汇编「忠实复刻」时加了 `CanDeploy(self)`，结果把敌点位
-	-- 排除在外：`CanDeploy` 的语义是「此处能否部署我方梯队」，对 belong=2
-	-- 的敌点位恒为 false → 回落到 `self.show` 字段 → 而该字段全图只有
-	-- `DeploymentController.CheckSpotsShow` 在「准备面板打开」那一刻写过一次
-	-- （见上方根因段），队伍未落位时全图 show=false ⇒ 敌点位不可见/不可点。
-	-- 这正是验收员第 57/58 轮「170+ 次网格 tap 只命中 1309/1310、1308 两轮 0
-	-- 命中」的机制。
-	-- 第 13 轮验收员实证可命中 1349/1352/1351 的那版语义是「夜战 + 战斗阶段
-	-- ⇒ 恒 true」，不判 CanDeploy —— 现按该语义恢复（它才是「放开视野闸门」的
-	-- 本意；CanDeploy 是「能否部署」，不是「能否看见」）。
-	util.hotfix_ex(CS.DeploymentSpotController, 'get_Show', function(self)
-		if self == nil then
-			return false
-		end
-		-- ① 夜战判定：优先用 currentSelectedMissionInfo（原生同源），
-		--    退回 missionAction.missionInfo（老路径），两者都读不到就当非夜战。
-		local night = false
-		local ok1, info = pcall(function()
-			return CS.GameData.currentSelectedMissionInfo
-		end)
-		if ok1 and info ~= nil then
-			local okS, st = pcall(function() return info.specialType end)
-			if okS and st ~= nil then
-				pcall(function()
-					night = (tonumber(tostring(st)) == 1)
-				end)
-			end
-		end
-		if not night then
-			local okA, ma = pcall(function() return CS.GameData.missionAction end)
-			if okA and ma ~= nil then
-				local okB, st2 = pcall(function() return ma.missionInfo.specialType end)
-				if okB and st2 ~= nil then
-					pcall(function()
-						night = (tonumber(tostring(st2)) == 1)
-					end)
-				end
-			end
-		end
-		if night then
-			-- 部署中（含战斗阶段）就放开视野闸门。不判 CanDeploy（理由见上）。
-			local okD, isDep = pcall(function()
-				return CS.DeploymentController.isDeplyment
-			end)
-			if okD and isDep then
-				return true
-			end
-			-- isDeplyment 读不到时，用 missionAction 是否存在作为等价判据
-			-- （部署屏/战斗态都建立了 MissionAction；准备面板阶段没有）。
-			local okM, ma2 = pcall(function() return CS.GameData.missionAction end)
-			if okM and ma2 ~= nil then
-				return true
-			end
-		end
-		-- ② 回退到原生语义：返回字段 show 的布尔值（不经属性 getter）。
-		local okF, v = pcall(function()
-			return self.show
-		end)
-		if okF then
-			return v == true
-		end
-		return false
-	end)
-end)
-print('[gf-ui] night spot show bypass ok=' .. tostring(okNightShow)
-	.. ' err=' .. tostring(okNightShow and '' or errNightShow))
+-- ===== 2026-12-06 第 2 轮 T1：**撤销** DeploymentSpotController.get_Show 热修 =====
+-- 原热修为了让夜战 mission 90001 的视野闸门失效，在白天/夜战都改写了 get_Show：
+-- 非夜战分支 `return self.show`。而白天图 `show` 字段恒为 false（全图只有
+-- CheckSpotsShow 在作战准备面板打开时写过一次，队伍未落位），于是
+-- 白天图所有点位的可见/可点闸门被压成 false —— 敌人图标不渲染、
+-- CanShowEnemyTeam 读不到，正是 1-1/1-2 的 V1 失败。
+-- 原生语义（0x2859d04）：specialType != 1 → 直接 return true；只有夜战才看
+-- 部署/可部署/show。撤销后白天图恢复 true，夜战恢复原生闸门。
+-- 当初加它不是为躲报错（是为绕夜战视野），因此不会复现某个 NRE；夜战
+-- 90001 的「队伍落位后重算 CheckSpotsShow」问题不在本三关范围，留待夜战专项。
 
 -- ===== 2026-11-27 第 18 轮：「重新作战」卡加载页的 Awake 守卫 =====
 -- 验收员第 17 轮独立复现并抓到确切栈（.tmp/r17v/lc_restart.txt:200-205 / 248-251）：
@@ -3919,16 +3832,11 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 			return self:RequestBattleFinishHandle(json)
 		end)
 	end)
-	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖；
-	-- 用 AnalysisDaySpot（官方未覆盖）在响应带归属变化时补一条 resp（以最近一次
-	-- 请求代际去重）。纯无变化回合不会触发，属于已知缺口，留给部署后按日志补。
-	hook(CS.DeploymentController, 'AnalysisDaySpot', function(self, data, currentBelong, isSurround)
-		local ep = gf_pending_req
-		if ep == 'Mission/endTurn' or ep == 'Mission/startEnemyTurn' then
-			gfb_resp(ep)
-		end
-		return self:AnalysisDaySpot(data, currentBelong, isSurround)
-	end)
+	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖。
+	-- 第 1 轮用 AnalysisDaySpot 做兜底；第 2 轮实测 endTurn 只带 new_spot_change，
+	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道。为避免再引入
+	-- 不可控递归，本轮移除；resp endTurn/startEnemyTurn 事件在 T4 调整结算端点时
+	-- 随 startTurn 一起接回（startTurn 已有 RequestStartTurnHandle 安全通道）。
 
 	-- ---- banner_start / banner_end：DeploymentTurnAnimationController 的
 	-- ToSFTurn（敌方）/ ToGKTurn（我方）是 C# 内部直接调用；DisactiveMain 是
@@ -3965,8 +3873,9 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		return self:DisactiveMain()
 	end)
 
-	-- ---- spot_show：每个 DeploymentSpotController 的 Start 跑一次（主线程）。
-	-- show 读原生字段（不经 get_Show hotfix），can_enemy 读 CanShowEnemyTeam 属性。
+	-- ---- spot_show：**保持第 1 轮原语义不变**（Trigger/取值/每次无条件输出都不动）----
+	-- 挂 DeploymentSpotController.Start，每个点位一行；show 读原生字段 self.show，
+	-- can_enemy 读 CanShowEnemyTeam。这是判读工具的既有口径，不允许为了好看改写。
 	hook(CS.DeploymentSpotController, 'Start', function(self)
 		local ret = self:Start()
 		local sid, show, can_enemy = 0, false, false
@@ -3975,6 +3884,29 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		pcall(function() can_enemy = self.CanShowEnemyTeam end)
 		gfb_log('spot_show', 'spot=' .. gfb_num(sid) .. ' show=' .. gfb_bool(show)
 			.. ' can_enemy=' .. gfb_bool(can_enemy))
+		return ret
+	end)
+
+	-- ---- spot_state：**新增事件**（不动 spot_show）。第 1 轮验收发现 Start 时
+	-- spotAction/敌队尚未建立，spot_show 读到的 show/can_enemy 是初始化前的值；
+	-- 这里另挂 CheckTeam（敌我队伍就位后由 C# 调用）给出「数据就绪后」的状态：
+	-- 取原生 get_Show()（T1 撤销后白天为 true）与 CanShowEnemyTeam，按值变化去重。
+	hook(CS.DeploymentSpotController, 'CheckTeam', function(self)
+		local ret = self:CheckTeam()
+		local sid, show, can_enemy = 0, false, false
+		pcall(function() sid = tonumber(self:GetID()) or 0 end)
+		local got_show = false
+		pcall(function() show = self:get_Show(); got_show = true end)
+		if not got_show then
+			pcall(function() show = self.show end)
+		end
+		pcall(function() can_enemy = self.CanShowEnemyTeam end)
+		local key = tostring(show) .. '/' .. tostring(can_enemy)
+		if sid > 0 and gf_spot_state[sid] ~= key then
+			gf_spot_state[sid] = key
+			gfb_log('spot_state', 'spot=' .. gfb_num(sid) .. ' show=' .. gfb_bool(show)
+				.. ' can_enemy=' .. gfb_bool(can_enemy))
+		end
 		return ret
 	end)
 
@@ -3990,6 +3922,9 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		end)
 		pcall(function()
 			local f = self.currentFairy
+			if f == nil then
+				pcall(function() f = self:get_currentFairy() end)
+			end
 			if f ~= nil then
 				fairy_id = tonumber(f.id) or 0
 				local ms = f.mainSkill
@@ -4018,20 +3953,37 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		return self:RequestEnemyTurnMoveHandle(data)
 	end)
 
-	-- ---- result_open：GameData.AnalysisMissionResult 是整关结算面板入口
-	-- （官方热修未覆盖；static 方法用 xlua.hotfix + 先取原引用，见第 5 轮模式）。
-	local orig_AnalysisMissionResult = CS.GameData.AnalysisMissionResult
-	if orig_AnalysisMissionResult ~= nil then
-		xlua.hotfix(CS.GameData, 'AnalysisMissionResult', function(jsonData, checkWin)
-			local ret = orig_AnalysisMissionResult(jsonData, checkWin)
-			if checkWin then
-				gfb_log('result_open', 'win=' .. gfb_bool(ret) .. ' turn=' .. gfb_turn())
-			end
-			return ret
-		end)
-	else
-		print('[gf-battle] hook skip AnalysisMissionResult (nil value)')
-	end
+	-- ---- result_open：改用 DeploymentController.ShowSettlement（实例方法，
+	-- 整关结算面板的真正入口；`gameWin` 字段给出胜负）。第 1 轮挂在静态
+	-- GameData.AnalysisMissionResult 上会 C stack overflow（见下方撤销说明），
+	-- 这里不再碰静态方法。ShowSettlement 只在面板真正打开时调用一次。
+	hook(CS.DeploymentController, 'ShowSettlement', function(self)
+		local ret = self:ShowSettlement()
+		-- ShowSettlement 也是**战斗结算**（BATTLE RESULT）的公共入口；只有
+		-- GameData.missionResult 非空时才是**整关**结算面板，避免把每场战斗
+		-- 结算误报成 result_open。
+		local is_mission = false
+		pcall(function() is_mission = (CS.GameData.missionResult ~= nil) end)
+		if is_mission then
+			local win = false
+			pcall(function() win = self.gameWin end)
+			gfb_log('result_open', 'win=' .. gfb_bool(win) .. ' turn=' .. gfb_turn())
+		end
+		return ret
+	end)
+
+	-- ---- result_open 旧通道撤销说明（保留定案，避免下一轮再踩）----
+	-- 第 1 轮的写法 `local orig = CS.GameData.AnalysisMissionResult;
+	-- xlua.hotfix(..., function(d,w) return orig(d,w) end)` 在实机上无限递归：
+	--   logcat 共 8 次 `LuaException: ... C stack overflow`（10:51:04–11:16:17）；
+	--   crashlog 落盘 3 条（10:51:04 / 10:51:32 / 11:08:07），栈帧恒为
+	--   `[C]: in upvalue 'orig_AnalysisMissionResult'` +
+	--   `[string "3060/CommonAudioController"]:4026`。
+	-- 根因：xlua 对**静态方法**取「方法值」得到的是动态绑定，hotfix 后该 upvalue
+	-- 仍指向被替换后的槽（不是原始 C# 方法），所以 `orig(...)` 回调自身。
+	-- 第 5 轮 ClearMissionActionData 能用的写法对 AnalysisMissionResult 不成立。
+	-- 旧 hotfix 已彻底移除；result_open 改由上面的 ShowSettlement 实例通道输出，
+	-- 绝不用「不调原函数」的空实现冒充。
 end)
 print('[gf-battle] t0 instrument ok=' .. tostring(okGfBattleT0)
 	.. ' err=' .. tostring(okGfBattleT0 and '' or errGfBattleT0))
