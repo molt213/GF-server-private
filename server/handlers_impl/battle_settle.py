@@ -10,7 +10,7 @@ import state
 
 from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
 from .common import _ensure_plain_ack, _arg_int, _package, _grant_package, mails_content, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR
-from .battle import _battle_settle_log
+from .battle import _battle_settle_log, _note_pending_surround
 
 
 # ---------------------------------------------------------------- 任务胜负/结算（CBT-01..06）
@@ -1454,6 +1454,8 @@ def _finish_battle(mid):
         # 未下发的占领变化（见 _settle_spot_capture）：结算后必须清，
         # 否则下一局第一次 startTurn 会把上一局的点位当成"本局刚占领"下发。
         "pending_spot_change": [],
+        # 第 4 轮 T4：battleFinish 登记的待结算合围快照也随本局清空。
+        "pending_surround": [],
         "win_spot_start_occupied": False,
         "win_spot_left": False, "gundie_num": 0,
         "mysquad_die_num": 0, "sangvisdie_num": 0, "battle_gun_ids": [],
@@ -3561,16 +3563,11 @@ def mission_start_other_side_turn(uid, req):
     mid = _BATTLE.get("mission_id") or 0
     print("[battle] startOtherSideTurn（未实证，只回第三方回合态，不推进回合号）",
           flush=True)
-    # 第三方回合开始也走一次「合围」归属结算，规则正本 = battle.py::
-    # _settle_surround（v4 起与 startTurn / 敌回合同规则，不再各自内联旧
-    # 副本；这里同样只改内存态，不落盘、不推进回合号）。
-    # 第三方回合不读 change_belong*（本路由无 typed 类），故这两个键在此
-    # 仅作同族兼容下发，真实归属仍以 spot_act_info 为准。
-    _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startOtherSideTurn")
-    return {"change_belong1": ({str(_s): 1 for _s in _friendly_hit}
-                               if _friendly_hit else []),
-            "change_belong2": ({str(_s): 2 for _s in _enemy_hit}
-                               if _enemy_hit else []),
+    # ===== 第 4 轮 T4：第三方回合开始也不结算合围（R2）=====
+    # 合围/判胜统一只在 Mission/startTurn；本路由只回第三方回合态。
+    # 与 startEnemyTurn 同 schema：change_belong1/2 保留空集合做兼容。
+    return {"change_belong1": [],
+            "change_belong2": [],
             "enemy_instance_info": _enemy_instance_map(mid),
             "ally_instance_info": _ally_instance_rows(),
             # 契约未实证：不在第三方回合开始重复下发敌队创建行（见 docstring）。
@@ -4729,6 +4726,15 @@ def mission_start_turn(uid, req):
     # 下发（RequestStartTurnHandle 0x20c6c34 → AnalysisDaySpot → UpdateColor
     # 重画 + 「包围占领胜利」演出），并写 captured_spots 供判胜。
     _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startTurn")
+    # 对账 battleFinish 的 pending_surround 快照（只读）：快照是 battleFinish
+    # 时点的投影，玩家之后可能移动；仅当与本次真正结算不同才打诊断，可信
+    # 结论以 _settle_surround 为准。
+    _pending_surround = _BATTLE.pop("pending_surround", None)
+    _actual_surround = sorted(set(_enemy_hit) | set(_friendly_hit))
+    if _pending_surround is not None and set(_pending_surround) != set(_actual_surround):
+        print("[battle] pending surround snapshot changed by moves mid=%s "
+              "snapshot=%s actual=%s"
+              % (mid, _pending_surround, _actual_surround), flush=True)
     if _friendly_hit:
         _cap3 = _BATTLE.setdefault("captured_spots", [])
         for _sid3 in _friendly_hit:
@@ -4922,12 +4928,24 @@ def mission_team_move(uid, req):
         # (string) 强转 → InvalidCastException（战斗点）；资源点同路径无面板。
         # 客户端全按字符串读，这里统一下发字符串形态。
         resp.update({k: str(v) for k, v in ev.items()})
-    # 走上 win_spot_id（1-1 的指挥部）或 1303 条件点位即结算胜利。
-    resp = _attach_mission_result(resp, endpoint="Mission/teamMove")
-    # 第 24 轮：清场后（mid=0）的脱节回放——RequestMoveTeamHandle 也是
-    # AnalysisMissionResult 的消费者（find_callers 实证），脱节客户端解锁输入
-    # 后的第一个请求可能是移动。
-    return _replay_pending_result(resp, uid, "teamMove")
+    # ===== 第 4 轮 T4：teamMove 不再投递整关结果（R3）=====
+    # 判胜/判负只在 Mission/startTurn（先合围、后判胜）落账并下发；移动是
+    # 回合中途动作，若在这里挂 mission_win_result，客户端会在回合内提前弹
+    # 结算面板。battleFinish 的即时胜利结果存 last_result，由下一次
+    # startTurn 的 _replay_pending_result 消费。
+    return resp
+
+
+def _battle_finish_should_settle_win(mid, win3):
+    """R3/T4：battleFinish 是否允许**当场**结算这次胜利。
+
+    只有「任务没有 win_spot_id（纯消灭/回合类胜利）」才允许立即结算；
+    只要有 win_spot（HQ/合围类），哪怕 `_mission_win_check3` 此刻因
+    captured / owned+on_spot 返回 True，也必须等下一次 Mission/startTurn。
+    """
+    if win3 is not True:
+        return False
+    return _mi_int_first(_mission_row(mid) or {}, "win_spot_id") == 0
 
 
 @handler("Mission/battleFinish")
@@ -5143,23 +5161,33 @@ def mission_battle_finish(uid, req):
         # 的归属」在服务端与客户端数据层立刻一致（客户端不读也无害）。
         resp["night_spots"] = _night_spots_state(mid)
     # 整关结算：最后一队阵亡 → mission_lose_result；敌全灭/占点/回合条件 →
-    # mission_win_result。单场记账仍只在本 handler 做，整关只由这里/accountMission 落账。
+    # mission_win_result。单场记账仍只在本 handler 做。
+    # ===== 第 4 轮 T4：battleFinish 不结算 win_spot（HQ/合围）胜利（R3）=====
     if enemy_died and not _BATTLE.get("win_settled"):
-        # 合围改到回合开始结算（AnalysisDaySpot 演出在 startTurn），见
-        # _settle_surround docstring；被合围占 HQ 的胜利由 startTurn 判
-        # （captured_spots 不含 win_spot 时此处自然不触发）。敌全灭等
-        # 非合围胜利类型仍当场判。
+        # 合围只登记、不在本回合应用：写入下一次 startTurn 会结算的投影快照。
+        _note_pending_surround(mid)
         _win3, _win_reason = _mission_win_check3(mid)
-        if _win3 is True:
+        if _battle_finish_should_settle_win(mid, _win3):
             _BATTLE["win_settled"] = True
             _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
-            print("[battle] battleFinish 当场判胜 mid=%s reason=%s"
+            print("[battle] battleFinish 当场判胜（无 win_spot） mid=%s reason=%s"
                   % (mid, _win_reason), flush=True)
-    _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
+        elif _win3 is True:
+            print("[battle] battleFinish 暂缓 win_spot 胜利 mid=%s reason=%s"
+                  "（等 startTurn）" % (mid, _win_reason), flush=True)
     if _BATTLE.get("win_settled"):
-        # 结果已随本响应下发：立刻清战场，否则后续 teamMove/startTurn 还会
-        # 再附加一次（_settle_mission_win 没有幂等保护，会重复加经验）。
+        # 只有“无 win_spot 的即时胜利”才在此 attach/清场；有 win_spot 的
+        # 胜利由下一次 Mission/startTurn 的 _attach（mission_win_result）落账。
+        _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
         _finish_battle(mid)
+    else:
+        # 失败（最后一队阵亡等）没有“下一次 startTurn”可等，仍在此投递
+        # mission_lose_result；有 win_spot 的胜利一律跳过（上面的 R3 守卫）。
+        _res = _mission_result(mid)
+        if _res and _res[0] == "lose":
+            _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
+        else:
+            _out = resp
     return _out
 
 
@@ -6333,7 +6361,10 @@ def mission_end_turn(uid, req):
             _f.write(_diag_line)
     except Exception as _e:  # noqa: BLE001
         print("[battle] endTurn resp diag error: %s" % _e, flush=True)
-    return _replay_pending_result(resp, uid, "endTurn")
+    # ===== 第 4 轮 T4：endTurn 不再回放整关结果（R3）=====
+    # 结果统一在下一个 Mission/startTurn 投递（先合围、后判胜）；endTurn
+    # 只落占领数据。H1 要求 endTurn 响应不带 mission_win_result。
+    return resp
 
 
 @handler("Mission/startEnemyTurn")
@@ -6372,58 +6403,31 @@ def mission_start_enemy_turn(uid, req):
     # 合围结算统一走 _settle_surround（规则正本：我方合围可夺取敌方据点
     # 2→1、敌方合围不碰 belong==1；行同步与日志在 helper 内部）。
     # v4 起敌回合与 startTurn 同规则，消除「特定回合不同行为」。
-    _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startEnemyTurn")
-    if _friendly_hit:
-        _cap4 = _BATTLE.setdefault("captured_spots", [])
-        for _sid4 in _friendly_hit:
-            if _sid4 not in _cap4:
-                _cap4.append(_sid4)
-    # 合围后判胜（敌回合合围夺 HQ 也要能投递；win_settled 幂等），
-    # 结果随本响应的 mission_win_result 下发。
-    _win4, _win_reason4 = _mission_win_check3(mid)
-    if _win4 is True and not _BATTLE.get("win_settled"):
-        _BATTLE["win_settled"] = True
-        _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason4))
-        print("[battle] startEnemyTurn 当场判胜 mid=%s reason=%s"
-              % (mid, _win_reason4), flush=True)
-    resp = {"change_belong1": ({str(_s): 1 for _s in _friendly_hit}
-                               if _friendly_hit else []),
-            "change_belong2": ({str(_s): 2 for _s in _enemy_hit}
-                               if _enemy_hit else []),
-            "enemy_instance_info": _enemy_instance_map(mid),
-            "ally_instance_info": _ally_instance_rows(),
-            # 出兵点刷敌：只有 GF_SUMMON_ENEMY=1 且本图 5002→5031→5030
-            # 命中 grow_enemy_pool>0 时才非空（见 _summon_enemy_rows）。
-            "summon_enemy1": _summon_enemy_rows(mid),
-            "night_enemy": _night_enemy_rows(mid),
-            # 夜战全量重画（运行时归属真值）：RequestStartEnemyTurnHandle
-            # (0x20ced5c) 是夜战路径 AnalysisNightSpots 的消费者之一，
-            # 必须与 startTurn/endTurn 同源，否则「敌回合开始」会把已占领点
-            # 回弹成 5002 静态归属（见 battle.py::_night_spots_state）。
-            "night_spots": _night_spots_state(mid),
-            "night_ally": [],
-            "fairy_effect": [],
-            # 积分关：敌回合开始也刷一次分（Contains 保护的可选键）。
-            "type5_score": _refresh_type5_score(mid),
-            "spot_act_info": _battle_spot_act()}
-    # 通用 `change_belong`（2026-11-26 第 12 轮补）：本端点此前只发
-    # change_belong1 / change_belong2 两个**分家**键。反汇编只证实
-    # RequestStartEnemyTurnHandle 读 change_belong2，但客户端其它通用路径
-    # （AnalysisDaySpot 的 w2=0 分支 / 第三方读取器 / 验收侧的日志核对）看的是
-    # **通用键** `change_belong`。第 11 轮实机就踩到这个：1351 在我方合围后
-    # 只在 change_belong1 里出现，而核对方只读 change_belong → 判定「合围点
-    # 没下发」（实际 night_spots 与 change_belong1 都带了 1351=1）。
-    # 这里补发合并后的通用键（我方合围→1、敌方合围→2），与 startTurn 的
-    # `_cb` 构造同口径。三个键并存对客户端无害：AnalysisDaySpot 按 w2 只取
-    # 自己那一个，多余键被忽略；补发后任何读法的消费方都能拿到真值。
-    # 非空才放键（空对象/空数组会让某些 Contains 分支误判为「有变化」）。
-    _cb2 = {}
-    for _s5 in _friendly_hit:
-        _cb2[str(_s5)] = 1
-    for _s5 in _enemy_hit:
-        _cb2[str(_s5)] = 2
-    if _cb2:
-        resp["change_belong"] = _cb2
+    # ===== 2026-12-06 第 4 轮 T4：敌回合不结算合围、不判胜（R2/R3）=====
+    # 合围与整关判胜统一只在 Mission/startTurn 做（先合围、后判胜）。本端点
+    # 只下发敌方行动数据：night_enemy / enemy_instance_info / ally_instance_info /
+    # summon_enemy1 / night_spots / type5_score / spot_act_info。
+    # change_belong1/2 保留空集合做 schema 兼容（客户端 RequestStartEnemyTurnHandle
+    # 会 Contains/读取 change_belong2）；不挂 mission_win_result。
+    resp = {
+        "change_belong1": [],
+        "change_belong2": [],
+        "enemy_instance_info": _enemy_instance_map(mid),
+        "ally_instance_info": _ally_instance_rows(),
+        # 出兵点刷敌：只有 GF_SUMMON_ENEMY=1 且本图 5002→5031→5030
+        # 命中 grow_enemy_pool>0 时才非空（见 _summon_enemy_rows）。
+        "summon_enemy1": _summon_enemy_rows(mid),
+        "night_enemy": _night_enemy_rows(mid),
+        # 夜战全量重画（运行时归属真值）：RequestStartEnemyTurnHandle
+        # (0x20ced5c) 是夜战路径 AnalysisNightSpots 的消费者之一。这里只做
+        # 幂等重画，不含任何归属变化（T4 后敌回合不再改 belong）。
+        "night_spots": _night_spots_state(mid),
+        "night_ally": [],
+        "fairy_effect": [],
+        # 积分关：敌回合开始也刷一次分（Contains 保护的可选键）。
+        "type5_score": _refresh_type5_score(mid),
+        "spot_act_info": _battle_spot_act(),
+    }
     # 验收取证（第 26 轮，C5a 通道）：mission_bodies.log 只落请求体、
     # requests.log 只落 resp 字节数，验收员无法核对「startEnemyTurn 的
     # night_enemy 是否还含已清点位」——这里把响应级 night_enemy 的
@@ -6439,7 +6443,7 @@ def mission_start_enemy_turn(uid, req):
                  len(resp.get("night_spots") or [])), flush=True)
     except Exception as _e5:  # noqa: BLE001 —— 取证日志失败不阻断响应
         print("[battle] startEnemyTurn resp log error: %s" % _e5, flush=True)
-    return _attach_mission_result(resp, endpoint="Mission/startEnemyTurn")
+    return resp
 
 
 def _ally_team_has_guns(atid):

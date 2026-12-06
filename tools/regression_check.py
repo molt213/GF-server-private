@@ -535,6 +535,102 @@ def t_battle_hotfix_removals():
             raise AssertionError("热修应已撤销但仍有可执行的注册调用：%s" % needle)
 
 
+def t_battle_team_data_pre_skip_removed():
+    """ReadAllyTeamData / ReadEnemyTeamData 的 pre-skip 必须保持整段移除。
+
+    第 4 轮已删掉旧的「判空命中直接 return / pcall 吞异常」热修（它还会把
+    非空 enemy_instance_info 误判为空，导致 V1）。此断言独立于 T1/T2/T3
+    三处热修，只检查这两个注册调用不存在（注释剥离后再匹配）。
+    """
+    path = os.path.join(ROOT, "tools", "_lua_new", "commonaudio_pcall.lua")
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    src = re.sub(r"--\[\[.*?\]\]", "", src, flags=re.S)
+    src = re.sub(r"--[^\n]*", "", src)
+    for needle in (
+        "util.hotfix_ex(CS.MissionAction, 'ReadAllyTeamData'",
+        "util.hotfix_ex(CS.MissionAction, 'ReadEnemyTeamData'",
+    ):
+        if needle in src:
+            raise AssertionError(
+                "ReadTeamData pre-skip 应已整段移除，仍有注册：%s" % needle)
+
+
+def t_battle_t4_settlement_timing():
+    """整关结算时机（用户定案 R2/R3 + 2026-12-06 第 4 轮 T4）。
+
+    · startEnemyTurn / endEnemyTurn：不结算合围、不判胜、不挂整关结果；
+    · endTurn / teamMove：只落占领/移动数据，不回放整关结果；
+    · startTurn：先 _settle_surround、再 _mission_win_check3、最后 attach；
+    · battleFinish：只登记 pending_surround（_note_pending_surround），
+      不在本回合应用合围。
+    """
+    en = inspect.getsource(handlers.mission_start_enemy_turn)
+    for needle in ("_settle_surround(mid", "_mission_win_check3(mid",
+                   "_attach_mission_result("):
+        if needle in en:
+            raise AssertionError(
+                "mission_start_enemy_turn 仍在敌方回合结算/下发整关结果：%s"
+                % needle)
+    eet = inspect.getsource(handlers.mission_end_enemy_turn)
+    if "_attach_mission_result(" in eet:
+        raise AssertionError("mission_end_enemy_turn 仍挂整关结果")
+    et = inspect.getsource(handlers.mission_end_turn)
+    for needle in ("_attach_mission_result(", "_replay_pending_result("):
+        if needle in et:
+            raise AssertionError("mission_end_turn 仍下发/回放整关结果：%s" % needle)
+    tm = inspect.getsource(handlers.mission_team_move)
+    for needle in ("_attach_mission_result(", "_replay_pending_result("):
+        if needle in tm:
+            raise AssertionError("mission_team_move 仍下发/回放整关结果：%s" % needle)
+    st = inspect.getsource(handlers.mission_start_turn)
+    i_sur = st.find("_settle_surround(mid")
+    i_win = st.find("_mission_win_check3(mid")
+    i_att = st.find("_attach_mission_result(")
+    if not (0 <= i_sur < i_win < i_att):
+        raise AssertionError(
+            "startTurn 必须先合围再判胜再挂结果（surround=%d win=%d attach=%d）"
+            % (i_sur, i_win, i_att))
+    bf = inspect.getsource(handlers.mission_battle_finish)
+    if "_note_pending_surround(mid)" not in bf:
+        raise AssertionError("battleFinish 没有登记 pending surround")
+    if "_settle_surround(" in bf:
+        raise AssertionError("battleFinish 仍在当回合应用合围（应只登记 pending）")
+    if "_battle_finish_should_settle_win(mid, _win3)" not in bf:
+        raise AssertionError(
+            "battleFinish 未用 _battle_finish_should_settle_win 限制——"
+            "有守军 HQ 被合围后清守军会在 battleFinish 提前判胜（R3）")
+    ost = inspect.getsource(handlers.mission_start_other_side_turn)
+    if "_settle_surround(" in ost:
+        raise AssertionError("startOtherSideTurn 仍在结算合围")
+    if '"pending_surround": []' not in inspect.getsource(handlers._finish_battle):
+        raise AssertionError("_finish_battle 没有复位 pending_surround")
+
+
+def t_battle_finish_win_spot_waits_start_turn():
+    """R3 行为级：有 win_spot 的胜利不得在 battleFinish 当场结算。
+
+    构造 mission 1（win_spot_id=7）/ 无 win_spot 两种任务行，直接调用
+    _battle_finish_should_settle_win；前者即使 win3=True 也必须 False，
+    后者 True 才允许立即结算。
+    """
+    fn = handlers._battle_finish_should_settle_win
+    mod = sys.modules[fn.__module__]
+    saved = mod._mission_row
+    try:
+        mod._mission_row = lambda mid: {"win_spot_id": "7"}
+        if fn(1, True):
+            raise AssertionError(
+                "有 win_spot 的任务在 battleFinish 当场判胜（应等 startTurn）")
+        mod._mission_row = lambda mid: {"win_spot_id": "0"}
+        if not fn(1, True):
+            raise AssertionError("无 win_spot 的即时胜利被误拦")
+        if fn(1, False):
+            raise AssertionError("win3=False 时不应结算胜利")
+    finally:
+        mod._mission_row = saved
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -564,6 +660,9 @@ CHECKS = [
     ("battleFinish 当场判胜", t_battle_finish_settles_win),
     ("battleFinish 后重算合围", t_surround_runs_after_battle),
     ("战斗三处客户端热修保持撤销", t_battle_hotfix_removals),
+    ("ReadTeamData pre-skip 保持移除", t_battle_team_data_pre_skip_removed),
+    ("整关结算只在 startTurn（R2/R3）", t_battle_t4_settlement_timing),
+    ("有 win_spot 的胜利等 startTurn", t_battle_finish_win_spot_waits_start_turn),
     ("领奖返回已处理回执", t_quest_claim_returns_already),
     ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
 ]

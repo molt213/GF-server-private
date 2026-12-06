@@ -856,6 +856,36 @@ def _battle_settle_log(event, mid, endpoint, spots=None, result=""):
         print("[battle] settle log error: %s" % _e, flush=True)
 
 
+def _capture_candidates(mid=None, rows=None):
+    """「回合结束会占领」的点位候选：[(sid, old_belong, row)]（只算不改）。
+
+    条件与 _settle_spot_capture 完全一致：有己方单位、无敌军守军、
+    belong 不是 99/100。`_settle_spot_capture` 传真实 rows（merge 后落账）；
+    `_note_pending_surround` 传 rows 副本，只做投影，不动真实行。
+    """
+    mid = int(mid or _BATTLE.get("mission_id") or 0)
+    if rows is None:
+        rows = _BATTLE.get("spot_act_info") or []
+    if not rows:
+        return []
+    _merge_spot_rows(rows)
+    out = []
+    for row in rows:
+        try:
+            sid = int(row.get("spot_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not sid or not _spot_has_friendly_units(row):
+            continue
+        if int(row.get("enemy_team_id") or 0):
+            continue
+        old = _spot_row_belong(row.get("belong"))
+        if old in (99, 100):
+            continue
+        out.append((sid, old, row))
+    return out
+
+
 def _settle_spot_capture(mid=None, endpoint=""):
     """回合/移动后结算点位占领 → 本次「非 1 → 1」的 spot_id 列表。
 
@@ -870,7 +900,6 @@ def _settle_spot_capture(mid=None, endpoint=""):
     rows = _BATTLE.get("spot_act_info") or []
     if not rows:
         return []
-    _merge_spot_rows(rows)
     bel = _battle_belong()
     # 恢复态类型保护：`captured_spots` / `pending_spot_change` 必须是 list
     # （battle_state.json 恢复/外部改写/旧版本残留都可能给 None）。取到非
@@ -881,28 +910,7 @@ def _settle_spot_capture(mid=None, endpoint=""):
         captured = []
         _BATTLE["captured_spots"] = captured
     changed = []
-    for row in rows:
-        try:
-            sid = int(row.get("spot_id") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not sid or not _spot_has_friendly_units(row):
-            continue
-        # 守军还在 = 没占领。队伍踩上敌方点位只是「遭遇」，客户端会切战斗
-        # 场景，归属必须等 battleFinish 把敌队清零后再落定（PC 客户端
-        # `GF.Battle.BattleController::RequestBattleFinish` 与
-        # `DeploymentController::RequestMoveTeamHandle` 同口径）。
-        # 旧实现漏了这条：`_battle_capture` 虽然跳过守军，但这里紧接着把同一
-        # 行判成己方 → 走到敌方指挥部当场 belong=1 → 1102「所有 type=1 点位
-        # 归我方」立即满足，表现为「到 HQ 就自动结算胜利」（2026-11-21 用户
-        # 复报）。所有「非 1→1」的归属变化都必须过这一关；battleFinish 的
-        # enemy_died 分支先把 enemy_team_id 清零再调本函数，所以清敌后的
-        # 正常占领不受影响。
-        if int(row.get("enemy_team_id") or 0):
-            continue
-        old = _spot_row_belong(row.get("belong"))
-        if old in (99, 100):
-            continue
+    for sid, old, row in _capture_candidates(mid):
         row["belong"] = 1
         bel[sid] = 1
         # 只认「行上原来的 belong 非 1」：部署时已在我方点上的队伍
@@ -1040,6 +1048,69 @@ def _night_spots_state(mid):
     return _night_spots(int(mid or 0), int(_BATTLE.get("spot_id") or 0))
 
 
+def _surround_hits(mid, bel=None):
+    """按给定/当前 belong + route 计算下一次回合开始会易手的合围点（只算不改）。
+
+    返回 `(enemy_hit, friendly_hit)`；敌优先，规则与 _settle_surround 同源。
+    `_settle_surround` 用真实 belong；`_note_pending_surround` 传入
+    “下一次 startTurn 先 capture 后”的投影 belong，保证 snapshot 与真正结算一致。
+    """
+    enemy_hit = []
+    friendly_hit = []
+    rows = _BATTLE.get("spot_act_info") or []
+    routes = _map_spot_routes(mid) if mid else {}
+    if not rows or not routes:
+        return enemy_hit, friendly_hit
+    if bel is None:
+        bel = _battle_belong()
+    norm = {int(sid): _spot_row_belong(bel.get(int(sid), 0))
+            for sid in routes}
+    for sid in sorted(routes):          # 敌优先
+        sid = int(sid)
+        if norm.get(sid) in (1, 2):
+            continue
+        nb = routes.get(sid) or ()
+        if nb and all(norm.get(int(n)) == 2 for n in nb):
+            norm[sid] = 2
+            enemy_hit.append(sid)
+    for sid in sorted(routes):          # 再我方合围（可夺取敌方据点 2→1）
+        sid = int(sid)
+        if norm.get(sid) == 1:
+            continue
+        nb = routes.get(sid) or ()
+        if nb and all(norm.get(int(n)) == 1 for n in nb):
+            norm[sid] = 1
+            friendly_hit.append(sid)
+    return enemy_hit, friendly_hit
+
+
+def _capture_projection(mid):
+    """下一次 Mission/startTurn 先 _settle_spot_capture 后的 belong 投影（副本）。
+
+    与 _settle_spot_capture 用同一 `_capture_candidates`；只改副本，不动账本。
+    """
+    bel = dict(_battle_belong())
+    rows_copy = [dict(r) for r in (_BATTLE.get("spot_act_info") or [])]
+    for sid, _old, _row in _capture_candidates(mid, rows_copy):
+        bel[int(sid)] = 1
+    return bel
+
+
+def _note_pending_surround(mid):
+    """T4：battleFinish 后**只登记**待结算的合围态势，不在本回合应用。
+
+    startTurn 的顺序是 _settle_spot_capture（驻守点 2/3→1）再 _settle_surround；
+    这里用 capture 投影后的副本算合围，因此快照与下一次 startTurn 真正会
+    结算的点位一致。**不修改任何 belong / captured_spots / 行**；不打印
+    “预测”日志，startTurn 只在对账不一致时打诊断，可信结论以 _settle_surround 为准。
+    """
+    proj_bel = _capture_projection(mid)
+    enemy_hit, friendly_hit = _surround_hits(mid, proj_bel)
+    hit = sorted(set(enemy_hit) | set(friendly_hit))
+    _BATTLE["pending_surround"] = hit
+    return hit
+
+
 def _settle_surround(mid, endpoint=""):
     """回合级「合围」归属结算：某点全部邻居都属于同一方 → 该点易手给该方。
 
@@ -1062,42 +1133,23 @@ def _settle_surround(mid, endpoint=""):
     change_belong2（object{点位id字符串: int归属}，AnalysisDaySpot 0x20c74d4
     实证）。
 
-    合围在回合开始（Mission/startTurn）结算并随 change_belong 下发：
+    合围只在回合开始（Mission/startTurn）结算并随 change_belong 下发：
     RequestStartTurnHandle 读 change_belong → AnalysisDaySpot（重画+演出）；
-    battleFinish/teamMove 的 change_belong 只更新数据不重画（AnalysisSpotChange
-    只写 SpotAction 数据），AnalysisDaySpot 才有重画 + 「包围占领胜利」演出
-    （实机 2026-11-22 定案）。
+    客户端在同一次 startTurn 响应里把结算面板也排进演出队列（反汇编
+    0x20c6c34 AnalysisDaySpot → 0x20c6eb0 AnalysisMissionResult → 0x20c6fc0
+    AddAndPlayPerformance），因此合围演出先播、结算面板后出。
+    Mission/startEnemyTurn、endEnemyTurn、endTurn、teamMove、battleFinish
+    都不结算合围；battleFinish 只用 _note_pending_surround 登记待结算态势。
     """
-    enemy_hit = []
-    friendly_hit = []
-    rows = _BATTLE.get("spot_act_info") or []
-    routes = _map_spot_routes(mid) if mid else {}
-    if not routes or not rows:
-        return enemy_hit, friendly_hit
-    bel = _battle_belong()
-    norm = {}
-    for sid in routes:
-        norm[int(sid)] = _spot_row_belong(bel.get(int(sid), 0))
-    for sid in sorted(routes):          # 敌优先
-        sid = int(sid)
-        if norm.get(sid) in (1, 2):
-            continue
-        nb = routes.get(sid) or ()
-        if nb and all(norm.get(int(n)) == 2 for n in nb):
-            bel[sid] = 2
-            norm[sid] = 2
-            enemy_hit.append(sid)
-    for sid in sorted(routes):          # 再我方合围（可夺取敌方据点 2→1）
-        sid = int(sid)
-        if norm.get(sid) == 1:
-            continue
-        nb = routes.get(sid) or ()
-        if nb and all(norm.get(int(n)) == 1 for n in nb):
-            bel[sid] = 1
-            norm[sid] = 1
-            friendly_hit.append(sid)
+    enemy_hit, friendly_hit = _surround_hits(mid)
     hit = set(enemy_hit) | set(friendly_hit)
     if hit:
+        rows = _BATTLE.get("spot_act_info") or []
+        bel = _battle_belong()
+        for sid in enemy_hit:
+            bel[int(sid)] = 2
+        for sid in friendly_hit:
+            bel[int(sid)] = 1
         for row in rows:
             try:
                 rid = int(row.get("spot_id") or 0)
@@ -2669,4 +2721,6 @@ def mission_end_enemy_turn(uid, req):
     resp = {"spot_act_info": _battle_spot_act(),
             "type5_score": _refresh_type5_score(
                 int(_BATTLE.get("mission_id") or 0))}
-    return _attach_mission_result(resp, endpoint="Mission/endEnemyTurn")
+    # ===== 第 4 轮 T4：endEnemyTurn 不判胜、不挂整关结果（R2/R3）=====
+    # 合围与判胜统一在 Mission/startTurn；本端点只回回合态。
+    return resp

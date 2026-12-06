@@ -1877,70 +1877,19 @@ print('[gf-ui] return scene guard ok=' .. tostring(okReturnScene)
 -- `MissionAction:ReadEnemyTeamData(JsonData, Boolean)`（两个参数），
 -- 而我只写了 `function(self, data)`，第二个参数被吞掉，原方法在非空分支
 -- 可能拿不到 bool。现按 `function(self, data, flag)` 传全参。
-local okTeamDataRead, errTeamDataRead = pcall(function()
-	xlua.private_accessible(CS.MissionAction)
-	xlua.private_accessible(CS.GameData)
-	local skipped = { ally = 0, enemy = 0 }
-	-- 判空：从 JsonData 里取对应容器；取不到 / 不是 dict / Count==0 都算空。
-	local function bucket_empty(data, key)
-		if data == nil then
-			return true
-		end
-		local ok, has = pcall(function() return data:Contains(key) end)
-		if not ok or not has then
-			return true
-		end
-		local ok2, sub = pcall(function() return data:GetValue(key) end)
-		if not ok2 or sub == nil then
-			return true
-		end
-		local ok3, n = pcall(function() return sub:GetCount() end)
-		if not ok3 or n == nil then
-			-- GetCount 不可用（不是数组/字典）时倾向放行，让原方法自己判断。
-			return false
-		end
-		return tonumber(tostring(n)) == 0
-	end
-	local function make_guard(name, counter_key, json_key)
-		return function(self, data, flag)
-			if bucket_empty(data, json_key) then
-				skipped[counter_key] = skipped[counter_key] + 1
-				if skipped[counter_key] <= 3
-					or skipped[counter_key] % 50 == 0 then
-					pcall(function()
-						CS.UnityEngine.Debug.Log(
-							'[gf-ui] ' .. name .. ' pre-skip #'
-							.. tostring(skipped[counter_key])
-							.. ' (' .. json_key .. ' empty)')
-					end)
-				end
-				return
-			end
-			-- 非空：原方法应能正常处理；仍包一层 pcall 只在它意外抛时兜住。
-			local ok, err = pcall(function()
-				self[name](self, data, flag)
-			end)
-			if not ok then
-				skipped[counter_key] = skipped[counter_key] + 1
-				if skipped[counter_key] <= 3
-					or skipped[counter_key] % 50 == 0 then
-					pcall(function()
-						CS.UnityEngine.Debug.Log(
-							'[gf-ui] ' .. name .. ' err #'
-							.. tostring(skipped[counter_key])
-							.. ' ' .. tostring(err))
-					end)
-				end
-			end
-		end
-	end
-	util.hotfix_ex(CS.MissionAction, 'ReadAllyTeamData',
-		make_guard('ReadAllyTeamData', 'ally', 'ally_instance_info'))
-	util.hotfix_ex(CS.MissionAction, 'ReadEnemyTeamData',
-		make_guard('ReadEnemyTeamData', 'enemy', 'enemy_instance_info'))
-end)
-print('[gf-ui] team data read guard ok=' .. tostring(okTeamDataRead)
-	.. ' err=' .. tostring(okTeamDataRead and '' or errTeamDataRead))
+-- ===== 2026-12-06 第 4 轮：**整段移除** ReadTeamData pre-skip =====
+-- 旧 pre-skip 在容器判空命中时直接 return、非空时用 pcall 吞异常，属于用户
+-- 明令禁止的「跳过 / 让方法直接 return / pcall 吞异常」式修法；且它的判空
+-- 实现（GetCount/Count）会把非空 enemy_instance_info 误判为空并整段跳过
+-- （r2 实机铁证：响应有 {"90":{...}} 仍打 pre-skip #2），这是 V1 的直接原因。
+-- 现整段删除：不再注册 ReadAllyTeamData/ReadEnemyTeamData 的任何 hotfix，
+-- 两个方法完全走原生实现。
+-- 原生恢复后的报错复现状态（如实）：本轮不部署，**未实测**。旧注释称
+-- “空 ally_instance_info 会触发原生 NRE”，但该说法没有被独立证据证实
+-- （r2 已证实的是旧判空误杀非空 enemy 数据）；部署后若空容器 NRE 阻塞，
+-- 按 T5/T8 抓完整栈定位具体空字段/上游 JSON 形状后补齐，绝不再用
+-- skip/pcall 吞异常掩盖。
+
 
 -- ===== 2026-12-06 第 2 轮 T1：**撤销** DeploymentSpotController.get_Show 热修 =====
 -- 原热修为了让夜战 mission 90001 的视野闸门失效，在白天/夜战都改写了 get_Show：
