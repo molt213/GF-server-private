@@ -275,11 +275,12 @@ const VERIFIER_SYS = [
   "== 验收单（对 ask 指定的那一关；每项给 pass 与证据原文） ==",
   "V0 服务端与进关：$SRV 的 8080、8443 都在监听；杀客户端重开、登录进主界面；按导航手册进到 ask 指定的关卡与难度，走到部署界面。证据：ss -tlnp 输出；mission_bodies.log 最新一条 Mission/combinationInfo 里的 mission_id 等于指定关卡。不是指定关卡 → V0 不通过，并把实际 id 填进 missionId。",
   "V1 敌人可见：部署梯队、开始作战、进入地图。带敌军的点位上必须能看到敌队标识（敌军图标、等级数字）。证据：logcat 里 [gf-battle] spot_show 各行的 show / can_enemy；截图 OCR 在敌点位读到的文字；敌点位区域的像素统计（与空点位对比的数字）。判据从严：OCR 必须在敌点位读到敌队标识（敌军等级数字 / 敌方等级文字 / 敌军图标），并与同类型的无守军点位做像素对比；只凭点击命中日志或点位底图不算通过。",
+  "V1 定位铁律（2026-12-06 实测教训，必须遵守）：敌队图标画在「敌点位白圈内部」，不在点位旁边的空地。地图镜头每局都可能被拖动/缩放，禁止沿用上一轮、基线或导航手册里的绝对坐标。先在当轮截图里用锚点（我方指挥部、敌方指挥部、中立问号点、机场白圈）的实际像素位置与基线截图的同名锚点比对，算出本局缩放/偏移，再把敌点位的采样区换算出来；采样区必须完全落在白圈内。更硬的判据：在「开始作战」后点击敌队图标，logcat 必须出现「点击敌人<spotId>」且紧接着 DeploymentEnemyTeamController:OnClickTeam；若弹出敌队信息面板，OCR 面板里的敌人名称（例如「训练用靶机」）。2026-12-06 17:50 实测（第 4 轮部署的代码）：普通 1-1 部署界面 90 白圈内有机械头像 + 白色「82」条 = 敌人可见（通过）；89 只有问号、91 是红色指挥部。当时验收员把 90 当成 (1168,337)、实际在 (880,270)，像素统计区 [1190,430,1300,530] 落在空地 → 误判为隐身。看到这类「OCR 读不到」的失败，先复核坐标再判。",
   "V2 妖精技能面板随梯队刷新：点选一个梯队、打开它的妖精技能面板、OCR 面板文字；再换一个梯队（本局部署了两个以上时）或换一个携带不同妖精的阵容重开面板、OCR。证据：两次面板 OCR 文字；$SRV/content/player/l1.json 里该梯队实际携带的妖精与技能；logcat 里 [gf-battle] fairy_panel 行。面板显示的妖精与技能必须等于该梯队实际携带的；两个梯队妖精不同则面板文字必须不同；所有梯队妖精相同时如实说明，以「面板 = 实际携带」判定。",
   "V3 回合过渡有演出：把梯队移动一步（不要踩敌军），点「结束回合」，等到我方新回合开始。证据：logcat 里 [gf-battle] 时间线（毫秒时间戳）。判据：(a) 敌方回合横幅 banner_start(phase=enemy) 到 banner_end(phase=enemy) 不少于 1.0 秒；(b) 从 req Mission/endTurn 到 req Mission/startEnemyTurn 不少于 1.0 秒；(c) 30 秒内回到我方回合且我方横幅播完后才可操作（超时 = 卡死 = 不通过）；(d) 时间线里没有「横幅刚起就被放行」的情况；(e) 敌军会主动行动的关卡（紧急 1-1 = mission 11）还必须看到敌方回合里至少一次敌军行动演出（[gf-battle] enemy_move 或等价日志）；其它关卡敌军按 AI 类型不行动时，如实记下敌军为何不动。",
   "V4 结束回合占领、且不当场判胜（场景 A：不靠合围，直接把梯队走到敌方指挥部——以导航手册里本关的敌方指挥部为准：mission 5 = 91、mission 11 = 159、mission 6 = 96，途中有敌军先打掉），点「结束回合」。证据：endturn_diag.log 新增条目里该点位 belong=1、team_id = 该梯队；该响应里没有 mission_win_result；logcat 里 req / resp Mission/endTurn 与 Mission/startEnemyTurn 之后没有 result_open；敌方回合演出照常播出。出现「结束回合后立刻弹结算」或「打完指挥部守军立刻弹结算」= 不通过。",
   "V5 合围在新回合开始结算、先于判胜（场景 B，另开一局）：按导航手册里本关的合围走法摆出包围态势，点「结束回合」，等新回合开始。证据：endturn_diag.log 里包围态势在回合结束时已形成（相邻点 belong 均为 1）而目标点此时还不是我方；敌方回合期间目标点没有易手；Mission/startTurn 时目标点变为我方（$SRV/logs/battle_settle.log 的 event=surround 行，或等价日志）；logcat 里 surround_start 早于 result_open；胜利结果只出现在 startTurn 阶段。客户端若弹出「将在下回合开始时被包围占领」，截图 OCR 下来对照：提示了就必须在下一回合开始兑现。兑现的判据：新回合开始时该点播出包围占领演出（[gf-battle] surround_start / surround_end 或等价日志）、画面上该点变为我方颜色（OCR + 像素）、提示文字消失、服务端 battle_settle.log 有 event=surround 行。被合围点上还有守军时，如实记录守军的去向（敌队图标是否消失、服务端该点 enemy_team_id 是否清零、是否因此判胜），并对照原版规则（合围 = 回合开始直接易手、无论有无驻守、双方同时合围敌方优先）判断客户端演出与服务端是否一致；不一致写进 clues 并判不通过。手册记载本关摆不出合围时，V5 如实写明原因并判不通过（不要自行豁免）。",
-  "V6 结算面板：胜利结算面板出现后截图 OCR。证据：面板全部文字；服务端本次 mission_win_result 的 user_exp / exp / 奖励字段（$SRV/logs 里的响应体或 battle_settle.log）。判据：指挥官经验、全局经验显示的数字等于服务端返回值且大于 0；面板上每个词条都能在服务端返回的奖励里找到对应（出现「改型」「0×N」这类对不上的词条 = 不通过，除非奖励里确有该项）；logcat 里 result_open win=1。",
+  "V6 结算面板：两种面板都要查，分开取证。A) 每场战斗结束后的 BATTLE SETTLEMENT（battleFinish 响应后弹出，单场统计面板）：面板上的指挥官经验、全局经验、物品词条必须与服务端 battleFinish 响应逐键一致；出现「指挥官经验+0」「全局经验+0」「改型3」「0×3」这类对不上的词条 = 不通过（除非响应里确有该项且值为 0）。B) 整关胜利结算面板：胜利结算面板出现后截图 OCR。证据：面板全部文字；服务端本次 mission_win_result 的 user_exp / exp / 奖励字段（$SRV/logs 里的响应体或 battle_settle.log）。判据：指挥官经验、全局经验显示的数字等于服务端返回值且大于 0；面板上每个词条都能在服务端返回的奖励里找到对应（出现「改型」「0×N」这类对不上的词条 = 不通过，除非奖励里确有该项）；logcat 里 result_open win=1。",
   "V7 结束后不再「作战中」：从结算面板返回战役选择界面。证据：截图 OCR 本关条目的文字（不应有「作战中」）；logcat 里 clear_action done 且 missionAction 为空；从胜利结算到验收结束，requests.log 里没有新的 Mission/abortMission。然后重新进入本关：应能正常走到部署界面并发出 Mission/startMission（不是「继续作战」）。胜利之后不应该再需要点「终止」才能清掉状态；若验收过程中点过「终止」，把那次 Mission/abortMission 响应里带的结果记进 clues。",
   "V8 流程稳定：全程 logcat 里与战斗流程相关的未捕获异常（NullReferenceException、Lua error、script traceback）逐条列出。打断主流程的 = 不通过；出现吞异常的日志（例如 [gf-audio] … swallowed）也要列出，并说明它是否伴随功能异常（伴随 = 不通过）。",
   "",
@@ -381,13 +382,30 @@ const pushLog: string[] = [];
 let pendingPush = 0;
 let mirrorMode = false;
 
+// 环境坏了（连续多轮拿不到实机证据 / 复测持续没结果 / 部署连续失败）就停下来等人工检查，
+// 别在坏掉的环境上无限空烧——这是「不限轮次」之外唯一会主动停机的路径。
+async function envStopReport(kind: string, headline: string, detail: string): Promise<WorkflowReport> {
+  const stopped: WorkflowReport = {
+    conclusion: headline,
+    findings: lessons.map((l) => ({ where: "修复↔验收循环", what: l.slice(0, 800), evidence: "见 rounds 面板", status: "unconfirmed" as const, severity: "high" as const })),
+    verified: ["每轮回归门与修法审查都通过才会部署", "每轮改动都已提交（推送情况见下）"],
+    notCovered: [detail, ...pushLog],
+  };
+  await artifact.markdown("report", ["# 1-1 战斗修复：" + kind, "", "**" + headline + "**", "", "## 各轮一览", "| 轮次 | 结果 | 失败项 | 改动摘要 |", "| --- | --- | --- | --- |", ...roundsLog, "", "## 推送记录", ...pushLog.map((p) => "- " + p)].join("\n"), { title: "1-1 战斗修复报告（" + kind + "）", description: "环境保护触发，循环停止，等人工检查。", primary: true });
+  return stopped;
+}
+
 // ---------- 工作流自己跑的命令 ----------
 const SNAP_PY = [
-  "import os, shutil, sys",
+  "import glob, os, shutil, sys",
   "os.chdir('" + ROOT + "')",
   "dst = sys.argv[1]",
   "if os.path.isdir(dst):",
   "    shutil.rmtree(dst)",
+  "# 只保留当前轮的快照：回滚只用得到本轮开头这一份，旧轮快照在无限循环下会一直堆盘。",
+  "for old in glob.glob('.tmp/snap_round*'):",
+  "    if os.path.abspath(old) != os.path.abspath(dst):",
+  "        shutil.rmtree(old, ignore_errors=True)",
   "targets = []",
   "for root, dirs, files in os.walk('server'):",
   "    rel = os.path.relpath(root, 'server')",
@@ -654,10 +672,18 @@ function failuresText(vs: Verdict[], hardFails: string[]): string {
   });
 }
 
+// 2026-12-06 主会话复核：第 4 轮 verdict 里的 V1 是验收坐标错位造成的假阴性。
+// 实机复看第 4 轮部署的代码：普通 1-1 部署界面 90 白圈里有机械头像 + 白色「82」条，89 只有问号、91 是红色指挥部。
+// 只对第 5 轮的修复 ask 加注，历史轮次的 ask 文本保持原样（缓存键含 ask 文本，不能动）。
+function annotateRound4FalsePositive(raw: string): string {
+  return raw.split('"item":"V1 敌人可见"').join('"item":"V1 敌人可见（2026-12-06 主会话复核：这是验收坐标错位造成的误判，不是代码问题；实机复看第 4 轮部署的代码，90 白圈里有机械头像 + 白色「82」条。除非本轮出现明确回归——敌点位白圈里没有敌队图标——否则不要改与敌队可见相关的代码）"');
+}
+
 function verifyAsk(round: number, label: string, missionId: number, dir: string, baselineDir: string): string {
   return [
     "第 " + round + " 轮实机验收，" + label + "（服务端日志里的 mission_id 必须是 " + missionId + "）。",
     "先读导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md（别人实测踩通的坐标、走法、局前准备、OCR 用法都在里面），每局开始前按手册「局前准备」把梯队恢复到可出战状态；再按系统说明里的验收单 V0-V8 完整跑一遍（建议：第一局覆盖 V1-V4、V6-V8，第二局走合围走法覆盖 V5）。",
+    "V1 定位铁律：敌队图标在敌点位白圈内部；镜头每局可能不同，禁止沿用任何旧坐标。先用锚点（我方/敌方指挥部、问号点、机场）算本局缩放偏移，再定采样区；采样区必须落在白圈里。读到「OCR 读不到敌人」先复核坐标，别急着判红。",
     "修复前基线证据目录：" + baselineDir + "（noChange 对照用，只看事实）。",
     "本局证据目录：" + dir + "（自己创建；logcat.txt、三份服务端日志的新增部分、ocr.txt、pixels.txt、截图都放这里，文件名按系统说明的约定）。",
     "输出 Verdict：V0-V8 每一项都要有 pass 和原文证据，不许漏项；missionId 填服务端日志里实际读到的关卡 id；evidenceDir 填上面的目录。宁严勿松。",
@@ -813,7 +839,8 @@ const base11 = await agent("开路员·紧急1-1", { system: PATHFINDER_SYS2 }).
 report({ round: "基线·紧急1-1", status: "未通过", failed: "修复前基线", summary: base11.baseline.slice(0, 160), clues: base11.routes.slice(0, 500) }, "rounds");
 
 // ================= 修复 ↔ 验收循环 =================
-const MAX_ROUNDS = 150;
+// 轮次不设上限（用户定案：不要限制最多多少轮，修好为止）；唯一会主动停下的是
+// 连续 3 轮验收请求都拿不到实机证据（noEvidenceStreak，说明模拟器/服务端环境坏了，继续跑只是空烧）。
 let fixer: Agent = agent("修复手", { system: FIXER_SYS });
 let fixerGen = 1;
 
@@ -866,8 +893,9 @@ let confirmed: Verdict[] | null = null;
 let finalRound = 0;
 let lastFailures = "";
 let noEvidenceStreak = 0;
+let deployFailStreak = 0;
 
-for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
+for (let round = 1; confirmed === null; round++) {
   phase("给当前代码拍快照");
   const snapDir = ROOT + "/.tmp/snap_round" + round;
   const snap = await world.run("python", ["-c", SNAP_PY, snapDir], { timeoutMs: 300000, output: { tail: 1000 } });
@@ -888,7 +916,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
   phase("修复手按根因清单改代码");
   const intro = round === 1
     ? "修复前基线已经由开路员在三个关卡上实测记录：普通 1-1 见 " + BASE5 + "，紧急 1-1 见 " + BASE11 + "，普通 1-2（通用性抽查关）见 " + BASE6 + "；导航手册 " + ROOT + "/docs/BATTLE_NAV_PLAYBOOK.md（证据目录里的相对路径都以 " + ROOT + " 为基准）。基线摘要（普通 1-1）：" + base5.baseline.slice(0, 2500) + "\n基线摘要（紧急 1-1）：" + base11.baseline.slice(0, 3000) + "\n基线摘要（普通 1-2）：" + base6.baseline.slice(0, 2000) + "\n地图事实（普通 1-1）：" + base5.mapFacts.slice(0, 1500) + "\n地图事实（紧急 1-1）：" + base11.mapFacts.slice(0, 1500) + "\n走法与敌方回合实测（紧急 1-1）：" + base11.routes.slice(0, 2000)
-    : "上一轮实机验收没通过，失败详情：" + lastFailures;
+    : "上一轮实机验收没通过，失败详情：" + (round === 5 ? annotateRound4FalsePositive(lastFailures) : lastFailures);
   let fix = await fixerFix(round, [
     "第 " + round + " 轮修复。本轮只改代码、不部署（修法审查与回归门通过之后，工作流会再叫你部署）。",
     intro,
@@ -994,12 +1022,21 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
       : "上一次部署没有自证通过：" + deploy.evidence.slice(0, 2000) + "\n请查清原因（adb 连接、文件路径、权限、服务端启动日志），修好再部署一次，输出 DeployReport。");
   }
   if (!deploy.ok) {
+    deployFailStreak++;
     lessons.push("第 " + round + " 轮：部署两次都没自证通过——" + deploy.evidence.slice(0, 800));
     reportRound(round, "未通过", "部署失败", fix.changes, deploy.evidence);
     roundsLog.push("| " + round + " | 未通过 | 部署失败 | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
     lastFailures = JSON.stringify({ note: "上一轮部署没成功，代码已改但设备上可能不是最新", deploy: deploy.evidence.slice(0, 1500) });
+    if (deployFailStreak >= 3) {
+      return await envStopReport(
+        "部署连续失败",
+        "连续 " + deployFailStreak + " 轮部署都没自证通过（adb / 设备 / 服务端环境可能坏了），循环停下来等人工检查。代码已改、门禁通过、已提交留底，但设备上没有部署成功。",
+        "连续 " + deployFailStreak + " 轮部署失败，最后一轮证据：" + deploy.evidence.slice(0, 600),
+      );
+    }
     continue;
   }
+  deployFailStreak = 0;
 
   phase("独立验收员实机打普通 1-1");
   log("第 " + round + " 轮：验收员另起一人，实机打普通 1-1");
@@ -1036,14 +1073,11 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
     roundsLog.push("| " + round + " | 未通过 | 验收请求没拿到结果 | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
     lastFailures = JSON.stringify({ note: "上一轮验收没拿到结果，没有新的实机证据；如果前一轮有失败详情，按那份继续", error: why });
     if (noEvidenceStreak >= 3) {
-      const dead: WorkflowReport = {
-        conclusion: "连续 " + noEvidenceStreak + " 轮验收请求都没拿到结果（没有实机证据），循环停下来等人工检查环境。代码没有回滚，最后一轮的改动已提交。",
-        findings: lessons.map((l) => ({ where: "修复↔验收循环", what: l.slice(0, 800), evidence: "见 rounds 面板", status: "unconfirmed" as const, severity: "high" as const })),
-        verified: ["每轮回归门与修法审查都通过才会部署", "每轮改动都已提交（推送情况见下）"],
-        notCovered: ["最近 " + noEvidenceStreak + " 轮没有实机验收证据", ...pushLog],
-      };
-      await artifact.markdown("report", ["# 1-1 战斗修复：连续拿不到实机证据", "", "**" + dead.conclusion + "**", "", "## 各轮一览", "| 轮次 | 结果 | 失败项 | 改动摘要 |", "| --- | --- | --- | --- |", ...roundsLog, "", "## 推送记录", ...pushLog.map((p) => "- " + p)].join("\n"), { title: "1-1 战斗修复报告（无实机证据）", description: "连续多轮验收请求没有结果，循环停止。", primary: true });
-      return dead;
+      return await envStopReport(
+        "无实机证据",
+        "连续 " + noEvidenceStreak + " 轮验收请求都没拿到结果（没有实机证据），循环停下来等人工检查环境。代码没有回滚，最后一轮的改动已提交。",
+        "最近 " + noEvidenceStreak + " 轮没有实机验收证据",
+      );
     }
     continue;
   }
@@ -1111,6 +1145,13 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
     reportRound(round, "未通过", reFail.join("；") || "复测请求没拿到结果", fix.changes, rcError);
     roundsLog.push("| " + round + " | 未通过 | 复测：" + (reFail.join("；") || "没拿到结果").slice(0, 200).replace(/\|/g, "/") + " | " + fix.changes.slice(0, 60).replace(/\|/g, "/") + " |");
     noEvidenceStreak = (c5 === null && c11 === null) ? noEvidenceStreak + 1 : 0;
+    if (noEvidenceStreak >= 3) {
+      return await envStopReport(
+        "复测拿不到结果",
+        "连续 " + noEvidenceStreak + " 轮复测请求都没拿到结果（主验收有结果，但复测环节持续失败），循环停下来等人工检查环境。代码没有回滚，最后一轮的改动已提交。",
+        "最近 " + noEvidenceStreak + " 轮复测没有拿到结果",
+      );
+    }
     continue;
   }
 
@@ -1126,7 +1167,7 @@ for (let round = 1; round <= MAX_ROUNDS && confirmed === null; round++) {
 // ---------- 没收敛：带着全部教训交付 ----------
 if (confirmed === null) {
   const limit: WorkflowReport = {
-    conclusion: "修复↔验收循环跑到轮次上限仍未通过最终验收（普通与紧急 1-1 各经独立验收 + 独立复测）。各轮失败项与线索都在下面，下一轮从这里接手。设备上是最后一次部署的代码。",
+    conclusion: "修复↔验收循环没有拿到最终确认就结束了（正常路径下不会到达：循环只在全部验收通过时退出；这是兜底分支）。各轮失败项与线索都在下面，下一轮从这里接手。设备上是最后一次部署的代码。",
     findings: lessons.map((l) => ({ where: "修复↔验收循环", what: l.slice(0, 800), evidence: "见各轮验收记录（rounds 面板）", status: "verified" as const, severity: "high" as const })),
     verified: [
       "每轮修法审查（独立审查员读 diff 对照修法禁令）",
@@ -1143,7 +1184,7 @@ if (confirmed === null) {
     ].filter((s) => s.length > 0),
   };
   await artifact.markdown("report", [
-    "# 1-1 战斗修复：跑到轮次上限仍未收敛",
+    "# 1-1 战斗修复：未收敛就结束（兜底分支）",
     "",
     "**" + limit.conclusion + "**",
     "",
@@ -1162,7 +1203,7 @@ if (confirmed === null) {
     "",
     "## 推送记录",
     ...(pushLog.length ? pushLog.map((p) => "- " + p) : ["- 还没有推送"]),
-  ].join("\n"), { title: "1-1 战斗修复报告（未收敛）", description: "跑到轮次上限仍未通过验收；各轮失败项、线索与推送记录全在这里，可作为下一轮的输入。", primary: true });
+  ].join("\n"), { title: "1-1 战斗修复报告（未收敛）", description: "循环未收敛就结束（兜底分支）；各轮失败项、线索与推送记录全在这里，可作为下一轮的输入。", primary: true });
   return limit;
 }
 
