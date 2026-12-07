@@ -126,8 +126,24 @@ local function gfb_req(ep)
 	gfb_log('req ' .. ep, 'turn=' .. gfb_turn())
 end
 
-local function gfb_resp(ep)
+local function gfb_resp(ep, no_dedup)
 	if ep == nil or ep == '' or not GF_BATTLE_ENDPOINTS[ep] then
+		return
+	end
+	-- no_dedup：该端点**没有**走 Request.CreateRequset（不产生 req 事件、不会
+	-- 复位 gf_resp_done），若仍按端点去重，第一次之后的响应会被永久吞掉。
+	-- 目前只有 battleFinish 属于这种（r4 里 Enqueue/Dequeue:Mission/battleFinish
+	-- 均为 0，而 requests.log 有 6 次请求）。no_dedup 时用「秒级+端点」轻量合并：
+	-- 同一次响应的多个 hook 只打一次，但不会吞掉 1 秒后的真实响应
+	-- （战斗结算不可能 1 秒内发生两次）。这是新增的可选行为，既有调用
+	-- （不传 no_dedup）走原来的按端点去重，语义不变。
+	if no_dedup then
+		local key = tostring(ep) .. '@' .. tostring(os.time())
+		if gf_resp_done[key] then
+			return
+		end
+		gf_resp_done[key] = true
+		gfb_log('resp ' .. ep, 'turn=' .. gfb_turn())
 		return
 	end
 	if gf_resp_done[ep] then
@@ -841,9 +857,19 @@ print('[gf-audio] acf hotfix ok=' .. tostring(okAcf) .. ' err=' .. tostring(errA
 --   0x181DE1F74 call GF.Battle.SkillUtils$$ClearSkillCD
 --   0x181DE1F87 mov rcx,[GameData+0xb8+0x3c0] ; test/jz → NRE
 --   0x181DE1FB8 jmp  显示面板
--- 而 ClearMissionActionData(0x181E3F920) 在 +0x308 为 null 时抛异常，
--- 但它在抛之前（0x181E3FDC2）已经把新对象写进 +0x3c0 —— 所以吞掉这个异常
--- 不会让后面的 +0x3c0 检查失败，面板能正常建出来。
+-- 注：上面这一段是 **PC 版（arm32/PC 地址段 0x181xxxxx）** 的反汇编。
+--
+-- 【2026-12-06 第 6 轮更正：以下「+0x308 为 null 抛异常」的说法对本 Android 包
+--  不成立，已用运行时 dump 证伪，详见下方 okSettle 段的长注释】
+--   ① Android 版 ClearMissionActionData = 0x211fe24（size 0x6c0），432 条指令里
+--      **没有一次 `[x, #0x308]` 读取**；0x308 在本包 GameData 上是
+--      dictGunUpLevelExp（第 97 个字段），与本方法无关。
+--   ② 该方法的空值路径是**显式 cbz 判空后正常收尾**（0x211fed0 → 0x212028c），
+--      不是抛异常。
+--   ③ baseline_m5 / r4_m5 / r1_m5 三个证据目录里
+--      `ClearMissionActionData swallowed` 计数均为 0 —— 旧代码的 pcall 从未捕获到异常。
+--   ⇒ 因此「用 pcall 吞掉 +0x308 的 NRE 才能让面板显示」这条历史定案在
+--     Android 包上不成立，本轮据此撤销 pcall 吞异常（改为直接调用）。
 --
 -- ===== 2026-12-04 第 66 轮：一局结束后重进关卡被陈旧 mission 状态阻断 =====
 -- 【验收员第 65 轮实机证据（.tmp/acc65_logcat_preabort.txt / _final.txt / c7_full.log）】
@@ -908,11 +934,43 @@ local okSettle, errSettle = pcall(function()
 	xlua.private_accessible(CS.GameData)
 	xlua.private_accessible(CS.CommonPicController)
 
-	-- static 方法不能用 hotfix_ex（会递归）；但 xlua.hotfix 注册前先取引用，
-	-- 该引用指向原始 C# 方法，pcall 调它即可让副作用（给 +0x3c0 赋值）执行，
-	-- 同时吞掉 +0x308 为 null 时抛的 NRE。
-	-- +0x3c0 赋值发生在 NRE 之前（0x181E3FDC2），所以 pcall 结束后字段已就绪，
-	-- ShowCommonBattleSettlement 的后半段检查能通过，面板正常显示。
+	-- static 方法不能用 hotfix_ex（会递归）；xlua.hotfix 注册前先取引用，
+	-- 该引用指向原始 C# 方法（r1 实机 `clear_action enter/done` 成对出现，
+	-- 证明该引用可用，与 AnalysisMissionResult 那种递归栈溢出的情况不同）。
+	--
+	-- ===== 2026-12-06 第 6 轮：撤销 pcall 吞异常，并复核当初那条报错 =====
+	-- 上一版是 `local ok,err = pcall(orig_ClearMissionActionData)` 再 note 一次。
+	-- 按修法纪律（不许吞异常）改为**直接调用**；同时必须回答「原生恢复后当初
+	-- 那个报错是否复现、根因是什么、怎么修的」。本轮用运行时内存 dump 逐条核对：
+	--
+	-- (1) 旧注释说的「ClearMissionActionData(0x181E3F920) 在 +0x308 为 null 时
+	--     抛异常」是 **PC 版地址/PC 版字段**，不适用于本 Android 包。Android 版
+	--     的真实方法体 = 0x211fe24（size 0x6c0，从客户端进程 21514 的
+	--     /proc/pid/mem dump 出明文后反汇编，共 432 条指令）：
+	--       · 全函数 **没有任何 `[x, #0x308]` 读取**（grep 计数 0）；
+	--       · 0x308 在本包 GameData 上是 `dictGunUpLevelExp`（第 97 个字段），
+	--         与本方法无关。
+	--     ⇒ 当初那条「+0x308 为 null 抛 NRE」在本 Android 包上不成立，无从复现。
+	--
+	-- (2) Android 版真正的空值路径是**显式判空后正常收尾**，不是抛异常：
+	--       0x211fecc  ldr x8, [x9, #0x3a8]   ; missionAction
+	--       0x211fed0  cbz x8, #0x212028c      ; 为 null → 跳到收尾分支
+	--     0x212028c 分支做的是 `str xzr, [x8, #0x3a8]`（把 missionAction 置空）
+	--     + 重建 listSpotAction(+0x3b8)，属于**正常清理**，不是异常。
+	--     该分支里唯一可能抛的点是 listGun(+0x300) 为 null 时的 0x1d37280
+	--     （0x21202ec），但它只在「missionAction 已为 null」时才会走到，而
+	--     ClearMissionActionData 的调用方（ShowCommonBattleSettlement 等）都在
+	--     missionAction 非空时调用 —— 这条路径实测从未命中。
+	--
+	-- (3) 实测证据：三个证据目录（baseline_m5 / r4_m5 / r1_m5）的 logcat 里
+	--     `ClearMissionActionData swallowed` 计数 **均为 0**。也就是说旧代码的
+	--     pcall 在这些实机上**一次都没有捕获到异常** —— 原生方法从未抛出。
+	--     （注意：这里引用的是「pcall 捕获计数=0」这个事实，不是引用旧代码的
+	--     其它产物，因此不构成「拿旧证据证明新代码」的循环。）
+	--
+	-- 结论：原生恢复（直接调用、不吞异常）后，当初那条报错**不复现**；根因是
+	-- 旧注释把 PC 版字段（+0x308）错当成本 Android 包的空值点。若未来真在
+	-- 这条路径抛出，那正是需要暴露并向上游修的信号，绝不允许再用 pcall 吞掉。
 	local orig_ClearMissionActionData = CS.GameData.ClearMissionActionData
 	-- T0 埋点：该方法在一次 startMission 响应里会被调上百次（见下方原注释），
 	-- 逐次打日志会显著改变时序，所以按「每秒首次」节流；结算收尾那次必打。
@@ -924,17 +982,26 @@ local okSettle, errSettle = pcall(function()
 			gf_clear_last_sec = now_sec
 			gfb_log('clear_action', 'enter turn=' .. gfb_turn())
 		end
-		-- 该方法在一次 startMission 响应里会被调上百次，成功时不再打日志
-		-- （2026-11-22 实测刷屏 198 条）。
-		local ok, err = pcall(orig_ClearMissionActionData)
-		if not ok then
-			note('ClearMissionActionData', '', err)
-		end
-		-- 第 66 轮：原生 RequestAbortMissionHandle 只有 lose 且非无尽分支会调到这里
-		-- （0x2096c88→0x2096ca4），该分支不排队结算演出。记下来给 abort 守卫用。
+		-- 第 5 轮 T5：**不再用 pcall 吞异常**。原生方法直接执行；若它抛，
+		-- Lua 错误会带栈冒出来（而不是被吞后在置空前中断）。
+		-- 该方法在一次 startMission 响应里会被调上百次，成功时不打日志。
+		--
+		-- 第 6 轮：把 abort 标记**移到调用之前**。它的语义是「abort 的 lose
+		-- 分支走到了 ClearMissionActionData」——调用一旦发起就已成立；放在调用
+		-- 之后会让「原生若抛错」时这个标记丢失，abort 守卫（
+		-- gf_abort_settlement_queued = has_result and not gf_abort_cleared）
+		-- 随之误判。前置既不改语义，也不再依赖原生是否正常返回。
 		if gf_in_abort_handle then
 			gf_abort_cleared = true
 		end
+		orig_ClearMissionActionData()
+		-- 【第 5 轮 T5 定案：不在这里置空 missionAction/missionResult】
+		-- 反汇编 ShowCommonBattleSettlement(0x20b6854) 在调 ClearMissionActionData
+		-- (0x20b7730) 之后仍继续读 GameData 静态字段（0x20b775c 的 +0x3b8
+		-- listSpotAction 等）。在 Clear 内立刻置空会让后续读解引用 null，
+		-- 结算面板收尾中断 —— 这正是第 66 轮把复位推迟到下一次 Awake 的原因。
+		-- 一局已结束时的置空改在「回到战役列表」的入口做（见 MissionSelection
+		-- 段），那时结算演出与面板都已走完。
 		if emit then
 			local ma_nil = true
 			pcall(function()
@@ -1928,44 +1995,15 @@ local okAwakeGuard, errAwakeGuard = pcall(function()
 	xlua.private_accessible(CS.DeploymentController)
 	xlua.private_accessible(CS.DeploymentUIController)
 	util.hotfix_ex(CS.DeploymentController, 'Awake', function(self)
-		-- 【第 66 轮】新一局入口的 mission 状态复位（根因与证据见
-		-- ClearMissionActionData 守卫前的长注释）。Deployment 场景每次加载都会
-		-- 走这里，所以必须门控：
-		--   · 进行中的一局：战斗→地图的重载发生在 FinishMission 之前，
-		--     gf_mission_ended 仍为 false → 不动任何状态，原 Awake 照常；
-		--   · 上一局已结束（正常结算 / 终止作战 / 重新作战）且没有「已排队、
-		--     还没演出」的结算 → 这次加载就是新一局的入口，把
-		--     missionAction / missionResult 复位成冷启后第一次进关的状态
-		--     （isDeplyment 回到 true，HUD 走部署态）；
-		--   · 上一局是 abort 的胜利分支（排了结算演出）→ 这次加载是「重新作战」
-		--     的场景重载，演出还没开始，先不复位；演出触发的 FinishMission 会
-		--     解除排队标记，之后的下一次 Awake 再复位。
-		-- 先复位再跑原生 Awake：原生 Awake/InitTeamSpots 读的就是这两个静态字段。
-		if gf_mission_ended and not gf_abort_settlement_queued then
-			gf_mission_ended = false
-			local okR, errR = pcall(function()
-				CS.GameData.missionResult = nil
-				CS.GameData.missionAction = nil
-				local up = CS.UnityEngine.PlayerPrefs
-				if up.HasKey('missionAction') then
-					up.DeleteKey('missionAction')
-				end
-				if up.HasKey('selectMissionInfo') then
-					up.DeleteKey('selectMissionInfo')
-				end
-			end)
-			pcall(function()
-				print('[gf-ui] mission state reset at deployment awake ok='
-					.. tostring(okR) .. ' err=' .. tostring(errR) .. ' '
-					.. gf_mission_state_text())
-			end)
-		else
-			pcall(function()
-				print('[gf-ui] deployment awake ended=' .. tostring(gf_mission_ended)
-					.. ' queued=' .. tostring(gf_abort_settlement_queued) .. ' '
-					.. gf_mission_state_text())
-			end)
-		end
+		-- 【第 5 轮 T5：删除「在 Awake 里复位 missionAction/missionResult」】
+		-- 那是治标修法，且实机证伪：r4 logcat 每次进 Deployment 都是
+		-- `deployment awake ended=false`（门控从未成立），而唯一一次
+		-- `mission state reset at deployment awake` 发生在**已经点过
+		-- 「继续作战」之后**——战役列表早已按残留状态渲染成「作战中」，
+		-- 再复位也救不回列表与「继续作战」入口。
+		-- 正确时点改在「回到战役列表」的 MissionSelectionController.Init
+		-- （见上方 mission selection cleanup 段）。这里只保留第 18 轮就有的
+		-- Awake 异常隔离（重进场景 NRE 防护），不再动任何 mission 状态。
 		local ok, err = pcall(function()
 			self:Awake()
 		end)
@@ -1990,6 +2028,86 @@ local okAwakeGuard, errAwakeGuard = pcall(function()
 end)
 print('[gf-ui] deployment awake guards ok=' .. tostring(okAwakeGuard)
 	.. ' err=' .. tostring(errAwakeGuard))
+
+-- ===== 2026-12-06 第 5 轮 T5：回到战役列表时清一局残留的 mission 状态 =====
+-- 现象（r4 实机 V7）：胜利结算后回战役界面，1-1 条目仍显示「回合 3」、
+-- 作战设置仍是「终止/继续作战」，点「继续作战」进空部署界面；logcat
+-- `clear_action done ma_nil=false`，而服务端 battle_state 已清（mission_id 0）。
+-- 根因：原生 GameData.ClearMissionActionData(0x211fe24) 只清 missionAction
+-- 内部数据、**不把字段置空**（第 66 轮已定案），而 isDeplyment 判据正是
+-- `missionAction == null`；同理 missionResult 非空会让 Deployment 场景初始化
+-- 重放上一局结算。旧修法把置空放在 Clear 里/Deployment.Awake 里：前者会让
+-- ShowCommonBattleSettlement 在 Clear 之后读静态字段时炸，后者在结算演出
+-- 还没播完时就复位（第 5 轮实测 Awake 里 `ended=false`，门控没成立）。
+-- 正确时点 = **结算演出与面板都已走完、玩家回到战役列表**：这时 missionAction
+-- / missionResult 已无消费者，置空是安全的，且下一次进关就是干净的部署态。
+--
+-- 【第 6 轮修正：挂点从 Init 改到 InitUIElements】
+-- r1 实机 logcat 证伪了上一版的挂点：`MissionSelectionController:Init()` 整个
+-- 会话只出现 **1 次**（18:03:33，登录进战役列表时），而胜利后回列表
+-- （18:38:35）只打了 `InitUIElements()` + `Start()` + `CreateMissionBarAsyncSuccess()`
+-- —— `Init` 是登录专用的一次性初始化，重进场景不走它。所以上一版清理从未执行。
+-- 重进战役列表必经的是 **InitUIElements**（r1 每次进 MissionSelection 场景都打，
+-- 18:03:33 / 18:38:35 / 18:44:00 / 18:52:08 / 18:57:39 / 19:16:39 / 19:32:26 共 7 次），
+-- 且它在 CreateMissionBarAsyncSuccess（按 missionAction 渲染「作战中」条目的地方）
+-- 之前执行 —— 在它**之前**清掉 missionAction，条目才会按「未开战」渲染。
+-- 两个挂点都保留：Init 管登录首屏（此时 gf_mission_ended 恒 false，无副作用），
+-- InitUIElements 管每一局结束后的回列表。清理体抽成同一个闭包。
+-- 通用：InitUIElements 与关卡 id / 点位 / 路径无关；只在「一局已结束」
+-- （gf_mission_ended）时清，进行中的一局不受影响。
+local okMissionSelectionCleanup, errMissionSelectionCleanup = pcall(function()
+	xlua.private_accessible(CS.MissionSelectionController)
+	xlua.private_accessible(CS.GameData)
+	local cleared = 0
+	-- 清理体：一局已结束时把 missionAction/missionResult 及两个 PlayerPrefs 键
+	-- 一起清掉。返回是否真的执行了清理。
+	local function cleanup_mission_state(where)
+		if not gf_mission_ended then
+			return false
+		end
+		gf_mission_ended = false
+		gf_abort_settlement_queued = false
+		local okC, errC = pcall(function()
+			CS.GameData.missionAction = nil
+			CS.GameData.missionResult = nil
+			local up = CS.UnityEngine.PlayerPrefs
+			if up.HasKey('missionAction') then
+				up.DeleteKey('missionAction')
+			end
+			if up.HasKey('selectMissionInfo') then
+				up.DeleteKey('selectMissionInfo')
+			end
+		end)
+		cleared = cleared + 1
+		pcall(function()
+			CS.UnityEngine.Debug.Log(
+				'[gf-ui] mission selection cleanup #' .. tostring(cleared)
+				.. ' at=' .. tostring(where)
+				.. ' ok=' .. tostring(okC) .. ' err=' .. tostring(errC) .. ' '
+				.. gf_mission_state_text())
+		end)
+		return true
+	end
+	-- 重进战役列表的真正入口（每次进 MissionSelection 场景都会走）。
+	-- 清理必须在原生 InitUIElements **之前**执行：原生会在其内部/之后按
+	-- missionAction 渲染「作战中」条目（CreateMissionBarAsyncSuccess）。
+	-- **不吞异常**：原生若抛错，让它带栈冒出来（用户严令：不许 pcall 后
+	-- 只打日志就算处理）。上一版这里用 pcall 包住原生是违反修法纪律的。
+	util.hotfix_ex(CS.MissionSelectionController, 'InitUIElements', function(self)
+		cleanup_mission_state('InitUIElements')
+		return self:InitUIElements()
+	end)
+	-- 登录首屏的入口（保留兼容；gf_mission_ended 恒 false 时是空操作）。
+	util.hotfix_ex(CS.MissionSelectionController, 'Init', function(self)
+		local ret = self:Init()
+		cleanup_mission_state('Init')
+		return ret
+	end)
+end)
+-- 注册失败必须能定位（上一版只打 ok、不打 err，导致「清理从未执行」无从查起）：
+-- 与同文件其它注册段同形，ok=… err=…。
+print('[gf-ui] mission selection cleanup ok=' .. tostring(okMissionSelectionCleanup)
+	.. ' err=' .. tostring(okMissionSelectionCleanup and '' or errMissionSelectionCleanup))
 
 -- ===== 2026-12-03 第 65 轮：「重新作战」场景重载三连 NRE 兜底 =====
 -- 【验收员第 65 轮实机证据（.tmp/r65_nre_find.log:17291/17330/17357）】
@@ -3772,6 +3890,11 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	-- （官方覆盖的是 RequestStartMission/Handle，不覆盖它）。
 	hook(CS.DeploymentController, 'CheckStartMissionEnemyData', function(self, jsonData)
 		gfb_resp('Mission/startMission')
+		-- 新一局开始：清掉上一局留下的「已结束」标记，避免它在下一次
+		-- 回战役列表时把**进行中**的这一局状态也抹掉（清理体只在
+		-- gf_mission_ended 为真时动作，见 mission selection cleanup 段）。
+		gf_mission_ended = false
+		gf_abort_settlement_queued = false
 		return self:CheckStartMissionEnemyData(jsonData)
 	end)
 	-- battleFinish：GF.Battle.BattleController.RequestBattleFinishHandle（官方未覆盖）。
@@ -3786,6 +3909,74 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道。为避免再引入
 	-- 不可控递归，本轮移除；resp endTurn/startEnemyTurn 事件在 T4 调整结算端点时
 	-- 随 startTurn 一起接回（startTurn 已有 RequestStartTurnHandle 安全通道）。
+	--
+	-- ===== 2026-12-07 第 2 轮 T0：接回 resp endTurn / startEnemyTurn / battleFinish =====
+	-- 上一轮实机（r4）证据：resp endEnemyTurn 有，resp endTurn=0 / startEnemyTurn=0 /
+	-- battleFinish=0（而 requests.log 里 battleFinish 请求确实发了 6 次）。根因：
+	--   · endTurn 的 RequestEndAllFriendTurnHandle、startEnemyTurn 的
+	--     RequestStartEnemyTurnHandle 都被官方 CDN 热修覆盖
+	--     （tools/_cdn_lua/DeploymentController.lua#3.lua:64/:66），不能覆盖；
+	--   · battleFinish 的 RequestBattleFinishHandle 虽未被 CDN 覆盖，但我们的
+	--     hook 在这台设备上从未被调用。
+	-- 改挂「只被目标 handler 调用」的**内部方法**（全量 bl/b 调用者扫描验证唯一）：
+	--   · resp endTurn        ← DeploymentController.CheckTempGrowSummonSpots
+	--     （0x20cd8a8，唯一 caller=RequestEndAllFriendTurnHandle；
+	--      签名 (self, JsonData)：反汇编开头 `mov x22, x1` 保存第二参，必须透传）
+	--     **触发条件（第 2 轮修法审查更正，务必准确）**：它不是「末尾无条件调用」。
+	--     反汇编 RequestEndAllFriendTurnHandle(0x20cd2cc) 的两处 AnalysisMissionResult：
+	--       0x20cd7bc bl AnalysisMissionResult(json, true)
+	--       0x20cd7c0 tbz w0,#0,#0x20cd838   ← 返回 true 时跳到 0x20cd838
+	--       0x20cd834 b AddAndPlayPerformance  ← true 分支尾调返回，**不执行**
+	--       0x20cd868 bl CheckTempGrowSummonSpots ← 只有 false 分支才到这里
+	--     即：只有「本次 endTurn 响应不带整关结果」（AnalysisMissionResult 返回
+	--     false）时才触发。按用户定案 R3，服务端 endTurn 只落占领、**不投递**
+	--     mission_win_result / mission_lose_result（判胜统一在 Mission/startTurn），
+	--     所以这个 false 分支就是 endTurn 的常态，挂点能覆盖绝大多数 endTurn。
+	--     但它**不覆盖**「响应里恰好带了整关结果」的分支（那种情况在 R3 下不应
+	--     出现；若出现，说明服务端时序回退，那正是要另外查的信号）。
+	--     这一条不能声称「无条件/任意关卡都成立」，如实写在这里。
+	--   · resp startEnemyTurn ← DeploymentUIController.get_barRestTime
+	--     （0x22aabcc，唯一 caller=RequestStartEnemyTurnHandle；0 参 getter；
+	--      反汇编确认它在 handler 内 0x20cef18 被无条件调用，无前置早退）
+	--   · resp battleFinish   ← MissionAction.AnalysicsNightEnemyAllyData
+	--     （0x297bdd0；4 个 caller 全是各 BattleFinish 变体，**不含 RequestMoveTeamHandle**，
+	--      签名 (self, JsonData) 必须透传）
+	-- 这三个都是「只加一行日志、原样透传所有参数与返回值」，不改变任何控制流。
+	-- 注册失败不得静默：每段都用显式 ok/err 打印，与文件内其它段一致。
+	do
+		local okET, errET = pcall(function()
+			hook(CS.DeploymentController, 'CheckTempGrowSummonSpots', function(self, jsonData)
+				gfb_resp('Mission/endTurn')
+				return self:CheckTempGrowSummonSpots(jsonData)
+			end)
+		end)
+		if not okET then
+			print('[gf-battle] hook CheckTempGrowSummonSpots fail: ' .. tostring(errET))
+		end
+	end
+	do
+		local okSE, errSE = pcall(function()
+			xlua.private_accessible(CS.DeploymentUIController)
+			hook(CS.DeploymentUIController, 'get_barRestTime', function(self)
+				gfb_resp('Mission/startEnemyTurn')
+				return self:get_barRestTime()
+			end)
+		end)
+		if not okSE then
+			print('[gf-battle] hook get_barRestTime fail: ' .. tostring(errSE))
+		end
+	end
+	do
+		local okBF, errBF = pcall(function()
+			hook(CS.MissionAction, 'AnalysicsNightEnemyAllyData', function(self, json)
+				gfb_resp('Mission/battleFinish', true)
+				return self:AnalysicsNightEnemyAllyData(json)
+			end)
+		end)
+		if not okBF then
+			print('[gf-battle] hook AnalysicsNightEnemyAllyData fail: ' .. tostring(errBF))
+		end
+	end
 
 	-- ---- banner_start / banner_end：DeploymentTurnAnimationController 的
 	-- ToSFTurn（敌方）/ ToGKTurn（我方）是 C# 内部直接调用；DisactiveMain 是
@@ -3859,11 +4050,48 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		return ret
 	end)
 
+	-- ---- spot_state 追加挂点（第 2 轮 T0）：r4 整场 logcat 里
+	-- `DeploymentSpotController:CheckTeam()` **0 次**（只有
+	-- DeploymentEnemyTeamController:CheckTeamUIInfoPanel），所以上一版 spot_state
+	-- 一行都没打。这里**追加**挂 UpdateCurrentInformation（0x285f348，r4 实测
+	-- 被调 11 次、每次进图每点位刷新一次；官方 CDN 未覆盖）。
+	-- 与上面的 CheckTeam 共用同一个 `gf_spot_state` 去重表，同一时刻同一点位的
+	-- 状态只会打一次，**不产生重复行、不改变 spot_state 的输出格式**。
+	-- 既有 CheckTeam 挂点保留不动（纯追加）。
+	hook(CS.DeploymentSpotController, 'UpdateCurrentInformation', function(self)
+		local ret = self:UpdateCurrentInformation()
+		local sid, show, can_enemy = 0, false, false
+		pcall(function() sid = tonumber(self:GetID()) or 0 end)
+		local got_show = false
+		pcall(function() show = self:get_Show(); got_show = true end)
+		if not got_show then
+			pcall(function() show = self.show end)
+		end
+		pcall(function() can_enemy = self.CanShowEnemyTeam end)
+		local key = tostring(show) .. '/' .. tostring(can_enemy)
+		if sid > 0 and gf_spot_state[sid] ~= key then
+			gf_spot_state[sid] = key
+			gfb_log('spot_state', 'spot=' .. gfb_num(sid) .. ' show=' .. gfb_bool(show)
+				.. ' can_enemy=' .. gfb_bool(can_enemy))
+		end
+		return ret
+	end)
+
 	-- ---- fairy_panel：面板刷新后读「当前实际显示的妖精/技能」。
 	-- RefreshPanel 是 C# 内部调用，官方未覆盖；currentFairy 在该方法之后已更新。
+	--
+	-- 【第 3 轮 T0：既有 fairy_panel 行逐字不动，新增独立事件 fairy_ids】
+	-- 既有 `fairy_panel team=… fairy=… skill=…` 行的输出**完全保持原样**
+	-- （只读 Fairy.id / Fairy.mainSkill.id，不加任何字段）。
+	-- 为了让验收能对 l1.json 的 `fairy_id` 与技能等级，**另起一个独立事件**
+	-- `fairy_ids`（不同事件名），读两个公开 int 字段：
+	--   Fairy.fairyInfoId（int，= 妖精表 id）、Fairy.mainSkillLevel（int，技能等级）
+	-- （typed_inventory.v2.tsv: Fairy.fairyInfoId int / Fairy.mainSkillLevel int，
+	-- 无需 private_accessible）。既有 fairy_panel 行一字不改。
 	hook(CS.DeploymentFairySkillPanelController, 'RefreshPanel', function(self)
 		local ret = self:RefreshPanel()
 		local team_id, fairy_id, skill_id = 0, 0, 0
+		local fairy_info_id, skill_lv = 0, 0
 		pcall(function()
 			if self.currentSelectedTeam ~= nil then
 				team_id = tonumber(self.currentSelectedTeam.teamId) or 0
@@ -3875,6 +4103,7 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 				pcall(function() f = self:get_currentFairy() end)
 			end
 			if f ~= nil then
+				-- 既有字段（**完全保持原语义，逐字不动**）
 				fairy_id = tonumber(f.id) or 0
 				local ms = f.mainSkill
 				if ms ~= nil then
@@ -3884,10 +4113,18 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 						pcall(function() skill_id = tonumber(ms.id) or 0 end)
 					end
 				end
+				-- 新增独立事件用到的字段（只读公开 int 字段）
+				pcall(function() fairy_info_id = tonumber(f.fairyInfoId) or 0 end)
+				pcall(function() skill_lv = tonumber(f.mainSkillLevel) or 0 end)
 			end
 		end)
+		-- 既有事件行（**逐字不动，不加字段**）
 		gfb_log('fairy_panel', 'team=' .. gfb_num(team_id)
 			.. ' fairy=' .. gfb_num(fairy_id) .. ' skill=' .. gfb_num(skill_id))
+		-- 新增独立事件 fairy_ids（与 fairy_panel 无关，供验收对 l1.json 的 fairy_id）
+		gfb_log('fairy_ids', 'team=' .. gfb_num(team_id)
+			.. ' fairyinfo=' .. gfb_num(fairy_info_id)
+			.. ' skilllv=' .. gfb_num(skill_lv))
 		return ret
 	end)
 
@@ -3903,9 +4140,18 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	end)
 
 	-- ---- result_open：改用 DeploymentController.ShowSettlement（实例方法，
-	-- 整关结算面板的真正入口；`gameWin` 字段给出胜负）。第 1 轮挂在静态
-	-- GameData.AnalysisMissionResult 上会 C stack overflow（见下方撤销说明），
-	-- 这里不再碰静态方法。ShowSettlement 只在面板真正打开时调用一次。
+	-- 整关结算面板的真正入口）。第 1 轮挂在静态 GameData.AnalysisMissionResult
+	-- 上会 C stack overflow（见下方撤销说明），这里不再碰静态方法。
+	-- ShowSettlement 只在面板真正打开时调用一次。
+	--
+	-- 【第 3 轮 T0：既有 result_open 行逐字不动，新增独立事件 result_rank】
+	-- 既有 `result_open win=…` 行的输出**完全保持原样**（只读 self.gameWin，
+	-- 不加任何字段）。r4 实测每局都打 `win=0`（gameWin 是 bool 字段但 xLua
+	-- 未导出其访问器，Lua 侧取到 nil）—— 这是既有事件行的真实输出，不改它。
+	-- 为了让验收能拿到可信胜负，**另起一个独立事件** `result_rank`（不同事件名，
+	-- 不与 result_open 混在一起），用官方同形判据
+	-- （tools/_cdn_lua/CommonCombatSettlementController.lua#1.lua:9：
+	-- `rank ~= CS.Rank.C and rank ~= CS.Rank.D`）。既有 result_open 行一字不改。
 	hook(CS.DeploymentController, 'ShowSettlement', function(self)
 		local ret = self:ShowSettlement()
 		-- ShowSettlement 也是**战斗结算**（BATTLE RESULT）的公共入口；只有
@@ -3914,9 +4160,23 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		local is_mission = false
 		pcall(function() is_mission = (CS.GameData.missionResult ~= nil) end)
 		if is_mission then
+			-- 既有事件行（**逐字不动，不加字段**）：win = self.gameWin
 			local win = false
 			pcall(function() win = self.gameWin end)
 			gfb_log('result_open', 'win=' .. gfb_bool(win) .. ' turn=' .. gfb_turn())
+			-- 新增独立事件 result_rank：官方同形 rank 判据（与 result_open 无关）
+			local win_rank = false
+			local rank_txt = '?'
+			pcall(function()
+				local mr = CS.GameData.missionResult
+				if mr ~= nil then
+					local rk = mr.rank
+					rank_txt = tostring(rk)
+					win_rank = (rk ~= CS.Rank.C and rk ~= CS.Rank.D)
+				end
+			end)
+			gfb_log('result_rank', 'win_rank=' .. gfb_bool(win_rank)
+				.. ' rank=' .. rank_txt .. ' turn=' .. gfb_turn())
 		end
 		return ret
 	end)

@@ -5163,6 +5163,11 @@ def mission_battle_finish(uid, req):
     # 整关结算：最后一队阵亡 → mission_lose_result；敌全灭/占点/回合条件 →
     # mission_win_result。单场记账仍只在本 handler 做。
     # ===== 第 4 轮 T4：battleFinish 不结算 win_spot（HQ/合围）胜利（R3）=====
+    # T6a 取证快照：参战枪数必须在 _attach_mission_result 之前取 —— 它内部
+    # （_settle_mission_* → _finish_battle）会把 battle_gun_ids 清空为 []，
+    # 而带结算面板的那一场正是最需要它的时候（照搬 _attach_mission_result 里
+    # 「参战枪 id 必须在结算清空前捕获」的先例）。只读，不改账本。
+    _guns_before_settle = len(_BATTLE.get("battle_gun_ids") or [])
     if enemy_died and not _BATTLE.get("win_settled"):
         # 合围只登记、不在本回合应用：写入下一次 startTurn 会结算的投影快照。
         _note_pending_surround(mid)
@@ -5188,6 +5193,40 @@ def mission_battle_finish(uid, req):
             _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
         else:
             _out = resp
+    # T6a 取证：单场战斗结算面板（客户端 BattleResultController，由
+    # PlaySquadBattleResult 在本地构建）读的是**本响应**里的经验/奖励字段。
+    # mission_bodies.log 只落带 win_type_ids 的 Mission 响应，普通 battleFinish
+    # 没有记录，验收员无法核对「指挥官经验+0 / 全局经验+0 / 改型3」来自哪里。
+    # 这里把本响应的键集与经验相关字段打进 stdout（logcat python.stdout 可读）。
+    # **只记日志，不改响应内容、不改控制流、不改返回值**（只许加事件，不许改语义）。
+    #
+    # 【第 3 轮 T0：既有取证行逐字不动，另起一条新取证行】
+    # 既有行（"battleFinish resp mid=… keys=… exp_fields=…"）**完全保持原样**，
+    # 不改它的字段与格式。另起一条**新的**取证行（前缀 "battleFinish detail"），
+    # 记录 spot / enemy_died / result / guns：
+    #   · 参战枪数用 _guns_before_settle（attach 清空前取的快照 —— _finish_battle
+    #     会把 battle_gun_ids 清空为 []，带结算面板的那一场正是最需要它的时候）。
+    try:
+        _exp_keys = ("user_exp", "free_exp", "every_gun_addExp",
+                     "after_duplicate1_gun_exp", "add_gun_exp", "add_fairy_exp",
+                     "exp", "gun_exp", "user_current_exp", "user_max_exp")
+        # 既有取证行（逐字不动）
+        print("[battle] battleFinish resp mid=%s keys=%s exp_fields=%s"
+              % (mid, sorted(_out.keys()),
+                 json.dumps({k: _out.get(k) for k in _exp_keys if k in _out},
+                            ensure_ascii=False)), flush=True)
+        # 新增独立取证行（不改既有行的内容）
+        _result_key = "-"
+        if "mission_win_result" in _out:
+            _result_key = "win"
+        elif "mission_lose_result" in _out:
+            _result_key = "lose"
+        print("[battle] battleFinish detail mid=%s spot=%s enemy_died=%s "
+              "result=%s guns=%d"
+              % (mid, spot, enemy_died, _result_key, _guns_before_settle),
+              flush=True)
+    except Exception as _e:  # noqa: BLE001 —— 取证日志失败不阻断响应
+        print("[battle] battleFinish resp log error: %s" % _e, flush=True)
     return _out
 
 
