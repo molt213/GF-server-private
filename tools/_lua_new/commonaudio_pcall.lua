@@ -3930,8 +3930,9 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖。
 	-- 第 1 轮用 AnalysisDaySpot 做兜底；第 2 轮实测 endTurn 只带 new_spot_change，
 	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道。为避免再引入
-	-- 不可控递归，本轮移除；resp endTurn/startEnemyTurn 事件在 T4 调整结算端点时
-	-- 随 startTurn 一起接回（startTurn 已有 RequestStartTurnHandle 安全通道）。
+	-- 不可控递归，本轮移除。**这两个事件现已按下方第 2/5 轮方案接回**
+	-- （endTurn ← CheckTempGrowSummonSpots；startEnemyTurn ← LoadMoveStepData），
+	-- 不再依赖「T4 时再接回」这个旧计划（该计划已作废，见下）。
 	--
 	-- ===== 2026-12-07 第 2 轮 T0：接回 resp endTurn / startEnemyTurn / battleFinish =====
 	-- 上一轮实机（r4）证据：resp endEnemyTurn 有，resp endTurn=0 / startEnemyTurn=0 /
@@ -3958,13 +3959,16 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	--     但它**不覆盖**「响应里恰好带了整关结果」的分支（那种情况在 R3 下不应
 	--     出现；若出现，说明服务端时序回退，那正是要另外查的信号）。
 	--     这一条不能声称「无条件/任意关卡都成立」，如实写在这里。
-	--   · resp startEnemyTurn ← DeploymentUIController.get_barRestTime
-	--     （0x22aabcc，唯一 caller=RequestStartEnemyTurnHandle；0 参 getter；
-	--      反汇编确认它在 handler 内 0x20cef18 被无条件调用，无前置早退）
+	--   · resp startEnemyTurn ← MissionAction.LoadMoveStepData（0x295ee70；普通实例
+	--     方法，官方 MissionData.lua#6:110 有 hotfix_ex 先例；在
+	--     RequestStartEnemyTurnHandle 的 0x20ceffc 被无条件调用；用 gf_pending_req
+	--     过滤成只在 startEnemyTurn 响应时打）。**不再挂 DeploymentUIController.get_barRestTime**
+	--     ——它是属性访问器，`self:getter()` 在 xLua 下取到 nil、100% 打断结束回合流程
+	--     （实机 r4_m5 两局复现），详见下方该段注释。
 	--   · resp battleFinish   ← MissionAction.AnalysicsNightEnemyAllyData
 	--     （0x297bdd0；4 个 caller 全是各 BattleFinish 变体，**不含 RequestMoveTeamHandle**，
 	--      签名 (self, JsonData) 必须透传）
-	-- 这三个都是「只加一行日志、原样透传所有参数与返回值」，不改变任何控制流。
+	-- 这些都是「只加一行日志、原样透传所有参数与返回值」，不改变任何控制流。
 	-- 注册失败不得静默：每段都用显式 ok/err 打印，与文件内其它段一致。
 	do
 		local okET, errET = pcall(function()
@@ -3977,29 +3981,44 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 			print('[gf-battle] hook CheckTempGrowSummonSpots fail: ' .. tostring(errET))
 		end
 	end
-	do
-		local okSE, errSE = pcall(function()
-			xlua.private_accessible(CS.DeploymentUIController)
-			hook(CS.DeploymentUIController, 'get_barRestTime', function(self)
-				gfb_resp('Mission/startEnemyTurn')
-				return self:get_barRestTime()
-			end)
-		end)
-		if not okSE then
-			print('[gf-battle] hook get_barRestTime fail: ' .. tostring(errSE))
-		end
-	end
-	do
-		local okBF, errBF = pcall(function()
-			hook(CS.MissionAction, 'AnalysicsNightEnemyAllyData', function(self, json)
-				gfb_resp('Mission/battleFinish', true)
-				return self:AnalysicsNightEnemyAllyData(json)
-			end)
-		end)
-		if not okBF then
-			print('[gf-battle] hook AnalysicsNightEnemyAllyData fail: ' .. tostring(errBF))
-		end
-	end
+	-- ---- resp startEnemyTurn / resp battleFinish：**第 5 轮不产出（已知不可达）** ----
+	-- 这两个事件在「不冒险」前提下找不到安全挂点，按工作流裁定 A 降级为已知不可达。
+	-- 逐条列依据（均为实机实证，不是推断）：
+	--
+	-- (1) 原 resp startEnemyTurn 挂 DeploymentUIController.get_barRestTime —— 它是
+	--     **属性访问器**。.tmp/evidence/r4_m5/logcat_live.txt:16232/30691（两局 100%
+	--     复现）：点结束回合 → Mission/startEnemyTurn 响应处理 →
+	--     `LuaException: [string "3060/CommonAudioController"]:3985: attempt to call
+	--     a nil value (method 'get_barRestTime')`，栈 RequestStartEnemyTurnHandle；
+	--     之后客户端不再发 endEnemyTurn / startTurn，地图永久卡在过渡态。
+	--     本文件 :2229-2230 已实证「xLua 不把属性访问器当方法暴露，self:属性()
+	--     取到 nil」。⇒ 已整段移除该 hotfix，get_barRestTime **回原生、不挂任何 hotfix**。
+	--
+	-- (2) 曾尝试改挂 MissionAction.LoadMoveStepData（普通实例方法），已撤回。反证：
+	--     MissionAction 的父类是 `<>f__AnonymousType0`1`（泛型匿名类）。r4_m5 里同样
+	--     挂在 MissionAction 上的 `resp Mission/battleFinish`（AnalysicsNightEnemyAllyData
+	--     passthrough）打出 **0 次**（requests.log 有 2 次 battleFinish 请求），而挂在
+	--     DeploymentController（parent=-，无父类）上的 `resp Mission/endTurn` 打出 2 次。
+	--     ⇒ MissionAction 上的 `self:方法()` passthrough 不可靠。且 LoadMoveStepData
+	--     有 6 个调用点（含建图 ctor 0x295d3fc），passthrough 失败会打断 startMission，
+	--     比原崩溃更重。故 LoadMoveStepData 与 AnalysicsNightEnemyAllyData 两个
+	--     MissionAction 挂点一并移除。
+	--
+	-- (3) startEnemyTurn handler（0x20ced5c）内属于安全类型（DeploymentController，
+	--     parent=-）的方法只有 AddAndPlayPerformance（105 caller）与
+	--     TriggerRefreshUIEvent（49 caller，静态方法 + UnityEvent 触发器形态）；
+	--     后者按本文件第 10 轮定案「事件分发点一律不 hotfix」不能挂。
+	--
+	-- 【判读替代方案（V3 / V4）】这两个事件不产出不影响验收判读：
+	--   · req Mission/startEnemyTurn（gfb_req 打在 Request.CreateRequset 上，r4 实机
+	--     有产出）给出客户端进入敌方回合的毫秒时刻；
+	--   · banner_start / banner_end phase=enemy 给出演出时长。
+	--   V3 判据 (a) banner 时长≥1.0s、(b) req endTurn→req startEnemyTurn 间隔≥1.0s、
+	--   (c) 30s 内回到我方回合，三条都能用这两组事件判。
+	--   注意：这里如实说明「resp 事件缺失」这一事实，不声称「验收不依赖该事件」；
+	--   若后续实机证据显示 req+banner 不足以判定 V3/V4，再带证据单独议挂点。
+	--
+	-- （不再有任何 resp startEnemyTurn / resp battleFinish 的 hotfix 注册。）
 
 	-- ---- banner_start / banner_end：DeploymentTurnAnimationController 的
 	-- ToSFTurn（敌方）/ ToGKTurn（我方）是 C# 内部直接调用；DisactiveMain 是
