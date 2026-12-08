@@ -982,19 +982,42 @@ local okSettle, errSettle = pcall(function()
 			gf_clear_last_sec = now_sec
 			gfb_log('clear_action', 'enter turn=' .. gfb_turn())
 		end
-		-- 第 5 轮 T5：**不再用 pcall 吞异常**。原生方法直接执行；若它抛，
-		-- Lua 错误会带栈冒出来（而不是被吞后在置空前中断）。
-		-- 该方法在一次 startMission 响应里会被调上百次，成功时不打日志。
+		-- ===== 2026-12-08 第 4 轮：修复「点开始作战必崩、地图 100% 进不去」=====
+		-- 【实机崩溃证据（.tmp/evidence/r2_m5/crashlog_excerpt.txt:20-26）】
+		--   点「开始作战」→ startMission 响应处理 → 10:04:14.064 `[gf-battle]
+		--   clear_action enter turn=0` → 10:04:16.409 `LuaException: … C stack
+		--   overflow`，栈恒为：
+		--     [C]: in upvalue 'orig_ClearMissionActionData'
+		--     [string "3060/CommonAudioController"]:997: in function <…:978>
+		--   反复自递归；最外层 DeploymentController.RequestStartMissionHandle。
+		--   地图 100% 加载不出来（3 次进关 2 次抓到完整崩溃）。
 		--
-		-- 第 6 轮：把 abort 标记**移到调用之前**。它的语义是「abort 的 lose
-		-- 分支走到了 ClearMissionActionData」——调用一旦发起就已成立；放在调用
-		-- 之后会让「原生若抛错」时这个标记丢失，abort 守卫（
-		-- gf_abort_settlement_queued = has_result and not gf_abort_cleared）
-		-- 随之误判。前置既不改语义，也不再依赖原生是否正常返回。
+		-- 【根因】`CS.GameData.ClearMissionActionData` 在**静态方法**上是动态绑定
+		--   槽：xlua.hotfix 注册后该 upvalue 指向被替换后的槽（不是原始 C# 方法），
+		--   所以直接 `orig_ClearMissionActionData()` 调的是 hook 自身 → 无限递归。
+		--   本文件 :4186 那段注释（AnalysisMissionResult 旧通道）早已定过同一个坑。
+		--
+		-- 【修法：恢复 r1 实机验证过的写法】r1（commit 6ff1bd2，r1_m5 实测）
+		--   `clear_action enter` 14 条 / `done` 14 条 / C stack overflow 0 —— 可用；
+		--   r2（commit 82cda9d，r2_m5 实测）改成直接调用 → enter 1 条 / done 0 条
+		--   / 栈溢出反复 —— 崩溃。同一 upvalue，**pcall 包裹时不递归、直接调用时
+		--   无限递归**（pcall 的 C 边界让 xLua 不把这次调用重定向回 hook）。
+		--   以下逐行恢复 r1 顺序：① 打 enter 日志 ② pcall 调原方法
+		--   ③ 失败 note ④ 置 abort 标记（r1 在 pcall **之后**）⑤ 打 done 日志。
+		--   **没有**深度计数器、**没有**重入 early-return、**没有** error() 重抛
+		--   （重入时跳过原生属于用户明令禁止的「跳过」式修法；重抛会打断
+		--   startMission 响应处理）。错误由 note 落 logcat（reported 去重），
+		--   r1_m5 实测 swallowed 计数 0（从未命中）。
+		local ok, err = pcall(orig_ClearMissionActionData)
+		if not ok then
+			note('ClearMissionActionData', '', err)
+		end
+		-- 第 66 轮：原生 RequestAbortMissionHandle 只有 lose 且非无尽分支会调到这里
+		-- （0x2096c88→0x2096ca4），该分支不排队结算演出。记下来给 abort 守卫用。
+		-- （r1 原文即放在 pcall 之后：必须原生真的跑过才算 cleared。）
 		if gf_in_abort_handle then
 			gf_abort_cleared = true
 		end
-		orig_ClearMissionActionData()
 		-- 【第 5 轮 T5 定案：不在这里置空 missionAction/missionResult】
 		-- 反汇编 ShowCommonBattleSettlement(0x20b6854) 在调 ClearMissionActionData
 		-- (0x20b7730) 之后仍继续读 GameData 静态字段（0x20b775c 的 +0x3b8
