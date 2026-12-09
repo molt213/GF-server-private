@@ -2063,8 +2063,12 @@ def _put_change_belong(resp, spots, belong=1):
 
 
 
-def _absorb_request_stats(req):
-    """把 accountMission/battleFinish 上报的统计并入战斗账本（只增不减）。"""
+def _absorb_request_stats(req, endpoint=""):
+    """把 accountMission/battleFinish 上报的统计并入战斗账本（只增不减）。
+
+    endpoint 只用于取证日志区分来源（本函数被 mission_battle_finish 与
+    mission_account 两处调用）；不参与任何记账逻辑。
+    """
     req = req or {}
     for key in ("turn", "gundie_num", "mysquad_die_num", "sangvisdie_num"):
         if key in req:
@@ -2080,6 +2084,27 @@ def _absorb_request_stats(req):
             except (TypeError, ValueError):
                 continue
         _BATTLE["req_win_type_ids"] = vals
+    # ===== 第 7 轮 T0：记录请求体里的战斗统计块（只加日志，不改行为）=====
+    # 背景：V6-A（单场 BATTLE SETTLEMENT 面板「指挥官经验+0 / 全局经验+0」）的
+    # 定位需要这些块——客户端把本场战斗的统计以 1000/1001/1002/1003 四个对象上报
+    # （1000=战场/敌方整体统计如敌方等级 "15":82；1002=逐枪；1003=妖精；1001=空），
+    # 而服务端此前**完全忽略**它们（本函数只吸收 turn/gundie/enemydie/win_type_ids）。
+    # 这里把它们原样打进 logcat，供下一轮反查「客户端本地算经验时哪个输入为 0」。
+    # 只记日志：不写入 _BATTLE、不改任何响应、不改控制流、不改返回值。
+    # （反汇编已证：客户端单场面板经验由 BattleResultController 本地计算，
+    #   RequestBattleFinishHandle(0x2168070) 不读服务端响应里的经验字段；所以
+    #   定位「+0」只能靠这些请求体统计块 + 客户端侧插桩，不能靠服务端补响应字段。）
+    # 不用 try/except 吞异常：json.dumps 对 dict（json 反序列化产物）不会抛；
+    # 若真的抛，那是上游数据异常，应当暴露而不是掩盖。
+    # 事件名带实际端点：本函数被 battleFinish 与 accountMission 共用，不能都标成
+    # battleFinish（否则 accountMission 的请求会被误标）。
+    _blocks = {k: req.get(k) for k in ("1000", "1001", "1002", "1003")
+               if k in req}
+    if _blocks:
+        print("[battle] stats blocks endpoint=%s mid=%s blocks=%s"
+              % (endpoint or "-", _BATTLE.get("mission_id") or 0,
+                 json.dumps(_blocks, ensure_ascii=False)[:1500]),
+              flush=True)
 
 
 # ================================================================ Targettrain 族 7 条补齐（2026-11-19）
@@ -4979,7 +5004,7 @@ def mission_battle_finish(uid, req):
     spot = int(req.get("spot_id") or 0)
     enemy_died = bool(req.get("if_enemy_die"))
     mid = int(_BATTLE.get("mission_id") or 0)
-    _absorb_request_stats(req)
+    _absorb_request_stats(req, endpoint="Mission/battleFinish")
     rows = _BATTLE.get("spot_act_info") or []
     team_row = None
     for row in rows:
@@ -5661,7 +5686,7 @@ def mission_account(uid, req):
     （只 counter+1）。结算后 _BATTLE 清空、L1 mission_act_info 置 null。
     """
     mid = int(req.get("mission_id") or _BATTLE.get("mission_id") or 0)
-    _absorb_request_stats(req)
+    _absorb_request_stats(req, endpoint="Mission/accountMission")
     # 与 _attach_mission_result 同口径：`RequestAccountMissionHandle` 消费整关
     # 结果时同样走 GameData.AnalysisMissionResult → MissionResult.LoadWinTypes，
     # 后者读**响应顶层** win_type_ids；只在 mission_*_result 对象内给会让
