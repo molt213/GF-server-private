@@ -489,6 +489,73 @@ def t_surround_runs_after_battle():
             "battleFinish 后不重算合围 —— 打掉邻点后包围要点要等下一回合才生效")
 
 
+def t_battle_finish_has_display_exp_keys():
+    """battleFinish 必须按客户端单场面板的入账范围下发经验键（V6-A）。
+
+    r2_m5 实机：BATTLE RESULT 面板 `全局经验+0`、妖精位占位图，而服务端响应
+    keys=['ap','seed','spot_act_info','type5_score']，没有任何经验键。客户端
+    `BattleResultController::Init`(0x233d080) 在胜场读
+    gun_exp[{gun_with_user_id,exp}] / fairy_exp / free_exp
+    （tools/_bri_full.txt:902/1477/1499/2586），败场在 0x233de08 直接跳
+    0x233f6b4（ResultLossText），只处理 fairy_exp/free_exp。
+
+    这条钉的是 R4（客户端显示 = 服务端结算）：
+    1) 胜场响应带 gun/fairy/free，败场只带 fairy/free；**单场不下发
+       user_exp**（整关面板 0x212142c 会无条件 set_Exp，单场再发会双计）；
+       **也不下发 battle_get_fairy**——它是「战斗获得妖精」掉落族
+       （tools/_bri_lit.txt:20/23/25），客户端会新建妖精写入
+       GameData.listFairy 并排演出（_bri_full.txt:1568），而服务端不新增
+       妖精行；妖精经验只走 fairy_exp；
+    2) 单场必须入账（_credit_battle_exp）——客户端胜场把同一份数值逐场加到
+       本地对象，服务端若只在整关入账一次，多场关卡会差 N 倍；败场只加妖精/
+       全局；
+    3) free_exp 下发必须是实加值（设施 204 上限之后）；
+    4) 整关结算必须从 L1 battle_exp_log 汇总枪/妖精，并给 user_exp/free_exp
+       各入账一次（整关面板会各加一遍）。
+    无 battleFinish 的胜利保持 HEAD 的整关一次性入账。
+    """
+    src = inspect.getsource(handlers.mission_battle_finish)
+    for key in ('resp["free_exp"]', 'resp["gun_exp"]', 'resp["fairy_exp"]'):
+        if key not in src:
+            raise AssertionError(
+                "battleFinish 响应缺单场结算面板显示键 %s" % key)
+    if 'resp["user_exp"]' in src:
+        raise AssertionError(
+            "battleFinish 下发 user_exp —— 整关面板会再加一遍（0x212142c "
+            "UserInfo::set_Exp），客户端会双计（违反 R4）")
+    if 'resp["battle_get_fairy"]' in src:
+        raise AssertionError(
+            "battleFinish 下发 battle_get_fairy —— 客户端会新建妖精写入 "
+            "GameData.listFairy 并排演出，服务端不新增妖精行（违反 R4）")
+    if "_mission_exp(mid" not in src:
+        raise AssertionError(
+            "battleFinish 的经验数值不是 _mission_exp 取的"
+            "（会与整关账本分叉，违反 R4）")
+    if "_credit_battle_exp(" not in src:
+        raise AssertionError(
+            "battleFinish 的经验没有单场入账（_credit_battle_exp）——"
+            "客户端逐场累加、服务端整关一次入账，显示与结算会差 N 倍")
+    if 'resp["free_exp"] = _disp_free' not in src:
+        raise AssertionError(
+            "battleFinish 的 free_exp 不是 _add_free_exp 的实加值"
+            "（设施 204 上限时面板会显示未入账的数值）")
+    settle = inspect.getsource(handlers._settle_mission_win)
+    if 'd.get("battle_exp_log")' not in settle:
+        raise AssertionError(
+            "_settle_mission_win 没有从 L1 battle_exp_log 读逐场入账记录")
+    if 'gun_acc[str(gid)]' not in settle:
+        raise AssertionError(
+            "_settle_mission_win 没有聚合逐场日志里的枪经验")
+    if 'user["experience"]' not in settle:
+        raise AssertionError(
+            "整关结算没有入账 user_exp——客户端整关面板 0x212142c 会加一次，"
+            "服务端不加就少一次（R4）")
+    if '_add_free_exp(' not in settle:
+        raise AssertionError(
+            "整关结算没有为全局经验入账——客户端整关面板会再加一遍"
+            "mission_win_result.free_exp，服务端不入账就会少一次（R4）")
+
+
 # ------------------------------------------------------------------ 任务领奖
 
 def t_quest_claim_returns_already():
@@ -533,6 +600,31 @@ def t_battle_hotfix_removals():
     ):
         if needle in src:
             raise AssertionError("热修应已撤销但仍有可执行的注册调用：%s" % needle)
+
+
+def t_mission_panel_free_exp_display():
+    """战役胜利面板必须显示服务端入账的全局经验（第 5 轮 V6-B）。
+
+    r2_m5 实测：服务端 mission_win_result.free_exp=60 已并入账 item 507，
+    但胜利面板 OCR 不到「全局经验」。只读侦测（2026-12-10）：
+      · CommonCombatSettlementController.SetFreeExp(0x2c49c10) 是面板自带的
+        真实 setter（参数>0 才 SetActive 节点并写文本）；
+      · ShowCommonBattleSettlement(0x20b6854) 整段反汇编**没有任何** SetFreeExp
+        调用点，CDN Lua 也没有调用 → 原版这条显示链路没接上。
+    修法是在面板自己的 SetUserExpNum 之后调用它自己的 SetFreeExp 并把
+    GameData.missionResult.freeExp 传进去（真实 setter + 真实数据）。
+    这条钉的是：可执行的 Lua 里必须保留该注册与调用。
+    """
+    path = os.path.join(ROOT, "tools", "_lua_new", "commonaudio_pcall.lua")
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    src = re.sub(r"--\[\[.*?\]\]", "", src, flags=re.S)
+    src = re.sub(r"--[^\n]*", "", src)
+    if "hook(CS.CommonCombatSettlementController, 'SetUserExpNum'" not in src:
+        raise AssertionError(
+            "胜利面板的 SetUserExpNum 热修不在（全局经验显示链路断开）")
+    if "self:SetFreeExp(" not in src:
+        raise AssertionError("SetFreeExp 没有被调用（面板不会显示全局经验）")
 
 
 def t_battle_team_data_pre_skip_removed():
@@ -659,7 +751,9 @@ CHECKS = [
     ("占领指挥部判胜", t_hq_captured_is_victory),
     ("battleFinish 当场判胜", t_battle_finish_settles_win),
     ("battleFinish 后重算合围", t_surround_runs_after_battle),
+    ("battleFinish 下发单场面板经验键", t_battle_finish_has_display_exp_keys),
     ("战斗三处客户端热修保持撤销", t_battle_hotfix_removals),
+    ("胜利面板显示全局经验", t_mission_panel_free_exp_display),
     ("ReadTeamData pre-skip 保持移除", t_battle_team_data_pre_skip_removed),
     ("整关结算只在 startTurn（R2/R3）", t_battle_t4_settlement_timing),
     ("有 win_spot 的胜利等 startTurn", t_battle_finish_win_spot_waits_start_turn),

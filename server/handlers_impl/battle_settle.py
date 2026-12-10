@@ -1404,6 +1404,123 @@ def _participating_fairy_rows(d):
             and str(f.get("team_id")) in teams]
 
 
+def _battle_unit_key(row):
+    """点位行的「作战单位」标识（单场经验幂等键的唯一性来源）。
+
+    优先级：梯队 team_id > 铁血 sangvis_team_id > 机甲 vehicle_with_user_id >
+    squad_instance_ids。空串 = 该点没有我方单位（不可能是合法战斗结算）。
+    """
+    if not isinstance(row, dict):
+        return ""
+    tid = int(row.get("team_id") or 0)
+    if tid:
+        return "t%d" % tid
+    sid = int(row.get("sangvis_team_id") or 0)
+    if sid:
+        return "s%d" % sid
+    vid = int(row.get("vehicle_with_user_id") or 0)
+    if vid:
+        return "v%d" % vid
+    qids = row.get("squad_instance_ids") or []
+    if isinstance(qids, list) and qids:
+        try:
+            return "q" + ",".join(str(int(x)) for x in sorted(qids))
+        except (TypeError, ValueError):
+            return "q" + ",".join(sorted(str(x) for x in qids))
+    return ""
+
+
+def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key):
+    """单场经验入账（只入账客户端**每场面板**会加的那几项）。
+
+    ｜客户端每场面板/整关面板分别加什么（第 5 轮按运行期转储复核）｜
+    · 胜场 BattleResultController::Init：gun_exp(0x233de94 块) → 枪、
+      fairy_exp(0x233f8e4 块) → 妖精、free_exp(0x233fbcc → set_globalFreeExp
+      0x377fc88) → item 507；user_exp 的本地累加有 [+0x114] 门控（未定）。
+    · 败场：Init 在 0x233de08 跳 0x233f6b4（ResultLossText），跳过
+      set_Exp/gun_exp/battle_get_fairy，只跑 fairy_exp/free_exp
+      （tools/_bri_full.txt:874/884/902）。
+    · 整关面板 GameData::AnalysisMissionResult(0x2120f18) 在 0x212142c
+      无条件 UserInfo::set_Exp（missionResult+0x48 = user_exp），在 0x212338c
+      Contains(free_exp) → 0x2123400 存 missionResult+0x60 → 0x2123460
+      UserInfo::set_globalFreeExp（运行期转储 .tmp/r4_victory/pg_0x2123000.bin，
+      0x212338c..0x2123460 为逐条反汇编；两个键名也已从运行期静态槽读出）。
+    ⇒ user_exp 只在**整关**入账一次（_settle_mission_win），本 handler 不下发
+      也不入账 user_exp：这样无论 [+0x114] 是 0 还是 1，客户端都只加整关那
+      一次，与服务端一致（R4）。本 handler 只入账胜场 gun/fairy/free 与败场
+      fairy/free。
+    · 幂等键 = (mission_id, seed, turn, unit_key)：seed/turn 来自 _BATTLE，
+      unit_key 来自服务端 spot_act_info 的点位行；不含客户端上报的
+      guns[]/if_enemy_die。同一任务同一局里同一单位一回合只会打一场；重发时
+      改 spot 到空点会找不到单位、直接不入账。
+    · 幂等标记与该场入账在**同一次 state.mutate（同一次 L1 写盘）**里完成，
+      标记写在 L1 的 battle_exp_log，不依赖 battle_state.json：重启或
+      battle_state 写失败都不会出现「L1 已加经验、标记丢失」的半写状态。
+    · 返回本次实加的全局经验；重复请求返回该键首次记账的实加值（不是 0）。
+      无作战单位（unit_key 为空）返回 None，调用方不下发经验键。
+    """
+    if not unit_key:
+        return None
+    seed = int(_BATTLE.get("seed") or 0)
+    turn = int(_battle_turn() or 0)
+    key = "%d:%d:%d:%s" % (int(mid or 0), seed, turn, unit_key)
+    gids = [str(x) for x in (gun_ids or [])]
+    fid = str(fairy_row.get("id") or 0) if fairy_row is not None else ""
+    hit = {"gun": {}, "fairy": {}, "free": 0, "dup": False}
+
+    def apply(d):
+        log = d.setdefault("battle_exp_log", {})
+        if not isinstance(log, dict):
+            log = {}
+            d["battle_exp_log"] = log
+        # 清掉同一任务其它 seed（旧一局）的条目：旧局要么已结算、要么被放弃，
+        # 留着只会无限增长，并可能被重放当成本局标记。
+        prefix = "%d:%d:" % (int(mid or 0), seed)
+        for k in [k for k in list(log)
+                  if str(k).split(":", 1)[0] == str(int(mid or 0))
+                  and not str(k).startswith(prefix)]:
+            log.pop(k, None)
+        prev = log.get(key)
+        if isinstance(prev, dict):
+            hit["dup"] = True
+            hit["free"] = int(prev.get("free") or 0)
+            return True
+        if enemy_died:
+            for g in d.get("gun_with_user_info") or []:
+                if str(g.get("id")) in gids:
+                    old = _mi_int(g, "gun_exp", 0)
+                    new = old + int(exp.get("gun_exp") or 0)
+                    g["gun_exp"] = str(new)
+                    g["gun_level"] = str(_gun_level_by_exp(new))
+                    hit["gun"][str(g.get("id"))] = int(exp.get("gun_exp") or 0)
+        if fid:
+            rows = d.get("fairy_with_user_info") or {}
+            if isinstance(rows, dict):
+                rows = list(rows.values())
+            for f in rows:
+                if isinstance(f, dict) and str(f.get("id") or 0) == fid:
+                    old = _mi_int(f, "fairy_exp", 0)
+                    new = old + int(exp.get("fairy_exp") or 0)
+                    f["fairy_exp"] = str(new)
+                    f["fairy_lv"] = str(min(100, _fairy_lv_by_exp(new)))
+                    hit["fairy"][str(f.get("id"))] = int(
+                        exp.get("fairy_exp") or 0)
+                    break
+        hit["free"] = _add_free_exp(d, int(exp.get("free_exp") or 0))
+        log[key] = {"gun": dict(hit["gun"]), "fairy": dict(hit["fairy"]),
+                    "free": int(hit["free"] or 0), "win": bool(enemy_died)}
+        # 日志只用于本局幂等与整关汇总；保留最近 200 场，避免 L1 无限增长。
+        while len(log) > 200:
+            log.pop(next(iter(log)))
+        return True
+
+    state.mutate(apply, "battle: exp mid=%s spot=%s" % (mid, spot))
+    if hit.get("dup"):
+        print("[battle] battleFinish exp already credited key=%s" % key,
+              flush=True)
+    return int(hit["free"] or 0)
+
+
 def _remember_mission_result(mid, kind, payload):
     # 落盘前归一，保证 battle_state.json 里不会有旧类型口径的 payload。
     # unknown 在 abortMission/accountMission 里按 win 形结果回放，按 win 归一。
@@ -1730,15 +1847,33 @@ def _grant_mission_rewards(d, mid, now):
 
 
 def _settle_mission_win(mid, ctx, endpoint=""):
-    """胜利结算：经验入账（指挥官/枪/妖精/全局经验）+ mission 行升榜。"""
-    # 积分关：结算定分——重算一次并把最终分写进 ctx（下方 _mission_exp/
-    # payload/mission_with_user_info.type5_score 累加都用这个口径）。
+    """胜利结算：整关面板经验（user/free）+ 枪/妖精汇总 + 升榜。
+
+    **结算语义（本轮明确声明的改动，与 HEAD 的差异）**：
+    · 整关面板（GameData::AnalysisMissionResult 0x2120f18）会加两笔：
+      user_exp（0x212142c UserInfo::set_Exp，missionResult+0x48）与
+      free_exp（0x212338c Contains → 0x2123400 存 +0x60 → 0x2123460
+      UserInfo::set_globalFreeExp）。这两项在**整关结算**入账一次（HEAD 的
+      通关口径），本函数是它们唯一的服务端入账点。
+    · 单场面板（BattleResultController::Init）在胜场逐场加 gun/fairy/free
+      （败场只加 fairy/free），已在每场 Mission/battleFinish 由
+      `_credit_battle_exp` 按同一口径入账。整关结算只从 L1 的
+      battle_exp_log 汇总这两项进结果对象，**不重复入账**。
+    · 没有任何 battleFinish 的胜利（空指挥部直占 / 回合条件胜利等）：保持
+      HEAD 的整关一次性入账（user/gun/fairy/free），结果对象用同一组数值。
+    """
+    # 积分关：结算定分——重算一次并把最终分写进 ctx（下方 payload/
+    # mission_with_user_info.type5_score 累加都用这个口径）。
     t5 = _battle_type5_score(mid)
     if t5 is not None:
         _BATTLE["type5_score"] = t5
         ctx = dict(ctx or {})
         ctx["type5_score"] = t5
-    exp = _mission_exp(mid, ctx)
+    # 整关的 _mission_exp：整关面板会加的 user_exp / free_exp 用这份；有战斗
+    # 时枪/妖精用 L1 battle_exp_log 里本局逐场入账的累计。
+    full_exp = _mission_exp(mid, ctx)
+    seed = int(_BATTLE.get("seed") or 0)
+    exp = {}
     rank = _mission_rank(mid, ctx)
     silver = _mission_silver_ok(mid, ctx)
     # medal2 是客户端本地展示/持久化字段（CommonCombatSettlementController
@@ -1747,35 +1882,81 @@ def _settle_mission_win(mid, ctx, endpoint=""):
     fairy_rows = []
 
     def apply(d):
+        # 本局逐场入账日志（与入账在同一次 L1 写盘里保存，见 _credit_battle_exp）。
+        log = d.get("battle_exp_log") or {}
+        prefix = "%d:%d:" % (int(mid or 0), seed)
+        entries = [v for k, v in log.items()
+                   if str(k).startswith(prefix) and isinstance(v, dict)]
+        fought = bool(entries)
+        # 整关面板两笔：user_exp（0x212142c set_Exp）与 free_exp
+        # （0x212338c → 0x2123460 set_globalFreeExp），在整关各加一次。
         user = state.ui(d)
         user["experience"] = str(int(user.get("experience") or 0)
-                                 + int(exp.get("user_exp") or 0))
-        exp["free_exp"] = _add_free_exp(d, exp.get("free_exp") or 0)
-        for g in _participating_gun_rows(d):
-            try:
-                old = int(g.get("gun_exp") or 0)
-            except (TypeError, ValueError):
-                old = 0
-            new = old + int(exp.get("gun_exp") or 0)
-            g["gun_exp"] = str(new)
-            g["gun_level"] = str(_gun_level_by_exp(new))
-            gun_rows.append({
-                "gun_with_user_id": int(g.get("id") or 0),
-                "gun_exp": int(exp.get("gun_exp") or 0),
-                "gun_life": int(g.get("life") or 0),
-            })
-        for f in _participating_fairy_rows(d):
-            try:
-                old = int(f.get("fairy_exp") or 0)
-            except (TypeError, ValueError):
-                old = 0
-            new = old + int(exp.get("fairy_exp") or 0)
-            f["fairy_exp"] = str(new)
-            f["fairy_lv"] = str(min(100, _fairy_lv_by_exp(new)))
-            fairy_rows.append({
-                "fairy_with_user_id": int(f.get("id") or 0),
-                "fairy_exp": int(exp.get("fairy_exp") or 0),
-            })
+                                 + int(full_exp.get("user_exp") or 0))
+        exp["user_exp"] = int(full_exp.get("user_exp") or 0)
+        exp["free_exp"] = _add_free_exp(d, full_exp.get("free_exp") or 0)
+        if fought:
+            # 枪/妖精已在逐场入账，这里只从日志汇总进结果对象。
+            gun_acc = {}
+            fairy_acc = {}
+            for v in entries:
+                for gid, n in (v.get("gun") or {}).items():
+                    gun_acc[str(gid)] = (int(gun_acc.get(str(gid)) or 0)
+                                         + int(n or 0))
+                for fid, n in (v.get("fairy") or {}).items():
+                    fairy_acc[str(fid)] = (int(fairy_acc.get(str(fid)) or 0)
+                                           + int(n or 0))
+            exp["gun_exp"] = max(gun_acc.values()) if gun_acc else 0
+            exp["fairy_exp"] = max(fairy_acc.values()) if fairy_acc else 0
+            for g in d.get("gun_with_user_info") or []:
+                gid = str(g.get("id"))
+                if gid in gun_acc:
+                    gun_rows.append({
+                        "gun_with_user_id": int(g.get("id") or 0),
+                        "gun_exp": int(gun_acc[gid]),
+                        "gun_life": int(g.get("life") or 0),
+                    })
+            rows = d.get("fairy_with_user_info") or {}
+            if isinstance(rows, dict):
+                rows = list(rows.values())
+            for f in rows:
+                if not isinstance(f, dict):
+                    continue
+                xid = str(f.get("id"))
+                if xid in fairy_acc:
+                    fairy_rows.append({
+                        "fairy_with_user_id": int(f.get("id") or 0),
+                        "fairy_exp": int(fairy_acc[xid]),
+                    })
+        else:
+            # 无战斗胜利：HEAD 的整关一次性入账（本局没有任何逐场记录）。
+            exp["gun_exp"] = int(full_exp.get("gun_exp") or 0)
+            exp["fairy_exp"] = int(full_exp.get("fairy_exp") or 0)
+            for g in _participating_gun_rows(d):
+                try:
+                    old = int(g.get("gun_exp") or 0)
+                except (TypeError, ValueError):
+                    old = 0
+                new = old + int(exp.get("gun_exp") or 0)
+                g["gun_exp"] = str(new)
+                g["gun_level"] = str(_gun_level_by_exp(new))
+                gun_rows.append({
+                    "gun_with_user_id": int(g.get("id") or 0),
+                    "gun_exp": int(exp.get("gun_exp") or 0),
+                    "gun_life": int(g.get("life") or 0),
+                })
+            for f in _participating_fairy_rows(d):
+                try:
+                    old = int(f.get("fairy_exp") or 0)
+                except (TypeError, ValueError):
+                    old = 0
+                new = old + int(exp.get("fairy_exp") or 0)
+                f["fairy_exp"] = str(new)
+                f["fairy_lv"] = str(min(100, _fairy_lv_by_exp(new)))
+                fairy_rows.append({
+                    "fairy_with_user_id": int(f.get("id") or 0),
+                    "fairy_exp": int(exp.get("fairy_exp") or 0),
+                })
         row = _mission_user_row(d, mid)
         # 首胜口径：在自增 win_counter 之前取旧值（活动奖励只看首胜）。
         first_win = _mi_int(row, "win_counter") == 0
@@ -1843,8 +2024,11 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                 % (mid, ctx.get("type5_score"), len(prizes)))
         return True
 
+    # 既有 l1.changes.log 字段保持 HEAD 口径（exp/free 记 _mission_exp 的整关值；
+    # 实际入账在 apply 里按上限/日志计算，日志字段与 HEAD 一样是配置值）。
     state.mutate(apply, "Mission/win mid=%s rank=%s exp=%s free=%s"
-                 % (mid, rank, exp.get("user_exp"), exp.get("free_exp")))
+                 % (mid, rank, full_exp.get("user_exp"),
+                    full_exp.get("free_exp")))
     payload = _mission_payload(mid, "win", ctx, exp=exp, rank=rank,
                                gun_rows=gun_rows, fairy_rows=fairy_rows)
     _battle_settle_log("win", mid, endpoint, [], "win_rank_%s_%s"
@@ -5007,8 +5191,13 @@ def mission_battle_finish(uid, req):
     _absorb_request_stats(req, endpoint="Mission/battleFinish")
     rows = _BATTLE.get("spot_act_info") or []
     team_row = None
+    unit_row = None
     for row in rows:
-        if int(row.get("spot_id") or 0) == spot and int(row.get("team_id") or 0):
+        if int(row.get("spot_id") or 0) != spot:
+            continue
+        if _battle_unit_key(row):
+            unit_row = row
+        if int(row.get("team_id") or 0):
             team_row = row
     changed = []          # 本次需要在 new_spot_change 里下发的 spot_id
     night_changed = []    # 夜战 night_spots 只发占领（belong 1）
@@ -5159,6 +5348,174 @@ def mission_battle_finish(uid, req):
             "ap": _BATTLE.get("ap") or 0}
     # RequestBattleFinishHandle 在 Analysics 链之前无保护读 resp["seed"]（0x21681e8），缺键=整条 Analysics 链跳过。
     resp["seed"] = _BATTLE.get("seed") or 1
+    # ===== 第 10 轮：V6-A 经验账本考古（第 5 轮据此补显示键；账本改为逐场入账）=====
+    # 【A. 响应体确实被交给单场结算面板 Init】
+    #   静态可复核（python tools/dis_va.py apk_cn/lib/arm64-v8a/libil2cpp.so 0x0 <地址> <条数>）：
+    #     RequestBattleFinishHandle 里 0x216808c mov x21,x1（x1 = 响应对象），
+    #       0x2168154 str x21,[x20,#0x18]（存进闭包字段 +0x18）；
+    #     <>c__DisplayClass353_0::<RequestBattleFinishHandle>b__0 里
+    #       0x25ad550 ldr x20,[x19,#0x18]（取回该字段）、0x25ad564 mov x1,x20、
+    #       0x25ad56c bl 0x233d080 -> BattleResultController::Init。
+    #   即：Init 的第 2 个实参就是 battleFinish 响应对象（本条只证数据流，不证它等于
+    #   客户端本地 JSON——那一点本轮未取得证据，不作结论）。
+    #
+    # 【B. 单场面板的入账块是**有门控**的，不是无条件入账】
+    #   入账块的正常入口只有一条：0x233dae8 b 0x233de4c
+    #     （x21 = UserInfo::get_Exp 返回值，来自 0x233dadc bl 0x37807bc；
+    #       x20 = ldr w20,[x28,#0xe0]，来自 0x233dae0）。
+    #   0x233de4c add w1,w21,w20 / 0x233de58 bl 0x377e394 UserInfo::set_Exp。
+    #   面板显示值 = ceil([+0xe0] / 50)：
+    #     0x233de5c ldr s0,[x28,#0xe0] / 0x233de70 fdiv s0,s0,s1 /
+    #     0x233de74 bl 0x3a5551c Mathf::CeilToInt / 0x233de78 str w0,[x28,#0xf0]。
+    #     s1 来自 0x233de64 ldr s1,[x8,#0xfb4]（adrp 0x6127000），
+    #     实测该 4 字节 = 0x00004842 = 50.0f。
+    #   ★ 门控（这就是「不是无条件」的原因）：
+    #     0x233da90 ldrb w9,[x28,#0x114] → 0x233daa8 cbz w9,#0x233daec
+    #     ⇒ [+0x114]==0 时整块跳过，连 0x233de78 的显示值都不写。
+    #     [+0x114] 的赋值在 0x233d504 strb w8,[x28,#0x114]，w8 来自
+    #     0x233d4fc cmp w8,#0 / 0x233d500 cset w8,ne，而 0x233d4f4 是 ldrb w8,[x8,#0xe1]；
+    #     另有 0x233d394 cbz w9,#0x233d4d8（w9 = byte[+0xe3]）在 0x233d398 直接置 w8=1。
+    #     ⇒ [+0x114] = (byte[+0xe3] != 0) || (byte[+0xe1] != 0)。
+    #       这两个字节的语义本轮未定死（不做猜测）。
+    #
+    # 【B2. 0x233de28 是空引用的抛异常路径，不是顺延入口】
+    #   0x233dad0 cbz x22,#0x233de28（x22 = [[+0xb8]+0x398]，即 UserInfo 引用）。
+    #   0x233de28 mov x0,xzr / 0x233de2c bl 0x1d37280；
+    #   0x1d37298 处 adrp/add 出 0x5eb8b7f="System"、0x625e15f="NullReferenceException"
+    #   ⇒ 0x1d37280 是 NRE 抛出辅助。0x233de30 起的 get_Exp/set_Exp 是编译器给
+    #   「空接收者」续写的块（0x233de34 mov x1,xzr，0x233de30 mov x0,xzr），不可达为正常入口。
+    #   ⇒ 结论：0x233de4c 这一处 NRE 的空对象是 **UserInfo（[[+0xb8]+0x398]）为空**。
+    #
+    # 【C. 整关面板也入账 user_exp（静态 find_callers 不可靠，以运行期转储为准）】
+    #   python tools/find_callers.py 0x377e394 … 只报 7 处，但这个工具读的是磁盘
+    #   so；AnalysisMissionResult 所在页在磁盘上是加密体（dis_va 输出为空），
+    #   枚举并不完整。运行期转储 tools/_amr_dis2.txt（va=0x2120f18）:327 有
+    #   `0x0212142c bl 0x377e394 UserInfo::set_Exp`，前置是
+    #   user_exp get_Int(0x212136c) / store missionResult+0x48(0x2121400)；
+    #   :1163 还有第二处（0x212213c）；键名以运行期静态槽 0x7b1ae60 读出为
+    #   "user_exp"。
+    #   ⇒ 整关面板确实把 mission_win_result.user_exp 加进 UserInfo.Exp，
+    #     服务端必须在整关入账 user_exp 一次（HEAD 口径），单场不能再发。
+    #
+    # 【D. user_exp 的取值来源】
+    #   0x233d9b4 stp w0,w0,[x28,#0xe0]，w0 来自 0x233d9b0 bl 0x4d45368 System.Convert::ToInt32，
+    #   其入参来自 0x233d974 LitJson.JsonData::get_Item（0x233d97c op_Explicit）。
+    #   键名字符串无法从静态 so 解析（槽位 0x7b1ae60 指向元数据用法表，不是字符串本体）；
+    #   运行期内存转储 tools/_bri_full.txt:541 对该行标注 `; 'user_exp'`。
+    #   ⇒ 「[+0xe0] = 响应里的 user_exp」这条**只有运行期转储支持**，标注为待实测确认。
+    #
+    # 【E. 账本等式（第 5 轮：单场只发客户端单场面板会加的项）】
+    #   ● 胜场：BattleResultController::Init 逐场加 gun_exp(0x233de94)、
+    #     fairy_exp(0x233f8e4)、free_exp(0x233fbcc → set_globalFreeExp
+    #     0x377fc88)；user_exp 的本地累加有 [+0x114] 门控（未定）。
+    #     但整关面板 GameData::AnalysisMissionResult(0x2120f18) 在 0x212142c
+    #     **无条件** UserInfo::set_Exp(missionResult+0x48 = user_exp)。
+    #     ⇒ user_exp 只发整关、只在整关入账一次；单场响应不发 user_exp，
+    #       [+0x114] 门控取 0 还是 1 都不影响客户端累加（都只加 0）。
+    #   ● 败场：Init 0x233de08 → 0x233f6b4（ResultLossText），跳过
+    #     set_Exp/gun_exp/battle_get_fairy，只跑 fairy_exp/free_exp
+    #     （tools/_bri_full.txt:874/884/902）。
+    #   ● 整关面板还会在 0x212338c Contains(free_exp) → 0x2123400 存
+    #     missionResult+0x60 → 0x2123460 set_globalFreeExp 加一遍 free_exp
+    #     （运行期转储 .tmp/r4_victory/pg_0x2123000.bin 逐条反汇编；键名以
+    #     运行期静态槽 0x7b343e0 读出为 "free_exp"；
+    #     tools/_amr_dis2.txt 只到 0x21221d4，后半段被截断）。
+    #   ⇒ 服务端：单场只入账 gun/fairy/free（胜场）与 fairy/free（败场）；
+    #     整关入账 user_exp + free_exp 各一次；整关结果里的枪/妖精来自
+    #     L1 battle_exp_log 的汇总（不再整关重复入账）。
+    #   _mission_exp 与场次无关（实测 enemydie 0/1/2/3 都返回 user_exp=120）。
+    #
+    # 【F. 全局经验（free_exp）链路：只有运行期转储，静态页不可解】
+    #   0x233fbcc / 0x233fbe0 / 0x233fc14 / 0x233fc80 / 0x233fd10 在静态 so 上 dis_va 输出为空；
+    #   0x233f000 整页静态可解码率实测 0.0%（capstone 无 skipdata）。
+    #   ⇒ 只能引 tools/_bri_full.txt（运行期转储）：
+    #     :2772 ldr x19,[x19,#0x3e0] ; 'free_exp' / :2785 Contains / :2795 get_Int /
+    #     :2796 str w0,[x28,#0xd4]（free_exp 入 [+0xd4]）；
+    #     :2802 get_globalFreeExp → [+0xcc]；:2810 get_globalFreeExp + [+0xd4] → [+0xec]；
+    #     :2814 Data::GetMaxGlobalExp → [+0xc8]；:2825 Mathf::Min → :2828 UserInfo::set_globalFreeExp；
+    #     :2835 fdiv 50.0 / :2836 CeilToInt → [+0xf4]。
+    #   这些行号是运行期转储，不是静态反汇编，未在本轮用静态手段复核。
+    #
+    # 【第 5 轮 T6a 落地】本响应只下发客户端单场面板会处理/显示的键：
+    #   胜场：gun_exp[{gun_with_user_id,exp}] / fairy_exp / free_exp
+    #   败场：fairy_exp / free_exp
+    #   不下发 user_exp（整关面板 0x212142c 会再加一次，见 E 段）。
+    #   不下发 battle_get_fairy：它是「战斗获得妖精」掉落族（与 battle_get_gun/
+    #   battle_get_equip/battle_get_prize 同段，tools/_bri_lit.txt:20/23/25），
+    #   客户端会新建妖精写入 GameData.listFairy 并排演出（_bri_full.txt:1568
+    #   [x8,#0x7c0]），而服务端不新增妖精行；妖精经验只走 fairy_exp。
+    #   · free_exp 下发的是 _add_free_exp 的**实加值**（设施 204 上限后），
+    #     不显示未入账的数值；重发同一场返回首次记账的实加值。
+    #   · 入账幂等键 = (mission_id, seed, turn, unit_key)，unit_key 取自服务端
+    #     spot_act_info 的作战单位行；标记与入账在同一次 L1 写盘里完成
+    #     （battle_exp_log），不依赖 battle_state.json。
+    #   · 面板原本就按 Contains 读这些键（缺键 → +0）。
+    #   · battle_gun_ids 在下方 _attach_mission_result 里会被 _finish_battle 清空，
+    #     所以快照必须在此处取（同 _guns_before_settle 先例）。
+    _disp_exp = _mission_exp(mid, _battle_ctx(mid, "battle_result"))
+    _disp_d = state.load()
+    # 本场参战枪：本请求 guns[] 优先（gids 就是这一场），缺省才回退累计账本。
+    _disp_gids = set(gids) or {str(x) for x in
+                               (_BATTLE.get("battle_gun_ids") or [])}
+    _disp_gun_rows = []
+    _disp_team_ids = set()
+    for _g in (_disp_d.get("gun_with_user_info") or []):
+        if str(_g.get("id")) not in _disp_gids:
+            continue
+        _disp_team_ids.add(str(_g.get("team_id") or 0))
+        _disp_gun_rows.append({
+            "gun_with_user_id": int(_g.get("id") or 0),
+            "exp": int(_disp_exp.get("gun_exp") or 0),
+        })
+    # 打这一场的梯队：team_row（spot+team 行）优先，其次参战枪的 team_id。
+    if team_row is not None and int(team_row.get("team_id") or 0):
+        _disp_team_ids.add(str(int(team_row.get("team_id") or 0)))
+    # 该梯队的妖精：team_id 命中优先；只有一只候选时直接用（通用：不写死梯队号）。
+    _disp_fairy = None
+    _disp_fairy_cand = [f for f in _participating_fairy_rows(_disp_d)
+                        if isinstance(f, dict)]
+    for _f in _disp_fairy_cand:
+        if str(_f.get("team_id")) in _disp_team_ids:
+            _disp_fairy = _f
+            break
+    if _disp_fairy is None and len(_disp_fairy_cand) == 1:
+        _disp_fairy = _disp_fairy_cand[0]
+    # 本场作战单位（幂等键来源）：有参战枪时用梯队行，否则用点位上的
+    # 铁血/机甲/小队单位；没有单位说明该点不是我方战斗点，不入账。
+    _disp_unit = None
+    if _disp_gids and team_row is not None:
+        _disp_unit = team_row
+    elif unit_row is not None:
+        _disp_unit = unit_row
+    _disp_unit_key = _battle_unit_key(_disp_unit)
+    # 逐场入账（R4）：只入账客户端每场面板会加的项（胜场 gun/fairy/free，
+    # 败场 fairy/free）；user_exp 只在整关入账（见 _settle_mission_win）。
+    # 幂等键与入账在同一次 L1 写盘里完成（battle_exp_log），不依赖
+    # battle_state.json。返回实加全局经验；None = 无作战单位、不入账。
+    _disp_free = None
+    if _disp_unit_key and any(int(_disp_exp.get(_k) or 0) for _k in
+                              ("free_exp", "gun_exp", "fairy_exp")):
+        _disp_free = _credit_battle_exp(
+            mid, _disp_exp, sorted(_disp_gids), _disp_fairy, spot,
+            enemy_died, _disp_unit_key)
+    # 键名/类型按 BattleResultController::Init 的读法（_bri_full.txt:541/
+    # :902/:952/:1055/:1477/:1499/:2586）。下发范围严格按客户端会加/会显示的
+    # 部分：user_exp 不在单场下发——整关面板 AnalysisMissionResult 会在
+    # 0x212142c 再加一次 missionResult.user_exp，单场再发就会双计。
+    # battle_get_fairy **不发**：它是「战斗获得妖精」掉落族（与 battle_get_gun/
+    # battle_get_equip/battle_get_prize 同段，tools/_bri_lit.txt:20/23/25），
+    # 客户端会把 Fairy::.ctor 的新妖精写进 GameData.listFairy 并排入
+    # queuePerformance（_bri_full.txt:1568 [x8,#0x7c0]）——服务端并不新增妖精
+    # 行，发了就是凭空多一只妖精/多一次演出（违反 R4）。妖精经验走
+    # fairy_exp（0x233f8e4 块）。
+    # 败场客户端 0x233de08 → 0x233f6b4 跳过 gun_exp，只跑 fairy_exp/free_exp
+    # （tools/_bri_full.txt:874/884/902）。
+    if _disp_free is not None:
+        resp["free_exp"] = _disp_free
+        if _disp_fairy is not None:
+            resp["fairy_exp"] = int(_disp_exp.get("fairy_exp") or 0)
+        if enemy_died:
+            resp["gun_exp"] = _disp_gun_rows
     # 2026-11-22 第 2 轮：gun_with_user_info 下发已回滚（非官方响应键、无消费
     # 证据、客户端梯队弹药走本地存档轨迹——见 _supply_deployed_teams docstring）。
     # 客户端真实 battleFinish 请求 guns[] 只带 id/life（mission_bodies.log

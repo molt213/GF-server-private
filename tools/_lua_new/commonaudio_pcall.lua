@@ -4223,6 +4223,68 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		return ret
 	end)
 
+	-- ---- T6b：战役胜利面板「全局经验」显示（R4：客户端显示 = 服务端结算）----
+	-- 事实（第 5 轮只读侦测，实机内存 + 反汇编 + 官方 Lua 三路对照）：
+	--   · 服务端 _settle_mission_win → _mission_exp 给 free_exp（1-1 = 60）
+	--     并入账 item 507；mission_win_result.free_exp 同样带着这个数
+	--     （r2_m5 logcat 实抓 mission_win_result `"free_exp":60`）。
+	--   · 客户端胜利面板 CommonCombatSettlementController 自带
+	--     textFreeExp / gobjFreeExpNode / SetFreeExp(0x2c49c10)；SetFreeExp
+	--     实现是「参数 >0 → 节点 SetActive(true) 并写文本」(0x2c49ce4 cset /
+	--     0x2c49cf4 SetActive)。但 ShowCommonBattleSettlement(0x20b6854) 整段
+	--     反汇编里**没有任何 SetFreeExp 调用点**（扫描 pg_0x20b7000/0x20b8000/
+	--     0x2c46..0x2c4b 六页的 BL 目标，指向 0x2c49c10 的 0 处），CDN Lua 也
+	--     没有调用（tools/_cdn_lua 里 grep SetFreeExp 无命中）。
+	--     ⇒ 原版这条显示链路没接上：面板永远不显示服务端真实入账的全局经验。
+	-- 修法：在面板自己的 SetUserExpNum 之后调用**面板自己的** SetFreeExp
+	--   （真实 setter + 真实节点，不是空实现/置空/跳过），数值取
+	--   GameData.missionResult.freeExp —— 与官方 Lua 同源读法
+	--   （tools/_cdn_lua/CommonCombatSettlementController.lua#1.lua 就是从
+	--   missionResult.rank / medal4 读字段）。仅在整关结果存在且 freeExp>0 时调用。
+	--   注：服务端在整关结算里也会为 free_exp 入账一次（客户端
+	--   AnalysisMissionResult 在 0x212338c Contains('free_exp') → 0x2123460
+	--   UserInfo::set_globalFreeExp 会再加一遍），面板显示值与那笔入账同源。
+	do
+		-- 注册结果如实打印：hook() 内部 pcall 失败时返回 false（并已打印
+		-- `hook fail SetUserExpNum: …`）；外层 pcall 失败（例如类未绑定）时
+		-- reg 是错误信息。只有 registered==true 才 output ok=true。
+		local ok_reg, reg = pcall(function()
+			return hook(CS.CommonCombatSettlementController, 'SetUserExpNum',
+				function(self, ...)
+					local ret = self:SetUserExpNum(...)
+					-- 每次读 C# 字段都检查 pcall 结果：失败就把原因打出来，不静默。
+					local ok_mr, mr = pcall(function()
+						return CS.GameData.missionResult
+					end)
+					if not ok_mr then
+						print('[gf-battle] t6b read missionResult fail: ' .. tostring(mr))
+						return ret
+					end
+					if mr ~= nil then
+						local ok_fe, fe = pcall(function()
+							return tonumber(mr.freeExp) or 0
+						end)
+						if not ok_fe then
+							print('[gf-battle] t6b read freeExp fail: ' .. tostring(fe))
+						elseif fe > 0 then
+							-- Lua 发起的 self:SetFreeExp 直达原生（xLua 规则），不递归。
+							local ok_sf, err_sf = pcall(function()
+								self:SetFreeExp(fe)
+							end)
+							if not ok_sf then
+								print('[gf-battle] t6b SetFreeExp fail: ' .. tostring(err_sf))
+							end
+						end
+					end
+					return ret
+				end)
+		end)
+		local registered = (ok_reg == true) and (reg == true)
+		print('[gf-battle] t6b free_exp hook ok=' .. tostring(registered)
+			.. ' err=' .. tostring(registered and ''
+				or (ok_reg == true and 'hook() returned false' or tostring(reg))))
+	end
+
 	-- ---- result_open 旧通道撤销说明（保留定案，避免下一轮再踩）----
 	-- 第 1 轮的写法 `local orig = CS.GameData.AnalysisMissionResult;
 	-- xlua.hotfix(..., function(d,w) return orig(d,w) end)` 在实机上无限递归：
