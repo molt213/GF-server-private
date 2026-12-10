@@ -4244,6 +4244,153 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	--   注：服务端在整关结算里也会为 free_exp 入账一次（客户端
 	--   AnalysisMissionResult 在 0x212338c Contains('free_exp') → 0x2123460
 	--   UserInfo::set_globalFreeExp 会再加一遍），面板显示值与那笔入账同源。
+	--
+	-- 【第 6 轮补强：实机验收里面板仍无「全局经验」行】
+	--   客户端一进 Battle 场景就停止输出 Unity 日志（验收实测），无法从 logcat
+	--   区分「SetUserExpNum 热修没进 / freeExp 读成 0 / 节点取不到」。本轮：
+	--   a) 加载时对 MissionResult 调 xlua.private_accessible —— freeExp 若是
+	--      私有字段，不调则 Lua 侧读到 nil → fe=0 → 面板永远不激活；
+	--   b) 除 SetUserExpNum 外再挂 CheckMedal —— Start 在 PlayAnim 之后尾调它
+	--      （0x2c472d4 PlayAnim / 0x2c473a8 → 0x2c475bc CheckMedal），是面板
+	--      完全初始化后的稳定时机；
+	--   c) 保留 HEAD 三条失败 print 不变，另追加文件诊断
+	--      Application.persistentDataPath/gf_t6b_diag.log（进战斗后 logcat
+	--      取不到这些行，文件是补充通道；失败信息仍然进 logcat）。
+	local gfb_t6b_diag_ok = nil
+	local function gfb_t6b_diag(msg)
+		-- 优先 C# File.AppendAllText；失败时退回 Lua io.open。两条通道都
+		-- 检查 ok/err：都失败时把原因打回 logcat（不静默）。
+		if gfb_t6b_diag_ok ~= false then
+			local ok, err = pcall(function()
+				local path = CS.UnityEngine.Application.persistentDataPath
+					.. '/gf_t6b_diag.log'
+				CS.System.IO.File.AppendAllText(path, msg .. '\n')
+			end)
+			if ok then
+				gfb_t6b_diag_ok = true
+				return
+			end
+			gfb_t6b_diag_ok = false
+			print('[gf-battle] t6b diag File fail: ' .. tostring(err))
+		end
+		local ok2, err2 = pcall(function()
+			local path = CS.UnityEngine.Application.persistentDataPath
+				.. '/gf_t6b_diag.log'
+			local fh = io.open(path, 'a')
+			if fh ~= nil then
+				fh:write(msg .. '\n')
+				fh:close()
+			end
+		end)
+		if not ok2 then
+			print('[gf-battle] t6b diag io fail: ' .. tostring(err2))
+		end
+	end
+	local ok_pa, err_pa = pcall(function()
+		xlua.private_accessible(CS.MissionResult)
+	end)
+	if not ok_pa then
+		print('[gf-battle] t6b private_accessible fail: ' .. tostring(err_pa))
+		gfb_t6b_diag('private_accessible fail: ' .. tostring(err_pa))
+	end
+	local function gfb_t6b_free_exp(mr)
+		-- 返回 fe, src, errs。errs 记录字段/反射的失败原因，用于把
+		-- 「读取失败」与「真实的 0」区分开（任何异常都不吞）。
+		local errs = {}
+		local fe = 0
+		local ok_field, err_field = pcall(function()
+			fe = tonumber(mr.freeExp) or 0
+		end)
+		if not ok_field then
+			errs[#errs + 1] = 'field:' .. tostring(err_field)
+			fe = 0
+		end
+		if fe > 0 then
+			return fe, 'field', table.concat(errs, '; ')
+		end
+		local v = 0
+		-- 36 = NonPublic|Instance；20 = Public|Instance；52 = 两者都带。
+		-- 每个 flag 的异常都记录，不吞。
+		local flags_list = { 36, 20, 52 }
+		for i = 1, 3 do
+			if v > 0 then break end
+			local ok_r, err_r = pcall(function()
+				local f = typeof(CS.MissionResult):GetField(
+					'freeExp', flags_list[i])
+				if f ~= nil then
+					v = tonumber(f:GetValue(mr)) or 0
+				end
+			end)
+			if not ok_r then
+				errs[#errs + 1] = 'reflect' .. flags_list[i] .. ':'
+					.. tostring(err_r)
+			end
+		end
+		if v > 0 then
+			return v, 'reflect', table.concat(errs, '; ')
+		end
+		return 0, 'zero', table.concat(errs, '; ')
+	end
+	local function gfb_t6b_try(self, from)
+		local ok_mr, mr = pcall(function()
+			return CS.GameData.missionResult
+		end)
+		if not ok_mr then
+			-- HEAD 既有事件行（逐字保留）
+			print('[gf-battle] t6b read missionResult fail: ' .. tostring(mr))
+			gfb_t6b_diag(from .. ' read missionResult fail: ' .. tostring(mr))
+			return
+		end
+		if mr == nil then
+			print('[gf-battle] t6b missionResult nil')
+			gfb_t6b_diag(from .. ' missionResult nil')
+			return
+		end
+		local fe, src, errs = 0, 'zero', ''
+		local ok_fe, err_fe = pcall(function()
+			fe, src, errs = gfb_t6b_free_exp(mr)
+		end)
+		if not ok_fe then
+			-- HEAD 既有事件前缀（内容为失败原因）
+			print('[gf-battle] t6b read freeExp fail: ' .. tostring(err_fe))
+			gfb_t6b_diag(from .. ' read freeExp fail: ' .. tostring(err_fe))
+			fe, src, errs = 0, 'error', tostring(err_fe)
+		elseif fe <= 0 and errs ~= '' then
+			-- 字段/反射读取失败但返回 0：仍按 HEAD 口径打失败行
+			print('[gf-battle] t6b read freeExp fail: ' .. tostring(errs))
+		end
+		local ue = 0
+		local ok_ue, err_ue = pcall(function()
+			ue = tonumber(mr.userExp) or 0
+		end)
+		if not ok_ue then
+			gfb_t6b_diag(from .. ' read userExp fail: ' .. tostring(err_ue))
+		end
+		local node = '?'
+		local ok_node, err_node = pcall(function()
+			node = (self.gobjFreeExpNode == nil) and 'nil' or 'ok'
+		end)
+		if not ok_node then
+			node = 'err'
+			gfb_t6b_diag(from .. ' read gobjFreeExpNode fail: '
+				.. tostring(err_node))
+		end
+		gfb_t6b_diag(from .. ' fe=' .. tostring(fe) .. ' src=' .. tostring(src)
+			.. ' ue=' .. tostring(ue) .. ' node=' .. tostring(node)
+			.. ' errs=' .. tostring(errs))
+		if fe > 0 then
+			local ok_sf, err_sf = pcall(function()
+				self:SetFreeExp(fe)
+			end)
+			if not ok_sf then
+				-- HEAD 既有事件行（逐字保留）
+				print('[gf-battle] t6b SetFreeExp fail: ' .. tostring(err_sf))
+				gfb_t6b_diag(from .. ' SetFreeExp fail: ' .. tostring(err_sf))
+			else
+				gfb_t6b_diag(from .. ' SetFreeExp ok fe=' .. tostring(fe))
+			end
+		end
+	end
 	do
 		-- 注册结果如实打印：hook() 内部 pcall 失败时返回 false（并已打印
 		-- `hook fail SetUserExpNum: …`）；外层 pcall 失败（例如类未绑定）时
@@ -4252,7 +4399,7 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 			return hook(CS.CommonCombatSettlementController, 'SetUserExpNum',
 				function(self, ...)
 					local ret = self:SetUserExpNum(...)
-					-- 每次读 C# 字段都检查 pcall 结果：失败就把原因打出来，不静默。
+					-- HEAD 既有诊断块（逐字保留）：失败原因继续进 logcat。
 					local ok_mr, mr = pcall(function()
 						return CS.GameData.missionResult
 					end)
@@ -4276,11 +4423,29 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 							end
 						end
 					end
+					-- 新增：反射兜底 + 文件诊断（SetFreeExp 幂等，可重复调用）
+					gfb_t6b_try(self, 'SetUserExpNum')
 					return ret
 				end)
 		end)
 		local registered = (ok_reg == true) and (reg == true)
 		print('[gf-battle] t6b free_exp hook ok=' .. tostring(registered)
+			.. ' err=' .. tostring(registered and ''
+				or (ok_reg == true and 'hook() returned false' or tostring(reg))))
+	end
+	do
+		-- CheckMedal 是 Start 末尾（PlayAnim 之后）的稳定调用点；这里再补一次
+		-- SetFreeExp，避免 SetUserExpNum 热修分发/时机问题导致面板不激活。
+		local ok_reg, reg = pcall(function()
+			return hook(CS.CommonCombatSettlementController, 'CheckMedal',
+				function(self)
+					local ret = self:CheckMedal()
+					gfb_t6b_try(self, 'CheckMedal')
+					return ret
+				end)
+		end)
+		local registered = (ok_reg == true) and (reg == true)
+		print('[gf-battle] t6b checkmedal hook ok=' .. tostring(registered)
 			.. ' err=' .. tostring(registered and ''
 				or (ok_reg == true and 'hook() returned false' or tostring(reg))))
 	end

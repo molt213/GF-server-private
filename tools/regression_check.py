@@ -623,8 +623,24 @@ def t_mission_panel_free_exp_display():
     if "hook(CS.CommonCombatSettlementController, 'SetUserExpNum'" not in src:
         raise AssertionError(
             "胜利面板的 SetUserExpNum 热修不在（全局经验显示链路断开）")
+    if "hook(CS.CommonCombatSettlementController, 'CheckMedal'" not in src:
+        raise AssertionError(
+            "胜利面板的 CheckMedal 补挂点不在（Start/PlayAnim 时机后的"
+            "SetFreeExp 兜底缺失）")
+    if "xlua.private_accessible(CS.MissionResult)" not in src:
+        raise AssertionError(
+            "没有对 MissionResult 调 private_accessible —— freeExp 若是私有"
+            "字段，Lua 侧会读成 nil/0，面板不会激活")
     if "self:SetFreeExp(" not in src:
         raise AssertionError("SetFreeExp 没有被调用（面板不会显示全局经验）")
+    # 既有 logcat 失败事件不得被文件诊断取代（只许加事件，不许改/删既有输出）
+    for needle in ("t6b read missionResult fail",
+                   "t6b read freeExp fail",
+                   "t6b SetFreeExp fail"):
+        if needle not in src:
+            raise AssertionError(
+                "既有 logcat 失败事件被删除：%s（应保留 print 并另加文件诊断）"
+                % needle)
 
 
 def t_battle_team_data_pre_skip_removed():
