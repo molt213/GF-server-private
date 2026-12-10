@@ -5512,6 +5512,14 @@ def mission_battle_finish(uid, req):
     # （tools/_bri_full.txt:874/884/902）。
     if _disp_free is not None:
         resp["free_exp"] = _disp_free
+        # 三点一致性取证（只加事件）：记录**真正写进响应**的值（= 账本实加值，
+        # 重复请求时是首次记账值）；planned_free 是设施 204 上限前的计划值，
+        # 仅作对照，不再把它当作"下发值"。
+        # 客户端入账值由 Lua BattleResultController.Init 钩子写
+        # gf_battle_exp_diag.log（进战斗后 logcat 停写，文件通道取证）。
+        print("[battle] battleFinish free_exp resp=%s credit=%s planned=%s"
+              % (resp["free_exp"], _disp_free,
+                 _disp_exp.get("free_exp")), flush=True)
         if _disp_fairy is not None:
             resp["fairy_exp"] = int(_disp_exp.get("fairy_exp") or 0)
         if enemy_died:

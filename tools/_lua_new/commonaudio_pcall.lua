@@ -4450,6 +4450,107 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 				or (ok_reg == true and 'hook() returned false' or tostring(reg))))
 	end
 
+	-- ---- 单场结算面板经验三点一致性取证（第 7 轮裁定：只加事件，不改 UI/控制流）----
+	-- BattleResultController::Init 的第 2 个实参是 battleFinish 响应对象
+	-- （0x25ad550..0x25ad56c）。客户端在 Init 里把响应 free_exp 加到
+	-- UserInfo.globalFreeExp（0x233fbcc 块 → 0x377fc88）。本钩子只读：
+	-- 原 Init 照常执行，前后各读一次 UserInfo.globalFreeExp，连同响应里的
+	-- free_exp、面板 textFreeExp 是否存在，追加到
+	-- Application.persistentDataPath/gf_battle_exp_diag.log（进战斗后 logcat
+	-- 停写，文件是补充通道；所有 pcall 都取 ok/err）。
+	local function gfb_bexp_diag(msg)
+		local okw, errw = pcall(function()
+			local path = CS.UnityEngine.Application.persistentDataPath
+				.. '/gf_battle_exp_diag.log'
+			CS.System.IO.File.AppendAllText(path, msg .. '\n')
+		end)
+		if not okw then
+			print('[gf-battle] battleexp diag File fail: ' .. tostring(errw))
+			local ok2, err2 = pcall(function()
+				local path = CS.UnityEngine.Application.persistentDataPath
+					.. '/gf_battle_exp_diag.log'
+				local fh = io.open(path, 'a')
+				if fh ~= nil then
+					fh:write(msg .. '\n')
+					fh:close()
+				end
+			end)
+			if not ok2 then
+				print('[gf-battle] battleexp diag io fail: ' .. tostring(err2))
+			end
+		end
+	end
+	local bexp_cls = nil
+	local bexp_err1 = ''
+	local ok_c1, err_c1 = pcall(function()
+		bexp_cls = CS.GF.Battle.BattleResultController
+	end)
+	if not ok_c1 then
+		bexp_err1 = 'GF.Battle:' .. tostring(err_c1)
+		print('[gf-battle] battleexp class GF.Battle fail: ' .. tostring(err_c1))
+	end
+	if bexp_cls == nil then
+		local ok_c2, err_c2 = pcall(function()
+			bexp_cls = CS.BattleResultController
+		end)
+		if not ok_c2 then
+			bexp_err1 = bexp_err1 .. '; global:' .. tostring(err_c2)
+			print('[gf-battle] battleexp class global fail: '
+				.. tostring(err_c2))
+		end
+	end
+	if bexp_cls ~= nil then
+		local ok_reg, reg = pcall(function()
+			return hook(bexp_cls, 'Init', function(self, ...)
+				-- 透传全部实参（Init 可能带额外参数）；只读第 1 个响应对象。
+				local jsonData = ...
+				local resp_free = -1
+				local ok_f, err_f = pcall(function()
+					resp_free = jsonData:GetValue('free_exp').Int
+				end)
+				local before = -1
+				local ok_b, err_b = pcall(function()
+					before = CS.GameData.userInfo.globalFreeExp
+				end)
+				local ret = self:Init(...)
+				local after = -1
+				local ok_a, err_a = pcall(function()
+					after = CS.GameData.userInfo.globalFreeExp
+				end)
+				local row = '?'
+				local ok_r, err_r = pcall(function()
+					row = (self.textFreeExp == nil) and 'nil' or 'ok'
+				end)
+				local errs = {}
+				if not ok_f then
+					errs[#errs + 1] = 'free:' .. tostring(err_f)
+				end
+				if not ok_b then
+					errs[#errs + 1] = 'before:' .. tostring(err_b)
+				end
+				if not ok_a then
+					errs[#errs + 1] = 'after:' .. tostring(err_a)
+				end
+				if not ok_r then
+					errs[#errs + 1] = 'row:' .. tostring(err_r)
+				end
+				gfb_bexp_diag(string.format(
+					'Init resp_free=%s before=%s after=%s delta=%s row=%s errs=%s',
+					tostring(resp_free), tostring(before), tostring(after),
+					tostring(after - before), tostring(row),
+					table.concat(errs, '; ')))
+				return ret
+			end)
+		end)
+		local registered = (ok_reg == true) and (reg == true)
+		print('[gf-battle] battleexp hook ok=' .. tostring(registered)
+			.. ' err=' .. tostring(registered and ''
+				or (ok_reg == true and 'hook() returned false' or tostring(reg))))
+	else
+		print('[gf-battle] battleexp hook skip: BattleResultController class nil'
+			.. (bexp_err1 ~= '' and (' errs=' .. bexp_err1) or ''))
+	end
+
 	-- ---- result_open 旧通道撤销说明（保留定案，避免下一轮再踩）----
 	-- 第 1 轮的写法 `local orig = CS.GameData.AnalysisMissionResult;
 	-- xlua.hotfix(..., function(d,w) return orig(d,w) end)` 在实机上无限递归：

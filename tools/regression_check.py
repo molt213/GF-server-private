@@ -643,6 +643,29 @@ def t_mission_panel_free_exp_display():
                 % needle)
 
 
+def t_battle_panel_exp_diag():
+    """单场 BATTLE SETTLEMENT 面板的三点一致性取证钩子必须存在（第 7 轮裁定）。
+
+    裁定：整关胜利面板 UICombatSettlement 不显示全局经验行（原版行为，接受）；
+    但单场面板必须继续修，且需要「响应下发值 / 客户端入账值 / 服务端入账值」
+    三点一致的证据。客户端 BattleResultController::Init 的第 2 参是 battleFinish
+    响应，Init 内把 free_exp 加到 UserInfo.globalFreeExp（0x233fbcc → 0x377fc88）。
+    这段 Lua 钩子只读：原 Init 照常执行，前后各读一次 globalFreeExp，并把
+    resp_free/before/after/delta/row 追加到 gf_battle_exp_diag.log（进战斗后
+    logcat 停写，文件是补充通道）。断言只钉钩子与取证字段存在。
+    """
+    path = os.path.join(ROOT, "tools", "_lua_new", "commonaudio_pcall.lua")
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    src = re.sub(r"--\[\[.*?\]\]", "", src, flags=re.S)
+    src = re.sub(r"--[^\n]*", "", src)
+    for needle in ("BattleResultController", "hook(bexp_cls, 'Init'",
+                   "globalFreeExp", "gf_battle_exp_diag"):
+        if needle not in src:
+            raise AssertionError(
+                "单场面板经验三点一致性取证缺失：%s" % needle)
+
+
 def t_battle_team_data_pre_skip_removed():
     """ReadAllyTeamData / ReadEnemyTeamData 的 pre-skip 必须保持整段移除。
 
@@ -770,6 +793,7 @@ CHECKS = [
     ("battleFinish 下发单场面板经验键", t_battle_finish_has_display_exp_keys),
     ("战斗三处客户端热修保持撤销", t_battle_hotfix_removals),
     ("胜利面板显示全局经验", t_mission_panel_free_exp_display),
+    ("单场面板经验三点取证", t_battle_panel_exp_diag),
     ("ReadTeamData pre-skip 保持移除", t_battle_team_data_pre_skip_removed),
     ("整关结算只在 startTurn（R2/R3）", t_battle_t4_settlement_timing),
     ("有 win_spot 的胜利等 startTurn", t_battle_finish_win_spot_waits_start_turn),
