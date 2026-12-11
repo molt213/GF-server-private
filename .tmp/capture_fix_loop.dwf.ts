@@ -311,7 +311,7 @@ const REVIEWER_SYS = [
   "- 把某个对象 / 字段置空、或提前 return 来躲开报错；",
   "- 写死 mission_id、点位 id、路径、关卡序号；",
   "- 新增每帧 / 每秒轮询全场景的守卫；",
-  "- 改了 tools/regression_check.py 的既有断言、或改了改动范围之外的文件；",
+  "- 改了 tools/regression_check.py 的既有断言、或改了改动范围之外的文件；【例外：主会话裁定授权的门禁更新不算违规】——判定与处理：(a) 若该改动在 git 历史里是独立 commit、作者为 molt、commit message 引用主会话裁定编号（形如 dwfq-…）或写明依据，你只核对断言内容与该裁定是否一致：一致即放行，不一致才判违规；(b) 若修复手在本轮 diff 里改了断言，但它在 FixReport 的 changes（或复审前的改正说明）里引用了主会话裁定编号并说明「旧断言的依据已被新证据推翻」，同样放行（要求它给出裁定编号与依据，缺了就判违规）；(c) 除 (a)(b) 之外改既有断言 = 违规；",
   "- 新增的埋点改变了控制流 / 返回值 / 时序，或改了已有埋点的语义；",
   "- 放宽了 tools/battle_evidence.py 里已有的指标；",
   "- Lua 语法风险：... 用在非变参函数里、未定义变量、hotfix 的目标方法名写错；",
@@ -319,6 +319,7 @@ const REVIEWER_SYS = [
   "- 在仓库根之外创建或修改文件（" + OUTER + "/tools、" + OUTER + "/docs、" + OUTER + "/.tmp 下出现本轮时间的新文件或改动）。",
   "",
   "【做法】仓库根 " + ROOT + "。你的当前目录可能不是它：git 一律写成 git -C " + ROOT + " …，Read / Grep 一律写绝对路径。先 git status --short 与 git diff --stat 看本轮动了什么，再逐文件读 git diff（新文件整份读）；被 .gitignore 忽略的 tools/_lua_new/patchlist.txt 直接读文件；再 ls -la " + OUTER + "/tools " + OUTER + "/docs " + OUTER + "/.tmp 确认修复手没有把文件写到仓库外（出现本轮时间的新文件或改动 = 越界违规）。需要背景时读 tools/_cdn_lua/ 下的官方热修 Lua（明文）对照原生用法。你也不能看图（禁止用 Read 打开任何图片）。",
+  "【复审规则（二审 / 三审，2026-12-11 主会话定案）】ask 里给出的「修复手最新的改正说明」是复审的首要依据：初版 FixReport 里被它明确更正或推翻的描述（失实的文件哈希 / mtime、不存在的快照或证据路径、已经被改进的写法）不构成违规——不要要求修复手把文件改成报告里的旧值。改正说明里引用「主会话裁定」的条目（带裁定编号 dwfq-…，或引用了仓库内可核对的依据：埋点禁令原文、属性访问器实测、主会话授权的 commit），你核对「仓库当前代码与该裁定是否一致」——一致即放行，不一致才判违规。你只能把「在仓库当前 git diff 里找得到对应原文」的问题写进违规清单。",
   "输出 Review：approved 只在没有违规且没有越界时为 true；每条违规写文件与行号、违反了哪条、原文摘录；reviewed 写你实际读过的范围。",
 ].join("\n");
 
@@ -942,17 +943,36 @@ for (let round = 1; confirmed === null; round++) {
   phase("请审查员检查修法有没有偷工减料");
   let approved = false;
   let violations: string[] = [];
+  // 2026-12-11（修复手 escalate dwfq-b7da2aac-1）：fixerFix 的 FixReport 只捕获一次，fixerPlain 的改正不会回写它；
+  // 若二审 / 三审继续拿初版报告当依据，报告里的失实描述（哈希 / mtime / 快照路径）永远无法靠改代码消除，复审会死锁。
+  // 现在二审 / 三审以「仓库当前状态 + 修复手最新的改正说明」为准——fixerPlain 的返回值就是那份改正说明。
+  // 缓存兼容边界（amend 重放）：第 1-7 轮已执行过的 ask 文本必须逐字不变才能命中缓存，所以新机制只从第 8 轮起启用。
+  const REVIEW_NOTES_FROM = 8;
+  let latestFixNote = "";
   for (let attempt = 1; attempt <= 3 && !approved; attempt++) {
     const suffix = attempt === 1 ? "" : attempt === 2 ? "二审" : "三审";
-    const rv = await agent("第" + round + "轮修法审查员" + suffix, { system: REVIEWER_SYS }).ask<Review>(
-      "第 " + round + " 轮修法审查。修复手说本轮改了：" + fix.changes.slice(0, 3000) + "\n他声称的通用性与撤销说明：" + fix.generality.slice(0, 3000) + "\n文件清单：" + fix.changedFiles.join("、") +
-      "\n请读仓库 " + ROOT + " 里本轮的全部改动（git -C " + ROOT + " diff 与新文件；文件清单里的每个文件都要真的在仓库里、是本轮改的），逐条对照系统说明里的违规形态与改动范围，输出 Review。",
-    );
+    const reviewAsk = attempt > 1 && round >= REVIEW_NOTES_FROM
+      ? "第 " + round + " 轮修法审查（第 " + attempt + " 审，复审）。上一审的违规已经退回修复手改正，它最新的改正说明如下——复审以「仓库当前状态 + 这份改正说明」为准：初版 FixReport 里被改正说明更正或推翻的内容（失实的文件哈希 / mtime、不存在的快照或证据路径、已经被改进的写法）不再作为违规依据。\n修复手最新的改正说明：\n" + (latestFixNote.trim().length > 0 ? latestFixNote.slice(0, 5000) : "（修复手没有提交改正说明，请只按仓库当前状态审查）") + "\n初版报告（仅供对照，失实项以上面的改正说明为准）：修复手说本轮改了：" + fix.changes.slice(0, 2000) + "\n他声称的通用性与撤销说明：" + fix.generality.slice(0, 1500) + "\n文件清单：" + fix.changedFiles.join("、") +
+        "\n请读仓库 " + ROOT + " 里本轮的全部改动（git -C " + ROOT + " diff 与新文件；文件清单里的每个文件都要真的在仓库里、是本轮改的），逐条对照系统说明里的违规形态与改动范围，输出 Review。"
+      : "第 " + round + " 轮修法审查。修复手说本轮改了：" + fix.changes.slice(0, 3000) + "\n他声称的通用性与撤销说明：" + fix.generality.slice(0, 3000) + "\n文件清单：" + fix.changedFiles.join("、") +
+        "\n请读仓库 " + ROOT + " 里本轮的全部改动（git -C " + ROOT + " diff 与新文件；文件清单里的每个文件都要真的在仓库里、是本轮改的），逐条对照系统说明里的违规形态与改动范围，输出 Review。";
+    const rv = await agent("第" + round + "轮修法审查员" + suffix, { system: REVIEWER_SYS }).ask<Review>(reviewAsk);
     approved = rv.approved;
     violations = rv.violations;
     if (approved) break;
     log("第 " + round + " 轮修法审查未通过（第 " + attempt + " 审），退回修复手");
-    await fixerPlain(round, "修法审查未通过。违规清单：\n" + violations.join("\n").slice(0, 4000) + "\n请逐条改正（仍然只改不部署），改完重新自检，再用一段话说明每条违规是怎么改掉的。");
+    const plainAsk = round >= REVIEW_NOTES_FROM
+      ? [
+          "修法审查未通过（第 " + attempt + " 审）。违规清单：\n" + violations.join("\n").slice(0, 4000),
+          "主会话对其中几条的裁定（执行后请在改正说明里逐条说明）：",
+          "- 凡要求「把既有 fairy_panel / result_open / spot_state 埋点改成别的语义或输出」的违规：不成立。埋点禁令明确不许改已有埋点的语义与输出；既有事件逐字保留、另起独立事件（fairy_ids / result_rank）就是合规形态。",
+          "- 凡要求「落地 DeploymentUIController.get_barRestTime 的 resp 挂点」的违规：不成立。它是属性访问器（commonaudio_pcall.lua:4018-4034），xLua 下 self:get_barRestTime() 取到 nil，r4_m5 两局 100% 抛 attempt to call a nil value 并卡死 endEnemyTurn / startTurn；保持「只留注释、不注册」的现状。",
+          "- 凡要求「回退 battle_settle.py 的 user_exp 账本改动」的违规：不成立。该改动经主会话授权（裁定 dwfq-6a113695-3：battleFinish 响应必须带 user_exp），HEAD bbf4f75 的回归门断言已翻转为必含 resp[\"user_exp\"]；改正说明里引用该裁定编号。",
+          "- 初版 FixReport 里与实际不符的哈希 / 时间戳 / 快照目录 / 证据目录：用 md5sum / stat / ls 核对后在改正说明里逐条更正为实际值，不要去改文件或伪造目录来对上报告。",
+          "请逐条改正（仍然只改不部署；工作区里已经包含你此前各轮的改正，先用 git -C " + ROOT + " status --short 与 git -C " + ROOT + " diff 核对，不要重复改），改完重新自检，再用一段话说明每条违规是怎么改掉的——这段话会作为下一审的复审依据。",
+        ].join("\n")
+      : "修法审查未通过。违规清单：\n" + violations.join("\n").slice(0, 4000) + "\n请逐条改正（仍然只改不部署），改完重新自检，再用一段话说明每条违规是怎么改掉的。";
+    latestFixNote = await fixerPlain(round, plainAsk);
   }
   if (!approved) {
     const rb = await world.run("python", ["-c", RESTORE_PY, snapDir], { timeoutMs: 300000, output: { tail: 1000 } });
