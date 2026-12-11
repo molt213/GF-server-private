@@ -1812,6 +1812,10 @@ local okSurroundCap, errSurroundCap = pcall(function()
 	xlua.private_accessible(CS.GameData)
 	util.hotfix_ex(CS.DeploymentController, 'PlaySpotSurroundCapture', function(self)
 		-- T0：包围占领演出开始 / 结束（一次处理队列首项；取队首 spot_id）。
+		-- 【修法审查退回后恢复】本段与 HEAD 逐字相同：无条件打
+		-- surround_start / surround_end，spots=[<单个队首 id>]。既有埋点的
+		-- 语义不许改（「只许加事件，不许改语义」），本轮的队列真值信息改为
+		-- **另加**一个事件 surround_queue（见下方新增段）。
 		local sid = 0
 		pcall(function()
 			local ma = CS.GameData.missionAction
@@ -1825,6 +1829,40 @@ local okSurroundCap, errSurroundCap = pcall(function()
 			end
 		end)
 		gfb_log('surround_start', 'spots=[' .. sid .. '] turn=' .. gfb_turn())
+		-- ===== 新增事件（只加不改）：surround_queue 输出整条合围队列的真值 =====
+		-- 用途：surround_start/end 的 spots= 只给单个队首 id（既有语义），
+		-- 而「这一拍到底排了几个点、分别是哪些」用这个新事件给出，供判读
+		-- 核对「服务端改归属的点 = 客户端演出的点」。它只读队列、不写队列、
+		-- 不改原生调用路径与时序。
+		-- 错误处理（修法审查退回意见 2）：pcall 的结果必须显式处理 ——
+		-- 读取失败时打一条 surround_queue err=… 记录，绝不静默丢弃。
+		local q_ok, q_err = pcall(function()
+			local ma = CS.GameData.missionAction
+			if ma == nil or ma.queueSpotSurroundCapture == nil then
+				gfb_log('surround_queue', 'spots=[] src=no_mission_action'
+					.. ' turn=' .. gfb_turn())
+				return
+			end
+			local q = ma.queueSpotSurroundCapture
+			local ids = {}
+			for i = 0, q.Count - 1 do
+				local rec = q[i]
+				local id = 0
+				if rec ~= nil and rec.spotAction ~= nil
+					and rec.spotAction.spotInfo ~= nil then
+					id = tonumber(rec.spotAction.spotInfo.id) or 0
+				end
+				ids[#ids + 1] = tostring(id)
+			end
+			gfb_log('surround_queue', 'spots=[' .. table.concat(ids, ',') .. ']'
+				.. ' count=' .. tostring(q.Count) .. ' turn=' .. gfb_turn())
+		end)
+		if not q_ok then
+			-- 不吞：记下真实错误文本，供下一轮定位（例如 missionAction 已清、
+			-- 队列字段被替换等）。
+			gfb_log('surround_queue', 'spots=[] err=' .. tostring(q_err)
+				.. ' turn=' .. gfb_turn())
+		end
 		local ok, err = pcall(function()
 			self:PlaySpotSurroundCapture()
 		end)
@@ -3921,18 +3959,26 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		return self:CheckStartMissionEnemyData(jsonData)
 	end)
 	-- battleFinish：GF.Battle.BattleController.RequestBattleFinishHandle（官方未覆盖）。
-	pcall(function()
-		hook(CS.GF.Battle.BattleController, 'RequestBattleFinishHandle', function(self, json)
+	-- **不用裸 pcall 包注册**：`hook()` 自己已经 pcall 并打印 `hook fail`；
+	-- 外面再套一层不带 err 处理的 pcall，会在 `CS.GF.Battle.BattleController`
+	-- 解析失败时静默丢弃注册失败（修法禁令：不许 pcall 之后不处理）。
+	-- 这里显式取 ok/err 并打印，失败可定位。
+	local okBFh, errBFh = pcall(function()
+		return hook(CS.GF.Battle.BattleController, 'RequestBattleFinishHandle', function(self, json)
 			gfb_resp('Mission/battleFinish')
 			return self:RequestBattleFinishHandle(json)
 		end)
 	end)
+	if not okBFh then
+		print('[gf-battle] hook RequestBattleFinishHandle class fail: '
+			.. tostring(errBFh))
+	end
 	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖。
 	-- 第 1 轮用 AnalysisDaySpot 做兜底；第 2 轮实测 endTurn 只带 new_spot_change，
-	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道。为避免再引入
-	-- 不可控递归，本轮移除。**这两个事件现已按下方第 2/5 轮方案接回**
-	-- （endTurn ← CheckTempGrowSummonSpots；startEnemyTurn ← LoadMoveStepData），
-	-- 不再依赖「T4 时再接回」这个旧计划（该计划已作废，见下）。
+	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道，已移除。
+	-- **当前实际状态**：resp endTurn 已改挂 CheckTempGrowSummonSpots（见下方）；
+	-- resp startEnemyTurn 在尝试过 get_barRestTime / LoadMoveStepData 两次后
+	-- 因实机崩溃/不可靠而**不再注册**（详见下方「第 5 轮不产出」段）。
 	--
 	-- ===== 2026-12-07 第 2 轮 T0：接回 resp endTurn / startEnemyTurn / battleFinish =====
 	-- 上一轮实机（r4）证据：resp endEnemyTurn 有，resp endTurn=0 / startEnemyTurn=0 /
@@ -3970,6 +4016,11 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	--      签名 (self, JsonData) 必须透传）
 	-- 这些都是「只加一行日志、原样透传所有参数与返回值」，不改变任何控制流。
 	-- 注册失败不得静默：每段都用显式 ok/err 打印，与文件内其它段一致。
+	-- **【历史说明】上面列出的 startEnemyTurn（LoadMoveStepData）与 battleFinish
+	-- （AnalysicsNightEnemyAllyData）两个挂点已在第 5 轮因实机不可靠而撤销
+	-- （详见紧随其后的「第 5 轮不产出」段）；本段只保留 endTurn
+	-- （CheckTempGrowSummonSpots）这一条实际生效的注册。battleFinish 的
+	-- resp 事件由更上方的 RequestBattleFinishHandle 注册负责（当前仍在）。**
 	do
 		local okET, errET = pcall(function()
 			hook(CS.DeploymentController, 'CheckTempGrowSummonSpots', function(self, jsonData)
@@ -4018,7 +4069,11 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	--   注意：这里如实说明「resp 事件缺失」这一事实，不声称「验收不依赖该事件」；
 	--   若后续实机证据显示 req+banner 不足以判定 V3/V4，再带证据单独议挂点。
 	--
-	-- （不再有任何 resp startEnemyTurn / resp battleFinish 的 hotfix 注册。）
+	-- 【当前实际注册状态（如实，避免再次误述）】
+	--   · resp Mission/startEnemyTurn：**没有**注册（get_barRestTime 已回原生）。
+	--   · resp Mission/battleFinish：**仍保留**上方那段
+	--     `RequestBattleFinishHandle` 注册（显式 ok/err 打印）；它在 r4 实机上
+	--     是否触发未经本轮验证，不声称「已接回」也不声称「已移除」。
 
 	-- ---- banner_start / banner_end：DeploymentTurnAnimationController 的
 	-- ToSFTurn（敌方）/ ToGKTurn（我方）是 C# 内部直接调用；DisactiveMain 是
@@ -4366,6 +4421,41 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		if not ok_ue then
 			gfb_t6b_diag(from .. ' read userExp fail: ' .. tostring(err_ue))
 		end
+		-- 第 8 轮：客户端 UserInfo 的实际入账值（奖励行三点一致性用）。
+		-- 属性名按 C# 声明：Exp（get_Exp 0x37807bc）/ globalFreeExp
+		-- （get_globalFreeExp 0x377fbdc）；不是字段名 exp —— xLua 成员访问
+		-- 区分大小写，CS.UserInfo 也没有 private_accessible。
+		-- 读取失败另记 ui_err / gf_err，不并入既有 errs（errs 只表示
+		-- freeExp 字段/反射的失败，语义保持原样）。
+		local uinfo_exp, gfree = -1, -1
+		local ui_err, gf_err = '', ''
+		local ok_uie, err_uie = pcall(function()
+			uinfo_exp = CS.GameData.userInfo.Exp
+		end)
+		if not ok_uie then
+			ui_err = tostring(err_uie)
+		end
+		local ok_gf, err_gf = pcall(function()
+			gfree = CS.GameData.userInfo.globalFreeExp
+		end)
+		if not ok_gf then
+			gf_err = tostring(err_gf)
+		end
+		-- 整关胜利面板实际显示的两行文本（字段名来自
+		-- port/out/typed_inventory.v2.tsv：CommonCombatSettlementController
+		-- 的 textFinalExpNum / textWinAwardNum，类型 UnityEngine.UI.Text）。
+		-- 单场 BATTLE SETTLEMENT 面板（BattleResultController）不在 xLua 热修
+		-- 导出表，其 TextExp/TextFreeExp 行由面板 OCR 取证（V6-A 三点判据）。
+		-- 读取失败另记 txt_err，不并入既有 errs。
+		local ue_txt, win_txt = '-', '-'
+		local txt_err = ''
+		local ok_txt, err_txt = pcall(function()
+			ue_txt = tostring(self.textFinalExpNum.text)
+			win_txt = tostring(self.textWinAwardNum.text)
+		end)
+		if not ok_txt then
+			txt_err = tostring(err_txt)
+		end
 		local node = '?'
 		local ok_node, err_node = pcall(function()
 			node = (self.gobjFreeExpNode == nil) and 'nil' or 'ok'
@@ -4378,6 +4468,18 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		gfb_t6b_diag(from .. ' fe=' .. tostring(fe) .. ' src=' .. tostring(src)
 			.. ' ue=' .. tostring(ue) .. ' node=' .. tostring(node)
 			.. ' errs=' .. tostring(errs))
+		-- 第 8 轮：客户端 UserInfo 实际入账值（**新起一条独立 diag 行，
+		-- 既有行逐字不动**）。属性名按 C# 声明：Exp（get_Exp 0x37807bc）/
+		-- globalFreeExp（get_globalFreeExp 0x377fbdc）；不是字段名 exp ——
+		-- xLua 成员访问区分大小写，CS.UserInfo 也没有 private_accessible。
+		-- 读取失败分别记 ui_err / gf_err / txt_err（不并入既有 errs）。
+		gfb_t6b_diag(from .. ' ui uinfo_exp=' .. tostring(uinfo_exp)
+			.. ' gfree=' .. tostring(gfree)
+			.. ' ue_txt=' .. tostring(ue_txt)
+			.. ' win_txt=' .. tostring(win_txt)
+			.. ' ui_err=' .. tostring(ui_err)
+			.. ' gf_err=' .. tostring(gf_err)
+			.. ' txt_err=' .. tostring(txt_err))
 		if fe > 0 then
 			local ok_sf, err_sf = pcall(function()
 				self:SetFreeExp(fe)
@@ -4458,6 +4560,14 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	-- free_exp、面板 textFreeExp 是否存在，追加到
 	-- Application.persistentDataPath/gf_battle_exp_diag.log（进战斗后 logcat
 	-- 停写，文件是补充通道；所有 pcall 都取 ok/err）。
+	-- 第 8 轮实测：该类不在 xLua 热修导出表，注册会报
+	-- `xlua.access, can not find c# type`（进程 16267，19:47:00），即本块在
+	-- 这台设备上**不会真正注册成功**，它只是一段保留的诊断尝试（失败会如实
+	-- 打印，不伪造成功）。它曾由回归断言 t_battle_panel_exp_diag 钉住，
+	-- 但该断言已在 HEAD bbf4f75（2026-12-11 13:17）连同 CHECKS 项一起删除
+	-- （`grep -c t_battle_panel_exp_diag tools/regression_check.py` = 0）；
+	-- 现在**没有任何断言依赖本块**。客户端入账值的取证以 T6b 的
+	-- uinfo_exp/gfree 字段（UserInfo.Exp / globalFreeExp）与验收 OCR 为准。
 	local function gfb_bexp_diag(msg)
 		local okw, errw = pcall(function()
 			local path = CS.UnityEngine.Application.persistentDataPath

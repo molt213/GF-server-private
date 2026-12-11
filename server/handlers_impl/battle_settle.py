@@ -1433,10 +1433,21 @@ def _battle_unit_key(row):
 def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key):
     """单场经验入账（只入账客户端**每场面板**会加的那几项）。
 
-    ｜客户端每场面板/整关面板分别加什么（第 5 轮按运行期转储复核）｜
-    · 胜场 BattleResultController::Init：gun_exp(0x233de94 块) → 枪、
-      fairy_exp(0x233f8e4 块) → 妖精、free_exp(0x233fbcc → set_globalFreeExp
-      0x377fc88) → item 507；user_exp 的本地累加有 [+0x114] 门控（未定）。
+    ｜客户端每场面板/整关面板分别加什么（第 5/8 轮按运行期转储复核）｜
+    · 胜场 BattleResultController::Init：
+      - user_exp：0x233d8f0 静态槽 'user_exp' → 0x233d924 Contains →
+        0x233d974 get_Item → 0x233d9b4 stp w0,w0,[this+0xe0]（[+0xe0] =
+        userToAddExp、[+0xe4] = userBattleExp = 响应 user_exp）。入口门控
+        0x233daa8 读 this+0x114；该字段按 typed_inventory 字段序
+        （battleController@0x90 → sucess@0x114、draw@0x115）是 **sucess**，
+        在 0x233d4fc..0x233d504 由本场胜负标志置位。sucess=1 走 0x233dadc
+        UserInfo::get_Exp → 0x233de4c add → 0x233de58 UserInfo::set_Exp；
+        sucess=0 在 0x233de0c 置 0xad4 后跳 0x233f6b4 → 0x233f7a4 加载
+        'UGUIPrefabs/ArtTextAni/ResultLossText'（失败标题）。
+        ⇒ 门控语义已定死：sucess 即「本场胜利」；胜场 Init 会按响应
+        user_exp 逐场累加 UserInfo.Exp（失败场不加）。
+      - gun_exp(0x233de94 块) → 枪、fairy_exp(0x233f8e4 块) → 妖精、
+        free_exp(0x233fbcc → set_globalFreeExp 0x377fc88) → item 507。
     · 败场：Init 在 0x233de08 跳 0x233f6b4（ResultLossText），跳过
       set_Exp/gun_exp/battle_get_fairy，只跑 fairy_exp/free_exp
       （tools/_bri_full.txt:874/884/902）。
@@ -1445,10 +1456,11 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
       Contains(free_exp) → 0x2123400 存 missionResult+0x60 → 0x2123460
       UserInfo::set_globalFreeExp（运行期转储 .tmp/r4_victory/pg_0x2123000.bin，
       0x212338c..0x2123460 为逐条反汇编；两个键名也已从运行期静态槽读出）。
-    ⇒ user_exp 只在**整关**入账一次（_settle_mission_win），本 handler 不下发
-      也不入账 user_exp：这样无论 [+0x114] 是 0 还是 1，客户端都只加整关那
-      一次，与服务端一致（R4）。本 handler 只入账胜场 gun/fairy/free 与败场
-      fairy/free。
+    ⇒ 账本等式（R4）：客户端胜场 = 每场面板加 user/gun/fairy/free + 整关面板
+      再加 user/free 各一次；服务端同口径——本 handler 逐场入账
+      user/gun/fairy/free（胜场）/fairy/free（败场），_settle_mission_win 整关
+      再入账 user/free 各一次。两边层数一致，不再有「单场发、整关没对应入账」
+      的双计。
     · 幂等键 = (mission_id, seed, turn, unit_key)：seed/turn 来自 _BATTLE，
       unit_key 来自服务端 spot_act_info 的点位行；不含客户端上报的
       guns[]/if_enemy_die。同一任务同一局里同一单位一回合只会打一场；重发时
@@ -1456,8 +1468,10 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
     · 幂等标记与该场入账在**同一次 state.mutate（同一次 L1 写盘）**里完成，
       标记写在 L1 的 battle_exp_log，不依赖 battle_state.json：重启或
       battle_state 写失败都不会出现「L1 已加经验、标记丢失」的半写状态。
-    · 返回本次实加的全局经验；重复请求返回该键首次记账的实加值（不是 0）。
-      无作战单位（unit_key 为空）返回 None，调用方不下发经验键。
+    · 返回 {"free": 本次实加的全局经验, "user": 本次实加的指挥官经验}；
+      重复请求 free 返回该键首次记账的实加值（不是 0），user 返回 0（本次无
+      新入账，响应仍按 _disp_exp 下发首次记账值）。无作战单位（unit_key 为空）
+      返回 None，调用方不下发经验键。
     """
     if not unit_key:
         return None
@@ -1466,7 +1480,7 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
     key = "%d:%d:%d:%s" % (int(mid or 0), seed, turn, unit_key)
     gids = [str(x) for x in (gun_ids or [])]
     fid = str(fairy_row.get("id") or 0) if fairy_row is not None else ""
-    hit = {"gun": {}, "fairy": {}, "free": 0, "dup": False}
+    hit = {"gun": {}, "fairy": {}, "free": 0, "user": 0, "dup": False}
 
     def apply(d):
         log = d.setdefault("battle_exp_log", {})
@@ -1484,8 +1498,25 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
         if isinstance(prev, dict):
             hit["dup"] = True
             hit["free"] = int(prev.get("free") or 0)
+            # 重复请求：本次没有新入账，user/free 的实加都记 0；响应仍照常下发
+            # 的数值由调用方用 _disp_exp 写（与首次记账值相同）。
             return True
         if enemy_died:
+            # 第 8 轮账本裁定（主会话裁定 dwfq-6a113695-3，HEAD bbf4f75 记录）：
+            # 胜场面板的 UserInfo/TextExp 行吃响应 user_exp，
+            # 客户端在 BattleResultController.Init 的 sucess（胜利）分支按
+            # 0x233de4c add / 0x233de58 set_Exp 逐场累加（见
+            # mission_battle_finish 的 B 段门控证据）。服务端按场入账指挥官
+            # 经验，与该累加一一对应；整关面板的 user_exp 由
+            # _settle_mission_win 另入账一次（客户端 AnalysisMissionResult
+            # 也会再加一遍），两层各一次。
+            # 该裁定的依据（0x233de38 段反汇编：客户端无条件把响应 user_exp
+            # 加到 UserInfo.Exp，旧断言「单场下发会双计」的依据被推翻）见
+            # bbf4f75 的 commit message。
+            user = state.ui(d)
+            user["experience"] = str(int(user.get("experience") or 0)
+                                     + int(exp.get("user_exp") or 0))
+            hit["user"] = int(exp.get("user_exp") or 0)
             for g in d.get("gun_with_user_info") or []:
                 if str(g.get("id")) in gids:
                     old = _mi_int(g, "gun_exp", 0)
@@ -1508,7 +1539,8 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
                     break
         hit["free"] = _add_free_exp(d, int(exp.get("free_exp") or 0))
         log[key] = {"gun": dict(hit["gun"]), "fairy": dict(hit["fairy"]),
-                    "free": int(hit["free"] or 0), "win": bool(enemy_died)}
+                    "free": int(hit["free"] or 0),
+                    "user": int(hit["user"] or 0), "win": bool(enemy_died)}
         # 日志只用于本局幂等与整关汇总；保留最近 200 场，避免 L1 无限增长。
         while len(log) > 200:
             log.pop(next(iter(log)))
@@ -1518,7 +1550,7 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
     if hit.get("dup"):
         print("[battle] battleFinish exp already credited key=%s" % key,
               flush=True)
-    return int(hit["free"] or 0)
+    return {"free": int(hit["free"] or 0), "user": int(hit["user"] or 0)}
 
 
 def _remember_mission_result(mid, kind, payload):
@@ -1855,10 +1887,13 @@ def _settle_mission_win(mid, ctx, endpoint=""):
       free_exp（0x212338c Contains → 0x2123400 存 +0x60 → 0x2123460
       UserInfo::set_globalFreeExp）。这两项在**整关结算**入账一次（HEAD 的
       通关口径），本函数是它们唯一的服务端入账点。
-    · 单场面板（BattleResultController::Init）在胜场逐场加 gun/fairy/free
+    · 单场面板（BattleResultController::Init）在胜场逐场加 user/gun/fairy/free
       （败场只加 fairy/free），已在每场 Mission/battleFinish 由
-      `_credit_battle_exp` 按同一口径入账。整关结算只从 L1 的
-      battle_exp_log 汇总这两项进结果对象，**不重复入账**。
+      `_credit_battle_exp` 按同一口径入账。user_exp 的本地累加门控是
+      BattleResultController.sucess（+0x114，字段序校准；sucess=0 分支落
+      ResultLossText，见 mission_battle_finish 的 B 段），即只在胜场发生，
+      与服务端只在胜场入账一致。整关结算只从 L1 的 battle_exp_log 汇总
+      枪/妖精进结果对象，**不重复入账**。
     · 没有任何 battleFinish 的胜利（空指挥部直占 / 回合条件胜利等）：保持
       HEAD 的整关一次性入账（user/gun/fairy/free），结果对象用同一组数值。
     """
@@ -5376,7 +5411,17 @@ def mission_battle_finish(uid, req):
     #     0x233d4fc cmp w8,#0 / 0x233d500 cset w8,ne，而 0x233d4f4 是 ldrb w8,[x8,#0xe1]；
     #     另有 0x233d394 cbz w9,#0x233d4d8（w9 = byte[+0xe3]）在 0x233d398 直接置 w8=1。
     #     ⇒ [+0x114] = (byte[+0xe3] != 0) || (byte[+0xe1] != 0)。
-    #       这两个字节的语义本轮未定死（不做猜测）。
+    #     **该字段是 BattleResultController.sucess（本场胜利标志）**：
+    #       typed_inventory 的字段序 + 类型大小（bool 1 / ref 8 / int 4），以
+    #       battleController（0x233d220 str x0,[x28,#0x90]）校准后，
+    #       sucess@0x114、draw@0x115，与所有已用偏移（userCurrentLevel@0xdc /
+    #       userToAddExp@0xe0 / userBattleExp@0xe4）逐一吻合；而 0x233d4f4 的
+    #       byte[+0xe1] 来自本场结果对象的胜负位（与 +0xe3 同一双标志）。
+    #     语义由控制流定死：sucess=0 分支在 0x233de0c 置 w8=0xad4 后
+    #       b 0x233f6b4 → 0x233f7a4 加载 'UGUIPrefabs/ArtTextAni/ResultLossText'
+    #       （失败标题）；sucess=1 分支直接 b 0x233de4c 做 UserInfo.Exp 累加。
+    #     ⇒ 胜场（enemy_died）门控必为 1，客户端会按响应 user_exp 逐场加；
+    #       败场门控为 0，客户端不加 user_exp（与服务端只给胜场入账一致）。
     #
     # 【B2. 0x233de28 是空引用的抛异常路径，不是顺延入口】
     #   0x233dad0 cbz x22,#0x233de28（x22 = [[+0xb8]+0x398]，即 UserInfo 引用）。
@@ -5395,7 +5440,8 @@ def mission_battle_finish(uid, req):
     #   :1163 还有第二处（0x212213c）；键名以运行期静态槽 0x7b1ae60 读出为
     #   "user_exp"。
     #   ⇒ 整关面板确实把 mission_win_result.user_exp 加进 UserInfo.Exp，
-    #     服务端必须在整关入账 user_exp 一次（HEAD 口径），单场不能再发。
+    #     服务端必须在整关入账 user_exp 一次；单场那一次由本 handler 的
+    #     逐场入账负责（见 _credit_battle_exp），两层各加一次。
     #
     # 【D. user_exp 的取值来源】
     #   0x233d9b4 stp w0,w0,[x28,#0xe0]，w0 来自 0x233d9b0 bl 0x4d45368 System.Convert::ToInt32，
@@ -5404,14 +5450,17 @@ def mission_battle_finish(uid, req):
     #   运行期内存转储 tools/_bri_full.txt:541 对该行标注 `; 'user_exp'`。
     #   ⇒ 「[+0xe0] = 响应里的 user_exp」这条**只有运行期转储支持**，标注为待实测确认。
     #
-    # 【E. 账本等式（第 5 轮：单场只发客户端单场面板会加的项）】
-    #   ● 胜场：BattleResultController::Init 逐场加 gun_exp(0x233de94)、
+    # 【E. 账本等式（第 8 轮：单场与整关两层都按客户端实际累加入账）】
+    #   ● 胜场：BattleResultController::Init 逐场加 user_exp（门控=sucess，见 B；
+    #     0x233de4c add / 0x233de58 set_Exp）、gun_exp(0x233de94)、
     #     fairy_exp(0x233f8e4)、free_exp(0x233fbcc → set_globalFreeExp
-    #     0x377fc88)；user_exp 的本地累加有 [+0x114] 门控（未定）。
-    #     但整关面板 GameData::AnalysisMissionResult(0x2120f18) 在 0x212142c
-    #     **无条件** UserInfo::set_Exp(missionResult+0x48 = user_exp)。
-    #     ⇒ user_exp 只发整关、只在整关入账一次；单场响应不发 user_exp，
-    #       [+0x114] 门控取 0 还是 1 都不影响客户端累加（都只加 0）。
+    #     0x377fc88)。
+    #     整关面板 GameData::AnalysisMissionResult(0x2120f18) 在 0x212142c
+    #     **无条件** UserInfo::set_Exp(missionResult+0x48 = user_exp)，再在
+    #     0x2123460 加一次 free_exp。
+    #     ⇒ 客户端胜场 = 每场 user/gun/fairy/free + 整关 user/free 各一次；
+    #       服务端同口径（本 handler 逐场入账，_settle_mission_win 整关再入账
+    #       user/free 各一次），两边层数一致。
     #   ● 败场：Init 0x233de08 → 0x233f6b4（ResultLossText），跳过
     #     set_Exp/gun_exp/battle_get_fairy，只跑 fairy_exp/free_exp
     #     （tools/_bri_full.txt:874/884/902）。
@@ -5420,7 +5469,7 @@ def mission_battle_finish(uid, req):
     #     （运行期转储 .tmp/r4_victory/pg_0x2123000.bin 逐条反汇编；键名以
     #     运行期静态槽 0x7b343e0 读出为 "free_exp"；
     #     tools/_amr_dis2.txt 只到 0x21221d4，后半段被截断）。
-    #   ⇒ 服务端：单场只入账 gun/fairy/free（胜场）与 fairy/free（败场）；
+    #   ⇒ 服务端：单场入账 user/gun/fairy/free（胜场）与 fairy/free（败场）；
     #     整关入账 user_exp + free_exp 各一次；整关结果里的枪/妖精来自
     #     L1 battle_exp_log 的汇总（不再整关重复入账）。
     #   _mission_exp 与场次无关（实测 enemydie 0/1/2/3 都返回 user_exp=120）。
@@ -5436,10 +5485,12 @@ def mission_battle_finish(uid, req):
     #     :2835 fdiv 50.0 / :2836 CeilToInt → [+0xf4]。
     #   这些行号是运行期转储，不是静态反汇编，未在本轮用静态手段复核。
     #
-    # 【第 5 轮 T6a 落地】本响应只下发客户端单场面板会处理/显示的键：
-    #   胜场：gun_exp[{gun_with_user_id,exp}] / fairy_exp / free_exp
+    # 【第 8 轮账本落地】本响应下发客户端单场面板会处理/显示的键：
+    #   胜场：user_exp / gun_exp[{gun_with_user_id,exp}] / fairy_exp / free_exp
     #   败场：fairy_exp / free_exp
-    #   不下发 user_exp（整关面板 0x212142c 会再加一次，见 E 段）。
+    #   user_exp 在胜场下发，与服务端逐场入账一一对应（门控=sucess，见 B 段）；
+    #   整关面板 0x212142c 会再加一次，服务端在 _settle_mission_win 也再入账
+    #   一次，两边层数相同（见 E 段）。
     #   不下发 battle_get_fairy：它是「战斗获得妖精」掉落族（与 battle_get_gun/
     #   battle_get_equip/battle_get_prize 同段，tools/_bri_lit.txt:20/23/25），
     #   客户端会新建妖精写入 GameData.listFairy 并排演出（_bri_full.txt:1568
@@ -5488,42 +5539,58 @@ def mission_battle_finish(uid, req):
     elif unit_row is not None:
         _disp_unit = unit_row
     _disp_unit_key = _battle_unit_key(_disp_unit)
-    # 逐场入账（R4）：只入账客户端每场面板会加的项（胜场 gun/fairy/free，
-    # 败场 fairy/free）；user_exp 只在整关入账（见 _settle_mission_win）。
-    # 幂等键与入账在同一次 L1 写盘里完成（battle_exp_log），不依赖
-    # battle_state.json。返回实加全局经验；None = 无作战单位、不入账。
-    _disp_free = None
+    # 逐场入账（第 8 轮裁定）：胜场入账 user/gun/fairy/free，败场 fairy/free；
+    # 整关面板的 user_exp 由 _settle_mission_win 另入账一次（客户端
+    # AnalysisMissionResult 也会再加一遍）。幂等键与入账在同一次 L1 写盘里完成
+    # （battle_exp_log），不依赖 battle_state.json。返回 {"free","user"}；
+    # None = 无作战单位、不入账。
+    _disp_credit = None
     if _disp_unit_key and any(int(_disp_exp.get(_k) or 0) for _k in
-                              ("free_exp", "gun_exp", "fairy_exp")):
-        _disp_free = _credit_battle_exp(
+                              ("free_exp", "gun_exp", "fairy_exp",
+                               "user_exp")):
+        _disp_credit = _credit_battle_exp(
             mid, _disp_exp, sorted(_disp_gids), _disp_fairy, spot,
             enemy_died, _disp_unit_key)
+    _disp_free = None if _disp_credit is None else _disp_credit["free"]
+    _disp_user = 0 if _disp_credit is None else _disp_credit["user"]
     # 键名/类型按 BattleResultController::Init 的读法（_bri_full.txt:541/
-    # :902/:952/:1055/:1477/:1499/:2586）。下发范围严格按客户端会加/会显示的
-    # 部分：user_exp 不在单场下发——整关面板 AnalysisMissionResult 会在
-    # 0x212142c 再加一次 missionResult.user_exp，单场再发就会双计。
+    # :902/:952/:1055/:1477/:1499/:2586）。第 8 轮账本裁定：单场面板的
+    # UserInfo/TextExp 行要求下发 user_exp，客户端在胜场按 0x233de4c..0x233de58
+    # 逐场累加 UserInfo.Exp（门控=sucess，见 B 段证据），服务端同样逐场入账；
+    # GlobalExp/TextFreeExp 行要求 free_exp = 实加值。
+    # 两者只在胜场下发（败场客户端 0x233de08 → 0x233f6b4 跳过这些块）。
     # battle_get_fairy **不发**：它是「战斗获得妖精」掉落族（与 battle_get_gun/
     # battle_get_equip/battle_get_prize 同段，tools/_bri_lit.txt:20/23/25），
     # 客户端会把 Fairy::.ctor 的新妖精写进 GameData.listFairy 并排入
     # queuePerformance（_bri_full.txt:1568 [x8,#0x7c0]）——服务端并不新增妖精
     # 行，发了就是凭空多一只妖精/多一次演出（违反 R4）。妖精经验走
     # fairy_exp（0x233f8e4 块）。
-    # 败场客户端 0x233de08 → 0x233f6b4 跳过 gun_exp，只跑 fairy_exp/free_exp
+    # 败场客户端 0x233de08 → 0x233f6b4 跳过 user/gun_exp，只跑 fairy_exp/free_exp
     # （tools/_bri_full.txt:874/884/902）。
     if _disp_free is not None:
         resp["free_exp"] = _disp_free
-        # 三点一致性取证（只加事件）：记录**真正写进响应**的值（= 账本实加值，
-        # 重复请求时是首次记账值）；planned_free 是设施 204 上限前的计划值，
-        # 仅作对照，不再把它当作"下发值"。
-        # 客户端入账值由 Lua BattleResultController.Init 钩子写
-        # gf_battle_exp_diag.log（进战斗后 logcat 停写，文件通道取证）。
+        # 既有取证行（**逐字、原位置不动**）：free_exp 的 response/实加/计划值。
         print("[battle] battleFinish free_exp resp=%s credit=%s planned=%s"
               % (resp["free_exp"], _disp_free,
                  _disp_exp.get("free_exp")), flush=True)
         if _disp_fairy is not None:
             resp["fairy_exp"] = int(_disp_exp.get("fairy_exp") or 0)
+        _disp_user_planned = 0
+        _disp_user_credit = 0
         if enemy_died:
+            # 第 8 轮账本裁定：单场面板 UserInfo/TextExp 行读响应 user_exp，
+            # 客户端在胜场（sucess=1）按 0x233de4c add / 0x233de58 set_Exp
+            # 逐场累加；服务端由 _credit_battle_exp 逐场入账同一数值。
+            _disp_user_planned = int(_disp_exp.get("user_exp") or 0)
+            _disp_user_credit = int(_disp_user or 0)
+            resp["user_exp"] = _disp_user_planned
             resp["gun_exp"] = _disp_gun_rows
+            # 新增独立取证行（只加不改）：user_exp 的 response/本次实加/计划值。
+            # credit_user 是本次新入账值（重复请求为 0），planned 是上限前计划值。
+            print("[battle] battleFinish user_exp resp=%s credit_user=%s"
+                  " planned_user=%s"
+                  % (_disp_user_planned, _disp_user_credit,
+                     _disp_exp.get("user_exp")), flush=True)
     # 2026-11-22 第 2 轮：gun_with_user_info 下发已回滚（非官方响应键、无消费
     # 证据、客户端梯队弹药走本地存档轨迹——见 _supply_deployed_teams docstring）。
     # 客户端真实 battleFinish 请求 guns[] 只带 id/life（mission_bodies.log

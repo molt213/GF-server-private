@@ -554,6 +554,108 @@ def t_battle_finish_has_display_exp_keys():
             "mission_win_result.free_exp，服务端不入账就会少一次（R4）")
 
 
+def t_battle_finish_user_exp_ledger():
+    """单场指挥官经验必须「逐场入账 + 下发」两层一致（第 8 轮账本裁定）。
+
+    第 8 轮按运行期转储定死客户端口径（battle_settle.py 的 B 段证据）：
+      · BattleResultController::Init 在胜场（sucess=+0x114=1）把响应的
+        user_exp 逐场加到 UserInfo.Exp（0x233de4c add / 0x233de58 set_Exp），
+        单场面板的 UserInfo/TextExp 行读同一数值；
+      · 整关面板 GameData::AnalysisMissionResult(0x2120f18) 在 0x212142c
+        再 set_Exp 一次（mission_win_result.user_exp）。
+    ⇒ 客户端胜场 = 每场 user_exp + 整关 user_exp 各一次。服务端必须同层数：
+      `_credit_battle_exp` 在胜场逐场入账 user（写 L1 的 experience），
+      `mission_battle_finish` 在胜场下发 resp["user_exp"]，
+      `_settle_mission_win` 整关再入账一次。
+
+    **这是一条行为断言**：用假的 state 与 _BATTLE 实跑
+    `_credit_battle_exp`，检查
+      · 胜场把 user_exp 写进 L1 的 user_info.experience，返回值 user 等于该值；
+      · 同一幂等键重复调用不重复入账（user 返回 0、experience 不变）；
+      · 败场不入账指挥官经验。
+    跑完在 finally 里把 state 与 _BATTLE 还原。
+    """
+    mod = sys.modules[handlers._credit_battle_exp.__module__]
+    saved_state = mod.state
+    saved_battle = mod._BATTLE
+
+    class _FakeState:
+        """最小 state 替身：mutate 直接作用在内存 dict 上；ui 取 user_info。"""
+
+        def __init__(self):
+            self.d = {}
+
+        def mutate(self, fn, note=""):
+            return fn(self.d)
+
+        def ui(self, d):
+            return d.setdefault("user_info", {})
+
+        def add_item(self, d, item_id, num):
+            items = d.setdefault("item_with_user_info", [])
+            iid = str(item_id)
+            for it in items:
+                if str(it.get("item_id")) == iid:
+                    it["number"] = str(int(it.get("number") or 0) + int(num))
+                    return it
+            if num > 0:
+                it = {"id": str(9000000 + len(items)), "item_id": iid,
+                      "number": str(num), "last_recover_time": "0"}
+                items.append(it)
+                return it
+            return None
+
+        def log_note(self, note):
+            pass
+
+    fake = _FakeState()
+    mod.state = fake
+    mod._BATTLE = {"mission_id": 5, "turn": 1, "seed": 111}
+    import contextlib
+    import io
+    try:
+        exp = {"user_exp": 120, "free_exp": 0, "gun_exp": 0, "fairy_exp": 0}
+        with contextlib.redirect_stdout(io.StringIO()):
+            win = handlers._credit_battle_exp(5, exp, [], None, 90, True,
+                                              "teamA")
+        got = int(fake.d.get("user_info", {}).get("experience") or 0)
+        if got != 120:
+            raise AssertionError(
+                "胜场没有把指挥官经验逐场入账：L1 user_info.experience=%d，"
+                "期望 120（客户端单场面板会加响应 user_exp，服务端不入账"
+                "多场关卡会差 N 倍）" % got)
+        if not isinstance(win, dict) or int(win.get("user") or 0) != 120:
+            raise AssertionError(
+                "_credit_battle_exp 胜场返回值里没有本次实加的指挥官经验"
+                "（期望 {'free':…, 'user':120}，实际 %r）" % (win,))
+        with contextlib.redirect_stdout(io.StringIO()):
+            dup = handlers._credit_battle_exp(5, exp, [], None, 90, True,
+                                              "teamA")
+        got2 = int(fake.d.get("user_info", {}).get("experience") or 0)
+        if got2 != 120:
+            raise AssertionError(
+                "同一幂等键重复请求重复入账了指挥官经验：experience=%d，"
+                "期望仍为 120" % got2)
+        if not isinstance(dup, dict) or int(dup.get("user") or 0) != 0:
+            raise AssertionError(
+                "重复请求的 user 实加值不为 0（%r）——响应会按计划值下发，"
+                "但账本这一层不应再加" % (dup,))
+        with contextlib.redirect_stdout(io.StringIO()):
+            loss = handlers._credit_battle_exp(5, exp, [], None, 91, False,
+                                               "teamB")
+        got3 = int(fake.d.get("user_info", {}).get("experience") or 0)
+        if got3 != 120:
+            raise AssertionError(
+                "败场也入账了指挥官经验：experience=%d，期望仍为 120"
+                "（客户端败场跳过 set_Exp）" % got3)
+        if not isinstance(loss, dict) or int(loss.get("user") or 0) != 0:
+            raise AssertionError(
+                "败场 user 实加值不为 0（%r）" % (loss,))
+    finally:
+        mod.state = saved_state
+        mod._BATTLE = saved_battle
+
+
 # ------------------------------------------------------------------ 任务领奖
 
 def t_quest_claim_returns_already():
@@ -766,6 +868,7 @@ CHECKS = [
     ("battleFinish 当场判胜", t_battle_finish_settles_win),
     ("battleFinish 后重算合围", t_surround_runs_after_battle),
     ("battleFinish 下发单场面板经验键", t_battle_finish_has_display_exp_keys),
+    ("battleFinish 单场指挥官经验两层账本", t_battle_finish_user_exp_ledger),
     ("战斗三处客户端热修保持撤销", t_battle_hotfix_removals),
     ("胜利面板显示全局经验", t_mission_panel_free_exp_display),
     ("ReadTeamData pre-skip 保持移除", t_battle_team_data_pre_skip_removed),
