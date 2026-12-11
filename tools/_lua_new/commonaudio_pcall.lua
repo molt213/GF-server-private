@@ -3940,7 +3940,37 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	-- 没有覆盖 Handle；实机一次响应会多次进入本方法，用 req 代际去重）。
 	hook(CS.DeploymentController, 'RequestStartTurnHandle', function(self, data)
 		gfb_resp('Mission/startTurn')
-		return self:RequestStartTurnHandle(data)
+		local ret = self:RequestStartTurnHandle(data)
+		-- ===== 第 4 轮：回合开始后重算点位提示（R4 客户端显示 = 服务端结算）=====
+		-- 事实（r3_m11 V5）：startTurn 已把 159 判为 belong=1/team=1 并判胜，
+		-- 客户端也播了「159 变归属 friendly」，但 159 正下方仍挂着上一回合
+		-- 预测出来的「将在下回合开始时被包围占领」提示，直到结算面板出现都
+		-- 没撤 —— 提示与实际归属/结算不一致。
+		-- 机制：这类点位提示由 UI 侧的 win-target 评估绘制/关闭
+		-- （DeploymentUIController.CheckWinTarget 0x22b7020 → 遍历点位调
+		-- DeploymentSpotController.CheckWinTarget 0x286aaf4；官方 lua 不调用
+		-- 它，C# 侧按时机自己调）。归属变更后如果没再评估一次，上一回合的
+		-- 预测提示就会残留。
+		-- 修法：本响应（含 change_belong 归属变更）处理完后，调用客户端
+		-- **自己的** CheckWinTarget 重算一次；它按当前 belong/邻接重新判定，
+		-- 已归属我方的点会把旧提示关掉。只读状态 + 调既有 UI 刷新，不改任何
+		-- 结算/归属数据；失败只记一行诊断。
+		local ok_ref, err_ref = pcall(function()
+			local ui = CS.DeploymentUIController.Instance
+			if ui ~= nil then
+				ui:CheckWinTarget()
+				gfb_log('win_target_refresh', 'ok=1 turn=' .. gfb_turn())
+			else
+				gfb_log('win_target_refresh', 'ok=0 src=no_instance turn=' .. gfb_turn())
+			end
+		end)
+		if not ok_ref then
+			-- 不静默：调用失败时把真实错误打进时间线，便于下一轮定位
+			-- （例如类型未导出 / Instance 为空 / 方法签名变化）。
+			gfb_log('win_target_refresh', 'ok=0 err=' .. tostring(err_ref)
+				.. ' turn=' .. gfb_turn())
+		end
+		return ret
 	end)
 	-- endEnemyTurn：RequestEndEnemyTurnHandle（官方覆盖的是请求 RequestEndEnemyTurn）。
 	hook(CS.DeploymentController, 'RequestEndEnemyTurnHandle', function(self, data)
