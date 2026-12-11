@@ -5515,8 +5515,20 @@ def mission_battle_finish(uid, req):
             continue
         _disp_team_ids.add(str(_g.get("team_id") or 0))
         _disp_gun_rows.append({
-            "gun_with_user_id": int(_g.get("id") or 0),
-            "exp": int(_disp_exp.get("gun_exp") or 0),
+            # 【第 2 轮 T6：类型必须是字符串】BattleResultController::Init
+            # 对 gun_exp 每一行是
+            #   get_Item("gun_with_user_id") → JsonData::op_Explicit(转 string)
+            #     → Convert::ToInt64            （_bri_full.txt:1004-1021）
+            #   get_Item("exp") → op_Explicit → Convert::ToInt32
+            #                                    （_bri_full.txt:1095-1140）
+            # op_Explicit 对 int 会抛
+            # `InvalidCastException: Instance of JsonData doesn't hold a string`
+            # —— Init 在解析第一行就中断，后面的 user_exp / free_exp
+            # 面板行（指挥官经验 / 全局经验）也就全没渲染。这正对应验收员
+            # r1_m5 的 n25/n39：单场面板缺这两行、只剩一堆 0 值占位。
+            # 客户端另一种读法 get_Int 也接受字符串数字，故改字符串双向安全。
+            "gun_with_user_id": str(int(_g.get("id") or 0)),
+            "exp": str(int(_disp_exp.get("gun_exp") or 0)),
         })
     # 打这一场的梯队：team_row（spot+team 行）优先，其次参战枪的 team_id。
     if team_row is not None and int(team_row.get("team_id") or 0):
@@ -5583,7 +5595,15 @@ def mission_battle_finish(uid, req):
             # 逐场累加；服务端由 _credit_battle_exp 逐场入账同一数值。
             _disp_user_planned = int(_disp_exp.get("user_exp") or 0)
             _disp_user_credit = int(_disp_user or 0)
-            resp["user_exp"] = _disp_user_planned
+            # 【第 2 轮 T6：类型必须是字符串】同一处 Init 对 user_exp 的读法：
+            #   0x233d970 get_Item("user_exp") → 0x233d97c JsonData::op_Explicit
+            #   → 0x233d9b0 System.Convert::ToInt32
+            #   （运行期转储 tools/_bri_full.txt:536-560，键名标注 'user_exp'）
+            # op_Explicit 对 int 抛 InvalidCastException（同 gun_exp 行）。
+            # 旧实现给 int → Init 解析第一处就中断，单场面板从此不再渲染
+            # 任何后续经验行（验收员 r1_m5 的 V6 现象）。改字符串；get_Int
+            # 读法同样接受字符串数字。
+            resp["user_exp"] = str(_disp_user_planned)
             resp["gun_exp"] = _disp_gun_rows
             # 新增独立取证行（只加不改）：user_exp 的 response/本次实加/计划值。
             # credit_user 是本次新入账值（重复请求为 0），planned 是上限前计划值。

@@ -3973,6 +3973,37 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		print('[gf-battle] hook RequestBattleFinishHandle class fail: '
 			.. tostring(errBFh))
 	end
+	-- ===== 第 2 轮：战斗结算面板入口（只读） + 战斗场景日志恢复 =====
+	-- 目的 1（线索 2，验收员 r1_m5）：两个客户端进程在进入战斗场景后 Unity
+	--   日志整体消失（5837 停在 16:15:37.960、7005 停在 16:30:21.095，均紧贴
+	--   `BattleRecorderController Start2`）。本轮已核查：
+	--     · 静态 so 里 `UnityEngine.Logger.set_logEnabled`(0x48472a4) **无任何
+	--       调用者**，游戏代码没有用属性关闭 Unity 日志；
+	--     · 我们的热修文件里没有任何 logEnabled / PrintLog 赋值（grep 0 命中）。
+	--   最可能是游戏在战斗场景把自家日志开关 `NDebug.PrintLog` 关掉后未恢复
+	--   （官方 lua 也只在 Deployment 的 InitTeamSpots 里把它设回 true）。
+	--   这里在「每场战斗结算返回地图」这个必经点把日志开关恢复成 true，
+	--   与官方 lua 同形（`CS.NDebug.PrintLog = true; Debug.unityLogger.logEnabled = true`），
+	--   让后续轮次能按验收单拿到战斗相关 logcat。只改日志开关，不改玩法。
+	-- 目的 2（T6a）：给「单场战斗结算面板」的数据来源打一行标记，配合服务端
+	--   `[battle] battleFinish resp … user_exp=… gun_exp=…` 做逐键对账。
+	local okPSBR, errPSBR = pcall(function()
+		xlua.private_accessible(CS.DeploymentController)
+		hook(CS.DeploymentController, 'PlaySquadBattleResult', function(self)
+			local ret = self:PlaySquadBattleResult()
+			pcall(function()
+				CS.NDebug.PrintLog = true
+			end)
+			pcall(function()
+				CS.UnityEngine.Debug.unityLogger.logEnabled = true
+			end)
+			gfb_log('result_panel', 'name=squad_battle turn=' .. gfb_turn())
+			return ret
+		end)
+	end)
+	if not okPSBR then
+		print('[gf-battle] hook PlaySquadBattleResult fail: ' .. tostring(errPSBR))
+	end
 	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖。
 	-- 第 1 轮用 AnalysisDaySpot 做兜底；第 2 轮实测 endTurn 只带 new_spot_change，
 	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道，已移除。
