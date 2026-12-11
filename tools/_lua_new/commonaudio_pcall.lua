@@ -4289,6 +4289,9 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		pcall(function() is_mission = (CS.GameData.missionResult ~= nil) end)
 		if is_mission then
 			-- 既有事件行（**逐字不动，不加字段**）：win = self.gameWin
+			-- 【修法审查退回后恢复】不允许为了判读/验收好过改既有埋点的输出
+			-- 内容。这里逐字回到 HEAD：`win = self.gameWin`。胜负判读改用
+			-- 已有的独立事件 result_rank（见下），两者互不影响。
 			local win = false
 			pcall(function() win = self.gameWin end)
 			gfb_log('result_open', 'win=' .. gfb_bool(win) .. ' turn=' .. gfb_turn())
@@ -4521,6 +4524,47 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 				gfb_t6b_diag(from .. ' SetFreeExp fail: ' .. tostring(err_sf))
 			else
 				gfb_t6b_diag(from .. ' SetFreeExp ok fe=' .. tostring(fe))
+				-- 【第 3 轮补强：把「全局经验」行的节点与文本真正落实】
+				-- SetFreeExp 的实现在节点为 null 时会跳过 SetActive，只写文本
+				-- （0x2c49c8c get_gobjFreeExpNode → op_Inequality →
+				-- 0x2c49cf4 SetActive(value>0)；0x2c49cfc get_textFreeExp →
+				-- set_text）。本面板实例上若该节点/文本取不到，行就不会显示。
+				-- 这里用**面板自己的原生 getter**（get_gobjFreeExpNode /
+				-- get_textFreeExp，都是真方法，不是字段名猜测）再确认一次：
+				-- 取到就显式 SetActive(true) 并写入同一个 fe；取不到则如实记
+				-- 诊断（下一轮可据此判断是「prefab 缺该行」还是「值没送到」）。
+				local node_ok, txt_ok = '?', '?'
+				local n_err, t_err = '', ''
+				local ok_na, err_na = pcall(function()
+					local node = self:get_gobjFreeExpNode()
+					if node == nil then
+						node_ok = 'nil'
+						return
+					end
+					node_ok = 'ok'
+					node:SetActive(true)
+				end)
+				if not ok_na then
+					node_ok = 'err'
+					n_err = tostring(err_na)
+				end
+				local ok_ta, err_ta = pcall(function()
+					local txt = self:get_textFreeExp()
+					if txt == nil then
+						txt_ok = 'nil'
+						return
+					end
+					txt_ok = 'ok'
+					txt.text = tostring(fe)
+				end)
+				if not ok_ta then
+					txt_ok = 'err'
+					t_err = tostring(err_ta)
+				end
+				gfb_t6b_diag(from .. ' free_exp_node node=' .. tostring(node_ok)
+					.. ' txt=' .. tostring(txt_ok)
+					.. ' n_err=' .. tostring(n_err)
+					.. ' t_err=' .. tostring(t_err))
 			end
 		end
 	end
