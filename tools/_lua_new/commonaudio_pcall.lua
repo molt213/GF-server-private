@@ -4321,12 +4321,54 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		pcall(function() is_mission = (CS.GameData.missionResult ~= nil) end)
 		if is_mission then
 			-- 既有事件行（**逐字不动，不加字段**）：win = self.gameWin
-			-- 【修法审查退回后恢复】不允许为了判读/验收好过改既有埋点的输出
-			-- 内容。这里逐字回到 HEAD：`win = self.gameWin`。胜负判读改用
-			-- 已有的独立事件 result_rank（见下），两者互不影响。
+			-- 【主会话第 6 轮裁定】result_open 的既有输出保持逐字：win 仍直接
+			-- 取 `self.gameWin`（本 xLua 读不到该成员 → 恒 0），**不许**用
+			-- 反射把值回填 result_open。反射读同一字段的结果只写入新增的独立
+			-- 事件 result_win_src（供判读参考，不参与判据）；胜负以 result_rank
+			-- 为准（主会话裁定）。
 			local win = false
 			pcall(function() win = self.gameWin end)
 			gfb_log('result_open', 'win=' .. gfb_bool(win) .. ' turn=' .. gfb_turn())
+			-- 新增独立事件（只加不改）：反射读同一 gameWin 字段的渠道与结果；
+			-- 所有 pcall 都接 ok/err，失败原因写进事件（不静默）。
+			local win_ref, win_ref_ok, win_ref_err = false, false, ''
+			local ok_r, err_r = pcall(function()
+				local ty = typeof(CS.DeploymentController)
+				local f = nil
+				local f_err = ''
+				for _, fl in ipairs({ 52, 36, 20 }) do
+					if f ~= nil then break end
+					local okf, ff = pcall(function()
+						return ty:GetField('gameWin', fl)
+					end)
+					if not okf then
+						f_err = f_err .. tostring(ff) .. '; '
+					else
+						f = ff
+					end
+				end
+				if f == nil then
+					win_ref_err = 'field_nil:' .. f_err
+					return
+				end
+				local okv, v = pcall(function()
+					return f:GetValue(self)
+				end)
+				if not okv then
+					win_ref_err = 'value:' .. tostring(v)
+					return
+				end
+				if v ~= nil then
+					win_ref = (v == true)
+					win_ref_ok = true
+				end
+			end)
+			if not ok_r then
+				win_ref_err = win_ref_err .. 'outer:' .. tostring(err_r)
+			end
+			gfb_log('result_win_src', 'src=' .. (win_ref_ok and 'reflect' or 'fail')
+				.. ' win=' .. gfb_bool(win_ref) .. ' err=' .. tostring(win_ref_err)
+				.. ' turn=' .. gfb_turn())
 			-- 新增独立事件 result_rank：官方同形 rank 判据（与 result_open 无关）
 			local win_rank = false
 			local rank_txt = '?'
@@ -4414,6 +4456,18 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	if not ok_pa then
 		print('[gf-battle] t6b private_accessible fail: ' .. tostring(err_pa))
 		gfb_t6b_diag('private_accessible fail: ' .. tostring(err_pa))
+	end
+	-- 【第 6 轮：面板类也开 private_accessible】上一轮用 typeof(...):GetField
+	-- 反射读 goExpDetail0..3 / textFinalExpNum，设备 diag 全是 nil 且 err 为空
+	-- ——GetField 在该类型上返回 nil（xLua 的 typeof 代理与官方反射路径不同），
+	-- 不能据此判定字段不存在。这里对该面板类调 private_accessible，改用
+	-- **直接字段访问**再判（与 DeploymentController.isPlayingPerformance、
+	-- GameData.missionAction 等本文件既有可用字段访问同通道）。
+	local ok_pa2, err_pa2 = pcall(function()
+		xlua.private_accessible(CS.CommonCombatSettlementController)
+	end)
+	if not ok_pa2 then
+		gfb_t6b_diag('panel private_accessible fail: ' .. tostring(err_pa2))
 	end
 	local function gfb_t6b_free_exp(mr)
 		-- 返回 fe, src, errs。errs 记录字段/反射的失败原因，用于把
@@ -4571,60 +4625,35 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 				-- 面板字段表（typed_inventory.v2.tsv）里与经验行相关的是
 				-- textBaseExpNum / textWinAwardNum / textFinalExpNum 三个 Text 和
 				-- goExpDetail0..3 四个行节点；textFreeExp/gobjFreeExpNode 是
-				-- 属性（无独立字段），只能由面板自己的 SetFreeExp 内部按名字找。
-				-- 这里如实记录四个行节点与 textFinalExpNum 是否存在（null/非 null），
-				-- 供下一轮判定「prefab 缺行」还是「行存在但未激活」；不新建/不
-				-- 激活任何原版 UI。任何读取失败都记 err，不静默。
+				-- 【第 5 轮修正：xLua 不导出实例 getter → 第 6 轮改为直接字段访问】
+				-- 第 5 轮用 typeof(...):GetField 反射，设备 diag 四行全 nil 且
+				-- err 为空 —— 该类型上 GetField 恒返回 nil（xLua 的 typeof 代理
+				-- 与官方反射路径不同），不能据此判定字段不存在。本轮已对该面板
+				-- 类调用 xlua.private_accessible，改用**直接字段访问** `self[name]`
+				-- （与本文件 DeploymentController.isPlayingPerformance、
+				-- GameData.missionAction 等可用字段访问同通道）。
+				-- 只读，不新建/不激活任何原版 UI；每次读取都接 ok/err。
 				local rows_txt = {}
 				local row_errs = {}
-				-- 【修法审查退回后修正：pcall 必须接 ok/err】上一版把整个反射块
-				-- 包进 `pcall(function() ... end)` 却没有接收返回值，任何一步
-				-- 抛错都被静默吞掉。现在：外层接 ok/err；内层 GetField /
-				-- GetValue / typeof 逐步接 ok/err，并把真实错误拼进 diag。
-				local ok_rows, row_err = pcall(function()
-					local ok_ty, ty = pcall(function()
-						return typeof(CS.CommonCombatSettlementController)
+				local function field_val(name)
+					local v = nil
+					local ok_f, err_f = pcall(function()
+						v = self[name]
 					end)
-					if not ok_ty then
-						row_errs[#row_errs + 1] = 'typeof:' .. tostring(ty)
-						return
+					if not ok_f then
+						row_errs[#row_errs + 1] = 'field:' .. name
+							.. ':' .. tostring(err_f)
 					end
-					local function field_val(name)
-						local v = nil
-						for _, fl in ipairs({ 52, 36, 20 }) do
-							if v ~= nil then break end
-							local ok_f, f = pcall(function()
-								return ty:GetField(name, fl)
-							end)
-							if not ok_f then
-								row_errs[#row_errs + 1] = 'field:' .. name
-									.. ':' .. tostring(f)
-							elseif f ~= nil then
-								local ok_v, val = pcall(function()
-									return f:GetValue(self)
-								end)
-								if not ok_v then
-									row_errs[#row_errs + 1] = 'value:' .. name
-										.. ':' .. tostring(val)
-								else
-									v = val
-								end
-							end
-						end
-						return v
-					end
-					for i = 0, 3 do
-						local node = field_val('goExpDetail' .. tostring(i))
-						rows_txt[#rows_txt + 1] = 'g' .. tostring(i) .. '='
-							.. ((node == nil) and 'nil' or 'ok')
-					end
-					local tf = field_val('textFinalExpNum')
-					rows_txt[#rows_txt + 1] = 'tfinal='
-						.. ((tf == nil) and 'nil' or 'ok')
-				end)
-				if not ok_rows then
-					row_errs[#row_errs + 1] = 'outer:' .. tostring(row_err)
+					return v
 				end
+				for i = 0, 3 do
+					local node = field_val('goExpDetail' .. tostring(i))
+					rows_txt[#rows_txt + 1] = 'g' .. tostring(i) .. '='
+						.. ((node == nil) and 'nil' or 'ok')
+				end
+				local tf = field_val('textFinalExpNum')
+				rows_txt[#rows_txt + 1] = 'tfinal='
+					.. ((tf == nil) and 'nil' or 'ok')
 				gfb_t6b_diag(from .. ' free_exp_rows '
 					.. table.concat(rows_txt, ' ') .. ' err='
 					.. table.concat(row_errs, '; '))
