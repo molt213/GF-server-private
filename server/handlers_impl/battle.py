@@ -1125,6 +1125,22 @@ def _settle_surround(mid, endpoint=""):
         的 hq_lost 分支按「我方指挥部 belong != 1」判负，1→2 会直接误判失败）；
       · 我方合围轮：仅 belong==1 跳过 —— **我方合围可夺取敌方据点（2→1，
         包围占领）**；
+      · **易手点的守军随点位消失**：我方合围把点位从 2/3 改成 1 时，该点的
+        敌方守军字段（enemy_team_id / enemy_instance_id / boss_hp /
+        enemy_hp_percent / hp_percent）一并清零。依据（2026-12-12 第 2 轮
+        V5 复测 + 用户定案 R3/R4）：
+          - 客户端包围占领演出按 belong 重画，敌队图标随 belong=1 消失
+            （r1_m11_recheck：159 合围后像素 blue 26% / red 0%）；服务端若
+            保留 enemy_team_id，就出现「belong=1 + 有守军」的自相矛盾状态，
+            且 `_mission_win_check3` 的 garrison 分支会把已归我方的敌方指挥部
+            判成「未占领」，与用户规则「敌方指挥部已归我方 = 胜利」冲突。
+          - 清零后同一 `Mission/startTurn` 里的 `_mission_win_check3` 因
+            `friendly_hit` 已并入 captured_spots 而返回 True(captureHQ)，
+            实现「先合围、后判胜」。
+          - 不计入 enemy_kills / 击杀数：合围是包围占领而不是战斗歼灭，
+            原版结算的「歼灭敌人」只统计 battleFinish 的击破；这里只清
+            点位行上的守军字段。
+        与 `mission_battle_finish` 的 enemy_died 分支清敌字段集同构。
       · 结果同步进 `_BATTLE["spot_act_info"]`（客户端 SpotAction 按行内 belong
         画色，DeploymentSpotController::UpdateColor 0x2861524 是唯一被无条件
         消费的归属通道）。
@@ -1150,6 +1166,7 @@ def _settle_surround(mid, endpoint=""):
             bel[int(sid)] = 2
         for sid in friendly_hit:
             bel[int(sid)] = 1
+        friendly_set = set(int(s) for s in friendly_hit)
         for row in rows:
             try:
                 rid = int(row.get("spot_id") or 0)
@@ -1157,6 +1174,15 @@ def _settle_surround(mid, endpoint=""):
                 continue
             if rid in hit:
                 row["belong"] = _spot_row_belong(bel.get(rid, 0))
+                if rid in friendly_set:
+                    # 合围易手点 = 直接归我方，敌方守军随点位一并消失。
+                    # 字段集与 mission_battle_finish 的 enemy_died 分支同构；
+                    # 不计入 enemy_kills（合围是包围占领，不是战斗歼灭）。
+                    row["enemy_team_id"] = 0
+                    row["enemy_instance_id"] = 0
+                    row["boss_hp"] = 0
+                    row["enemy_hp_percent"] = 0.0
+                    row["hp_percent"] = 0.0
         print("[battle] surround settle mid=%s enemy=%s friendly=%s"
               % (mid, enemy_hit, friendly_hit), flush=True)
         _battle_settle_log("surround", mid, endpoint, hit, "-")

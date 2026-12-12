@@ -918,6 +918,79 @@ def t_t0_observability_contract():
             "battle_settle.log 的格式不再是 T0 契约要求的 key=value 行")
 
 
+def t_surround_clears_garrison_and_wins():
+    """合围易手必须清掉该点守军，并与同一次 startTurn 的判胜一致（V5）。
+
+    复测证据（.tmp/evidence/r1_m11_recheck）：mission 11 场景 B 里 157/158
+    归我方后，Mission/startTurn 把 159（win_spot，敌方指挥部）合围成
+    belong=1，但 boss 守军 enemy_team_id=32 未清零 → `_mission_win_check3`
+    的 garrison 分支不判胜；服务端停在「belong=1 + 有守军」的矛盾状态，
+    而客户端按 belong 已抹掉敌队图标（blue 26% / red 0%），违反 R3/R4。
+
+    本断言用 3 个点构造「我方 10/11、敌方 12（win_spot 带守军）」：
+    合围后要求 12 belong=1 且 enemy_team_id / enemy_instance_id / boss_hp
+    / enemy_hp_percent 清零，并在 12 并入 captured_spots 后同回合
+    `_mission_win_check3` 返回 True(captureHQ)。
+    """
+    mod = sys.modules[handlers._settle_surround.__module__]
+    settle_mod = sys.modules[handlers._mission_win_check3.__module__]
+    # _BATTLE 是 battle 模块持有、经 handlers_impl/__init__ 注入到
+    # battle_settle 等模块的**同一个 dict 对象**；必须原地替换内容，
+    # 只换引用会让 battle_settle 仍读旧对象（本断言第一版就踩了这个坑）。
+    battle_dict = mod._BATTLE
+    saved_contents = dict(battle_dict)
+    saved_routes = mod._map_spot_routes
+    saved_log = mod._battle_settle_log
+    saved_row = settle_mod._mission_row
+    try:
+        rows = [
+            {"spot_id": 10, "belong": 1, "team_id": 1},
+            {"spot_id": 11, "belong": 1, "team_id": 1},
+            {"spot_id": 12, "belong": 2, "enemy_team_id": 99,
+             "enemy_instance_id": 99, "boss_hp": 1,
+             "enemy_hp_percent": 1.0, "hp_percent": 1.0},
+        ]
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": 1,
+            "belong": {10: 1, 11: 1, 12: 2},
+            "spot_act_info": rows,
+            "captured_spots": [],
+        })
+        mod._map_spot_routes = lambda mid: {
+            10: {11}, 11: {10, 12}, 12: {11}}
+        mod._battle_settle_log = lambda *a, **k: None
+        settle_mod._mission_row = lambda mid: {"win_spot_id": "12"}
+        _enemy_hit, friendly_hit = handlers._settle_surround(
+            1, "Mission/startTurn")
+        if 12 not in friendly_hit:
+            raise AssertionError(
+                "合围未命中 win_spot 12：friendly=%r" % (friendly_hit,))
+        row = rows[2]
+        if int(row.get("belong") or 0) != 1:
+            raise AssertionError("合围后 12 未归我方：%r" % row)
+        for key in ("enemy_team_id", "enemy_instance_id", "boss_hp"):
+            if int(row.get(key) or 0) != 0:
+                raise AssertionError(
+                    "合围易手后守军字段 %s 未清零：%r" % (key, row))
+        if float(row.get("enemy_hp_percent") or 0) != 0.0:
+            raise AssertionError(
+                "合围易手后 enemy_hp_percent 未清零：%r" % row)
+        # 模拟 mission_start_turn：合围点并入 captured_spots 后同回合判胜。
+        battle_dict["captured_spots"] = [12]
+        ok, reason = handlers._mission_win_check3(1)
+        if ok is not True or reason != "captureHQ":
+            raise AssertionError(
+                "合围拿下 win_spot 后同回合未判胜：ok=%r reason=%r"
+                % (ok, reason))
+    finally:
+        mod._map_spot_routes = saved_routes
+        mod._battle_settle_log = saved_log
+        settle_mod._mission_row = saved_row
+        battle_dict.clear()
+        battle_dict.update(saved_contents)
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -955,6 +1028,7 @@ CHECKS = [
     ("有 win_spot 的胜利等 startTurn", t_battle_finish_win_spot_waits_start_turn),
     ("T0 可观测性契约（客户端事件 + battle_settle.log）",
      t_t0_observability_contract),
+    ("合围易手清守军并同回合判胜", t_surround_clears_garrison_and_wins),
     ("领奖返回已处理回执", t_quest_claim_returns_already),
     ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
 ]
