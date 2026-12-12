@@ -3941,32 +3941,34 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	hook(CS.DeploymentController, 'RequestStartTurnHandle', function(self, data)
 		gfb_resp('Mission/startTurn')
 		local ret = self:RequestStartTurnHandle(data)
-		-- ===== 第 4 轮：回合开始后重算点位提示（R4 客户端显示 = 服务端结算）=====
+		-- ===== 第 4/5 轮：回合开始后重算点位提示（R4 客户端显示 = 服务端结算）=====
 		-- 事实（r3_m11 V5）：startTurn 已把 159 判为 belong=1/team=1 并判胜，
 		-- 客户端也播了「159 变归属 friendly」，但 159 正下方仍挂着上一回合
 		-- 预测出来的「将在下回合开始时被包围占领」提示，直到结算面板出现都
 		-- 没撤 —— 提示与实际归属/结算不一致。
-		-- 机制：这类点位提示由 UI 侧的 win-target 评估绘制/关闭
-		-- （DeploymentUIController.CheckWinTarget 0x22b7020 → 遍历点位调
-		-- DeploymentSpotController.CheckWinTarget 0x286aaf4；官方 lua 不调用
-		-- 它，C# 侧按时机自己调）。归属变更后如果没再评估一次，上一回合的
-		-- 预测提示就会残留。
-		-- 修法：本响应（含 change_belong 归属变更）处理完后，调用客户端
-		-- **自己的** CheckWinTarget 重算一次；它按当前 belong/邻接重新判定，
-		-- 已归属我方的点会把旧提示关掉。只读状态 + 调既有 UI 刷新，不改任何
-		-- 结算/归属数据；失败只记一行诊断。
+		-- 【第 4 轮为何失败（r4_m5 V8）】原来调
+		-- `CS.DeploymentUIController.Instance:CheckWinTarget()` 在实机抛
+		-- `attempt to call a nil value (method 'CheckWinTarget')` ×6 —— 本
+		-- xLua 导出表**不包含**该实例方法（同类实证：get_gobjFreeExpNode /
+		-- get_textFreeExp 也取到 nil）。所以任何「实例方法」都不能假定可调。
+		--
+		-- 【第 5 轮改法：调游戏自己的静态刷新触发器】
+		-- 反汇编 `DeploymentController.TriggerRefreshUIEvent`(0x20795d0)：
+		--   入口不保存 x0/x1（无 self / 无参）⇒ **静态方法**，Lua 侧点调用
+		--   （`CS.类.方法()`）与 `CS.UnityEngine.Debug.Log` / `CS.GameData.
+		--   ClearMissionActionData()` 同一通道，可用。
+		-- 它是游戏在 endTurn / startEnemyTurn / startMission 等状态变更后都会
+		-- 触发的 UI 刷新事件（调用者列表见 0x20795d0 的 bl 扫描：包含
+		-- RequestEndAllFriendTurnHandle、RequestStartEnemyTurnHandle、
+		-- RequestStartMissionHandle 等），**但 RequestStartTurnHandle 不触发它**
+		-- ——这正是 startTurn 改完归属后点位提示不刷新的根因。这里补这一下，
+		-- 让 HUD 按最新 belong/邻接重算提示。只触发既有 UI 刷新事件，不改
+		-- 归属/结算/回合任何数据；失败只记一行诊断（不静默）。
 		local ok_ref, err_ref = pcall(function()
-			local ui = CS.DeploymentUIController.Instance
-			if ui ~= nil then
-				ui:CheckWinTarget()
-				gfb_log('win_target_refresh', 'ok=1 turn=' .. gfb_turn())
-			else
-				gfb_log('win_target_refresh', 'ok=0 src=no_instance turn=' .. gfb_turn())
-			end
+			CS.DeploymentController.TriggerRefreshUIEvent()
+			gfb_log('win_target_refresh', 'ok=1 src=refresh_ui turn=' .. gfb_turn())
 		end)
 		if not ok_ref then
-			-- 不静默：调用失败时把真实错误打进时间线，便于下一轮定位
-			-- （例如类型未导出 / Instance 为空 / 方法签名变化）。
 			gfb_log('win_target_refresh', 'ok=0 err=' .. tostring(err_ref)
 				.. ' turn=' .. gfb_turn())
 		end
@@ -4377,32 +4379,33 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	--      取不到这些行，文件是补充通道；失败信息仍然进 logcat）。
 	local gfb_t6b_diag_ok = nil
 	local function gfb_t6b_diag(msg)
-		-- 优先 C# File.AppendAllText；失败时退回 Lua io.open。两条通道都
-		-- 检查 ok/err：都失败时把原因打回 logcat（不静默）。
-		if gfb_t6b_diag_ok ~= false then
-			local ok, err = pcall(function()
-				local path = CS.UnityEngine.Application.persistentDataPath
-					.. '/gf_t6b_diag.log'
-				CS.System.IO.File.AppendAllText(path, msg .. '\n')
-			end)
-			if ok then
-				gfb_t6b_diag_ok = true
-				return
-			end
-			gfb_t6b_diag_ok = false
-			print('[gf-battle] t6b diag File fail: ' .. tostring(err))
-		end
-		local ok2, err2 = pcall(function()
-			local path = CS.UnityEngine.Application.persistentDataPath
-				.. '/gf_t6b_diag.log'
+		-- 【第 5 轮修正：改用 Lua io 优先】实机报
+		-- `attempt to call a nil value (field 'AppendAllText')` ——
+		-- `CS.System.IO.File.AppendAllText` 在本 xLua 导出表里取不到（实例/静态
+		-- 成员是否可调取决于导出表，不能假定）。io.open 在本环境已被证明可用
+		-- （gf_t6b_diag.log 就是靠它写出来的），故改为 io 优先、C# 仅兜底；
+		-- 两条都失败才打日志（不静默）。
+		local path = CS.UnityEngine.Application.persistentDataPath
+			.. '/gf_t6b_diag.log'
+		local wrote = false
+		local ok_io, err_io = pcall(function()
 			local fh = io.open(path, 'a')
 			if fh ~= nil then
 				fh:write(msg .. '\n')
 				fh:close()
+				wrote = true
 			end
 		end)
-		if not ok2 then
-			print('[gf-battle] t6b diag io fail: ' .. tostring(err2))
+		if ok_io and wrote then
+			return
+		end
+		local ok_cs, err_cs = pcall(function()
+			CS.System.IO.File.AppendAllText(path, msg .. '\n')
+			wrote = true
+		end)
+		if not (ok_cs and wrote) then
+			print('[gf-battle] t6b diag fail: io=' .. tostring(err_io)
+				.. ' cs=' .. tostring(err_cs))
 		end
 	end
 	local ok_pa, err_pa = pcall(function()
@@ -4554,47 +4557,77 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 				gfb_t6b_diag(from .. ' SetFreeExp fail: ' .. tostring(err_sf))
 			else
 				gfb_t6b_diag(from .. ' SetFreeExp ok fe=' .. tostring(fe))
-				-- 【第 3 轮补强：把「全局经验」行的节点与文本真正落实】
-				-- SetFreeExp 的实现在节点为 null 时会跳过 SetActive，只写文本
-				-- （0x2c49c8c get_gobjFreeExpNode → op_Inequality →
-				-- 0x2c49cf4 SetActive(value>0)；0x2c49cfc get_textFreeExp →
-				-- set_text）。本面板实例上若该节点/文本取不到，行就不会显示。
-				-- 这里用**面板自己的原生 getter**（get_gobjFreeExpNode /
-				-- get_textFreeExp，都是真方法，不是字段名猜测）再确认一次：
-				-- 取到就显式 SetActive(true) 并写入同一个 fe；取不到则如实记
-				-- 诊断（下一轮可据此判断是「prefab 缺该行」还是「值没送到」）。
-				local node_ok, txt_ok = '?', '?'
-				local n_err, t_err = '', ''
-				local ok_na, err_na = pcall(function()
-					local node = self:get_gobjFreeExpNode()
-					if node == nil then
-						node_ok = 'nil'
+				-- 【第 3 轮补强 → 第 5 轮改为反射诊断】
+				-- SetFreeExp(0x2c49c10) 内部：get_gobjFreeExpNode 为 null 就跳过
+				-- SetActive（0x2c49cc8 op_Inequality → 0x2c49cf4 SetActive），
+				-- 再 get_textFreeExp 写文本。第 4 轮曾尝试在 Lua 侧调这两个
+				-- getter 落实节点，实机证明它们不可调（见下）。
+				-- 【第 5 轮修正：xLua 不导出实例 getter】
+				-- 实机 diag：`attempt to call a nil value (method
+				-- 'get_gobjFreeExpNode')` / `get_textFreeExp` —— 这两个 getter
+				-- 在本 xLua 导出表里不可调（同 CheckWinTarget）。改用**反射**
+				-- 读取该面板的公开字段（本文件已有同类可用先例：对
+				-- MissionResult.freeExp 用 typeof+:GetField 读到 60）。
+				-- 面板字段表（typed_inventory.v2.tsv）里与经验行相关的是
+				-- textBaseExpNum / textWinAwardNum / textFinalExpNum 三个 Text 和
+				-- goExpDetail0..3 四个行节点；textFreeExp/gobjFreeExpNode 是
+				-- 属性（无独立字段），只能由面板自己的 SetFreeExp 内部按名字找。
+				-- 这里如实记录四个行节点与 textFinalExpNum 是否存在（null/非 null），
+				-- 供下一轮判定「prefab 缺行」还是「行存在但未激活」；不新建/不
+				-- 激活任何原版 UI。任何读取失败都记 err，不静默。
+				local rows_txt = {}
+				local row_errs = {}
+				-- 【修法审查退回后修正：pcall 必须接 ok/err】上一版把整个反射块
+				-- 包进 `pcall(function() ... end)` 却没有接收返回值，任何一步
+				-- 抛错都被静默吞掉。现在：外层接 ok/err；内层 GetField /
+				-- GetValue / typeof 逐步接 ok/err，并把真实错误拼进 diag。
+				local ok_rows, row_err = pcall(function()
+					local ok_ty, ty = pcall(function()
+						return typeof(CS.CommonCombatSettlementController)
+					end)
+					if not ok_ty then
+						row_errs[#row_errs + 1] = 'typeof:' .. tostring(ty)
 						return
 					end
-					node_ok = 'ok'
-					node:SetActive(true)
-				end)
-				if not ok_na then
-					node_ok = 'err'
-					n_err = tostring(err_na)
-				end
-				local ok_ta, err_ta = pcall(function()
-					local txt = self:get_textFreeExp()
-					if txt == nil then
-						txt_ok = 'nil'
-						return
+					local function field_val(name)
+						local v = nil
+						for _, fl in ipairs({ 52, 36, 20 }) do
+							if v ~= nil then break end
+							local ok_f, f = pcall(function()
+								return ty:GetField(name, fl)
+							end)
+							if not ok_f then
+								row_errs[#row_errs + 1] = 'field:' .. name
+									.. ':' .. tostring(f)
+							elseif f ~= nil then
+								local ok_v, val = pcall(function()
+									return f:GetValue(self)
+								end)
+								if not ok_v then
+									row_errs[#row_errs + 1] = 'value:' .. name
+										.. ':' .. tostring(val)
+								else
+									v = val
+								end
+							end
+						end
+						return v
 					end
-					txt_ok = 'ok'
-					txt.text = tostring(fe)
+					for i = 0, 3 do
+						local node = field_val('goExpDetail' .. tostring(i))
+						rows_txt[#rows_txt + 1] = 'g' .. tostring(i) .. '='
+							.. ((node == nil) and 'nil' or 'ok')
+					end
+					local tf = field_val('textFinalExpNum')
+					rows_txt[#rows_txt + 1] = 'tfinal='
+						.. ((tf == nil) and 'nil' or 'ok')
 				end)
-				if not ok_ta then
-					txt_ok = 'err'
-					t_err = tostring(err_ta)
+				if not ok_rows then
+					row_errs[#row_errs + 1] = 'outer:' .. tostring(row_err)
 				end
-				gfb_t6b_diag(from .. ' free_exp_node node=' .. tostring(node_ok)
-					.. ' txt=' .. tostring(txt_ok)
-					.. ' n_err=' .. tostring(n_err)
-					.. ' t_err=' .. tostring(t_err))
+				gfb_t6b_diag(from .. ' free_exp_rows '
+					.. table.concat(rows_txt, ' ') .. ' err='
+					.. table.concat(row_errs, '; '))
 			end
 		end
 	end
