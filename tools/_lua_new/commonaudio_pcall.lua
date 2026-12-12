@@ -3995,9 +3995,37 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 	-- 外面再套一层不带 err 处理的 pcall，会在 `CS.GF.Battle.BattleController`
 	-- 解析失败时静默丢弃注册失败（修法禁令：不许 pcall 之后不处理）。
 	-- 这里显式取 ok/err 并打印，失败可定位。
+	--
+	-- 【2026-12-12 第 1 轮 T0：补 resp battleFinish 的两处既有缺口】
+	-- 实机证据（.tmp/evidence/r7_m11）：requests.log 里 Mission/battleFinish
+	-- 请求 **10 次**，而 logcat 里 `[gf-battle] resp Mission/battleFinish`
+	-- **0 条**（r7_m5 同样 0 条）。两个原因都在本段：
+	--   1) 该响应处理发生在**战斗场景内**，游戏此时把 Unity 日志关掉了
+	--      （本文件下方 PlaySquadBattleResult 段已记录同一事实，并在那里
+	--      恢复日志开关；但 battleFinish 早于它，那一行恢复来不及）。
+	--      这里在打 resp 之前恢复日志开关（只改日志开关，不改任何玩法/
+	--      控制流/返回值；与下方既有恢复代码同形）。
+	--   2) battleFinish 请求不走 Request.CreateRequset（Enqueue/Dequeue 里
+	--      都没有它），`gfb_req` 因此不会复位该端点的去重标记；而本处调用
+	--      没传 no_dedup ⇒ 第一次之后的响应会被 gfb_resp 永久吞掉。
+	--      no_dedup 本来就是为这个端点写的（见 gfb_resp 注释），这里补传。
+	-- 通用：不涉及任何关卡 id / 点位 id。
 	local okBFh, errBFh = pcall(function()
 		return hook(CS.GF.Battle.BattleController, 'RequestBattleFinishHandle', function(self, json)
-			gfb_resp('Mission/battleFinish')
+			local okLog1, errLog1 = pcall(function()
+				CS.NDebug.PrintLog = true
+			end)
+			local okLog2, errLog2 = pcall(function()
+				CS.UnityEngine.Debug.unityLogger.logEnabled = true
+			end)
+			if not okLog1 or not okLog2 then
+				-- 不静默：日志开关恢复失败时如实打印原因（此处的 print 也走
+				-- 游戏日志；若仍被关闭，至少失败原因已进入 Lua 调用栈）。
+				print('[gf-battle] log switch restore fail: '
+					.. tostring(okLog1 and '' or errLog1) .. ' / '
+					.. tostring(okLog2 and '' or errLog2))
+			end
+			gfb_resp('Mission/battleFinish', true)
 			return self:RequestBattleFinishHandle(json)
 		end)
 	end)
@@ -4565,17 +4593,47 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		-- 整关胜利面板实际显示的两行文本（字段名来自
 		-- port/out/typed_inventory.v2.tsv：CommonCombatSettlementController
 		-- 的 textFinalExpNum / textWinAwardNum，类型 UnityEngine.UI.Text）。
+		-- 【第 8 轮修正】真实串是 `attempt to index a nil value (field
+		-- 'textFinalExpNum')` —— 该面板上这个字段在 xLua 侧取不到（与
+		-- goExpDetail0..3 同为 nil），原写法 `self.textFinalExpNum.text`
+		-- 先索引 nil 再抛错。这里改成**先判空再取 text**：字段存在才读
+		-- 文本，不存在就把「absent」记进 txt_err。仍然每次读取都记失败
+		-- 原因（不静默），但不再制造 nil 索引异常。
 		-- 单场 BATTLE SETTLEMENT 面板（BattleResultController）不在 xLua 热修
 		-- 导出表，其 TextExp/TextFreeExp 行由面板 OCR 取证（V6-A 三点判据）。
-		-- 读取失败另记 txt_err，不并入既有 errs。
 		local ue_txt, win_txt = '-', '-'
 		local txt_err = ''
-		local ok_txt, err_txt = pcall(function()
-			ue_txt = tostring(self.textFinalExpNum.text)
-			win_txt = tostring(self.textWinAwardNum.text)
-		end)
-		if not ok_txt then
-			txt_err = tostring(err_txt)
+		local function read_text(field)
+			local node = nil
+			local ok_f, err_f = pcall(function()
+				node = self[field]
+			end)
+			if not ok_f then
+				return nil, 'field:' .. field .. ':' .. tostring(err_f)
+			end
+			if node == nil then
+				return nil, 'field:' .. field .. ':nil'
+			end
+			local val = nil
+			local ok_t, err_t = pcall(function()
+				val = tostring(node.text)
+			end)
+			if not ok_t then
+				return nil, 'text:' .. field .. ':' .. tostring(err_t)
+			end
+			return val, ''
+		end
+		local tf_val, tf_err = read_text('textFinalExpNum')
+		if tf_val ~= nil then
+			ue_txt = tf_val
+		else
+			txt_err = txt_err .. tf_err
+		end
+		local wa_val, wa_err = read_text('textWinAwardNum')
+		if wa_val ~= nil then
+			win_txt = wa_val
+		else
+			txt_err = txt_err .. '; ' .. wa_err
 		end
 		local node = '?'
 		local ok_node, err_node = pcall(function()
@@ -4673,92 +4731,114 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 						scan_err = scan_err .. 'transform=nil'
 						return
 					end
-					local texts = nil
-					local ui_text_type = nil
+					local text_type = nil
 					local ok_ty, ty_err = pcall(function()
-						ui_text_type = typeof(CS.UnityEngine.UI.Text)
+						text_type = typeof(CS.UnityEngine.UI.Text)
 					end)
-					if ui_text_type == nil then
+					if text_type == nil then
 						scan_err = scan_err .. ' type:UI.Text='
 							.. tostring(ty_err)
 						return
 					end
-					-- 优先带 includeInactive=true（原版行多半默认隐藏）；
-					-- 该重载在 xLua 未导出时退回单参版本，并记录 activeOnly。
-					local ok_gc, gc_err = pcall(function()
-						texts = root:GetComponentsInChildren(ui_text_type, true)
-					end)
-					if not ok_gc then
-						scan_err = scan_err .. ' gc2:' .. tostring(gc_err)
-						local ok_gc1, gc1_err = pcall(function()
-							texts = root:GetComponentsInChildren(ui_text_type)
-						end)
-						if not ok_gc1 then
-							scan_err = scan_err .. ' gc1:' .. tostring(gc1_err)
-						else
-							scan_err = scan_err .. ' activeOnly'
-						end
-					end
-					if texts == nil then
-						scan_err = scan_err .. ' texts=nil'
-						return
-					end
-					local n = 0
-					local ok_len, len_err = pcall(function()
-						n = texts.Length
-					end)
-					if not ok_len then
-						scan_err = scan_err .. 'len:' .. tostring(len_err)
-						return
-					end
-					scan[#scan + 1] = 'n=' .. tostring(n)
-					-- 命中缓冲：名字或文本里带 free/global/exp/经验 的节点
-					-- 全部列出（不受条数上限影响）；其余只留前 40 条样本。
+					-- 【第 8 轮修正】上一版用
+					-- `GetComponentsInChildren(UI.Text, true)` 实测报
+					-- `gc2:invalid arguments to GetComponentsInChildren`
+					-- —— xLua 没有导出带 bool 的重载。改成**官方 Lua 同款**
+					-- 的 Transform.childCount / GetChild(i) 递归遍历
+					-- （tools/_cdn_lua 里大量 `self.transform.childCount`），
+					-- 含未激活节点，不依赖任何可选重载。
 					local hits = {}
 					local sample = {}
-					for i = 0, n - 1 do
-						local t = texts[i]
-						if t == nil then
-							sample[#sample + 1] = tostring(i) .. ':nil'
-						else
-							local nm, tx, act = '?', '?', false
-							local ok1, e1 = pcall(function()
-								nm = t.gameObject.name
+					local visited = 0
+					local walk
+					walk = function(tr, depth)
+						if tr == nil or depth > 8 then
+							return
+						end
+						local n = 0
+						local ok_n, err_n = pcall(function()
+							n = tr.childCount
+						end)
+						if not ok_n then
+							scan_err = scan_err .. ' childCount:'
+								.. tostring(err_n)
+							return
+						end
+						for i = 0, n - 1 do
+							local ch = nil
+							local ok_c, err_c = pcall(function()
+								ch = tr:GetChild(i)
 							end)
-							if not ok1 then
-								scan_err = scan_err .. ' nm' .. tostring(i)
-									.. ':' .. tostring(e1)
-							end
-							local ok2, e2 = pcall(function()
-								tx = t.text
-							end)
-							if not ok2 then
-								scan_err = scan_err .. ' tx' .. tostring(i)
-									.. ':' .. tostring(e2)
-							end
-							local ok3, e3 = pcall(function()
-								act = t.gameObject.activeSelf
-							end)
-							if not ok3 then
-								scan_err = scan_err .. ' act' .. tostring(i)
-									.. ':' .. tostring(e3)
-							end
-							local flat = tostring(tx):gsub('%s+', ' ')
-							local entry = tostring(i) .. ':'
-								.. tostring(nm) .. '=' .. flat
-								.. '[' .. ((act == true) and '1' or '0') .. ']'
-							local low = (tostring(nm) .. ' ' .. tostring(tx)):lower()
-							local matched = low:find('free', 1, true) ~= nil
-								or low:find('global', 1, true) ~= nil
-								or low:find('exp', 1, true) ~= nil
-								or low:find('经验', 1, true) ~= nil
-							if matched then
-								hits[#hits + 1] = entry
-							elseif #sample < 40 then
-								sample[#sample + 1] = entry
+							if not ok_c or ch == nil then
+								sample[#sample + 1] = 'child'
+									.. tostring(i) .. ':nil'
+							else
+								visited = visited + 1
+								local nm, tx, act = '?', '?', false
+								local ok1, e1 = pcall(function()
+									nm = ch.gameObject.name
+								end)
+								if not ok1 then
+									scan_err = scan_err .. ' nm'
+										.. tostring(visited) .. ':'
+										.. tostring(e1)
+								end
+								local ok3, e3 = pcall(function()
+									act = ch.gameObject.activeSelf
+								end)
+								if not ok3 then
+									scan_err = scan_err .. ' act'
+										.. tostring(visited) .. ':'
+										.. tostring(e3)
+								end
+								local comp = nil
+								local ok_g, eg = pcall(function()
+									comp = ch:GetComponent(text_type)
+								end)
+								if not ok_g or comp == nil then
+									local ok_g2, eg2 = pcall(function()
+										comp = ch.gameObject
+											:GetComponent(text_type)
+									end)
+									if not ok_g2 then
+										scan_err = scan_err .. ' gc'
+											.. tostring(visited) .. ':'
+											.. tostring(eg2 or eg)
+									end
+								end
+								if comp ~= nil then
+									local ok2, e2 = pcall(function()
+										tx = comp.text
+									end)
+									if not ok2 then
+										scan_err = scan_err .. ' tx'
+											.. tostring(visited) .. ':'
+											.. tostring(e2)
+									end
+									local flat = tostring(tx):gsub('%s+', ' ')
+									local entry = tostring(visited) .. ':'
+										.. tostring(nm) .. '=' .. flat
+										.. '[' .. ((act == true)
+											and '1' or '0') .. ']'
+									local low = (tostring(nm) .. ' '
+										.. tostring(tx)):lower()
+									local matched =
+										low:find('free', 1, true) ~= nil
+										or low:find('global', 1, true) ~= nil
+										or low:find('exp', 1, true) ~= nil
+										or low:find('经验', 1, true) ~= nil
+									if matched then
+										hits[#hits + 1] = entry
+									elseif #sample < 60 then
+										sample[#sample + 1] = entry
+									end
+								end
+								walk(ch, depth + 1)
 							end
 						end
 					end
+					walk(root, 0)
+					scan[#scan + 1] = 'visited=' .. tostring(visited)
 					scan[#scan + 1] = 'hits='
 						.. ((#hits > 0) and table.concat(hits, ',') or '-')
 					scan[#scan + 1] = 'sample='

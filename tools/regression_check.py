@@ -839,6 +839,85 @@ def t_battle_finish_win_spot_waits_start_turn():
         mod._mission_row = saved
 
 
+def t_t0_observability_contract():
+    """T0 可观测性契约：客户端事件集 + 服务端 battle_settle.log 五类事件。
+
+    工作流 T0（2026-12-06）要求客户端热修铺一组只读埋点，事件名固定供判读
+    工具与验收员解析；服务端每次进关/占领/合围/判胜/判负写一行
+    battle_settle.log。本断言钉住这两条契约的可执行实现，防止后续轮次把
+    埋点删掉、改名或只留在注释里（t_battle_hotfix_removals 先例：注释里的
+    注册不算数）。
+
+    为什么 battleFinish 的 resp 必须带 no_dedup 且在 hook 内恢复日志开关：
+    r7_m11 实机 requests.log 有 10 次 Mission/battleFinish 请求，logcat 里
+    `[gf-battle] resp Mission/battleFinish` 0 条。battleFinish 不走
+    Request.CreateRequset（gfb_req 不会复位该端点的去重标记），不传
+    no_dedup 时第一次之后的响应被永久吞掉；且该响应处理在战斗场景内，
+    游戏此时关闭 Unity 日志，必须先恢复日志开关这一行才进得了 logcat。
+    """
+    lua_path = os.path.join(ROOT, "tools", "_lua_new", "commonaudio_pcall.lua")
+    with open(lua_path, encoding="utf-8") as fh:
+        src = fh.read()
+    src = re.sub(r"--\[\[.*?\]\]", "", src, flags=re.S)
+    src = re.sub(r"--[^\n]*", "", src)
+    # 客户端事件名（判读工具按这些名字解析）。
+    for needle in (
+        "gfb_log('endturn_click'",
+        "gfb_log('banner_start'",
+        "gfb_log('banner_end'",
+        "gfb_log('surround_start'",
+        "gfb_log('surround_end'",
+        "gfb_log('result_open'",
+        "gfb_log('clear_action'",
+        "gfb_log('spot_show'",
+        "gfb_log('fairy_panel'",
+        "gfb_log('enemy_move'",
+        "gfb_log('req ' .. ep",
+        "gfb_log('resp ' .. ep",
+    ):
+        if needle not in src:
+            raise AssertionError(
+                "T0 客户端埋点缺失（可执行文本里找不到）：%s" % needle)
+    if "gfb_resp('Mission/battleFinish', true)" not in src:
+        raise AssertionError(
+            "battleFinish 的 resp 埋点没走 no_dedup —— 第一次之后的响应"
+            "会被按端点去重永久吞掉（r7：10 次请求 0 条 resp）")
+    # battleFinish hook 内必须先恢复日志开关（战斗场景会关 Unity 日志）。
+    # 只检查注册点到 gfb_resp 调用之间——否则下一个函数
+    # （PlaySquadBattleResult）里的同形恢复代码会被误命中而假绿。
+    hook_start = src.find("'RequestBattleFinishHandle'")
+    resp_pos = src.find("gfb_resp('Mission/battleFinish'", hook_start) \
+        if hook_start >= 0 else -1
+    body = src[hook_start:resp_pos] if resp_pos > hook_start else ""
+    if "CS.NDebug.PrintLog = true" not in body or \
+            "unityLogger.logEnabled = true" not in body:
+        raise AssertionError(
+            "battleFinish hook 内（打 resp 之前）没有恢复日志开关 —— "
+            "战斗场景内的 resp 一行都进不了 logcat")
+    # 服务端 battle_settle.log 的五类事件都必须有真实写入点。
+    battle_py = os.path.join(ROOT, "server", "handlers_impl", "battle.py")
+    settle_py = os.path.join(ROOT, "server", "handlers_impl",
+                             "battle_settle.py")
+    with open(battle_py, encoding="utf-8") as fh:
+        battle_src = fh.read()
+    with open(settle_py, encoding="utf-8") as fh:
+        settle_src = fh.read()
+    for needle, where in (
+        ('_battle_settle_log("capture"', battle_src),
+        ('_battle_settle_log("surround"', battle_src),
+        ('_battle_settle_log("start"', settle_src),
+        ('_battle_settle_log("win"', settle_src),
+        ('_battle_settle_log("lose"', settle_src),
+    ):
+        if needle not in where:
+            raise AssertionError(
+                "battle_settle.log 缺少事件写入点：%s" % needle)
+    # 日志格式契约（key=value 可被 tools/battle_evidence.py 解析）。
+    if "event=%s mid=%s turn=%s endpoint=%s spots=%s result=%s" not in battle_src:
+        raise AssertionError(
+            "battle_settle.log 的格式不再是 T0 契约要求的 key=value 行")
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -874,6 +953,8 @@ CHECKS = [
     ("ReadTeamData pre-skip 保持移除", t_battle_team_data_pre_skip_removed),
     ("整关结算只在 startTurn（R2/R3）", t_battle_t4_settlement_timing),
     ("有 win_spot 的胜利等 startTurn", t_battle_finish_win_spot_waits_start_turn),
+    ("T0 可观测性契约（客户端事件 + battle_settle.log）",
+     t_t0_observability_contract),
     ("领奖返回已处理回执", t_quest_claim_returns_already),
     ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
 ]
