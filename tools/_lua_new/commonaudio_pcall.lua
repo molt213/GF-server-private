@@ -4657,6 +4657,118 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 				gfb_t6b_diag(from .. ' free_exp_rows '
 					.. table.concat(rows_txt, ' ') .. ' err='
 					.. table.concat(row_errs, '; '))
+				-- 第 9 轮：面板子树只读枚举（**不新建、不激活、不写任何
+				-- UI**，只调用 Transform/GameObject/Text 的读取接口）。
+				-- 目的：把「整关面板有没有全局经验行」这件事从猜测变成
+				-- 证据——列出该面板下所有 Text 组件的对象名 / 文本 /
+				-- 激活状态。若存在名字或文本与全局/自由经验相关的节点，
+				-- 下一轮据此定位；若一个都没有，则主会话裁定（原版 UI
+				-- 无此行，V6-B 全局经验判据落单场面板）得到实证。
+				-- 读取失败全部进 scan_err，不静默。
+				local scan = {}
+				local scan_err = ''
+				local ok_scan, err_scan_out = pcall(function()
+					local root = self.transform
+					if root == nil then
+						scan_err = scan_err .. 'transform=nil'
+						return
+					end
+					local texts = nil
+					local ui_text_type = nil
+					local ok_ty, ty_err = pcall(function()
+						ui_text_type = typeof(CS.UnityEngine.UI.Text)
+					end)
+					if ui_text_type == nil then
+						scan_err = scan_err .. ' type:UI.Text='
+							.. tostring(ty_err)
+						return
+					end
+					-- 优先带 includeInactive=true（原版行多半默认隐藏）；
+					-- 该重载在 xLua 未导出时退回单参版本，并记录 activeOnly。
+					local ok_gc, gc_err = pcall(function()
+						texts = root:GetComponentsInChildren(ui_text_type, true)
+					end)
+					if not ok_gc then
+						scan_err = scan_err .. ' gc2:' .. tostring(gc_err)
+						local ok_gc1, gc1_err = pcall(function()
+							texts = root:GetComponentsInChildren(ui_text_type)
+						end)
+						if not ok_gc1 then
+							scan_err = scan_err .. ' gc1:' .. tostring(gc1_err)
+						else
+							scan_err = scan_err .. ' activeOnly'
+						end
+					end
+					if texts == nil then
+						scan_err = scan_err .. ' texts=nil'
+						return
+					end
+					local n = 0
+					local ok_len, len_err = pcall(function()
+						n = texts.Length
+					end)
+					if not ok_len then
+						scan_err = scan_err .. 'len:' .. tostring(len_err)
+						return
+					end
+					scan[#scan + 1] = 'n=' .. tostring(n)
+					-- 命中缓冲：名字或文本里带 free/global/exp/经验 的节点
+					-- 全部列出（不受条数上限影响）；其余只留前 40 条样本。
+					local hits = {}
+					local sample = {}
+					for i = 0, n - 1 do
+						local t = texts[i]
+						if t == nil then
+							sample[#sample + 1] = tostring(i) .. ':nil'
+						else
+							local nm, tx, act = '?', '?', false
+							local ok1, e1 = pcall(function()
+								nm = t.gameObject.name
+							end)
+							if not ok1 then
+								scan_err = scan_err .. ' nm' .. tostring(i)
+									.. ':' .. tostring(e1)
+							end
+							local ok2, e2 = pcall(function()
+								tx = t.text
+							end)
+							if not ok2 then
+								scan_err = scan_err .. ' tx' .. tostring(i)
+									.. ':' .. tostring(e2)
+							end
+							local ok3, e3 = pcall(function()
+								act = t.gameObject.activeSelf
+							end)
+							if not ok3 then
+								scan_err = scan_err .. ' act' .. tostring(i)
+									.. ':' .. tostring(e3)
+							end
+							local flat = tostring(tx):gsub('%s+', ' ')
+							local entry = tostring(i) .. ':'
+								.. tostring(nm) .. '=' .. flat
+								.. '[' .. ((act == true) and '1' or '0') .. ']'
+							local low = (tostring(nm) .. ' ' .. tostring(tx)):lower()
+							local matched = low:find('free', 1, true) ~= nil
+								or low:find('global', 1, true) ~= nil
+								or low:find('exp', 1, true) ~= nil
+								or low:find('经验', 1, true) ~= nil
+							if matched then
+								hits[#hits + 1] = entry
+							elseif #sample < 40 then
+								sample[#sample + 1] = entry
+							end
+						end
+					end
+					scan[#scan + 1] = 'hits='
+						.. ((#hits > 0) and table.concat(hits, ',') or '-')
+					scan[#scan + 1] = 'sample='
+						.. ((#sample > 0) and table.concat(sample, ',') or '-')
+				end)
+				if not ok_scan then
+					scan_err = scan_err .. ' outer:' .. tostring(err_scan_out)
+				end
+				gfb_t6b_diag(from .. ' panel_texts '
+					.. table.concat(scan, ' | ') .. ' err=' .. scan_err)
 			end
 		end
 	end
