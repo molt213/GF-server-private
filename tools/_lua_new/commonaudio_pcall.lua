@@ -103,6 +103,114 @@ local function gfb_num(v)
 	return tostring(math.floor(n))
 end
 
+-- ===== 2026-12-14 settle_probe：结算面板只读探针 =====
+-- 事件前缀固定 `settle_probe`。只读 missionResult 的
+-- rank/win/medal4/medal_type/win_type，以及候选 Image
+-- （imageGet / imageRankGrounp / imageBattleScore / fairyPic / imgFairyMask）
+-- 的 gameObject.activeSelf 与 sprite 名。所有读取逐段 pcall 兜底，
+-- 不改变任何控制流/返回值；字段不存在时输出 ERR/nil，绝不抛出。
+local function gfb_settle_image(out, label, img)
+	if img == nil then
+		out[#out + 1] = label .. '.active=nil'
+		out[#out + 1] = label .. '.sprite=nil'
+		return
+	end
+	local active = '?'
+	pcall(function()
+		local go = img.gameObject
+		if go ~= nil then
+			active = go.activeSelf and '1' or '0'
+		elseif img.activeSelf ~= nil then
+			active = img.activeSelf and '1' or '0'
+		else
+			active = 'n/a'
+		end
+	end)
+	local sprite = 'nil'
+	pcall(function()
+		local sp = img.sprite
+		if sp ~= nil then
+			sprite = tostring(sp.name)
+		end
+	end)
+	out[#out + 1] = label .. '.active=' .. tostring(active)
+	out[#out + 1] = label .. '.sprite=' .. tostring(sprite)
+end
+
+local function gfb_settle_field(out, panel, name)
+	local ok, v = pcall(function() return panel[name] end)
+	if not ok then
+		out[#out + 1] = name .. '=ERR'
+		return
+	end
+	if v == nil then
+		out[#out + 1] = name .. '=nil'
+		return
+	end
+	local n = 0
+	local is_array = false
+	pcall(function()
+		local len = v.Length
+		if len ~= nil then
+			is_array = true
+			n = tonumber(len) or 0
+		end
+	end)
+	if not is_array then
+		pcall(function()
+			local len = v.Count
+			if len ~= nil then
+				is_array = true
+				n = tonumber(len) or 0
+			end
+		end)
+	end
+	if is_array then
+		out[#out + 1] = name .. '.len=' .. tostring(n)
+		for i = 0, math.min(n, 6) - 1 do
+			local ok2, el = pcall(function() return v[i] end)
+			if ok2 and el ~= nil then
+				gfb_settle_image(out, name .. '[' .. tostring(i) .. ']', el)
+			end
+		end
+	else
+		gfb_settle_image(out, name, v)
+	end
+end
+
+local function gfb_settle_probe(where)
+	local out = {}
+	out[#out + 1] = 'where=' .. tostring(where)
+	pcall(function()
+		local mr = CS.GameData.missionResult
+		if mr == nil then
+			out[#out + 1] = 'missionResult=nil'
+			return
+		end
+		for _, k in ipairs({ 'rank', 'win', 'medal4', 'medal_type', 'win_type' }) do
+			local ok, v = pcall(function() return mr[k] end)
+			if ok then
+				out[#out + 1] = k .. '=' .. tostring(v)
+			else
+				out[#out + 1] = k .. '=ERR'
+			end
+		end
+	end)
+	pcall(function()
+		xlua.private_accessible(CS.CommonCombatSettlementController)
+		local panel = CS.CommonCombatSettlementController.Instance
+		if panel == nil then
+			out[#out + 1] = 'panel=nil'
+			return
+		end
+		for _, name in ipairs({ 'imageGet', 'imageRankGrounp',
+				'imageBattleScore', 'fairyPic', 'imgFairyMask' }) do
+			gfb_settle_field(out, panel, name)
+		end
+	end)
+	print('[settle_probe] ' .. table.concat(out, ' '))
+end
+
 -- 只记战斗七端点，避免登录/主界面的请求刷屏。
 local GF_BATTLE_ENDPOINTS = {
 	['Mission/endTurn'] = true,
@@ -4065,8 +4173,10 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		print('[gf-battle] hook PlaySquadBattleResult fail: ' .. tostring(errPSBR))
 	end
 	-- endTurn / startEnemyTurn 的官方响应 Handle 已被 CDN 热修接管，不能覆盖。
-	-- 第 1 轮用 AnalysisDaySpot 做兜底；第 2 轮实测 endTurn 只带 new_spot_change，
-	-- 该 hook 从未触发，且它属于尚未验证的「self: 回原函数」通道，已移除。
+	-- 第 1 轮曾直接在 endTurn 响应路径挂 AnalysisDaySpot 兜底；第 2 轮实测
+	-- 该 hook 从未触发，已移除。现在的 endTurn 白天图归属重画（规格 C.2）
+	-- 挂在同一个 handle 尾段可用的 CheckTempGrowSummonSpots 内（见下方），
+	-- 只消费服务端新增的 change_belong 键，不改官方 change_belong1 通道。
 	-- **当前实际状态**：resp endTurn 已改挂 CheckTempGrowSummonSpots（见下方）；
 	-- resp startEnemyTurn 在尝试过 get_barRestTime / LoadMoveStepData 两次后
 	-- 因实机崩溃/不可靠而**不再注册**（详见下方「第 5 轮不产出」段）。
@@ -4116,7 +4226,70 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 		local okET, errET = pcall(function()
 			hook(CS.DeploymentController, 'CheckTempGrowSummonSpots', function(self, jsonData)
 				gfb_resp('Mission/endTurn')
-				return self:CheckTempGrowSummonSpots(jsonData)
+				-- ===== 2026-12-14 规格 C.2：endTurn 白天图归属重画 =====
+				-- 服务端 mission_end_turn 有两种白天归属键（P0 可切换）：
+				--   · 默认 change_belong1：官方 RequestEndAllFriendTurnHandle 的
+				--     白天分支直接应用（0x20cd6e4 Contains → 0x20cd72c
+				--     AnalysisDaySpot(json, 1, 0)，随后 0x20cd884
+				--     TriggerRefreshUIEvent），本 hook 只打只读探针；
+				--   · GF_ENDTURN_DAY_KEY=lua 时改发 change_belong：官方分支
+				--     **不读它**，由本 hook 同构调用 AnalysisDaySpot 重画。
+				-- 本 hook 是同一个 handle 尾段唯一可用的挂点（唯一
+				-- caller=RequestEndAllFriendTurnHandle）。调用顺序与官方一致：
+				-- AnalysisDaySpot → CheckTempGrowSummonSpots。
+				-- 约束：只读响应 + 调既有重画方法；ret 原样返回（不改控制流/
+				-- 返回值）；失败只记一行诊断，不静默、不抛出打断回合。
+				local okDay, errDay = pcall(function()
+					if jsonData == nil then
+						return
+					end
+					local body = jsonData
+					pcall(function()
+						if body.jsonData ~= nil then
+							body = body.jsonData
+						end
+					end)
+					if body == nil then
+						return
+					end
+					-- 夜战图的归属重画只走 night_spots/AnalysisNightSpots（官方
+					-- RequestEndAllFriendTurnHandle 的 specialType==1 分支）；
+					-- 白天 AnalysisDaySpot 不能用在夜战响应上。判定方式与官方
+					-- CDN Lua 同源（DeploymentController.lua:105）。
+					local is_night = false
+					pcall(function()
+						is_night = CS.GameData.currentSelectedMissionInfo.specialType
+							== CS.MapSpecialType.Night
+					end)
+					if is_night then
+						return
+					end
+					-- 默认通道：服务端下发 change_belong1，官方 handle 已在
+					-- 0x20cd72c 调 AnalysisDaySpot 应用，这里只打只读探针，
+					-- 不再重复调用（避免双演出）。
+					if body:Contains('change_belong1') then
+						gfb_log('endturn_day_redraw', 'ok=1 src=official turn='
+							.. gfb_turn())
+						return
+					end
+					-- 备选通道（GF_ENDTURN_DAY_KEY=lua）：服务端下发 change_belong，
+					-- 官方 handle 不读它，由本 hook 同构调用重画。
+					if not body:Contains('change_belong') then
+						return
+					end
+					local cbs = body:GetValue('change_belong')
+					if cbs == nil then
+						return
+					end
+					self:AnalysisDaySpot(cbs, 1, 0)
+					gfb_log('endturn_day_redraw', 'ok=1 src=lua turn=' .. gfb_turn())
+				end)
+				if not okDay then
+					gfb_log('endturn_day_redraw', 'ok=0 err=' .. tostring(errDay)
+						.. ' turn=' .. gfb_turn())
+				end
+				local ret = self:CheckTempGrowSummonSpots(jsonData)
+				return ret
 			end)
 		end)
 		if not okET then
@@ -4410,6 +4583,9 @@ local okGfBattleT0, errGfBattleT0 = pcall(function()
 			end)
 			gfb_log('result_rank', 'win_rank=' .. gfb_bool(win_rank)
 				.. ' rank=' .. rank_txt .. ' turn=' .. gfb_turn())
+			-- 2026-12-14 settle_probe：整关结算面板打开后只读采样。
+			-- 失败只 pcall 吞掉（探针自身不抛），不影响 ShowSettlement。
+			pcall(function() gfb_settle_probe('ShowSettlement') end)
 		end
 		return ret
 	end)

@@ -554,6 +554,35 @@ def t_battle_finish_has_display_exp_keys():
             "mission_win_result.free_exp，服务端不入账就会少一次（R4）")
 
 
+def t_battle_finish_has_battle_rank():
+    """battleFinish 必须下发 `battle_rank`，否则单场结算的作战评级图标恒为默认图。
+
+    证据（2026-12-14 实机 r1 + 反汇编）：
+      · settle_probe 实抓 missionResult.rank=A: 4（服务端整关 rank 落在
+        5=S/4=A/3=B/2=C/1=失败 的枚举标度）。
+      · BattleResultController::Init(0x233d080) 在 0x233d2b4 读响应根键
+        `battle_rank`（get_Item → get_Int，tools/_bri_full.txt:142）；
+        0x2340808 `sub #2 / cmp #3 / bhi 默认`，rank 2..5 各走一个
+        Image::set_sprite 分支，其余落 0x2340b6c 默认图。
+      · r1 响应实抓 keys=['ap','seed','spot_act_info','type5_score',
+        'user_exp','free_exp','gun_exp','fairy_exp']，没有 battle_rank；
+        截图 34_rank_icon_crop_2x 的作战评级因此显示默认捂脸占位。
+    这条钉的是：胜场用 `_mission_rank` 的同一标度算本场评级，败场给 1
+    （客户端默认失败图），键必须实际写进 resp。
+    """
+    src = inspect.getsource(handlers.mission_battle_finish)
+    if 'resp["battle_rank"]' not in src:
+        raise AssertionError(
+            "battleFinish 响应缺 battle_rank —— 单场结算作战评级图标恒为默认图")
+    if '_mission_rank(mid, _battle_ctx(mid, "battle_result"))' not in src:
+        raise AssertionError(
+            "battleFinish 的 battle_rank 没有用服务端 rank 公式取"
+            "（会与整关 rank 标度分叉）")
+    if "else 1" not in src:
+        raise AssertionError(
+            "battleFinish 败场没有给 battle_rank=1（客户端会落默认图以外的分支）")
+
+
 def t_battle_finish_user_exp_ledger():
     """单场指挥官经验必须「逐场入账 + 下发」两层一致（第 8 轮账本裁定）。
 
@@ -1020,6 +1049,7 @@ CHECKS = [
     ("battleFinish 当场判胜", t_battle_finish_settles_win),
     ("battleFinish 后重算合围", t_surround_runs_after_battle),
     ("battleFinish 下发单场面板经验键", t_battle_finish_has_display_exp_keys),
+    ("battleFinish 下发作战评级 battle_rank", t_battle_finish_has_battle_rank),
     ("battleFinish 单场指挥官经验两层账本", t_battle_finish_user_exp_ledger),
     ("战斗三处客户端热修保持撤销", t_battle_hotfix_removals),
     ("胜利面板显示全局经验", t_mission_panel_free_exp_display),

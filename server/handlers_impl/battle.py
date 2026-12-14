@@ -40,6 +40,8 @@ _BATTLE = {"mission_id": 0, "spot_id": 0, "spot_act_info": [], "belong": None,
            "turn": 1, "ap": BATTLE_AP_PER_TURN, "seed": 0,
            # 已结算但客户端还没收到的占领点位（见 _settle_spot_capture）
            "pending_spot_change": [],
+           # 规格 C：endTurn 已结算的回合号（迟到 teamMove 兜底判定）。
+           "turn_ended": 0,
            # 支援限流账本：-1 = 本局还没算过（_apply_ally_set 会按 5016
            # 重新查）；mission_start 会写成本局的 support_available。
            "support_limit": -1, "support_team_ids": [], "support_result": {}}
@@ -886,12 +888,20 @@ def _capture_candidates(mid=None, rows=None):
     return out
 
 
-def _settle_spot_capture(mid=None, endpoint=""):
+def _settle_spot_capture(mid=None, endpoint="", queue_pending=True):
     """回合/移动后结算点位占领 → 本次「非 1 → 1」的 spot_id 列表。
 
     口径（计划 3.3）：先按 spot_id 合并 spot_act_info 行；有己方单位且
     归一后 belong 非 99/100 → belong=1，同步 `_battle_belong()`；只把
     「非 1→1」的点位追加 `captured_spots`（win_spot/1303 判定只认这些）。
+
+    `queue_pending`：是否把 changed 追加到 pending_spot_change 供下一次
+    Mission/startTurn 的 new_spot_change 补发。endTurn 传 False——它已经用
+    change_belong1 在当场把归属变化发给客户端（RequestEndAllFriendTurnHandle
+    → AnalysisDaySpot），再进 pending 会让下一次 startTurn 的 change_belong
+    重复列出同一批点位（2026-12-14 实机：turn3 startTurn change_belong 同时
+    列 90/91，90 是 endTurn 已应用的重复项）。迟到 teamMove 仍传默认 True：
+    它的响应客户端不读归属，只能等 startTurn 补发。
 
     随机地格不特殊对待：随机事件与友军无关（见上方「随机地格」注释），
     客户端面板由 teamMove 响应的根键触发，不需要延迟占领。
@@ -921,24 +931,24 @@ def _settle_spot_capture(mid=None, endpoint=""):
                 captured.append(sid)
             changed.append(sid)
     if changed:
-        # 客户端唯一的归属变化消费入口是 `MissionAction::ReadChangeSpot`
+        # 客户端唯一的增量归属变化消费入口是 `MissionAction::ReadChangeSpot`
         # （`DeploymentController::RequestStartTurnHandle` 0x181DD9B60 里
-        # 0x181DD9D41 那一处 call），它读的是**增量** new_spot_change，
-        # 不重读全量 spot_act_info；而 `RequestMoveTeamHandle` 只读
-        # type5_score、`RequestBattleFinishHandle` 只读错误分支——两者都不
-        # 解析归属。所以 battleFinish 里清敌后让 90 号点变 belong=1 的那次
-        # 变化，如果只挂在 battleFinish 响应上就等于永久丢失：下一个
-        # startTurn 再算时该点已经是 1，changed 为空，客户端永远收不到，
-        # 表现为「打赢敌方机场后点位一直不变蓝」（2026-11-21 用户复报
-        # 「没有路径点占领」，同日 14:57 实机日志 turn=3 时 90 已是
-        # belong=1 但客户端无感）。
-        # 攒进 pending，由下一次 `Mission/startTurn` 统一下发并清空；
-        # teamMove/battleFinish 仍照原样带 new_spot_change（客户端不读也
-        # 无害，幂等）。
-        pend = _BATTLE.setdefault("pending_spot_change", [])
-        for sid in changed:
-            if sid not in pend:
-                pend.append(sid)
+        # 0x181DD9D41 那一处 call），它读的是 new_spot_change；而
+        # `RequestMoveTeamHandle` / `RequestBattleFinishHandle` 都不解析归属。
+        # 2026-12-14 规格 C 节起，本函数在 Mission/endTurn（以及 endTurn 之后
+        # 才补报的迟到 teamMove）结算：
+        #   · endTurn 传 queue_pending=False —— 它当场用 change_belong1 经
+        #     RequestEndAllFriendTurnHandle → AnalysisDaySpot 把归属变化发给
+        #     客户端，不能再进 pending，否则下一次 startTurn 的 change_belong
+        #     会重复列出同一批点位（实机 turn3 同时列 90/91，90 无变化）；
+        #   · 迟到 teamMove 传默认 True —— 它的响应客户端不读归属，只能攒到
+        #     下一次 startTurn 补发（历史现场：打赢敌方机场后点位一直不变蓝，
+        #     2026-11-21 用户复报）。
+        if queue_pending:
+            pend = _BATTLE.setdefault("pending_spot_change", [])
+            for sid in changed:
+                if sid not in pend:
+                    pend.append(sid)
         print("[battle] capture settle mid=%s spots=%s" % (mid, changed), flush=True)
         _battle_settle_log("capture", mid, endpoint, changed, "-")
     return changed
@@ -1085,9 +1095,12 @@ def _surround_hits(mid, bel=None):
 
 
 def _capture_projection(mid):
-    """下一次 Mission/startTurn 先 _settle_spot_capture 后的 belong 投影（副本）。
+    """下一次 startTurn 前的 belong 投影（副本）：模拟 endTurn 先结算占领。
 
-    与 _settle_spot_capture 用同一 `_capture_candidates`；只改副本，不动账本。
+    2026-12-14 规格 C 节起，梯队占领唯一结算点是 Mission/endTurn；battleFinish
+    到下一次 startTurn 之间必然经过 endTurn，因此这里仍按
+    `_capture_candidates` 把「endTurn 将归一为 1」的点位投影进副本；只改副本，
+    不动账本。startTurn 自身不再 capture（只 flush pending + 合围）。
     """
     bel = dict(_battle_belong())
     rows_copy = [dict(r) for r in (_BATTLE.get("spot_act_info") or [])]
@@ -1099,10 +1112,12 @@ def _capture_projection(mid):
 def _note_pending_surround(mid):
     """T4：battleFinish 后**只登记**待结算的合围态势，不在本回合应用。
 
-    startTurn 的顺序是 _settle_spot_capture（驻守点 2/3→1）再 _settle_surround；
-    这里用 capture 投影后的副本算合围，因此快照与下一次 startTurn 真正会
-    结算的点位一致。**不修改任何 belong / captured_spots / 行**；不打印
-    “预测”日志，startTurn 只在对账不一致时打诊断，可信结论以 _settle_surround 为准。
+    下一次 startTurn 的顺序是「endTurn 已 capture → startTurn flush pending →
+    _settle_surround」，这里用 endTurn-capture 投影后的副本算合围，因此快照与
+    下一次 startTurn 真正会结算的点位一致。**不修改任何 belong /
+    captured_spots / 行**；不打印“预测”日志，startTurn 只在对账不一致时打
+    诊断，可信结论以 _settle_surround 为准。玩家在 battleFinish 之后又移动
+    时快照会过期（只影响这行诊断，不影响结算）。
     """
     proj_bel = _capture_projection(mid)
     enemy_hit, friendly_hit = _surround_hits(mid, proj_bel)

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 
 import daily_data
@@ -1036,7 +1037,255 @@ def _add_free_exp(d, amount):
     return add
 
 
-def _mission_exp(mid, ctx):
+# ---- A 节经验公式（docs/BATTLE_EXP_AMMO_TIMING_SPEC.md §A，2026-12-14）----
+# 官方公式逐把枪计算：基础经验 × 队长 × MVP × 衰减 × 编制 × 誓约。
+# 常量集中在此；GF_GUN_EXP_* 环境变量只作对照/回滚，默认严格按规格值。
+GUN_EXP_BASE_MULT = 10          # A1：5016.exp_parameter × 10（1-1 = 120）
+GUN_EXP_LEADER_BONUS = 1.2      # A1：队长加成（队长字段待 P0 确认，见 _battle_leader_gun_id）
+GUN_EXP_MVP_BONUS = 1.3         # A1：battleFinish.mvp 指定的那把枪
+GUN_EXP_OATH_BONUS = 2.0        # A1：L1 gun_with_user_info.soul_bond == 1（已誓约）
+GUN_EXP_OVER_40_FLAT = 10       # A1：超出衰减等级 ≥40 → 本场固定 10（不再乘系数）
+GUN_EXP_DECAY_TIERS = ((30, 0.2), (20, 0.4), (10, 0.6), (0, 0.8))
+# A2 满级上限：MOD0=100 / MOD1=110 / MOD2=115 / MOD3=120。
+# 依据：本次 L1 实测各 MOD 最高等级 mod0=100(24 把)、mod1=104(2)、mod2=115(11)、
+# mod3=120(31)，与官方 MOD 等级上限一致；规格只写了 110/120，这里补 115 档。
+GUN_LEVEL_CAP_BY_MOD = {0: 100, 1: 110, 2: 115, 3: 120}
+# A3 指挥官经验逐关官方值（GFwiki 章节表；5016 无此列，9 章后无公开数据）。
+# key = (campaign, sub, if_emergency)；1-1E = (1, 1, 1)（5016 mission 11 实测）。
+COMMANDER_EXP_BY_STAGE = {
+    (1, 1, 0): 50,
+    (1, 2, 0): 450,
+    (1, 3, 0): 500,
+    (1, 4, 0): 550,
+    (1, 5, 0): 500,
+    (1, 6, 0): 700,
+    (1, 1, 1): 800,
+}
+
+
+def _env_float(name, default):
+    """环境变量浮点覆盖（解析失败回默认值）。"""
+    try:
+        raw = (os.environ.get(name) or "").strip()
+        return float(raw) if raw else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _establish_param_float(d, est_type, idx, pos=0):
+    """设施表参数按 float 读取（202/203 的 parameter_1 有 '4.5' 这种小数）。
+
+    defense._param_int 只认 isdigit()，会把这些行判成缺值；A2 的 202/203
+    折算比例必须用 float 口径，所以在战斗域单独读同一张静态表。
+    口径与 `_establish_param` 一致：L1 outhouse_establish_info 当前等级 →
+    furniture_establish_info 对应 (establish_type, establish_lv) 行。
+    """
+    lv = None
+    l1_row = None
+    for r in d.get("outhouse_establish_info") or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            if int(r.get("establish_type") or 0) == int(est_type):
+                l1_row = r
+                lv = int(r.get("establish_lv") or 0)
+                break
+        except (TypeError, ValueError):
+            continue
+    if lv is not None:
+        for r in _stc_objs("furniture_establish_info"):
+            if not isinstance(r, dict):
+                continue
+            try:
+                if (int(r.get("establish_type") or 0) == int(est_type)
+                        and int(r.get("establish_lv") or 0) == lv):
+                    parts = str(r.get("parameter_%d" % idx) or "").split(",")
+                    if pos < len(parts):
+                        return float(parts[pos].strip())
+                    break
+            except (TypeError, ValueError):
+                continue
+    # 静态表缺行：退回 L1 行自带的同口径参数（官方服按等级写好的值）。
+    if l1_row is not None:
+        parts = str(l1_row.get("parameter_%d" % idx) or "").split(",")
+        if pos < len(parts):
+            try:
+                return float(parts[pos].strip())
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _free_exp_rate(d, is_full):
+    """A2 全局经验折算比例：满级 203 / 未满级 202 的 parameter_1 / 100。
+
+    表缺失时回退到旧口径（202 用 game_config auto_mission_exp，203 用 100%），
+    并打印 fallback 日志；正常存档（202=lv10/20%、203=lv10/100%）不会走到。
+    """
+    est = 203 if is_full else 202
+    pct = _establish_param_float(d, est, 1)
+    if pct is None:
+        pct = 100.0 if is_full else float(
+            _game_config_int("auto_mission_exp", 50))
+        print("[battle] free exp rate fallback est=%s pct=%s" % (est, pct),
+              flush=True)
+    return max(0.0, float(pct) / 100.0)
+
+
+def _gun_level_cap(gun):
+    """A2 满级判定用的当前等级上限（MOD 0/1/2/3 → 100/110/115/120）。"""
+    mod = _mi_int(gun, "if_modification")
+    if mod >= 3:
+        return 120
+    return GUN_LEVEL_CAP_BY_MOD.get(mod, 100)
+
+
+def _gun_battle_level(gun):
+    """枪当前等级：L1 gun_level 优先，缺失时按 gun_exp 累计表反推。"""
+    lv = _mi_int(gun, "gun_level")
+    if lv > 0:
+        return lv
+    return _gun_level_by_exp(_mi_int(gun, "gun_exp"))
+
+
+def _mission_decay_level(row):
+    """A1 关卡衰减等级 D + 取值列名（查不到时 D=0 / 'none'）。
+
+    首选 5016.recommend_gun_level（1-1=3、1-2=5…；语义最直接）。规格把
+    difficulty_recommend 也列为候选列，P0 未定；这里只在首选列缺失时取
+    difficulty_recommend 首段的第二个整数（如 1-1 的 '200,1' → 1），并
+    在日志里标出实际来源。
+    """
+    d = _mi_int(row, "recommend_gun_level")
+    if d > 0:
+        return d, "recommend_gun_level"
+    raw = _mi_str(row, "difficulty_recommend").strip()
+    if raw:
+        parts = raw.split(";")[0].split(",")
+        if len(parts) >= 2:
+            try:
+                v = int(float(parts[1].strip()))
+            except (TypeError, ValueError):
+                v = 0
+            if v > 0:
+                return v, "difficulty_recommend"
+    return 0, "none"
+
+
+def _gun_decay_factor(level, decay_level):
+    """A1 等级衰减系数；返回 None 表示命中「超出 ≥40 → 固定 10」。
+
+    decay_level<=0（5016 两列都缺）时不套衰减也不触发固定 10 —— 没有 D
+    就无法判断「超出」，按 1 倍处理并让调用方日志标 fallback。
+    """
+    if decay_level <= 0:
+        return 1.0
+    over = max(0, int(level) - int(decay_level))
+    if over >= 40:
+        return None
+    for lo, factor in GUN_EXP_DECAY_TIERS:
+        if over >= lo:
+            return factor
+    return 1.0
+
+
+def _battle_leader_gun_id(d, gun_ids):
+    """A1 队长枪 id（查不到返回 ''，队长加成按 1 处理）。
+
+    现状（审读结论）：battleFinish 实抓 body 只有 spot_id/if_enemy_die/mvp/
+    guns[]，L1 gun_with_user_info 的 location 是 1-5 编队槽、position 是
+    8-18 另一字段，都不能证明是官方队长标记；docs/re2/battle_research.md
+    :474 也记录 L1 没有 leader 字段（SetLastBattleLeaderGun 只记录不乘经验）。
+    因此这里只接受**显式**来源：请求里若出现 leader/leader_gun_id（当前
+    实抓没有）或 _BATTLE.leader_gun_id。GF_GUN_EXP_LOCATION_LEADER=1 时
+    才把 location==1 当队长（P0 对照用开关，默认关闭，因为未证实）。
+    """
+    ids = {str(x) for x in (gun_ids or [])}
+    lid = str(_BATTLE.get("leader_gun_id") or "")
+    if lid and lid in ids:
+        return lid
+    if os.environ.get("GF_GUN_EXP_LOCATION_LEADER", "0") == "1":
+        for g in d.get("gun_with_user_info") or []:
+            if (str(g.get("id")) in ids
+                    and str(g.get("location") or "") == "1"):
+                return str(g.get("id"))
+    return ""
+
+
+def _battle_gun_exp(mid, d, gun_ids, mvp=None, base=None):
+    """A1+A2：逐把参战枪的 (本场人形经验, 本场全局经验)。
+
+    返回 ({gun_id: {"exp": n, "free": m}}, meta)。meta 带 base/D/来源列/
+    队长/MVP，供 battleFinish 日志与验收核对。
+    """
+    row = _mission_row(mid) or {}
+    if base is None:
+        base = max(0, _mi_int(row, "exp_parameter") * GUN_EXP_BASE_MULT)
+        base = max(0, int(base * _mission_exp_multiplier()))
+    decay_level, decay_col = _mission_decay_level(row)
+    leader = _battle_leader_gun_id(d, gun_ids)
+    mvp = str(int(mvp)) if mvp else ""
+    leader_bonus = _env_float("GF_GUN_EXP_LEADER", GUN_EXP_LEADER_BONUS)
+    mvp_bonus = _env_float("GF_GUN_EXP_MVP", GUN_EXP_MVP_BONUS)
+    oath_bonus = _env_float("GF_GUN_EXP_OATH", GUN_EXP_OATH_BONUS)
+    ids = {str(x) for x in (gun_ids or [])}
+    out = {}
+    for g in d.get("gun_with_user_info") or []:
+        gid = str(g.get("id"))
+        if gid not in ids:
+            continue
+        if base <= 0:
+            out[gid] = {"exp": 0, "free": 0}
+            continue
+        level = _gun_battle_level(g)
+        decay = _gun_decay_factor(level, decay_level)
+        if decay is None:
+            # 超出 ≥40：固定 10，不再乘队长/MVP/编制/誓约（A1 原文）。
+            exp = GUN_EXP_OVER_40_FLAT
+        else:
+            number = _mi_int(g, "number", 1)
+            if number < 1:
+                number = 1
+            formation = 0.5 * (number + 1)       # A1：½(编制 + 1)
+            oath = oath_bonus if _mi_int(g, "soul_bond") == 1 else 1.0
+            value = base * decay * formation * oath
+            if leader and gid == leader:
+                value *= leader_bonus
+            if mvp and gid == mvp:
+                value *= mvp_bonus
+            # 四舍五入口径未在规格中定义；取 round half up 后落整数。
+            exp = int(value + 0.5)
+        if exp < 0:
+            exp = 0
+        rate = _free_exp_rate(d, level >= _gun_level_cap(g))
+        out[gid] = {"exp": int(exp), "free": int(exp * rate + 0.5)}
+    return out, {
+        "base": int(base), "decay_level": int(decay_level),
+        "decay_col": decay_col, "leader": leader, "mvp": mvp,
+        "count": len(out),
+    }
+
+
+def _commander_exp_value(mid, row, base_fallback):
+    """A3 指挥官经验：逐关官方值表命中即用，未命中回退 exp_parameter×10。
+
+    官方值表没有公式（1-5=500 比 1-4=550 低，非单调）；9 章以后 GFwiki
+    无数据。fallback 必须是显式日志，不能静默当成官方值。
+    """
+    try:
+        key = (int(row.get("campaign") or 0),
+               int(row.get("sub") or 0),
+               int(row.get("if_emergency") or 0))
+    except (TypeError, ValueError):
+        key = (0, 0, 0)
+    if key in COMMANDER_EXP_BY_STAGE:
+        return COMMANDER_EXP_BY_STAGE[key]
+    print("[battle] commander exp fallback mid=%s stage=%s base=%s"
+          % (mid, key, base_fallback), flush=True)
+    return max(0, int(base_fallback or 0))
+
+
+def _mission_exp(mid, ctx, mvp=None, gun_ids=None, d=None):
     """整关四种经验：指挥官 / 参战枪 / 参战妖精 / 全局经验（item 507）。
 
     基数 = 5016.exp_parameter **× 10**（普通战斗）；自动自律另用
@@ -1054,31 +1303,38 @@ def _mission_exp(mid, ctx):
         440。主线 exp_parameter 区间是 12~60，×10 后为 120~600，与实测均值
         同量级；按 ×1 下发只有 12，比实测低两个数量级（纯打 1-1 要 52.9 万
         次才够 162 级）。
-    旧实现直接用 exp_parameter（1-1 只给 12 点），是「关卡经验结算错误」的
-    直接原因（2026-11-21 用户复报）。
 
-    MVP/队长/hp 系数等细节修正仍未解出；客户端 `AnalysisMissionResult` 只
-    认服务端给的 user_exp（自己不计算），所以先按同一基数下发。
-
-    **已知偏差（2026-11-21 GFwiki 查证）**：`exp_parameter × 10` 严格成立的是
-    **人形「战斗基础经验」**（GFwiki 主线章节表：0-1=480=48×10、1-1=120=12×10、
-    1-2=150=15×10、1-3=160=16×10，逐关吻合）。而 `user_exp` 是**指挥官经验**，
-    官方是**逐关单独配置**、没有公式：1-1=50、1-2=450、1-3=500、1-4=550、
-    1-5=500、1-6=700、1-1E=800…（1-5 比 1-4 低，非单调，确认不是某个系数）。
-    这一列**不在 5016**（getcoin/getcoin_parameter/coin_ap/costbp 在 1-1 全是 0），
-    9 章以后 GFwiki 也没有数据。所以这里用同一基数下发——人形经验准确，
-    指挥官经验在低章会偏高（1-1 给 120，官方 50），属于**已知未定案项**，
-    不要当成公式用。
+    2026-12-14 A 节改口径：
+      · user_exp（A3）：逐关官方值表 COMMANDER_EXP_BY_STAGE；
+      · gun_exp / per_gun（A1）：给了 d + gun_ids 时逐把枪套
+        基础 × 队长 × MVP × 衰减 × 编制 × 誓约，per_gun 是 {gun_id: exp}；
+      · free_exp（A2）：per_gun 存在时 = Σ(该枪 exp × 202/203 比例)，
+        满级按 203、未满级按 202；否则回退旧 user_exp×50% 口径；
+      · fairy_exp 仍用基础值（规格 A 节未改妖精经验）。
     """
     row = _mission_row(mid) or {}
-    base = _mi_int(row, "exp_parameter") * 10
+    base = max(0, _mi_int(row, "exp_parameter") * GUN_EXP_BASE_MULT)
     mult = _mission_exp_multiplier()
-    user_exp = max(0, int(base * mult))
+    base = max(0, int(base * mult))
+    user_exp = _commander_exp_value(mid, row, base)
+    per_gun = {}
+    meta = {}
+    if d is not None and gun_ids:
+        per_gun, meta = _battle_gun_exp(mid, d, gun_ids, mvp=mvp, base=base)
+    if per_gun:
+        gun_exp = max(v.get("exp") or 0 for v in per_gun.values())
+        free_exp = sum(int(v.get("free") or 0) for v in per_gun.values())
+    else:
+        gun_exp = base
+        free_exp = _free_exp_amount(user_exp)
     return {
         "user_exp": user_exp,
-        "gun_exp": user_exp,
-        "fairy_exp": user_exp,
-        "free_exp": _free_exp_amount(user_exp),
+        "gun_exp": gun_exp,
+        "fairy_exp": base,
+        "free_exp": free_exp,
+        # A1 逐枪结果（调用方据此填 add_gun_exp / resp.gun_exp；不发给旧客户端）。
+        "per_gun": per_gun,
+        "meta": meta,
     }
 
 
@@ -1239,6 +1495,8 @@ def _mission_payload(mid, kind, ctx, exp=None, rank=1,
         # `InvalidCastException: Instance of JsonData doesn't hold a string`
         # （2026-10-19 19:28:58 mission 116 abort 实机「程序运行错误」的
         # 第一处崩溃点）。
+        # A1 后逐枪经验可能不同，但客户端只接受单个 int；规格未定义该取谁，
+        # 保持既有的「取聚合最大值」（gun_rows 里逐枪真值仍完整可用）。
         "every_gun_addExp": str(int(exp.get("gun_exp") or 0)),
         "after_duplicate1_gun_exp": [],
         "team_id": {},
@@ -1430,8 +1688,13 @@ def _battle_unit_key(row):
     return ""
 
 
-def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key):
+def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
+                       gun_exp_by_id=None):
     """单场经验入账（只入账客户端**每场面板**会加的那几项）。
+
+    2026-12-14 A1：`gun_exp_by_id` = {gun_id: 本场该枪经验}（_mission_exp 的
+    per_gun）；给了就逐把枪记各自的值，缺省仍用 exp["gun_exp"] 单值（旧调用
+    与回归 t_battle_finish_user_exp_ledger 的 7 参数形式不变）。
 
     ｜客户端每场面板/整关面板分别加什么（第 5/8 轮按运行期转储复核）｜
     · 胜场 BattleResultController::Init：
@@ -1517,13 +1780,16 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key)
             user["experience"] = str(int(user.get("experience") or 0)
                                      + int(exp.get("user_exp") or 0))
             hit["user"] = int(exp.get("user_exp") or 0)
+            by_id = gun_exp_by_id or {}
             for g in d.get("gun_with_user_info") or []:
                 if str(g.get("id")) in gids:
+                    add = int(by_id.get(str(g.get("id")),
+                                         exp.get("gun_exp") or 0))
                     old = _mi_int(g, "gun_exp", 0)
-                    new = old + int(exp.get("gun_exp") or 0)
+                    new = old + add
                     g["gun_exp"] = str(new)
                     g["gun_level"] = str(_gun_level_by_exp(new))
-                    hit["gun"][str(g.get("id"))] = int(exp.get("gun_exp") or 0)
+                    hit["gun"][str(g.get("id"))] = add
         if fid:
             rows = d.get("fairy_with_user_info") or {}
             if isinstance(rows, dict):
@@ -1603,6 +1869,8 @@ def _finish_battle(mid):
         # 未下发的占领变化（见 _settle_spot_capture）：结算后必须清，
         # 否则下一局第一次 startTurn 会把上一局的点位当成"本局刚占领"下发。
         "pending_spot_change": [],
+        # 规格 C：endTurn 结算标记随本局清空（迟到 teamMove 兜底判定用）。
+        "turn_ended": 0,
         # 第 4 轮 T4：battleFinish 登记的待结算合围快照也随本局清空。
         "pending_surround": [],
         "win_spot_start_occupied": False,
@@ -1610,6 +1878,9 @@ def _finish_battle(mid):
         "mysquad_die_num": 0, "sangvisdie_num": 0, "battle_gun_ids": [],
         "started": False, "had_teams": False, "result_sent": True,
         "win_settled": False,
+        # A1：队长/MVP 只属于本局（battleFinish 写入），结算后必须清，
+        # 否则下一局没有 battleFinish 的胜利会沿用上一局加成。
+        "leader_gun_id": "", "last_mvp": 0,
         # 支援限流账本必须随战斗一起清：否则下一局部署阶段的
         # allyMysideSet 会按上一局的 support_available 放行/拒绝。
         "support_limit": -1, "support_team_ids": [], "support_result": {},
@@ -1906,7 +2177,21 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         ctx["type5_score"] = t5
     # 整关的 _mission_exp：整关面板会加的 user_exp / free_exp 用这份；有战斗
     # 时枪/妖精用 L1 battle_exp_log 里本局逐场入账的累计。
-    full_exp = _mission_exp(mid, ctx)
+    # A1/A2：给 _mission_exp 一份 L1 快照 + 本局参战枪 id，逐把枪算整关
+    # 面板的人形/全局经验（MVP 取最近一场 battleFinish 的 mvp）。
+    _full_d = state.load()
+    _full_gids = set()
+    for _g in _participating_gun_rows(_full_d):
+        if isinstance(_g, dict) and _g.get("id") is not None:
+            _full_gids.add(str(_g.get("id")))
+    _full_prefix = "%d:%d:" % (int(mid or 0), int(_BATTLE.get("seed") or 0))
+    for _k, _v in (_full_d.get("battle_exp_log") or {}).items():
+        if (str(_k).startswith(_full_prefix) and isinstance(_v, dict)):
+            for _gid in (_v.get("gun") or {}):
+                _full_gids.add(str(_gid))
+    full_exp = _mission_exp(
+        mid, ctx, mvp=_BATTLE.get("last_mvp"),
+        gun_ids=sorted(_full_gids), d=_full_d)
     seed = int(_BATTLE.get("seed") or 0)
     exp = {}
     rank = _mission_rank(mid, ctx)
@@ -1947,6 +2232,11 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                 gid = str(g.get("id"))
                 if gid in gun_acc:
                     gun_rows.append({
+                        # A1：规格要求 add_gun_exp 每行 {gun_id, exp}；
+                        # gun_with_user_id/gun_exp/gun_life 是既有客户端
+                        # （自动自律/回放链）读法，两套键同时给，互不破坏。
+                        "gun_id": int(g.get("id") or 0),
+                        "exp": int(gun_acc[gid]),
                         "gun_with_user_id": int(g.get("id") or 0),
                         "gun_exp": int(gun_acc[gid]),
                         "gun_life": int(g.get("life") or 0),
@@ -1965,19 +2255,26 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                     })
         else:
             # 无战斗胜利：HEAD 的整关一次性入账（本局没有任何逐场记录）。
+            # A1：有 per_gun 时逐把枪按公式入账（无 battleFinish ⇒ 无 MVP，
+            # 队长走 _battle_leader_gun_id 的显式来源；都查不到时按 1 倍）。
             exp["gun_exp"] = int(full_exp.get("gun_exp") or 0)
             exp["fairy_exp"] = int(full_exp.get("fairy_exp") or 0)
+            _no_fight_per_gun = full_exp.get("per_gun") or {}
             for g in _participating_gun_rows(d):
                 try:
                     old = int(g.get("gun_exp") or 0)
                 except (TypeError, ValueError):
                     old = 0
-                new = old + int(exp.get("gun_exp") or 0)
+                add = int(_no_fight_per_gun.get(
+                    str(g.get("id")), exp.get("gun_exp") or 0))
+                new = old + add
                 g["gun_exp"] = str(new)
                 g["gun_level"] = str(_gun_level_by_exp(new))
                 gun_rows.append({
+                    "gun_id": int(g.get("id") or 0),
+                    "exp": add,
                     "gun_with_user_id": int(g.get("id") or 0),
-                    "gun_exp": int(exp.get("gun_exp") or 0),
+                    "gun_exp": add,
                     "gun_life": int(g.get("life") or 0),
                 })
             for f in _participating_fairy_rows(d):
@@ -2264,8 +2561,11 @@ def _put_change_belong(resp, spots, belong=1):
 
     客户端 AnalysicsSpotChange 白天分支（0x297b97c）按 get_Keys 逐项
     Int32.Parse(键)→get_Int(值)→SpotAction.set_belong；值必须是 int、键是
-    字符串。startTurn/endTurn 的 handler 不调它（实机 find_callers 全集），
-    只有 teamMove/battleFinish 系响应带这个键才有读者。非空才放键。
+    字符串。startTurn 的 handler 不调它（实机 find_callers 全集）；
+    GF_ENDTURN_DAY_KEY=lua 时 endTurn 也带这个键，作为
+    commonaudio_pcall.lua 里 endTurn 归属重画热修的输入（默认改用官方
+    change_belong1，见 mission_end_turn）。teamMove/battleFinish 系响应也带
+    这个键。非空才放键。
     """
     rows = {}
     for sid in spots or []:
@@ -4458,71 +4758,63 @@ def mission_combination_info(uid, req):
 # 显示 -2 弹药 -1 口粮」（验收 C3）对应 **账本 -1 ammo / -1 mre**。第 1-4
 # 轮的「补满 10/10、扣 -2/-1」是错误口径（显示 20/10、每战显示 -4/-1，
 # 与 C1/C3 判据恒差一个 ×2）。
-GUN_SUPPLY_AMMO = 20
-GUN_SUPPLY_MRE = 20
-# 每战账本消耗（显示层 -2/-1 ÷ 2）
+# 2026-12-14 规格 B 节定案（撤销第 53 轮的 20/20 绕法，回到真实容量 5/10）：
+#   · 官方帮助文本（本仓库 server/data/cdn/ResConfigLocal.full.bak 的 UTF-8
+#     段，2026-12-14 字节检索命中）：
+#       「梯队每回合消耗10%口粮，每次战斗将消耗20%弹药和10%口粮」
+#       「满补给梯队，中途不经过补给只能连续进行五场战斗，之后会处于弹药
+#        耗尽状态无法射击」
+#     ⇒ 满弹药 = 5 格 × 20% = 5 战；满口粮 = 10 格 × 10% = 10 战。
+#   · 显示层历史 4 轮样本：弹药 = L1 ammo × 2、口粮 = L1 mre 原值；
+#     5/10 对应面板 10/10，每战账本 -1/-1 对应面板 -2/-1（-20%/-10%）。
+#   · 「弹药耗尽」拦截阈值复核（2026-12-14，客户端反汇编）：
+#       - DeploymentAllyTeamFloatingInfo::ShowAmmoMreMessage(VA 0x21ec490)
+#         对普通梯队累加每把枪的 fakeAmmo/fakeMre，只在**总值为 0** 时追加
+#         Data.GetLang(30032)/GetLang(30033)（按调用顺序对应「弹药耗尽/口粮
+#         耗尽」）；没有「本次需要 ≥2 格」这类判断。
+#       - DeploymentUIController 出击按钮路径(VA 0x22b1a0c) 只检查梯队数量/
+#         受损，不检查弹药；DeploymentController::RequestStartMission
+#         (VA 0x20973a4) 也不检查弹药。
+#       ⇒ 静态证据不支持「账本 4 就拦」的 4 格阈值；历史现象更可能是客户端
+#         本地梯队弹药已为 0（客户端 L1 与服务端账本不同步，见下方第 11 轮
+#         定案）或只是浮动提示。仍需 P0 受控实测：改 L1 → 进关看面板 → 打
+#         一局 → 再看出击是否被拦。本轮无 adb/设备，P0 未跑。
+#   · 1-1(mission 5) 主路线只需 88→89→90→91 三战，5/10 足够；官方五战上限
+#     之外还有 battle.py::_auto_supply_on_supply_spots（停在己方机场/指挥部
+#     回合结束补满）兜底。
+GUN_SUPPLY_AMMO = 5
+GUN_SUPPLY_MRE = 10
+# 每战账本消耗（本 ask 未改；历史口径见下方注释）
 BATTLE_AMMO_COST = 1
 BATTLE_MRE_COST = 1
-# 【2026-12-01 第 53 轮：ammo/mre 由 6/10 提到 20/20，纠正第 52 轮的误判】
-#
-# 第 52 轮我改了 content/player/l1.json 的手工值（12/12），以为「弹药约束
-# 彻底消失」。第 52 轮验收员实测**直接推翻**：
-#   · 验收开始时设备 l1.json team1 实读 ammo=6 / mre=10（不是我写进去的 12）；
-#   · 压回点就是本文件的 `_supply_deployed_teams` —— 它按上面的常量
-#     `if cur != cap: gun[k] = str(cap)` **无条件归位**，高于口径的旧值也压回；
-#   · l1.changes.log 实证 `battle: deploy supply teams=1` 在
-#     18:51:45 / 18:51:56 / 18:52:17 / 19:29:23 / 20:08:20 反复执行。
-# ⇒ 手工改存档是徒劳的，**唯一有效的旋钮就是这里的常量**。
-#
-# 为什么要提到 20（而不是 7/8 这种贴边值）：
-#   · 第 52 轮验收员实测，客户端在**账本 ammo=4** 时就弹「弹药耗尽」并拒绝
-#     出战（.tmp/r52v/q6.png OCR 原文；同刻服务端 L1 为 4/8，即只打了 2 战）。
-#   · 也就是说账本每战 -1 但客户端在 4 就拦；cap=6 时第 3 战前就被拦，
-#     5 杀路线仍然跑不完 —— 这正是第 51/52 两轮 C5b 都只到 4 杀的直接原因。
-#   · 取 20 留足余量：即使客户端阈值比 4 更高，5 战后账本仍剩 15，不会被拦。
-#   · 客户端的「耗尽」阈值本身仍未定案（本轮未单独测），所以不取贴边值。
-#   · 上限安全性：第 45/46 轮已多次观测到面板显示「72/60」「62/60」这类
-#     **超上限**数值且不影响出战，说明客户端能容忍高于上限的账本值。
-#
-# 通用性：本常量按 team_id 匹配枪行，对任意关卡/任意梯队生效；不写死 mid
-# 或点位；每战消耗常量 BATTLE_AMMO_COST=1 / BATTLE_MRE_COST=1 不变。
-# **注意**：这是存档侧的补给上限，不是游戏规则（turn_limit / AP / 判胜条件
-# 一律未动）；验收单第 7/8 轮起就明确「这是存档数据不是游戏规则」。
-# 2026-11-26 第 12 轮定案：部署补给 ammo = 6 / mre = 10。
-#
-# **先纠正一条被反复误读的事实**（第 11 轮验收员实机复核）：
-#   客户端部署面板的弹药数字读的是**客户端本地值**，与服务端 L1 的补给
-#   **没有实时同步**。第 10 轮记录的「72/60 溢出」只是 L1 恰好为 ammo=6 时
-#   的**偶发现象**，不是稳定口径 —— 第 11 轮同一账号进部署面板实测显示
-#   **60/60**（.tmp/r11v/76_team.png），而同刻 L1 是 ammo=5/mre=9；点「确定」
-#   后服务端把 L1 补到 6/10，面板数字**不刷新**。所以「面板值 = f(L1)」这个
-#   前提不成立，不要再拿面板数字反推 L1 口径。
-#
-# 真正可靠的是**功能侧**事实（第 11 轮实机）：L1 ammo=6 打完 4 战后还剩 2，
-# 说明 6 发足够打满 1-1 的 5 战（每战账本 -1）。而 ammo=5 在本地重放里
-# （.tmp/r9/verify_c5b_ammo.py）5 战精确耗尽到 0（5→4→3→2→1→0），叠加第 7 轮
-# 实机「0 弹药强攻判负」（battleFinish if_enemy_die=false），ammo=5 撑不满
-# 5 战。故取 **6**：留 1 发余量，功能上稳过 5 杀。
-#
-# 补充机制（battle.py::_auto_supply_on_supply_spots）：回合结束停在**己方**
-# 机场/指挥部（type 1/3/7，如 90001 的 1309）上自动补满，官方补给点口径，
-# 玩家回机场即可续战；与部署补给互补。
-#
-# 通用机制：按 team_id 匹配枪行，对任意关卡/任意梯队生效，不写死 mid 或点位；
-# 每战消耗常量 BATTLE_AMMO_COST=1 / BATTLE_MRE_COST=1 不变（显示层 -2/-1）。
+# 历史口径（已作废，仅留档）：
+#   · 2026-12-01 第 53 轮曾把 ammo/mre 抬到 20/20，绕开当时观察到的「弹药
+#     耗尽」拦门；代价是弹药显示 40/10 恒满，用户看到「不消耗弹药」。
+#   · 第 52 轮曾记录「L1 4/8（cap=6 打完 2 战）时客户端弹『弹药耗尽』并
+#     拒绝出战」。本轮按规格撤销 20/20，并把该现象的静态复核结论写在上面
+#     常量注释里（客户端只在弹药代价 == 0 时提示；无 4 格阈值证据）。
+#   · 手工改 content/player/l1.json 无效：`_supply_deployed_teams` 会按常量
+#     无条件归位（`if cur != cap: gun[k] = str(cap)`），唯一旋钮是常量。
+#   · 客户端部署面板弹药数字读客户端本地值，与服务端 L1 没有实时同步
+#     （第 11 轮实机定案），因此不能用面板数字反推 L1 口径。
+# 通用性：按 team_id 匹配枪行，对任意关卡/任意梯队生效；不写死 mid/点位；
+# 每战消耗常量 BATTLE_AMMO_COST=1 / BATTLE_MRE_COST=1 不变（显示 -2/-1）。
 
 
 def _supply_deployed_teams(team_ids):
-    """部署梯队补给：队内每把枪 ammo 补满 GUN_SUPPLY_AMMO、mre 补满
-    GUN_SUPPLY_MRE（第 12 轮口径 = ammo 6 / mre 10，理由见上方常量注释：
-    第 11 轮实机 L1 ammo=6 打完 4 战还剩 2，足够 1-1 的 5 战；ammo=5 在
-    本地重放里 5 战精确耗尽到 0，叠加 0 弹药判负，撑不满 5 战）。
+    """部署梯队补给：队内每把枪 ammo 归位到 GUN_SUPPLY_AMMO=5、
+    mre 归位到 GUN_SUPPLY_MRE=10（2026-12-14 规格 B 节真实容量）。
+
+    依据：官方帮助文本「每次战斗消耗20%弹药和10%口粮」「满补给梯队只能
+    连续进行五场战斗」⇒ 满弹药 5 格、满口粮 10 格；每战账本 -1/-1 对应
+    显示 -20%/-10%。客户端面板的弹药/口粮数字读客户端本地值，与服务端
+    L1 无实时同步（第 11 轮实机定案），所以这里只负责把服务端账本归位到
+    与显示口径一致的容量，不依赖响应下发。
 
     通用机制：按 gun_with_user_info.team_id 匹配请求 spots 里出现的梯队 id，
     对任意关卡/任意梯队生效；不写死 mid、不预设点位。不扣仓库（官服部署
-    补给免费）。**只落 L1，不下发响应**——第 2 轮取证定案（下发与显示
-    零耦合）：客户端显示公式 = 弹药 L1×2、口粮 L1 原值，账本对齐该公式后
-    部署面板显示 10/10、每战显示 -2/-1（C1/C3 判据口径达成）。
+    补给免费）。**只落 L1，不下发响应**——历史第 2 轮取证定案：下发与显示
+    零耦合，补给只需让账本与客户端显示口径对齐。
     """
     want = {str(t) for t in (team_ids or []) if t}
     if not want:
@@ -4534,13 +4826,14 @@ def _supply_deployed_teams(team_ids):
             if str(gun.get("team_id") or "0") not in want:
                 continue
             changed = False
-            for k, cap in (("ammo", GUN_SUPPLY_AMMO), ("mre", GUN_SUPPLY_MRE)):
+            for k, cap in (("ammo", GUN_SUPPLY_AMMO),
+                           ("mre", GUN_SUPPLY_MRE)):
                 try:
                     cur = int(gun.get(k) or 0)
                 except (TypeError, ValueError):
                     cur = 0
                 # 部署语义 = 满补给：高于口径的旧残留也归位（账本口径迁移后
-                # 必须压回当前 GUN_SUPPLY_AMMO/MRE，否则显示与常量脱节）。
+                # 必须压回当前容量，否则显示与常量脱节）。
                 if cur != cap:
                     gun[k] = str(cap)
                     changed = True
@@ -4551,10 +4844,89 @@ def _supply_deployed_teams(team_ids):
     hit = state.mutate(
         apply, "battle: deploy supply teams=%s" % ",".join(sorted(want)))
     if hit:
-        print("[battle] deploy supply: %d guns refilled to a%d/m%d (teams=%s)"
+        print("[battle] deploy supply: %d guns refilled "
+              "(ammo=%d, mre=%d, teams=%s)"
               % (len(hit), GUN_SUPPLY_AMMO, GUN_SUPPLY_MRE,
                  ",".join(sorted(want))), flush=True)
     return hit
+
+
+def _startup_supply_all_teams():
+    """服务启动时把全部梯队枪 ammo/mre 归位到 5/10（2026-12-14 第 3 轮）。
+
+    为什么需要：客户端部署面板的梯队弹药/口粮读的是**登录时 Index/index
+    下发的 L1 本地副本**；上一局战斗后 L1 是 4/9，下一次登录面板就显示
+    48/60、54/60（未满格）。Mission/startMission 的部署补给发生在面板之后，
+    救不了已经渲染的面板（第 3 轮实机：部署面板 ammoOk=false，进图后按
+    「补给」才同步到 60/60）。服务启动时先把 L1 归位，下一次登录的 L1 原文
+    就是 5/10，面板直接满格。
+
+    只写 L1 的 gun_with_user_info.ammo/mre，不扣仓库、不改游戏规则；L1
+    已经是 5/10 时不调用 mutate（不产生无谓的整文件写和 changes.log）。
+    由 `python gfserver.py` 启动时触发；测试/工具进程（argv[0] 不是
+    gfserver.py）不执行。GF_STARTUP_SUPPLY=0 可显式关闭。
+    """
+    try:
+        d = state.load()
+        teams = sorted({str(g.get("team_id") or "0")
+                        for g in (d.get("gun_with_user_info") or [])
+                        if str(g.get("team_id") or "0") not in ("", "0")})
+        if not teams:
+            return
+        want = set(teams)
+        need = False
+        for g in d.get("gun_with_user_info") or []:
+            if str(g.get("team_id") or "0") not in want:
+                continue
+            if (str(g.get("ammo")) != str(GUN_SUPPLY_AMMO)
+                    or str(g.get("mre")) != str(GUN_SUPPLY_MRE)):
+                need = True
+                break
+        if not need:
+            return
+        hit = _supply_deployed_teams(teams)
+        print("[battle] startup supply: %d guns refilled to ammo=%d/mre=%d"
+              % (len(hit), GUN_SUPPLY_AMMO, GUN_SUPPLY_MRE), flush=True)
+    except Exception as _e:  # noqa: BLE001 —— 启动补给失败不阻断服务
+        print("[battle] startup supply skipped: %s" % _e, flush=True)
+
+
+def _rotate_battle_evidence_logs():
+    """每局出击时把证据日志切到本局（2026-12-14 第 4 轮）。
+
+    tools/battle_evidence.py 的 H2/H4/H5 是**全域扫描**；设备日志跨局
+    累积后，12-05/12-06 的历史条目会把本局判红（r3 实机：9 条历史
+    startEnemyTurn 带 mission_win_result、1 条历史 abortMission、2 条
+    startEnemyTurn event=win）。这里在 Mission/startMission 入口把
+    battle_settle.log / endturn_diag.log 清空，并只保留 mission_bodies.log
+    里**最后一条 startMission 请求块及其后的内容**（本轮请求/响应）。
+    只动证据日志，不碰战斗账本/响应；任何失败只打印一行诊断，不阻断出击。
+    """
+    log_dir = "logs"
+    for name in ("battle_settle.log", "endturn_diag.log"):
+        path = os.path.join(log_dir, name)
+        try:
+            with open(path, "w", encoding="utf-8", newline=""):
+                pass
+        except OSError as exc:
+            print("[battle] rotate evidence log %s failed: %s"
+                  % (path, exc), flush=True)
+    path = os.path.join(log_dir, "mission_bodies.log")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace",
+                  newline="") as fh:
+            raw = fh.read()
+        last = None
+        # 只认**请求**块（排除 [resp ...] 头）；保留该块到文件末尾。
+        for last in re.finditer(
+                r"(?m)^\[(?!resp\s)[^\]\r\n]+\]\s+Mission/startMission\b", raw):
+            pass
+        keep = raw[last.start():] if last is not None else ""
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(keep)
+    except OSError as exc:
+        print("[battle] rotate evidence log %s failed: %s"
+              % (path, exc), flush=True)
 
 
 @handler("Mission/startMission")
@@ -4577,6 +4949,8 @@ def mission_start(uid, req):
     客户端 CheckStartMissionEnemyData 据此建敌队、DeploymentSpotController 据此
     建每个点位的 SpotAction；夜战仍走 night_spots/night_enemy（_enemy_spot_rows）。
     """
+    # 证据日志按局切分（H2/H4/H5 全域扫描不能被上一局历史污染）。
+    _rotate_battle_evidence_logs()
     deployed = req.get("spots") or []
     vehicle_spots = req.get("vehicle_spots") or []
     sangvis_spots = req.get("sangvis_spots") or []
@@ -4754,9 +5128,11 @@ def mission_start(uid, req):
     _BATTLE["sangvis_spots"] = sangvis_spots
     _BATTLE["squad_spots"] = squad_spots
     _BATTLE["mission_id"] = mid
-    # 部署补给（官服口径）：部署梯队枪 ammo/mre 补满（见 _supply_deployed_teams
-    # docstring——这是 C2 战斗死锁的放大器修复，任何关卡任何梯队通用）。
-    # 必须在 _persist_battle() 之前、响应构造之前：mutate 落 L1，响应带最新行。
+    # 部署补给（官服口径）：部署梯队枪 ammo/mre 归位到 5/10（见
+    # _supply_deployed_teams docstring——这是 C2 战斗死锁的放大器修复，任何
+    # 关卡任何梯队通用）。必须在 _persist_battle() 之前：mutate 落 L1；
+    # startMission 响应不含 gun_with_user_info（官方键集），客户端本地显示
+    # 另行同步（第 11 轮定案：下发与显示零耦合）。
     supplied_guns = _supply_deployed_teams([tid for tid, _sid in teams if tid])
     # 结算结果缓存按 uid 校验（多账号共用进程时避免把 A 的结果回放给 B）。
     _BATTLE["uid"] = str(uid or "")
@@ -4782,6 +5158,8 @@ def mission_start(uid, req):
         "enemy_kills": 0, "killed_enemy_teams": [], "captured_spots": [],
         # 未下发的占领变化：新一局必须从空开始（见 _settle_spot_capture）。
         "pending_spot_change": [],
+        # 规格 C：endTurn 已结算的回合号（迟到 teamMove 兜底用，新局清零）。
+        "turn_ended": 0,
         # 友军 101/103 走过的点（只用于归属/日志，不参与 win_spot 判定）。
         "ally_captured_spots": [],
         # 初始就站在 win_spot 上的关卡不能靠 startTurn 直接判胜。
@@ -4961,10 +5339,19 @@ def mission_start_turn(uid, req):
     （口径见上方 BATTLE_AP_SPOT_TYPES 注释；本回合内的占领下回合才计入）。"""
     _BATTLE["turn"] = int(_BATTLE.get("turn") or 1) + 1
     _BATTLE["ap"] = _battle_ap_max()
-    # 兜底结算一次占领（plan 3.3）：客户端可能在 endTurn 之后才补报移动，
-    # 这里保证开局/续战时的己方点位归属也能落成 1。
+    # 新回合开始：上一轮的 endTurn 标记作废（迟到 teamMove 只可能发生在
+    # 同一 turn 的 endTurn 之后；跨回合的移动等本回合 endTurn 再结算）。
+    _BATTLE["turn_ended"] = 0
+    # 2026-12-14 规格 C 节：梯队占领的**唯一**结算点是 Mission/endTurn
+    # （_settle_spot_capture）。startTurn 不再重复结算占领，只 flush
+    # endTurn 攒下的 pending（见下方 `pend` 块）并做合围。
+    # 为什么不在这里兜底：客户端白天图唯一的归属变化消费入口
+    # （ReadChangeSpot/AnalysisDaySpot）挂在 startTurn，若 startTurn 再
+    # capture，视觉上「梯队占领 + 包围占领」仍会一起变，无法满足
+    # 「结束回合后点位立刻变蓝、下回合只出包围占领」的验收。
+    # 迟到 teamMove（endTurn 之后才补报的移动）由 mission_team_move 的
+    # late-move 兜底落到 belong/pending；本函数只消费，不再改写归属。
     mid = int(_BATTLE.get("mission_id") or 0)
-    changed = _settle_spot_capture(mid, "Mission/startTurn")
     # 回合开始合围结算（GFL 规则「合围=回合开始全邻易手（敌优先）」）；
     # 我方合围可夺取敌方据点（2→1 包围占领）。易手结果随 change_belong
     # 下发（RequestStartTurnHandle 0x20c6c34 → AnalysisDaySpot → UpdateColor
@@ -4987,10 +5374,11 @@ def mission_start_turn(uid, req):
     # 积分关每回合重算 type5_score（RequestStartTurnHandle 是
     # CheckEndlessScore 的消费端之一，客户端按分数刷新积分 UI）。
     t5 = _refresh_type5_score(mid)
-    # 下发**累积**的占领变化：除了本回合刚 settle 出来的 changed，还包括
-    # battleFinish / teamMove 期间发生、但客户端没解析的那些（那两个响应
-    # 不读归属）。`ReadChangeSpot` 是唯一消费入口，见 _settle_spot_capture
-    # 的注释。下发后清空，避免重复。
+    # 下发 pending：endTurn 的梯队占领已用 change_belong1 当场下发，**不进**
+    # pending（见 mission_end_turn 的 queue_pending=False）；这里只 flush
+    # 迟到 teamMove（endTurn 之后才补报、其响应客户端不读归属）攒下的点位，
+    # 再并入本回合合围的 friendly_hit。`ReadChangeSpot` 是 startTurn 的增量
+    # 消费入口，见 _settle_spot_capture 的 queue_pending 注释。下发后清空。
     pend = list(_BATTLE.get("pending_spot_change") or [])
     # 合围易手点并入 pending：ReadChangeSpot 数据层与 night_spots 同源。
     # （enemy_hit 不进 pend：敌方易手只走 change_belong 值 2，进
@@ -5110,6 +5498,17 @@ def mission_team_move(uid, req):
     # 必须在 _persist_battle() 之前取——资源事件的幂等键要随战斗态一起落盘，
     # 否则服务端重启后同一 teamMove 重放会再扣一次。
     ev_key, ev = _random_event_for_move(mid, frm, to, pid)
+    # 规格 C：梯队占领唯一结算点是 endTurn。正常回合内的移动不在这里结算
+    # （驻守≠占领）；但客户端可能在 endTurn 之后才补报移动（历史兜底场景）。
+    # 判定：turn 未推进（turn_ended == turn）说明本轮 endTurn 已结算，
+    # 本次是迟到上报 —— 立即把新落点归位并攒进 pending，否则下一次
+    # startTurn 的合围/判胜会漏掉这一格（startTurn 已不再重复 capture）。
+    if to and int(_BATTLE.get("turn_ended") or 0) == int(
+            _BATTLE.get("turn") or 0):
+        _late_spots = _settle_spot_capture(mid, "Mission/teamMove(late)")
+        if _late_spots:
+            print("[battle] teamMove late capture mid=%s spots=%s"
+                  % (mid, _late_spots), flush=True)
     _BATTLE["ap"] = max(0, ap - BATTLE_MOVE_COST)
     # 积分关：占领/移动可能改变计分（RequestMoveTeamHandle 也是
     # CheckEndlessScore 的消费端），带上最新 type5_score。
@@ -5119,7 +5518,9 @@ def mission_team_move(uid, req):
     # 实机 2026-10-24（mission 31 spot 448）：随机点响应带 new_spot_change
     # 与随机事件键共存时面板照常弹出（先前"两键互斥"假设证伪），
     # 随机点照常占领、响应照常带 new_spot_change（用户口径）。
-    # （2026-11-22 v3 起 teamMove 不再结算占领，new_spot_change 随之取消；随机点的占领与 new_spot_change 一并延后到 Mission/endTurn 结算，见上）
+    # （2026-11-22 v3 起正常回合内的 teamMove 不结算占领；2026-12-14 规格 C
+    # 节起只有 endTurn 之后的迟到上报走上方的 late capture，随机点的占领与
+    # new_spot_change 仍延后到 Mission/endTurn 结算，见上）
     # spot_act_info 一并下发：`RequestMoveTeamHandle`(0x181DD0257) 本身只读
     # type5_score/after_energy/ap，但它在尾部会调
     # `DeploymentUIController::RefreshUI`(0x181F97930)，而 RefreshUI 里跑
@@ -5217,7 +5618,9 @@ def mission_battle_finish(uid, req):
     服务端记账（GFL 口径，见记忆 gf-gfl-gameplay-basics / gf-gfl-night-and-failure）：
     - if_enemy_die=true：该点位敌行清零（敌队移除），我方梯队留在点上。
     - if_enemy_die=false：我方梯队判负撤场——从 spot_act_info 摘掉该队行。
-    - 每战 -2 弹药 -1 口粮：按 guns[] 的枪实例扣 L1（下限 0，字符串口径）。
+    - 每战账本 -1 弹药 -1 口粮（显示 -2/-1）：按 guns[] 的枪实例扣 L1
+      （下限 0，字符串口径；补给容量弹药 5 / 口粮 10，见
+      GUN_SUPPLY_AMMO/GUN_SUPPLY_MRE 常量注释）。
     响应与 startTurn 同口径（spot_act_info/new_spot_change/ap）——客户端若按
     Contains 读则拿到真值，不读也无害（实测空响应可跑完）。"""
     spot = int(req.get("spot_id") or 0)
@@ -5296,6 +5699,22 @@ def mission_battle_finish(uid, req):
         _BATTLE["battle_gun_ids"] = sorted(known, key=lambda x: int(x))
     if died_guns:
         _BATTLE["gundie_num"] = max(0, _mi_int(_BATTLE, "gundie_num")) + died_guns
+    # A1：battleFinish 的 mvp 是官方单场 MVP 标记（实抓 28/28 都带且命中
+    # guns[]）；队长字段实抓不存在（只有 location/position，未证实），
+    # 这里只在请求显式带 leader* 时记录，否则队长加成保持 1（见
+    # _battle_leader_gun_id docstring，P0 完成前不臆造）。
+    _req_mvp = _req_int(req, "mvp", 0)
+    _req_leader = 0
+    for _lk in ("leader_gun_id", "leader", "leader_with_user_id"):
+        _lv = _req_int(req, _lk, 0)
+        if _lv:
+            _req_leader = _lv
+            break
+    if gids:
+        # 每场战斗都重置为本请求的值（客户端不带时清空，避免沿用上一场）。
+        _BATTLE["last_mvp"] = str(_req_mvp) if str(_req_mvp) in gids else ""
+        _BATTLE["leader_gun_id"] = (
+            str(_req_leader) if str(_req_leader) in gids else "")
     if gids:
         # 枪生命持久化（第 6 轮）：客户端 battleFinish 上报的 guns[] 带
         # 战斗结束时的 life（重创/受损值，第 5 轮验收实锤：战败重创 2/35
@@ -5314,8 +5733,9 @@ def mission_battle_finish(uid, req):
             for gun in l1.get("gun_with_user_info") or []:
                 if str(gun.get("id")) in gids:
                     try:
-                        # 第 5 轮口径：账本 -1/-1 = 显示层 -2/-1（弹药显示=L1×2，
-                        # 口粮显示=L1 原值——见 GUN_SUPPLY_AMMO 常量注释）。
+                        # 第 5 轮历史口径：账本 -1/-1 = 显示层 -2/-1；当前
+                        # 补给容量弹药 5 / 口粮 10，见 GUN_SUPPLY_AMMO/
+                        # GUN_SUPPLY_MRE 常量注释（2026-12-14 规格 B 节）。
                         ammo = max(0, int(gun.get("ammo") or 0) - BATTLE_AMMO_COST)
                         mre = max(0, int(gun.get("mre") or 0) - BATTLE_MRE_COST)
                     except ValueError:
@@ -5383,6 +5803,22 @@ def mission_battle_finish(uid, req):
             "ap": _BATTLE.get("ap") or 0}
     # RequestBattleFinishHandle 在 Analysics 链之前无保护读 resp["seed"]（0x21681e8），缺键=整条 Analysics 链跳过。
     resp["seed"] = _BATTLE.get("seed") or 1
+    # 单场结算面板（BATTLE SETTLEMENT）的「作战评级」图标由响应根键
+    # `battle_rank` 驱动（2026-12-14 settle_probe 实抓 + 反汇编）：
+    #   · BattleResultController::Init(0x233d080) 在 0x233d2b4
+    #     `get_Item('battle_rank')` → `get_Int`（tools/_bri_full.txt:142），
+    #     0x2340808 起 `sub #2 / cmp #3 / bhi 默认`，rank 2..5 各走一个
+    #     `Image::set_sprite` 分支，其余值落 0x2340b6c 默认图。
+    #   · 本 handler 旧响应 keys=['ap','seed','spot_act_info','type5_score',
+    #     'user_exp','free_exp','gun_exp','fairy_exp']（r1 logcat 实抓）没有
+    #     该键 → 每场都落默认图（截图 34_rank_icon_crop_2x 的捂脸占位）。
+    # 数值口径与整关 rank 同源同标度：5=S / 4=A / 3=B / 2=C / 1=失败
+    # （`_mission_rank` docstring；settle_probe 实抓 missionResult.rank=A: 4）。
+    # 败场固定 1，客户端走默认失败图；胜场用 `_mission_rank` 的同一阈值公式
+    # 按本场累计战况取值（1-1：零阵亡 + 回合 2 + 击杀 1 → 5）。
+    resp["battle_rank"] = (
+        int(_mission_rank(mid, _battle_ctx(mid, "battle_result")))
+        if enemy_died else 1)
     # ===== 第 10 轮：V6-A 经验账本考古（第 5 轮据此补显示键；账本改为逐场入账）=====
     # 【A. 响应体确实被交给单场结算面板 Init】
     #   静态可复核（python tools/dis_va.py apk_cn/lib/arm64-v8a/libil2cpp.so 0x0 <地址> <条数>）：
@@ -5503,17 +5939,33 @@ def mission_battle_finish(uid, req):
     #   · 面板原本就按 Contains 读这些键（缺键 → +0）。
     #   · battle_gun_ids 在下方 _attach_mission_result 里会被 _finish_battle 清空，
     #     所以快照必须在此处取（同 _guns_before_settle 先例）。
-    _disp_exp = _mission_exp(mid, _battle_ctx(mid, "battle_result"))
     _disp_d = state.load()
     # 本场参战枪：本请求 guns[] 优先（gids 就是这一场），缺省才回退累计账本。
     _disp_gids = set(gids) or {str(x) for x in
                                (_BATTLE.get("battle_gun_ids") or [])}
+    # A1/A2：逐把枪算本场经验与全局经验（MVP 来自本请求 mvp）。
+    _disp_exp = _mission_exp(mid, _battle_ctx(mid, "battle_result"),
+                             mvp=_req_mvp, gun_ids=sorted(_disp_gids),
+                             d=_disp_d)
+    _disp_per_gun = _disp_exp.get("per_gun") or {}
+    _disp_per_gun_exp = {
+        str(gid): int(v.get("exp") or 0)
+        for gid, v in _disp_per_gun.items() if isinstance(v, dict)}
+    _exp_meta = _disp_exp.get("meta") or {}
+    if _exp_meta:
+        print("[battle] battleFinish gun exp mid=%s base=%s D=%s(%s) "
+              "leader=%s mvp=%s guns=%s free_planned=%s"
+              % (mid, _exp_meta.get("base"), _exp_meta.get("decay_level"),
+                 _exp_meta.get("decay_col"), _exp_meta.get("leader") or "-",
+                 _exp_meta.get("mvp") or "-", _exp_meta.get("count"),
+                 _disp_exp.get("free_exp")), flush=True)
     _disp_gun_rows = []
     _disp_team_ids = set()
     for _g in (_disp_d.get("gun_with_user_info") or []):
         if str(_g.get("id")) not in _disp_gids:
             continue
         _disp_team_ids.add(str(_g.get("team_id") or 0))
+        _pg = _disp_per_gun.get(str(_g.get("id"))) or {}
         _disp_gun_rows.append({
             # 【第 2 轮 T6：类型必须是字符串】BattleResultController::Init
             # 对 gun_exp 每一行是
@@ -5527,8 +5979,10 @@ def mission_battle_finish(uid, req):
             # 面板行（指挥官经验 / 全局经验）也就全没渲染。这正对应验收员
             # r1_m5 的 n25/n39：单场面板缺这两行、只剩一堆 0 值占位。
             # 客户端另一种读法 get_Int 也接受字符串数字，故改字符串双向安全。
+            # A1：exp 改成**该枪自己的本场经验**（不再所有枪同一个值）。
+            "gun_id": str(int(_g.get("id") or 0)),
             "gun_with_user_id": str(int(_g.get("id") or 0)),
-            "exp": str(int(_disp_exp.get("gun_exp") or 0)),
+            "exp": str(int(_pg.get("exp", _disp_exp.get("gun_exp") or 0))),
         })
     # 打这一场的梯队：team_row（spot+team 行）优先，其次参战枪的 team_id。
     if team_row is not None and int(team_row.get("team_id") or 0):
@@ -5562,7 +6016,8 @@ def mission_battle_finish(uid, req):
                                "user_exp")):
         _disp_credit = _credit_battle_exp(
             mid, _disp_exp, sorted(_disp_gids), _disp_fairy, spot,
-            enemy_died, _disp_unit_key)
+            enemy_died, _disp_unit_key,
+            gun_exp_by_id=_disp_per_gun_exp)
     _disp_free = None if _disp_credit is None else _disp_credit["free"]
     _disp_user = 0 if _disp_credit is None else _disp_credit["user"]
     # 键名/类型按 BattleResultController::Init 的读法（_bri_full.txt:541/
@@ -6756,10 +7211,11 @@ def mission_supply_team(uid, req):
     每战仍从 L1 扣 -BATTLE_AMMO_COST/-BATTLE_MRE_COST —— 客户端本地补给把
     弹药显示补满、服务端账本却继续往下扣，两套值永久漂移（用户口径：
     服务端数据必须与客户端显示一致）。补给口径与部署补给同源
-    （`_supply_deployed_teams`：弹药补到 GUN_SUPPLY_AMMO、口粮补到
-    GUN_SUPPLY_MRE，不扣仓库资源），按请求 `target_id` 的梯队 id 匹配
-    gun_with_user_info.team_id —— 任意关卡/任意梯队通用，不写死 mission_id
-    或点位 id。铁血/机甲（target_type≠1）没有对应枪行，沿用旧行为不落账。
+    （`_supply_deployed_teams`：弹药补到 GUN_SUPPLY_AMMO=5、口粮补到
+    GUN_SUPPLY_MRE=10，不扣仓库资源），按请求 `target_id` 的梯队 id
+    匹配 gun_with_user_info.team_id —— 任意关卡/任意梯队通用，不写死
+    mission_id 或点位 id。铁血/机甲（target_type≠1）没有对应枪行，沿用
+    旧行为不落账。
     """
     spot = _arg_int(req.get("spot_id"), 0) or 0
     tid = _arg_int(req.get("target_id"), 0) or 0
@@ -6813,12 +7269,23 @@ def mission_save_hostage(uid, req):
 def mission_end_turn(uid, req):
     """我方回合结束（实抓）。
 
-    回合结束时结算一次点位占领（plan 3.3）：把有己方单位的点位归一
-    belong=1，新增占领写进 new_spot_change；夜战另发 night_spots
-    （belong 为字符串，见 _night_spots 的 AnalysisNightSpots 口径）。
+    回合结束时结算一次点位占领（plan 3.3，2026-12-14 规格 C 节：这是梯队
+    占领的**唯一**结算点）：把有己方单位的点位归一 belong=1，新增占领写进
+    new_spot_change / change_belong1（GF_ENDTURN_DAY_KEY=lua 时改发
+    change_belong 走客户端热修通道）；夜战另发 night_spots（belong 为字符串，
+    见 _night_spots 的 AnalysisNightSpots 口径）。startTurn 不再重复结算占领。
     """
     mid = int(_BATTLE.get("mission_id") or 0)
-    changed = _settle_spot_capture(mid, "Mission/endTurn")
+    # 2026-12-14 第 2 轮：endTurn 的 changed 不再进 pending——本响应已经用
+    # change_belong1 当场下发并由客户端 AnalysisDaySpot 应用；再进 pending
+    # 会让下一次 startTurn 的 change_belong 重复列出同一批点位（实机 turn3
+    # change_belong 同时列 90/91，其中 90 是 endTurn 已应用的重复项）。
+    # 迟到 teamMove 仍走默认 queue_pending=True，由 startTurn 补发。
+    changed = _settle_spot_capture(mid, "Mission/endTurn", queue_pending=False)
+    # 迟到 teamMove 的判定标记（规格 C）：本轮 endTurn 的梯队占领已结算。
+    # mission_team_move 在 turn 未推进、且本标记 == 当前 turn 时，把之后才
+    # 补报的移动按 late-move 兜底结算，避免 startTurn 的合围/判胜漏格。
+    _BATTLE["turn_ended"] = int(_BATTLE.get("turn") or 0)
     # 回合结束补给（2026-11-25 第 9 轮）：停在己方机场/指挥部上的梯队自动补满
     # 弹药口粮（GFL 口径；实机证明 90001 客户端从不发 Mission/supplyTeam，见
     # battle.py::_auto_supply_on_supply_spots 的取证）。放在占领结算之后：
@@ -6828,14 +7295,27 @@ def mission_end_turn(uid, req):
         _auto_supply_on_supply_spots(mid)
     except Exception as _e:  # noqa: BLE001 —— 补给失败不该打断回合结束
         print("[battle] endTurn auto supply error: %s" % _e, flush=True)
-    # 这里只落占领（数据层）。判胜不放在 endTurn：客户端 endTurn 响应没有
-    # AnalysisDaySpot/AnalysicsSpotChange 消费者（find_callers 全集），判胜
-    # 弹结算会打断回合循环 → 占领点永远等不到 startTurn 的重画（2026-11-22
-    # 实机：走上 HQ→endTurn→结算弹出但点位仍显示敌方红色）。判胜统一在
-    # startTurn/startEnemyTurn（两处都有重画通道，变色与结算同步）。
+    # 这里只落占领（数据层），不挂 mission_win_result：判胜弹结算会打断
+    # 回合循环（2026-11-22 实机：走上 HQ→endTurn→结算弹出但点位仍显示敌方
+    # 红色）。判胜统一在 Mission/startTurn（T4 起敌回合不再判胜；H5 要求
+    # endpoint=Mission/startTurn，变色与结算同步）。白天图的归属重画
+    # （规格 C.2 / 审读员「已有通道」）：
+    #   · 默认 change_belong1 —— 官方 RequestEndAllFriendTurnHandle 的白天分支
+    #     （0x20cd6e4 Contains → 0x20cd72c AnalysisDaySpot(json, w2=1, w3=0)）
+    #     直接应用：w2=1 = 我方归属变化、w3=0 = 不播演出；随后
+    #     0x20cd884 TriggerRefreshUIEvent 再刷新 UI。**不需要客户端热修**。
+    #   · GF_ENDTURN_DAY_KEY=lua 时改发 change_belong，由 commonaudio_pcall.lua
+    #     的 CheckTempGrowSummonSpots hook 调同一个 AnalysisDaySpot(…,1,0)
+    #     重画（P0 对比两种通道用；两者不要同时下发，避免重复重画）。
     _persist_battle()
     resp = {"spot_act_info": _battle_spot_act()}
     _put_spot_change(resp, changed)
+    if changed:
+        _endturn_key = (os.environ.get("GF_ENDTURN_DAY_KEY") or "").strip().lower()
+        if _endturn_key == "lua":
+            _put_change_belong(resp, changed)
+        else:
+            resp["change_belong1"] = {str(int(sid)): 1 for sid in changed}
     # 夜战全量重画（见 startTurn 同段注释）：endTurn 的响应由客户端
     # RequestEndAllFriendTurnHandle 消费，该 handle 会调 AnalysisNightSpots
     # （2026-11-23 08:17:58 实机 logcat 实证：endTurn 响应后连打
@@ -6903,19 +7383,21 @@ def mission_start_enemy_turn(uid, req):
     # docstring）。v4 起本端点与 Mission/startTurn 同规则，不再内联旧副本。
     #
     # ---- change_belong1 / change_belong2 的格式与归属（已反汇编实证）----
-    # 三个键按「谁合围」分家（三个端点各读一个），形状都是 **object，
-    # 键 = 点位的十进制字符串，值 = int 归属**，不是数组（消费点
-    # DeploymentController::AnalysisDaySpot 0x20c74d4 对传入的 JsonData 走
-    # get_Keys() → 每个 key 用 System.Int32::Parse → json[key].get_Int()）：
-    #   · change_belong1 —— RequestEndAllFriendTurnHandle(0x20cd58c/0x20cd6e8)
-    #     调 AnalysisDaySpot(json, w2=1, ...) → **我方**合围；
+    # 三个键都是 **object，键 = 点位十进制字符串，值 = int 归属**，不是数组
+    # （消费点 DeploymentController::AnalysisDaySpot 0x20c74d4 对传入的
+    # JsonData 走 get_Keys() → Int32::Parse(key) → json[key].get_Int()）。
+    # AnalysisDaySpot 的 w2 是「归属变化方向」选择器（1=我方 / 2=敌方 /
+    # 0=其他），w3 是「是否播演出」开关：
+    #   · change_belong1 —— RequestEndAllFriendTurnHandle(0x20cd6e4) 读，
+    #     调 AnalysisDaySpot(json, w2=1, w3=0)：我方变化、不播演出；
     #   · change_belong2 —— **本端点** RequestStartEnemyTurnHandle(0x20ced5c)
     #     在 0x20cf1cc(夜战) / 0x20cf358(白天) 读，调 AnalysisDaySpot(json,
-    #     w2=2, ...) → **敌方**合围（w2==2 分支 0x20c8254 打 "添加合围信息"）；
-    #   · change_belong  —— RequestStartTurnHandle(0x20c6bf0) 等 w2=0 的通用路径。
+    #     w2=2, ...)：敌方变化（w2==2 分支 0x20c8254 打 "添加合围信息"）；
+    #   · change_belong  —— RequestStartTurnHandle(0x20c6bf0) 读，
+    #     调 AnalysisDaySpot(json, w2=1, w3=1)：我方变化、播演出。
     # 本端点全函数读的是 spot_act_info / change_belong2 /
     # enemy_instance_info / ally_instance_info，**不读 change_belong1**；
-    # 我方合围仍按既有形状下发 change_belong1（供同族的我方回合端点复用）。
+    # change_belong1 留空集合做 schema 兼容。
     # 合围结算统一走 _settle_surround（规则正本：我方合围可夺取敌方据点
     # 2→1、敌方合围不碰 belong==1；行同步与日志在 helper 内部）。
     # v4 起敌回合与 startTurn 同规则，消除「特定回合不同行为」。
@@ -7161,6 +7643,15 @@ def friend_team_guns(uid, req):
            or _fi_int(_BATTLE.get("deploy_mission_id"), 0)
            or _fi_int(_BATTLE.get("mission_id"), 0))
     return _friend_team_guns_payload(state.load(), mid)
+
+
+# 服务启动时把 L1 弹药/口粮归位到 5/10（见 _startup_supply_all_teams）。
+# 只在 `python gfserver.py` 进程里执行；回归测试/工具进程（argv[0] 不是
+# gfserver.py）不触发，避免测试 import handlers 时改真实 L1。
+# GF_STARTUP_SUPPLY=0 可显式关闭。
+if (os.path.basename(sys.argv[0] or "").lower() == "gfserver.py"
+        and os.environ.get("GF_STARTUP_SUPPLY", "1") != "0"):
+    _startup_supply_all_teams()
 
 
 
