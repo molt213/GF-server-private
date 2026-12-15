@@ -7,7 +7,7 @@
 
 四类检查
 --------
-1. 账号私有键：按 PRIVATE_KEYS（32 键）逐键看值。空（{} / [] / 0 / ""）算干净。
+1. 账号私有键：按 PRIVATE_KEYS（34 键）逐键看值。空（{} / [] / 0 / ""）算干净。
    两个例外（不是「留空」，而是「必须有且自洽」）：
      * `dorm_build_coin_current_room` —— "1"（默认宿舍房号）算干净；
      * `furniture_with_user_info` / `furniture_id_seq` —— **不清**（要继承
@@ -40,7 +40,8 @@
 （运行时写入：sangvis_duplicate_win / _build_pending / _equip_build_pending /
 _fairy_build_pending；账号级活动/收归进度：event_prize_got /
 event_score_prize_got / sangvis_exchange_with_user / sangvis_gasha_with_user）
-= 32 键，与 savepack/official.py 的 EXPORT_EMPTY_VALUES（30 项）
++ 私服账本 2 键（quest_progress / battle_exp_log，2026-12-15）
+= 34 键，与 savepack/official.py 的 EXPORT_EMPTY_VALUES（32 项）
 + 家具两键一致；RUNTIME_INJECTED_KEYS 是运行时写入那 4 键的事实记录。
 本文件刻意不 import savepack：直接 `python tools/savepack/audit_pack.py`
 运行时没有包上下文，自包含才跑得起来。
@@ -107,6 +108,9 @@ PRIVATE_KEYS = (
     "event_score_prize_got",     # 战斗积分奖防重（handlers.py:19938）
     "sangvis_exchange_with_user",  # 内核商店兑换次数（handlers.py:7841）
     "sangvis_gasha_with_user",     # 铁血捕获池状态（handlers.py:6796）
+    # 11) 私服账本键（2026-12-15 补齐到 34 键，与当前存档键集一致）：
+    "quest_progress",            # 任务进度 + 每周活跃度账本
+    "battle_exp_log",            # 战斗逐场经验幂等标记
 )
 
 # 唯一允许保持非空的例外：默认宿舍房号。

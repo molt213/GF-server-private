@@ -640,13 +640,14 @@ def s14(ctx: Ctx):
             % (len(got), got[0]["uid"], got[1]["max_dorm"]))
 
 
-# 模板必须是**中性**的：32 键齐全、键名一个不差、类型正确、值全空。
+# 模板必须是**中性**的：34 键齐全、键名一个不差、类型正确、值全空。
 # 早期模板是私服 l1（uid=1000001）的切片，17 个键带着导出者的进度；
 # 这份表就是「模板被重新污染」的哨兵 —— 谁把真实数据塞回去，这里立刻红。
 TEMPLATE_KEY_TYPES = {
     "_build_pending": dict,
     "_equip_build_pending": dict,
     "_fairy_build_pending": dict,
+    "battle_exp_log": dict,
     "battlepass_pt_base": dict,
     "battlepass_pt_item": dict,
     "battlepass_with_user": list,
@@ -671,6 +672,7 @@ TEMPLATE_KEY_TYPES = {
     "friend_with_user_info": list,
     "furniture_id_seq": int,
     "furniture_with_user_info": list,
+    "quest_progress": dict,
     "sangvis_duplicate_win": dict,
     "sangvis_exchange_with_user": dict,
     "sangvis_gasha_with_user": dict,
@@ -685,7 +687,7 @@ TEMPLATE_ALLOWED_NONEMPTY = {"dorm_build_coin_current_room": "1"}
 def assert_template_neutral(tpl: dict, where: str = "模板") -> None:
     """锁住「模板是中性空模板」这个结果（不是锁旧数值）。
 
-    32 键一个不能少、不能多、类型不能漂；除了默认宿舍房号，值必须为空
+    34 键一个不能少、不能多、类型不能漂；除了默认宿舍房号，值必须为空
     结构。家具两键留空是**有意的**：sanitize_for_export 会按目标号自己的
     furniture_collect_info 重建，模板不该预置任何人的家具。
     """
@@ -694,7 +696,7 @@ def assert_template_neutral(tpl: dict, where: str = "模板") -> None:
     extra = sorted(set(tpl) - set(TEMPLATE_KEY_TYPES))
     assert not missing, "%s 缺键：%s" % (where, missing)
     assert not extra, "%s 多了非约定键：%s" % (where, extra)
-    assert len(tpl) == 32, "%s 应为 32 键，实际 %d" % (where, len(tpl))
+    assert len(tpl) == 34, "%s 应为 34 键，实际 %d" % (where, len(tpl))
     for key, want in sorted(TEMPLATE_KEY_TYPES.items()):
         got = tpl[key]
         assert type(got) is want, \
@@ -976,6 +978,12 @@ def s18(ctx: Ctx):
         "2289": {"count": 2, "end_time": "2026-10-29 10:00:00"}}
     l1["sangvis_gasha_with_user"] = {
         "0": {"area": ["3004"], "content": {"1001": 1}}}
+    # 私服账本键（2026-12-15 补齐到模板 34 键）：导出时同样必须清空。
+    l1["quest_progress"] = {
+        "day": 1797350400, "week": 1797782400,
+        "daily": {"heart_collect": 5}, "weekly": {"win_normal": 16},
+        "weekly_accum": 55}
+    l1["battle_exp_log"] = {"7:1:1:t1": {"free": 80, "user": 160}}
     l1["user_info"] = {
         "id": "9900001", "name": "指挥官S18",
         "open_id": "loc_openid_9999999",
@@ -1023,6 +1031,8 @@ def s18(ctx: Ctx):
         # 活动/收归进度：清空 = 目标号全部未领 / 未兑换 / 池子重抽
         "event_prize_got": {}, "event_score_prize_got": {},
         "sangvis_exchange_with_user": {}, "sangvis_gasha_with_user": {},
+        # 私服账本键：清空 = 目标号任务进度归零 / 无经验幂等标记
+        "quest_progress": {}, "battle_exp_log": {},
     }
     for key, want in expect_empty.items():
         assert l1[key] == want, "%s 应为 %r，实际 %r" % (key, want, l1[key])
@@ -1036,7 +1046,7 @@ def s18(ctx: Ctx):
     assert ui["id"] == "9900001" and ui["name"] == "指挥官S18", \
         "id/name 不许改：%r" % ({k: ui[k] for k in ("id", "name")},)
 
-    # 5) 键名一个都不能删；32 键类型仍然正确。家具两键此处非空是**对的**，
+    # 5) 键名一个都不能删；34 键类型仍然正确。家具两键此处非空是**对的**，
     #    所以不能直接套 assert_template_neutral —— 那是模板的判据。
     assert set(l1) == before_keys, \
         "sanitize 删/加了键：%s" % sorted(set(l1) ^ before_keys)

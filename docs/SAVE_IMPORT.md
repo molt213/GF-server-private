@@ -13,7 +13,7 @@
 | `tools/savepack/packer.py` | 打包 / verify / inspect / unpack |
 | `tools/savepack/normalize.py` | 身份归一：`user_friend_info.f_userid/name` + 42 张白名单表的行级 `user_id`；friends.json 的 is_self 行身份对齐 |
 | `tools/savepack/validate.py` | 83 键基线 + 字符串数值红线 + STC 告警 |
-| `tools/savepack/official.py` | 官方 83 键直拉 + 32 键空态模板 + `sanitize_for_export` |
+| `tools/savepack/official.py` | 官方 83 键直拉 + 34 键空态模板 + `sanitize_for_export` |
 | `tools/savepack/audit_pack.py` | 离线审包：账号私有键 / 实例 id / 凭据 / 好友行 |
 | `tools/savepack/merge.py` | B 数据覆盖规则 + uid 红线 |
 | `tools/savepack/snapshot.py` | B 离线快照（目录 / samples.json 风格） |
@@ -265,16 +265,18 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 之后、`normalize` / `validate` 之前跑一次 `official.sanitize_for_export`（`official.py`；
 主流程 `official_entry.py:230-238`）。目的：导出包不能带**导出者自己的**进度、实例 id、凭据。
 
-规则一句话：**32 个私服专有键的键名一个都不删、类型一个都不改**（服务端按固定类型读，
+规则一句话：**34 个私服专有键的键名一个都不删、类型一个都不改**（服务端按固定类型读，
 错类型直接 500），值一律换成中性空态或按目标号重建。服务端空态类型约束（已逐个验证）：
 `dorm_build_coin` 必须 dict、`battlepass_with_user` 必须 list、`battlepass_pt_base` 必须 dict。
 
-### 5.1 逐键处置（处置表全量 32 键）
+### 5.1 逐键处置（处置表全量 34 键）
 
-家具 2 键 + `EXPORT_EMPTY_VALUES` 30 键。旧模板 32 键里 18 个非空，
-**全部落在这张表里**；其余本来就空，也要保持空结构与类型（模板已改成全员空态）。
-注意表里第 8 项 `daily_status_with_user_info` 不在 32 键内（它属于官方 83 键），
-但灰域三键必须一起空，所以同样要清。第 25–28 项是 2026-11-18 独立复核揪出的漏网键。
+家具 2 键 + `EXPORT_EMPTY_VALUES` 32 键。旧模板 32 键里 18 个非空，
+**全部落在这张表里**；2026-12-15 新增的 `quest_progress` / `battle_exp_log` 两键本来就空，
+也要保持空结构与类型（模板共 34 键，全员空态）。
+注意表里第 8 项 `daily_status_with_user_info` 不在 34 键内（它属于官方 83 键），
+但灰域三键必须一起空，所以同样要清。第 25–28 项是 2026-11-18 独立复核揪出的漏网键；
+第 33–34 项是 2026-12-15 补齐的私服账本键。
 
 | # | 键 | 处置值 | 理由 |
 |---|---|---|---|
@@ -310,6 +312,8 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 | 30 | `event_score_prize_got` | `{}` | 战斗积分奖防重标记，同上 |
 | 31 | `sangvis_exchange_with_user` | `{}` | 内核商店兑换次数，同上 |
 | 32 | `sangvis_gasha_with_user` | `{}` | 铁血捕获池状态，同上（服务端按 5099/5100 重建） |
+| 33 | `quest_progress` | `{}` | 私服任务进度与每周活跃度账本；官方 83 键不带，模板补齐键名 |
+| 34 | `battle_exp_log` | `{}` | 私服战斗逐场经验幂等标记；官方 83 键不带，模板补齐键名 |
 
 唯一**保留**的模板键是 `friend_with_user_info`：它在真实包里恒为 `[]`，好友本体在
 `data/friends.json`（用户已决定导出包保留好友）。键名一个都不能删。

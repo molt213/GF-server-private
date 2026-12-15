@@ -2,7 +2,7 @@
 
 和 live.py 的分工：
   * live.py 拉 4 个**补充**接口（邮件/好友/排行/活动），主体仍靠本地存档；
-  * 本模块拉 Index/index **全量 83 键**，再用内置模板补齐私服专有的 32 键，
+  * 本模块拉 Index/index **全量 83 键**，再用内置模板补齐私服专有的 34 键，
     从零生成一份完整 l1，不需要旁边有私服目录。
 """
 from __future__ import annotations
@@ -493,6 +493,13 @@ EXPORT_EMPTY_VALUES = (
     ("event_score_prize_got", {}),
     ("sangvis_exchange_with_user", {}),
     ("sangvis_gasha_with_user", {}),
+    # ---- 私服账本键（2026-12-15 键名对齐：当前存档 117 键 = 官方 83 + 模板 34）----
+    # 这两键不在官方 Index/index 的 83 键里，旧模板漏了导致导出包少键：
+    #   quest_progress → 每日/每周任务进度与每周活跃度账本（handlers_impl/quest.py）；
+    #   battle_exp_log → 战斗逐场经验幂等标记（handlers_impl/battle_settle.py）。
+    # 官方号导出时恒空，写空 dict 保持与私服 l1 同键名同类型；若输入曾非空则清空。
+    ("quest_progress", {}),
+    ("battle_exp_log", {}),
 )
 
 # 由导出链路**运行时写入**的键（EXTRA_PULLS / to_local_from_responses /
@@ -701,7 +708,7 @@ def friends_to_private(obj) -> list:
 
 
 def to_private(official: dict, template: dict) -> dict:
-    """官方 83 键 + 模板 32 键 → 私服 l1。
+    """官方 83 键 + 模板 34 键 → 私服 l1。
 
     两边的键不重叠（官方 83 键全部也存在于私服 l1），这里仍然用
     「模板打底、官方覆盖」的顺序，保证官方值优先。

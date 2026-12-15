@@ -97,7 +97,7 @@ python -m PyInstaller --onefile --console --name GFSavePack --paths . ^
 ```
 pktmon 抓登录流量 → pcapng 里取 Index/getUidPC 表单（first_getuidpc_form）
 → 改 req_id 重放（openid/sid/ticket → uid/sign，yundoudou 解）
-→ Index/index（uid + outdatacode，sign 解）→ 补私服专有 32 键（空态模板打底）→
+→ Index/index（uid + outdatacode，sign 解）→ 补私服专有 34 键（空态模板打底）→
   官方补充接口同名直搬 → 本地推算 → sanitize → normalize → validate → 打包
 ```
 
@@ -114,7 +114,7 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 → 取 Index/getUidPC 的**响应**，yundoudou 解出 uid/sign
 → 自己构造 Index/index 请求拉 83 键（失败则退回抓包里客户端自己收到的那份）
 → 好友列表单独取 Friend/list（抓包里有就白拿，没有就用 sign 补拉一次）→ data/friends.json
-→ 补私服专有 32 键（空态模板打底）→ 补充接口直搬 / 本地推算 → sanitize → normalize → validate → 打包
+→ 补私服专有 34 键（空态模板打底）→ 补充接口直搬 / 本地推算 → sanitize → normalize → validate → 打包
 ```
 
 **好友列表为什么要单独取**：`Index/index` 的 83 键里 `friend_with_user_info` 官方本来就是空表，
@@ -123,14 +123,14 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 转换时只搬 `Friend/list` 本来就带的字段（uid/name/lv/头图/最后登录/收集数…），
 名片、梯队、妖精详情不在这个响应里，留空并标 `detail_known=false` —— 不拿 0 或配置去造合成数据。
 
-**官方 83 键之外的补充数据（2026-11-18 修订）**：私服 l1 比官方多 32 个键。
-**模板只提供空结构**（32 键的键名与类型固定，值一律中性空态），真实数据只来自
+**官方 83 键之外的补充数据（2026-12-15 修订）**：私服 l1 比官方多 34 个键（其中 `quest_progress` / `battle_exp_log` 两个账本键为 2026-12-15 新增，导出包顶层键数 117 = 83 + 34，与当前存档一致）。
+**模板只提供空结构**（34 键的键名与类型固定，值一律中性空态），真实数据只来自
 三处：官方补充接口同名直搬、本地推算、结构转换；**这三处都接不了（或接到的东西
 本身就带导出者痕迹）的键，由导出末端的 `sanitize_for_export` 统一清空**。
 
 > 历史坑（已修）：模板原先不是中性空态，而是早期私服 l1（`user_id=1000001`）的切片。
 > 与 `save-2184747-20261112.gfsave.zip` 逐键比对：20 键逐字节相同、12 键只有时间戳
-> 差异；模板里 0 处 `2184747`、34 处 `1000001`，32 键里 17 个非空（家具 3205 行、
+> 差异；模板里 0 处 `2184747`、34 处 `1000001`，旧 32 键模板里 17 个非空（家具 3205 行、
 > 每日地图 66 行、战线 31 行…）。直接当默认值用，等于把导出者自己的进度塞给别人。
 > 现在模板已改写成中性空态（`tools/blank_template.py`），导出管线末端再兜一道
 > `sanitize_for_export`。
@@ -164,14 +164,16 @@ id 序列）。单条失败只跳过自己，不影响导出。
 | 处置 | 键 |
 |---|---|
 | **原样保留**（不清：实例与摆放都要继承，只校准 `furniture_id_seq`） | `furniture_with_user_info` / `furniture_id_seq` |
-| 写空结构（键名保留、类型按服务端要求） | 32 键里的 **29 键** + 官方 83 键里的 `daily_status_with_user_info`（`EXPORT_EMPTY_VALUES`，30 项） |
+| 写空结构（键名保留、类型按服务端要求） | 34 键里的 **31 键** + 官方 83 键里的 `daily_status_with_user_info`（`EXPORT_EMPTY_VALUES`，32 项） |
 | 置空串（保留 `user_info.id` / `user_id` / `name`） | `user_info.open_id` / `sign` / `app_guard_id` |
 
-32 键的分区（合计 32 = 2 + 29 + 1，已用 `EXPORT_EMPTY_VALUES` 核对）：
-家具 2 键**原样保留**（只校准 `furniture_id_seq`）；29 键写空结构；剩下 1 键
+34 键的分区（合计 34 = 2 + 31 + 1，已用 `EXPORT_EMPTY_VALUES` 核对）：
+家具 2 键**原样保留**（只校准 `furniture_id_seq`）；31 键写空结构；剩下 1 键
 `friend_with_user_info` 保留
 （它在真实包里恒为空，好友本体在 `data/friends.json`，用户已决定保留好友）。
-`daily_status_with_user_info` 不在 32 键里（它属于官方 83 键），但同样必须清空（见灰域那一条）。
+`daily_status_with_user_info` 不在 34 键里（它属于官方 83 键），但同样必须清空（见灰域那一条）。
+`quest_progress` / `battle_exp_log` 是 2026-12-15 新增的私服账本键（任务进度与战斗经验幂等标记），
+模板给空 `{}`、sanitize 同样清空，使导出包顶层键集与当前存档一致。
 
 其中 8 键是「**模板为空、但导出链路会写 / 私服包会带**」，最容易漏（静态看模板全是 `{}`，
 看不出污染）：
@@ -255,7 +257,8 @@ id 序列）。单条失败只跳过自己，不影响导出。
 
 三个内置数据（打在 exe 里）：
 
-- `official_template.json` — **空态模板**：私服专有 **32 键**，键名与类型固定，
+- `official_template.json` — **空态模板**：私服专有 **34 键**（2026-12-15 新增
+  `quest_progress` / `battle_exp_log`），键名与类型固定，
   值一律中性空态（家具 0 行、每日地图 0 行、战令/兵棋/宿舍/咖啡店全空、黑卡 0）。
   由 `tools/blank_template.py` 生成（幂等）。真实数据只来自官方补充接口 + 本地推算 +
   结构转换，剩下的由导出末端 `sanitize_for_export` 清空 —— 见上一节。
@@ -287,7 +290,7 @@ cp -f tools/dist/GFOfficialExport.exe "GF存档导出.exe"
 ```
 
 核对方式：两边 sha256 必须相同，再跑一次 `.\GF存档导出.exe --selftest`
-（应输出「模板 32 键 / baseline 83 项 / item_ids 3314 项 / 自检通过」）。
+（应输出「模板 34 键 / baseline 83 项 / item_ids 3314 项 / 自检通过」）。
 2026-11-18 就因为只重打了 `tools/dist/` 而没同步根目录，用户手上一直是 11/13 的旧版。
 
 三个数据文件由 `GFOfficialExport.spec` 的 `datas` 提供，路径基于 spec 里的

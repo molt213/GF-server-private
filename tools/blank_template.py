@@ -7,6 +7,7 @@ tools/savepack/official_template.json 的 32 个私服专有键原本是早期�
 l1（user_id=1000001）的切片：20 键与 save-2184747-20261112.gfsave.zip
 逐字节相同，12 键只有时间戳差异。把它当模板导出，会把导出者自己的家具、
 预设实例 id、灰域进度、战令/兵棋/宿舍/咖啡店进度一起塞进别人的存档。
+（2026-12-15 新增 `quest_progress` / `battle_exp_log` 两个空账本键，模板共 34 键。）
 
 本工具只做一件事：**按处置表把值改空，键名一个不删、类型一个不改**。
 真正的家具重建（按目标号 furniture_collect_info 生成 N 行）不在这里做，
@@ -50,7 +51,7 @@ DISPOSITION = {
     # 3) 灰域：进度绑 cycle/map，跨号不可迁移（协议限制）。
     #    三个键必须一起空 —— daily_data._install_run 只要发现任一为空就会
     #    重建并清掉 completed_spots，留一半只会得到自相矛盾的状态。
-    #    daily_status_with_user_info 不在 32 键里（它属于官方 83 键），
+    #    daily_status_with_user_info 不在 34 键里（它属于官方 83 键），
     #    本工具遇到缺失只报告、不新增。
     "daily_cycle": ({}, "dict"),
     "daily_map_with_user_info": ([], "list"),
@@ -87,6 +88,8 @@ KEEP_EMPTY = {
     "event_prize_got": "dict",
     "event_score_prize_got": "dict",
     "friend_with_user_info": "list",
+    "battle_exp_log": "dict",
+    "quest_progress": "dict",
     "sangvis_duplicate_win": "dict",
     "sangvis_exchange_with_user": "dict",
     "sangvis_gasha_with_user": "dict",

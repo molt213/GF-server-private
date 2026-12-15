@@ -5,7 +5,7 @@
   2. 你启动游戏、正常登录 —— 代理截下 getUidPC 的 openid/sid/ticket
   3. 立刻恢复 hosts、关代理；用凭据换 uid/sign
   4. 拉 Index/index 全量（官方 83 键）
-  5. 补私服专有的 32 键 → 转成私服 l1
+  5. 补私服专有的 34 键 → 转成私服 l1
   6. 打包成 save-<uid>-<日期>.gfsave.zip
 
 全程只读：不调任何写接口，不改游戏文件。
