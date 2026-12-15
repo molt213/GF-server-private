@@ -3345,16 +3345,23 @@ def _automission_settle(d, mid, number, team_ids):
     comp_pool = _auto_pick_pool(row.get("component_n_pool"),
                                 row.get("component_1_pool"),
                                 row.get("limit_component"))
+    comp_made = 0
     for _ in range(_mi_int(row, "get_component_num") * batches):
         if not comp_pool:
             break
         cid = random.choice(comp_pool)
         comp = _new_component_row(d, cid)
+        comp_made += 1
         out["add_equip"].append({
             "equip_with_user_id": int(comp.get("id") or 0),
             "equip_id": int(cid),
             "component_id": int(cid),
         })
+    # 任务进度：5188 identity=5「获取6个机动装甲组件」
+    # （type=get_vehicle_component, count=6，官方文案）；按实际新建的组件行数
+    # 记（每 _new_component_row 一次 +=1），无掉落/池空不记。
+    if comp_made:
+        _quest_tick(d, "get_vehicle_component", n=comp_made)
     # 参战枪/妖精经验（基数 = 5039.experience；官方逐级公式未找到）
     per_gun = _mi_int(row, "experience") * batches
     for g in _automission_team_guns(d, team_ids):

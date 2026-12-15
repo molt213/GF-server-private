@@ -9,7 +9,7 @@ import time
 
 import state
 
-from .common import l1, stc, handler, _career_int, _bj_day_start, _fi_int, _prize_package, _merge_package, _stc_zip_rows, BASE, QUEST_PROGRESS_KEY, _quest_period_ends, _package, _grant_package, _int_csv, _mi_int, _game_config_str, _gun_row_by_id
+from .common import l1, stc, handler, _career_int, _bj_day_start, _fi_int, _prize_package, _merge_package, _stc_zip_rows, BASE, QUEST_PROGRESS_KEY, _quest_period_ends, _quest_ensure_period, _package, _grant_package, _int_csv, _mi_int, _game_config_str, _gun_row_by_id
 
 
 # ================================================================ 生涯任务进度
@@ -719,6 +719,95 @@ def _quest_claimed_ids(kind, now=None):
     return out
 
 
+# ------------------------------------------------------------ 每周活跃度账本
+#
+# 2026-12-15 每周任务修复（B2.1/B2.2）：5000 表 item 10605 code=weekly_accumulation
+# （5079 奖励 8308 每日 = 10605-5,10606-5；8309 每周 = 10605-40,10606-45；
+# 8318 weekly_complete = 10605-40,10606-60）。官方样本 Index/home.weekly 的
+# weekly_accumulation="320"（=8×40）且 l1.item_with_user_info 的 10605.number="320"。
+# 所以 10605 是**按周重置**的周活跃度累计道具，字段值 = 本周已领取任务累计的 10605。
+# 账本落在 quest_progress.weekly_accum（int，与 week 同周期）；跨周由
+# _quest_ensure_period 归 0 并清 10605。首次部署（week 已是本周但键缺失）读侧
+# 按 data/quest_claim_ledger.json 当前新鲜条目回推基线：
+#   40 × 本周已领 weekly 任务数 + 5 × 今日已领 daily 任务数。
+WEEKLY_ACCUM_ITEM = 10605
+DAILY_ACCUM_POINTS = 5
+WEEKLY_ACCUM_POINTS = 40
+
+
+def _weekly_accum_baseline(now=None):
+    """首次迁移的账本基线：40×本周已领weekly + 5×今日已领daily。"""
+    now = state.now() if now is None else now
+    return (WEEKLY_ACCUM_POINTS * len(_quest_claimed_ids("weekly", now))
+            + DAILY_ACCUM_POINTS * len(_quest_claimed_ids("daily", now)))
+
+
+def _weekly_accum_value(d, now=None):
+    """本周活跃度累计值（int）。
+
+    仅当 quest_progress.week == 当前周结束 epoch 时有效：
+      · 键存在 → 返回其 int 值（坏值/负值回 0）；
+      · 键不存在（首次部署）→ 返回 _weekly_accum_baseline(now)；
+      · 跨周/账本缺失/结构不对 → 0。
+    """
+    now = state.now() if now is None else now
+    rec = d.get(QUEST_PROGRESS_KEY)
+    if not isinstance(rec, dict):
+        return 0
+    _, week_end = _quest_period_ends(now)
+    try:
+        if int(rec.get("week") or 0) != int(week_end):
+            return 0
+    except (TypeError, ValueError):
+        return 0
+    if "weekly_accum" not in rec:
+        return _weekly_accum_baseline(now)
+    try:
+        val = int(rec.get("weekly_accum"))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, val)
+
+
+def _weekly_accum_item_num(d):
+    """L1 里 item 10605（weekly_accumulation）的当前 number（缺行/坏值 0）。"""
+    items = d.get("item_with_user_info")
+    rows = (list(items.values()) if isinstance(items, dict)
+            else (items if isinstance(items, list) else []))
+    for it in rows:
+        if (isinstance(it, dict)
+                and str(it.get("item_id")) == str(WEEKLY_ACCUM_ITEM)):
+            try:
+                return int(it.get("number") or 0)
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def _weekly_accum_sync_item(d, value):
+    """把 L1 的 item 10605 计数同步为账本值（官方：10605 == weekly_accumulation）。"""
+    new = max(0, int(value))
+    cur = _weekly_accum_item_num(d)
+    diff = new - cur
+    if diff:
+        state.add_item(d, WEEKLY_ACCUM_ITEM, diff)
+    return new
+
+
+def _weekly_accum_apply_claim(d, now, gained):
+    """本次领奖后的活跃度累计：base = 当前账本值（首次按磁盘账本基线），
+    new = max(0, base + gained)，写回 weekly_accum 并同步 item 10605。
+    调用方必须保证它发生在 _quest_ledger_save 之前（否则首次迁移的基线会把
+    本次新领条目也算进去，重复累加）。
+    """
+    rec, _day_ok, _week_ok = _quest_ensure_period(d, now)
+    base = _weekly_accum_value(d, now)
+    new = max(0, int(base) + int(gained or 0))
+    rec["weekly_accum"] = new
+    _weekly_accum_sync_item(d, new)
+    return new
+
+
 def _quest_ledger_prune(ledger, now):
     """丢掉跨周期的旧记录（daily 过日 / weekly 过周），账本只留当前周期。
 
@@ -1086,7 +1175,7 @@ def _weekly_row(d, uid, end_time):
             [qid for qid in ids if qid in claimed]),
         "locked_quest_list": str(ids[-1]) if ids else "0",
         "end_time": str(int(end_time)),
-        "weekly_accumulation": "0",
+        "weekly_accumulation": str(_weekly_accum_value(d)),
         "progress": _quest_progress_out(
             _WEEKLY_PROGRESS_KEYS, weekly_prog, "weekly_complete",
             _quest_complete_count(5189, weekly_prog,
@@ -1130,7 +1219,7 @@ def _weekly_block(d, uid, end_time):
             [qid for qid in ids if qid in claimed]),
         "locked_quest_list": str(ids[-1]) if ids else "0",
         "end_time": str(int(end_time)),
-        "weekly_accumulation": "0",
+        "weekly_accumulation": str(_weekly_accum_value(d)),
         "progress": progress,
         "weekly_progress": progress,
     }

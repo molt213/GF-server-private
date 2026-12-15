@@ -603,7 +603,11 @@ def fairy_develop(uid, req):
         _sync_outhouse_build(d, "102")
         # 任务进度：妖精制造（develop_all 是「制造三线各扣一次」的公共键；
         # 妖精没有单独的 develop_* 键，只记 develop_all）。n=multi 按只数记。
+        # 5188 identity=9「进行3次强化或开发」（type=upgrade_value, count=3）
+        # 的官方文案含开发，妖精开发同处记 upgrade_value（与 fairy_adjust /
+        # fairy_eat_fairy 的 5188 identity 10/11 并列）。
         _quest_tick(d, "develop_all", n=multi)
+        _quest_tick(d, "upgrade_value", n=multi)
         qrows = []
         if build_quick:
             # 批量面板直接快速制造：立即落 fairy 行并按只数扣 item 3（每只
@@ -898,7 +902,11 @@ def fairy_adjust(uid, req):
             iv = int(new)
         except (TypeError, ValueError):
             iv = 0
+        # 任务进度：5188 identity=10「进行1次装备或妖精的校准」
+        # （type=adjust_equip, count=1，官方文案含妖精）——Equipment/adjust
+        # 之外 Fairy/adjust 也记；adjust_fairy 是旧键，保留。
         _quest_tick(d, "adjust_fairy")
+        _quest_tick(d, "adjust_equip")
         return {"skill": iv, "old": cur, "new": new, "why": "",
                 "cost": paid_cost, "voucher": paid_voucher,
                 "adjust_count": count + 1}
@@ -1043,7 +1051,10 @@ def fairy_eat_fairy(uid, req):
             fairies.pop(k, None)
         main["fairy_exp"] = str(new)
         main["fairy_lv"] = str(_fairy_lv_by_exp(new))
+        # 任务进度：5188 identity=11「进行3次装备或妖精的强化」
+        # （type=upgrade_equip, count=3，官方文案含妖精）；eat_fairy 旧键保留。
         _quest_tick(d, "eat_fairy")
+        _quest_tick(d, "upgrade_equip")
         return {"gain": new - old, "why": "", "old": old, "new": new,
                 "lv": main["fairy_lv"],
                 "ratio": _game_config_float("fairy_eat_exp_ratio",

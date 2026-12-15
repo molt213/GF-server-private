@@ -420,6 +420,9 @@ def _simulation_grant(d, mid, count):
     # battleFinish 的 1101-1503 模拟关卡结算）都只在 5235 有行、真发奖时
     # 走到这里，失败路径（票不足/无行）不会误记；count 是批次，按次记。
     _quest_tick(d, "combat_simulation", n=max(1, int(count or 1)))
+    # 5188 identity=13「完成3次模拟作战（不包括融合演习）」（type=coin_mission,
+    # count=3，官方文案）；同上只在真发奖后落账，融合演习不走本函数。
+    _quest_tick(d, "coin_mission", n=max(1, int(count or 1)))
     return pkg
 
 
@@ -842,6 +845,9 @@ def _trial_sweep(d, count):
     # 一次 = 即时演习胜利 ×count，按场次记；放在发奖/推进之后，bp 不足在
     # 上面已提前返回，走不到这里。
     _quest_tick(d, "combat_simulation", n=max(1, int(count or 1)))
+    # 5188 identity=13「完成3次模拟作战（不包括融合演习）」（type=coin_mission,
+    # count=3，官方文案）：防御演习扫荡同样计入模拟作战。
+    _quest_tick(d, "coin_mission", n=max(1, int(count or 1)))
     return pkg
 
 

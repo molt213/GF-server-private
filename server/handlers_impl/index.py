@@ -6,7 +6,7 @@ import random
 
 import state
 
-from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _quest_period_ends, _quest_tick, _bj_day_start
+from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _quest_period_ends, _quest_ensure_period, _quest_tick, _bj_day_start
 
 
 # ------------------------------------------------- 载具实例键归一（Index/index）
@@ -1562,11 +1562,9 @@ def gun_like(uid, req):
     '#'+gzip 信封，解出来不是 "[]"）。
     点赞状态由客户端本地即时切换；私服不做榜单，Gun/likeList 仍回空对象。
     """
-    # 任务进度：5188 identity=16「点赞 N 次」（type=like, count=5）。
-    # 只记 like 为真的请求（取消点赞不计）。响应形状不变，仍回明文 []。
-    like = req.get("like") if isinstance(req, dict) else None
-    if like is True or str(like).strip().lower() in ("1", "true"):
-        state.mutate(lambda d: _quest_tick(d, "like"), "Gun/like 点赞任务进度")
+    # 任务进度：5188 identity=16「点赞5个其他玩家的宿舍」（type=like）的官方
+    # 文案是**其他玩家宿舍**，对应 Friend/praise（social.py::_friend_claim 的
+    # praise 成功分支），不是图鉴人形详情页的 Gun/like 👍。响应形状不变，仍回明文 []。
     return []
 
 
@@ -2162,6 +2160,10 @@ def dorm_receive_favor(uid, req):
             return 0
         _favor_add(gun, add * clicks)
         gun["can_click"] = "0"
+        # 任务进度：5188 identity=20「收集5颗爱心」（type=heart_collect,
+        # count=5），官方文案「收集5颗爱心」；按实际收取的 can_click 次数记，
+        # clicks<=0 的失败早退与置 0 之后都不计入。
+        _quest_tick(d, "heart_collect", n=clicks)
         return add * clicks
 
     got = state.mutate(apply, "Dorm/receive_favor gun=%s" % key)
@@ -2219,7 +2221,8 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
     返回 ``(本次新领的 id 列表, 合并后的 Package, 本周期已领过的 id 列表)``。
     第三个值给响应侧用：客户端只认 ``weekly_accumulation`` 键作为「领取成功」
     信号（见 index_accomplish_daily_quest 的注释），重复请求虽然幂等不发奖，
-    也必须带上该键，否则界面永远停在「可领取」。
+    也必须带上该键，否则界面永远停在「可领取」。领奖成功时还会按本次实发
+    10605 增量更新 quest_progress.weekly_accum（B2.3，见 _weekly_accum_apply_claim）。
 
     校验（表行 count 达标 + 本周期未领）与发奖都在 state.mutate 内完成：
     账本读写同一把锁，双击/并发第二次请求只会拿到空包。
@@ -2253,6 +2256,10 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
         # now 在锁内取：跨日/跨周边界正好落在请求里时，账本周期判定与
         # 进度读侧必须用同一个时刻。
         now = state.now()
+        # B1.1/B2.1：先对齐 quest_progress 周期（跨周会把 weekly_accum 归 0
+        # 并清 item 10605）；记录发奖前 10605 计数，循环后用实际增量算 gained。
+        _quest_ensure_period(_d, now)
+        before_item = _weekly_accum_item_num(_d)
         ledger = _quest_ledger_load()
         pruned = _quest_ledger_prune(ledger, now)
         bucket = ledger["claimed"][kind]
@@ -2286,6 +2293,13 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
             _merge_package(total, pkg)
             made.append(qid)
             bucket[str(qid)] = {"time": int(now)}
+        if made:
+            # B2.3：本周活跃度 +本次实发 10605 增量（每日 8308=10605-5，
+            # 每周 8309=10605-40）。必须在 _quest_ledger_save **之前**调用：
+            # 首次部署没有 weekly_accum 键时，_weekly_accum_value 会按磁盘账本
+            # 回推基线，若账本已先保存本次新领条目，基线会把本次再算一遍。
+            gained = max(0, _weekly_accum_item_num(_d) - before_item)
+            _weekly_accum_apply_claim(_d, now, gained)
         if made or pruned:
             _quest_ledger_save(ledger)
         return made, total, already
@@ -2341,8 +2355,12 @@ def index_accomplish_weekly_quest(uid, req):
     WeeklyQuestOverallInfo::AddCompppleteQuest（0x34bf310），把
     weekly_quest_id 加进已领集合。缺这个键，UI 一直显示「可领取」，玩家会
     反复点（2026-11-20 实机：同一条 daily 被点 30 次、账本早已记账）。
-    值取 0：客户端拿它与本地 DailyWeeklyQuestData+0x3c 比较算「+N」增量，
-    l1 里没有累积字段（_weekly_row 也固定发 "0"），两者一致就不会多给。
+    值取 int 新总数：_weekly_accum_value(state.load())（B2.4）。反汇编
+    0x27ec434 之后客户端把响应值与本地 DailyWeeklyQuestData+0x3c 比较，
+    只有变大才把差值写 request+0x3c（week_add_point）并触发
+    ShowDailyWeekPointReward/界面刷新；以前恒发 0 导致差值 0 → 回调早退 →
+    点了没反应（重进面板才变）。10605 是官方 weekly_accumulation 道具
+    （5000 表），值 = 本周已领任务累计（每日 +5 / 每周 +40）。
     battlepass_pt_item / mail_list 仍不发（奖励已直接入库）。
 
     幂等：data/quest_claim_ledger.json 的 weekly 桶先查后发；账本只记
@@ -2355,7 +2373,7 @@ def index_accomplish_weekly_quest(uid, req):
             "weekly": _quest_claim_block(uid, "weekly"),
             "accomplish_quest_list": [int(x) for x in made]}
     if made or already:
-        resp["weekly_accumulation"] = 0
+        resp["weekly_accumulation"] = int(_weekly_accum_value(state.load()))
     return resp
 
 
@@ -2379,8 +2397,11 @@ def index_accomplish_daily_quest(uid, req):
     这是客户端把任务从「可领取」改成「已领取」的唯一路径。缺键时服务端
     已经发过奖、账本也记了，界面却毫无变化，玩家只能反复点（2026-11-20
     实机：daily 19 被点 30 次，每次 200 / 849B）。
-    值取 0（l1 无累积字段，与 _weekly_row 一致）；客户端拿它与本地
-    +0x3c 比较，0 差不会多给任何东西。battlepass_pt_item / mail_list 不发。
+    值取 int 新总数：int(_weekly_accum_value(state.load()))（B2.4，与 Weekly
+    同口径）。客户端拿它与本地 +0x3c 比较，变大才把差值写 request+0x3c
+    （week_add_point）并触发 ShowDailyWeekPointReward；以前恒发 0，差值 0
+    导致回调早退、界面不刷新（2026-12-15 设备实证点领后 UI 不动）。
+    battlepass_pt_item / mail_list 不发。
 
     每日奖励与周期：5188 行奖励列当前全 0，奖励实际在 prize_id=8308 指向的
     5079 行（item_ids 10605-5,10606-5），由 _quest_row_package 一并展开。
@@ -2394,7 +2415,7 @@ def index_accomplish_daily_quest(uid, req):
             "daily": _quest_claim_block(uid, "daily"),
             "accomplish_quest_list": [int(x) for x in made]}
     if made or already:
-        resp["weekly_accumulation"] = 0
+        resp["weekly_accumulation"] = int(_weekly_accum_value(state.load()))
     return resp
 
 
@@ -2408,8 +2429,9 @@ def index_accomplish_all_quests(uid, req):
     响应是聚合包（SuccessJsonHandleData VA 0x27eabc0）：daily / weekly 两个
     **对象**（客户端各自只在其上取 accomplish_quest_list → UpdateAcomplishList
     → int 数组），另有 weekly_accumulation / battlepass_pt_item / mail_list
-    （本实现不发）。顶层不展开 daily/weekly 的键：两块都有 refresh_count /
-    end_time / progress / accomplish_quest_list，展开会互相覆盖。
+    （本实现不发 battlepass_pt_item/mail_list；顶层 weekly_accumulation 在
+    有实领时发 int 新总数，B2.4）。顶层不展开 daily/weekly 的键：两块都有
+    refresh_count / end_time / progress / accomplish_quest_list，展开会互相覆盖。
 
     生涯**不**并进来：生涯领奖走 Index/QuickGetQuestsResourceInMails +
     data/career_claim_ledger.json，两本账不共用，避免同一任务被两条路径
@@ -2424,10 +2446,15 @@ def index_accomplish_all_quests(uid, req):
     _merge_package(total, pkg_d)
     _merge_package(total, pkg_w)
     made = [int(x) for x in (made_d + made_w)]
-    return {"Quest": total,
+    resp = {"Quest": total,
             "daily": _quest_claim_block(uid, "daily", as_array=True),
             "weekly": _quest_claim_block(uid, "weekly", as_array=True),
             "accomplish_quest_list": made}
+    if made_d or made_w:
+        # 客户端 RequestCompleteAllQuests::SuccessJsonHandleData 同样读顶层
+        # weekly_accumulation（get_Int）算差值刷新活跃度（B2.4）。
+        resp["weekly_accumulation"] = int(_weekly_accum_value(state.load()))
+    return resp
 
 
 @handler("Index/guide")

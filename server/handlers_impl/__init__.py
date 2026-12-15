@@ -125,6 +125,8 @@ _BACKFILL = (
         "_quest_claim_ids", "_quest_complete_count", "_quest_done_ids",
         "_quest_ledger_load", "_quest_ledger_prune", "_quest_ledger_save",
         "_quest_progress_view", "_quest_row_package", "_rows_of",
+        "_weekly_accum_apply_claim", "_weekly_accum_item_num",
+        "_weekly_accum_value",
         "_weekly_block", "_weekly_row", "adjutant_set",
         "settle_datacell_now",)),
     ("index", "sangvis", ("_gun_id_list", "settle_sangvis_bp_now",)),

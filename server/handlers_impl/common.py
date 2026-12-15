@@ -602,6 +602,48 @@ def _quest_period_ends(now):
 QUEST_PROGRESS_KEY = "quest_progress"
 
 
+def _quest_ensure_period(d, now=None):
+    """确保 quest_progress 周期与当前北京日/周一致，跨周期重置对应桶。
+
+    2026-12-15 每周任务修复（B1.1）：
+      · day != 今日结束 epoch → rec["day"]=day_end; rec["daily"]={}；
+      · week != 本周结束 epoch → rec["week"]=week_end; rec["weekly"]={};
+        rec["weekly_accum"]=0，并把 item_with_user_info 里 item_id=="10605"
+        （5000 表 code=weekly_accumulation；官方样本 item 10605.number ==
+        weekly_accumulation）的 number 置 "0"，对齐官方按周重置道具。
+    返回 (rec, day_ok, week_ok)：True 表示调用前已是当前周期（未重置）。
+    「week 已是本周但 weekly_accum 键缺失」的首次部署迁移不在这里补键，
+    留给 quest.py::_weekly_accum_value 按领取账本基线回推。
+    """
+    now = state.now() if now is None else now
+    day_end, week_end = _quest_period_ends(now)
+    rec = d.get(QUEST_PROGRESS_KEY)
+    if not isinstance(rec, dict):
+        rec = d[QUEST_PROGRESS_KEY] = {}
+    try:
+        day_ok = int(rec.get("day") or 0) == int(day_end)
+    except (TypeError, ValueError):
+        day_ok = False
+    if not day_ok:
+        rec["day"] = int(day_end)
+        rec["daily"] = {}
+    try:
+        week_ok = int(rec.get("week") or 0) == int(week_end)
+    except (TypeError, ValueError):
+        week_ok = False
+    if not week_ok:
+        rec["week"] = int(week_end)
+        rec["weekly"] = {}
+        rec["weekly_accum"] = 0
+        items = d.get("item_with_user_info")
+        rows = (list(items.values()) if isinstance(items, dict)
+                else (items if isinstance(items, list) else []))
+        for it in rows:
+            if isinstance(it, dict) and str(it.get("item_id")) == "10605":
+                it["number"] = "0"
+    return rec, day_ok, week_ok
+
+
 def _quest_tick(d, *keys, n=1):
     """在 l1 的 quest_progress 里给若干 type 键 +n（daily 与 weekly 同加）。
 
@@ -609,22 +651,7 @@ def _quest_tick(d, *keys, n=1):
     返回实际累加的键列表，便于调用处留痕。
     """
     now = state.now()
-    day_end, week_end = _quest_period_ends(now)
-    rec = d.get(QUEST_PROGRESS_KEY)
-    if not isinstance(rec, dict):
-        rec = d[QUEST_PROGRESS_KEY] = {}
-    try:
-        if int(rec.get("day") or 0) != int(day_end):
-            raise ValueError
-    except (TypeError, ValueError):
-        rec["day"] = int(day_end)
-        rec["daily"] = {}
-    try:
-        if int(rec.get("week") or 0) != int(week_end):
-            raise ValueError
-    except (TypeError, ValueError):
-        rec["week"] = int(week_end)
-        rec["weekly"] = {}
+    rec, _day_ok, _week_ok = _quest_ensure_period(d, now)
     hit = []
     for key in keys:
         key = str(key or "").strip()

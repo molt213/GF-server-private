@@ -3137,6 +3137,10 @@ def _daily_grant_gun(d, gun_id):
 def _daily_grant_component(d, component_id):
     """难度 4 装甲组件入账（vehicle_component_with_user_info）。"""
     row = _new_component_row(d, int(component_id))
+    # 任务进度：5188 identity=5「获取6个机动装甲组件」
+    # （type=get_vehicle_component, count=6，官方文案）；灰域探查难度 4 组件
+    # 在 apply_battle_result 的 state.mutate 内经由本回调落账，失败不走到这里。
+    _quest_tick(d, "get_vehicle_component")
     return int(row["id"])
 
 

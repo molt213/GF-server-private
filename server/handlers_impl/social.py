@@ -2777,6 +2777,11 @@ def _friend_claim(uid, fuid, kind, battery_amount=0):
                 def _grant_praise(dd):
                     state.add_item(dd, ITEM_FRIEND_POINTS,
                                    FRIEND_PRAISE_REWARD)
+                    # 任务进度：5188 identity=16「点赞5个其他玩家的宿舍」
+                    # （type=like, count=5，官方文案）。Friend/praise 才是宿舍
+                    # 点赞；只在 praise 成功发奖分支记（重复/上限/电池分支
+                    # 不会走到这里），Gun/like 是图鉴人形点赞，不记。
+                    _quest_tick(dd, "like")
                     return FRIEND_PRAISE_REWARD
                 state.mutate(_grant_praise,
                              "Friend/praise 好友 %s +%d 道具 %d"
@@ -3714,6 +3719,10 @@ def dorm_receive_sangvis_favor(uid, req):
             return None
         _favor_add(row, add * clicks)
         row["can_click"] = "0"
+        # 任务进度：5188 identity=20「收集5颗爱心」（type=heart_collect,
+        # count=5，官方文案「收集5颗爱心」）；按实际收取的 can_click 次数记，
+        # clicks<=0 的失败早退不计。
+        _quest_tick(d, "heart_collect", n=clicks)
         try:
             favor_now = int(row.get("favor") or 0)
         except (TypeError, ValueError):

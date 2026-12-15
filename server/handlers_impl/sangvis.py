@@ -2668,6 +2668,11 @@ def sangvis_duplicate_battlefinish(uid, req):
         # 上面的重放分支（ck in done）与败局/无效 type 都已 return，
         # 不会重复计数。
         _quest_tick(d, "sangvis_exercise")
+        # 5189 identity=7「累计完成12次模拟作战或融合演习」
+        # （type=combat_simulation, count=12，官方文案含融合演习）：
+        # 与 sangvis_exercise 同处成功首胜分支记一次；5188 identity=14
+        # 已由 sangvis_exercise 覆盖。
+        _quest_tick(d, "combat_simulation")
         done.add(ck)
         # 只留近 3 天的记录，防止无限膨胀
         keep = sorted(x for x in done if x.split("|", 1)[0] >= str(

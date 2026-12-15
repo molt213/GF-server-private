@@ -2306,46 +2306,41 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         row["counter"] = str(_mi_int(row, "counter") + 1)
         row["win_counter"] = str(_mi_int(row, "win_counter") + 1)
         # 任务进度：胜利键。
-        #   · win_normal / win_enemy 是「任意战斗胜利」的泛键（5188/5189 都有）；
-        #   · s_win 是 S 评价：_mission_rank 的 5 = 卓越（金星），bingo /
-        #     carnival 的 s_win 文案都是「以 S 评价完成 N 场战斗」；
-        #   · coin_mission 是资源关（5016.coin_type 非 0 的 10 行：1301-1303 /
-        #     1601-1603 / 1704-1707，coin_ap 5/8），通关即记一次。
-        # 注意 **operation 不在这里记**：5188/5189 的 operation 行与
-        # Operation/* 后勤族同名，按 ask 口径挂在 Operation/finishOperation
-        # 的成功分支（见该函数）。
-        # win_robot / win_person / win_boss / win_armor / win_armorrobot /
-        # win_armorperson 的语义是「消灭 N 个某类敌兵」（bingo_task_info
-        # 31/32/33 行），需要敌人构成；5016 没有可靠列（force_type 语义未定、
-        # boss_team_id 在 2139 行都是 1），**判不准就不记**，只留泛键。
+        #   · mission = 5188 identity=4「通过任意关卡2次」（type=mission,
+        #     count=2，官方文案「通过任意关卡」；自律作战不经过本函数）。
+        #     2026-11-20 设备账本实证当天抽中 identity=4 却永远 0/2。
+        #   · s_win = S 评价：_mission_rank 的 5 = 卓越（金星），5188 identity=2
+        #     「以S评价赢得8场战斗」/ 5189 identity=3「累计以S评价赢得8场战斗」。
+        #   · win_boss = 5189 identity=2「累计消灭1个首领单位」（type=win_boss,
+        #     count=1）；5016.boss_team_id 是本关 BOSS 敌队 id（>1 才当真实 id，
+        #     1 是哨兵），battleFinish 的 enemy_died 分支把被清空的敌队 id 记进
+        #     killed_enemy_teams，命中即说明本局消灭 BOSS 队。
+        # 2026-12-15 修复（B1.7）：
+        #   · 删除每场胜利固定 +1 的 win_normal/win_enemy 泛键，以及资源关
+        #     胜利记模拟作战的错误埋点（模拟作战只由 defense.py 的
+        #     _simulation_grant / _trial_sweep 记，不含融合演习）。
+        #   · win_normal / win_enemy 是 5188 identity=1「战斗胜利情况下消灭50个
+        #     普通单位」/ 5189 identity=1「累计消灭50个普通单位」的官方文案，
+        #     按 ctx.enemydie_num 的击杀数记：kills=max(0,enemydie_num)，
+        #     若本局 BOSS 被击杀则扣除 1 个首领单位（normal_kills）。
+        # 注意 operation 不在这里记（Operation/finishOperation 记）。
         mrow = _mission_row(mid) or {}
-        # mission = 5188 identity=4「完成 N 次关卡」（type 列就是 mission，
-        # count=2）。2026-11-20 设备账本实证：当天抽中的 8 条里有 identity=4，
-        # 但 quest_progress 里从来没有 mission 键 —— 这条每日任务永远 0/2。
-        # 胜利即完成关卡，与 win_normal/win_enemy 同处记一次。
-        win_keys = ["win_normal", "win_enemy", "mission"]
+        win_keys = ["mission"]
         if int(rank) >= 5:
             win_keys.append("s_win")
-        if _mi_int(mrow, "coin_type") > 0:
-            win_keys.append("coin_mission")
-        # 击杀数只有「敌队数」口径（_battle_enemy_kills / ctx.enemydie_num），
-        # 不含兵种拆分，所以 win_robot / win_person / win_armorrobot /
-        # win_armorperson 仍然记不了（理由见上方注释）。唯一有可靠映射的是
-        # BOSS：5016.boss_team_id 就是本关 BOSS 敌队 id（446 行非 0/1，其中
-        # 364 行确实出现在该图点位的 enemy_team_id 里），battleFinish 的
-        # enemy_died 分支把被清空的敌队 id 记进 killed_enemy_teams；命中即
-        # 说明本局消灭了 BOSS 队，记一次（5189.win_boss count=1）。
-        # boss_team_id=1 是哨兵（2139 行全是 1，且这些图的点位从不含
-        # enemy_team_id=1），>1 才当真实 id。10106 是 '2152;0' 这种多值串，
-        # 与 win_spot_id 同形，用同一个「取首个正整数」的读法。
         boss_tid = _mi_int_first(mrow, "boss_team_id")
-        if boss_tid > 1:
-            killed = [int(x) for x in
-                      (_BATTLE.get("killed_enemy_teams") or [])
-                      if str(x).lstrip("-").isdigit()]
-            if boss_tid in killed:
-                win_keys.append("win_boss")
+        killed = [int(x) for x in
+                  (_BATTLE.get("killed_enemy_teams") or [])
+                  if str(x).lstrip("-").isdigit()]
+        boss_killed = bool(boss_tid > 1 and boss_tid in killed)
+        if boss_killed:
+            win_keys.append("win_boss")
         _quest_tick(d, *win_keys)
+        kills = max(0, _mi_int(ctx or {}, "enemydie_num", 0))
+        normal_kills = max(0, kills - (1 if boss_killed else 0))
+        if normal_kills > 0:
+            _quest_tick(d, "win_normal", n=normal_kills)
+            _quest_tick(d, "win_enemy", n=normal_kills)
         # 活动关首胜奖励（邮件）：模拟作战 if_emergency==2 不发；幂等账本
         # mission_reward_ledger.json 保证同一 uid/同一关只发一次。
         if first_win and _mi_int(_mission_row(mid) or {}, "if_emergency") != 2:
@@ -7169,6 +7164,11 @@ def _bump_borrow_team_today(req):
         cur = _fi_int(fi.get("borrow_team_today"), 0)
         if cur < BORROW_TEAM_DAILY_LIMIT:
             fi["borrow_team_today"] = str(cur + 1)
+            # 任务进度：5188 identity=17「使用2次好友的支援梯队」
+            # （type=borrow_friend_team, count=2，官方文案）。只有真匹配到
+            # 好友队并走到本函数且未达日限(20)才记；同一场同一队由
+            # borrowed_friend_teams 去重，失败/重放不会计数。
+            _quest_tick(d, "borrow_friend_team")
         return fi["borrow_team_today"]
 
     state.mutate(apply, "reinforceFriendTeam: 支援次数+1")
@@ -7273,6 +7273,11 @@ def mission_save_hostage(uid, req):
         hs = _BATTLE.setdefault("hostages", [])
         if hid not in hs:
             hs.append(hid)
+            # 任务进度：5188 identity=3「在任意关卡或战斗中累计救援人形5个」
+            # （type=rescue, count=5，官方文案）。只在新增 hostage_id（此前不在
+            # _BATTLE["hostages"]）时记，重复上报同一个人质不重复计数。
+            state.mutate(lambda d: _quest_tick(d, "rescue"),
+                         "quest: rescue hostage=%s" % hid)
     for row in _BATTLE.get("spot_act_info") or []:
         if spot and int(row.get("spot_id") or 0) == spot:
             row["hostage_id"] = hid or int(row.get("hostage_id") or 0)

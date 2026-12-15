@@ -1856,10 +1856,13 @@ def equip_eat_equip(uid, req):
                   - _equip_level_of(old_exp, limit))
         target["equip_exp"] = str(total)
         target["equip_level"] = str(min(limit, max(old_level, old_level + gained)))
-        # 任务进度：装备强化（bingo eat_equip「进行 N 次装备强化」/5188
-        # identity 6 develop_equip 之外的同名强化行）。本分支已在
-        # gain>0 + 资源足够之后，失败早退都不会走到这里。
+        # 任务进度：装备强化（bingo eat_equip「进行 N 次装备强化」）；以及
+        # 5188 identity=11「进行3次装备或妖精的强化」（type=upgrade_equip,
+        # count=3，官方文案）——装备/妖精两个入口分别在 equip_eat_equip 与
+        # fairy_eat_fairy 各记一次。本分支已在 gain>0 + 资源足够之后，失败
+        # 早退都不会走到这里。
         _quest_tick(d, "eat_equip")
+        _quest_tick(d, "upgrade_equip")
         return {"add": gain, "cost": paid, "why": "",
                 "powerup": paid_powerup, "level": target["equip_level"]}
 
@@ -3197,7 +3200,11 @@ def gun_eat_gun(uid, req):
         # 都写作「技能升级」，由技能训练落账处记（见 _apply_gun_skill_act）。
         # 空提交（food 全被跳过且没喂胶囊）什么都没强化，不记。
         if food_rows or capsule_num > 0:
-            _quest_tick(d, "eat", "upgrade_value")
+            # 拆成两条独立调用（行为等价）：_ticked_keys 正则按单次
+            # _quest_tick 的第一条字符串统计，`upgrade_value` 是 5188
+            # identity=9「进行3次强化或开发」（type=upgrade_value, count=3）。
+            _quest_tick(d, "eat")
+            _quest_tick(d, "upgrade_value")
         return {"why": "", "stats": out, "add_exp": new_exp - old_exp,
                 "gun_level": gun["gun_level"], "cost": cost,
                 "capsule": capsule_num}

@@ -125,13 +125,9 @@ def t_quest_progress_keys_known():
 
 # 5188/5189 表里有行、但**确实没有可用数据源**的 type（不是忘了埋）。
 # 每补上一条，就要同时从这里删掉，并把证据写进入口处的注释。
+# 2026-12-15 B3.1：rescue / get_vehicle_component / upgrade_value / upgrade_equip
+# / borrow_friend_team / heart_collect 已按 B1 补上埋点并从白名单删除；只留派生键。
 _NO_HOOK_KNOWN = {
-    "rescue": "救援次数：无独立端点，战斗内救援也不回报条数",
-    "get_vehicle_component": "载具部件：Vehicle/* 17 条路由无「获得部件」语义",
-    "upgrade_value": "强化值：Squad/strengthen 是梯队强化，与人形强化值不同源",
-    "upgrade_equip": "装备强化：Equip/ 29 条路由里没有强化端点",
-    "borrow_friend_team": "借好友梯队：Mission/reinforceFriendTeam 语义未取证",
-    "heart_collect": "收心：Index/heartBeat 语义未取证",
     # 派生键：值由 _quest_progress_out 的 complete_key 现算，不落账本、不 tick。
     "weekly_complete": "派生值：_weekly_row 用 _quest_complete_count 现算已完成条数",
     "daily_complete": "派生值：_daily_row 用 _quest_complete_count 现算已完成条数",
@@ -190,13 +186,41 @@ def t_gift_hook_on_gift():
 
 
 def t_like_hook_only_on_like_true():
-    """点赞类每日任务（5188 identity=16, type=like）只在 like 为真时记。"""
-    src = inspect.getsource(handlers.gun_like)
-    if '"like"' not in src:
-        raise AssertionError("Gun/like 没记 like —— 每日「点赞」推不动")
-    if "is True" not in src:
+    """点赞类每日任务（5188 identity=16, type=like「点赞5个其他玩家的宿舍」）
+    只随**宿舍点赞** Friend/praise 的成功发奖分支记，不随图鉴 Gun/like 记。
+
+    2026-12-15 口径修正（B3.2）：旧断言要求 Gun/like 源码含 "like" 与
+    "is True"，但 Gun/like 是图鉴人形详情页 👍（实抓 {"gun_id":9,"like":true}），
+    不是宿舍点赞；宿舍点赞走 Friend/praise → social.py::_friend_claim 的
+    kind=="praise" 成功分支 `_grant_praise(dd)`。所以断言改为：
+      · _friend_claim 的 `_grant_praise` 段内有 `_quest_tick(dd, "like")`；
+      · 该埋点只在 praise 成功分支（函数其余部分不出现 _quest_tick）；
+      · index.gun_like 源码不再调用 _quest_tick。
+    """
+    src = inspect.getsource(handlers._friend_claim)
+    start = src.find("def _grant_praise")
+    end = src.find("state.mutate(_grant_praise", start)
+    if start < 0 or end <= start:
         raise AssertionError(
-            "Gun/like 没判 like 真假 —— 取消点赞也会记进度")
+            "_friend_claim 找不到 praise 成功发奖分支 _grant_praise")
+    seg = src[start:end]
+    if '_quest_tick(dd, "like")' not in seg:
+        raise AssertionError(
+            "Friend/praise 成功发奖分支没记 like —— 每日「点赞5个其他玩家的宿舍」"
+            "推不动（5188 identity=16, type=like）")
+    rest = src[:start] + src[end:]
+    if "_quest_tick" in rest:
+        raise AssertionError(
+            "_friend_claim 在 praise 成功分支之外也调用了 _quest_tick —— "
+            "重复/拒绝/电池分支不应记点赞进度")
+    gun_src = inspect.getsource(handlers.gun_like)
+    if "_quest_tick" in gun_src:
+        raise AssertionError(
+            "Gun/like（图鉴人形点赞）仍在记任务进度 —— 5188 like 是宿舍点赞，"
+            "不是图鉴 👍")
+    if "is True" in gun_src or '"like"' in gun_src.split('"""')[-1]:
+        raise AssertionError(
+            "Gun/like 仍保留旧 like 判断/埋点代码（应已是纯明文 ack []）")
 
 
 
@@ -2098,6 +2122,705 @@ def t_upgrade_entry_filters_legacy_rows():
             setattr(mod, name, val)
 
 
+# ------------------------------------------------------------------ 每周任务进度/活跃度（2026-12-15 规格 B1/B2）
+
+# 固定时钟与周期结束值：与 .tmp/dev_l1_now.json 的 day/week 一致
+# （2026-12-15 设备快照：day=1797350400, week=1797782400；与既有测试
+# _upgrade_fake_state 默认 now=1797306059 同一时刻）。
+_QUEST_NOW = 1797306059
+_QUEST_DAY_END = 1797350400
+_QUEST_WEEK_END = 1797782400
+
+
+class _QuestFakeState:
+    """任务账本/埋点断言用的假 state：mutate/load 只作用在内存 data，不落盘。"""
+
+    WALLET_KEYS = ("mp", "ammo", "mre", "part")
+
+    def __init__(self, data, now=_QUEST_NOW):
+        self.data = data
+        self._now = now
+        self.mutates = []
+        self.notes = []
+
+    def now(self):
+        return self._now
+
+    def load(self):
+        return self.data
+
+    def mutate(self, fn, note=""):
+        self.mutates.append(note)
+        return fn(self.data)
+
+    def ui(self, d):
+        return d.setdefault("user_info", {})
+
+    def add_item(self, d, item_id, num):
+        items = d.setdefault("item_with_user_info", [])
+        iid = str(item_id)
+        for it in items:
+            if str(it.get("item_id")) == iid:
+                it["number"] = str(int(it.get("number") or 0) + int(num))
+                return it
+        if num > 0:
+            it = {"id": str(9000000 + len(items)), "item_id": iid,
+                  "number": str(num), "last_recover_time": "0"}
+            items.append(it)
+            return it
+        return None
+
+    def add_wallet(self, d, **kv):
+        u = self.ui(d)
+        ex = d.setdefault("explore_info", {})
+        for k, v in kv.items():
+            u[k] = str(int(u.get(k) or 0) + int(v))
+            if k in self.WALLET_KEYS:
+                base = (int(ex[k]) if ex.get(k) is not None
+                        else int(u.get(k) or 0))
+                ex[k] = str(base + int(v))
+
+    def add_res(self, d, **kv):
+        u = self.ui(d)
+        for k, v in kv.items():
+            u[k] = str(int(u.get(k) or 0) + int(v))
+
+    def add_skin(self, d, skin_id):
+        pass
+
+    def log_note(self, note):
+        self.notes.append(note)
+
+    def next_id(self, d, key):
+        return "1"
+
+
+class _TempQuestLedger:
+    """临时替换 quest 模块账本路径（绝不碰真实 data/quest_claim_ledger.json）。"""
+
+    def __init__(self, claimed=None):
+        self.claimed = claimed
+        self._saved = []
+        self._tmp = None
+        self.mod = None
+
+    def __enter__(self):
+        import json
+        import tempfile
+        self._tmp = tempfile.mkdtemp(prefix="gf_quest_ledger_")
+        self.mod = sys.modules[handlers._weekly_accum_value.__module__]
+        for name, fname in (
+                ("QUEST_CLAIM_LEDGER_FILE", "ledger.json"),
+                ("QUEST_CLAIM_LEDGER_TMP", "ledger.tmp")):
+            self._saved.append((name, getattr(self.mod, name)))
+            setattr(self.mod, name, os.path.join(self._tmp, fname))
+        if self.claimed is not None:
+            with open(self.mod.QUEST_CLAIM_LEDGER_FILE, "w",
+                      encoding="utf-8") as fh:
+                json.dump({"claimed": self.claimed}, fh, ensure_ascii=False)
+        return self.mod
+
+    def __exit__(self, *exc):
+        import shutil
+        for name, val in reversed(self._saved):
+            setattr(self.mod, name, val)
+        if self._tmp:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+        return False
+
+
+def _with_quest_claim_env(data, claimed, daily_rec, fn):
+    """在临时账本/假 state/固定 daily 抽签下跑领奖路径，不写真实 L1/data。"""
+    import json
+    import shutil
+    import tempfile
+    qmod = sys.modules[handlers._weekly_accum_value.__module__]
+    imod = sys.modules[handlers._quest_claim_run.__module__]
+    cmod = sys.modules[handlers._quest_tick.__module__]
+    tmp = tempfile.mkdtemp(prefix="gf_quest_claim_")
+    saved = []
+
+    def patch(mod, name, value):
+        saved.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, value)
+
+    fake = _QuestFakeState(data, _QUEST_NOW)
+    try:
+        patch(qmod, "QUEST_CLAIM_LEDGER_FILE",
+              os.path.join(tmp, "ledger.json"))
+        patch(qmod, "QUEST_CLAIM_LEDGER_TMP", os.path.join(tmp, "ledger.tmp"))
+        patch(qmod, "DAILY_QUEST_STATE_FILE", os.path.join(tmp, "daily.json"))
+        with open(qmod.QUEST_CLAIM_LEDGER_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"claimed": claimed}, fh, ensure_ascii=False)
+        patch(qmod, "state", fake)
+        patch(imod, "state", fake)
+        patch(cmod, "state", fake)
+        patch(imod, "_daily_state_get", lambda uid: daily_rec)
+        return fn(fake, qmod)
+    finally:
+        for mod, name, val in reversed(saved):
+            setattr(mod, name, val)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def t_heart_collect_hooks_on_dorm_clicks():
+    """B1.2/B1.3：Dorm/receive_favor 与 Dorm/receiveSangvisFavor 成功后记
+    heart_collect（5188 identity=20「收集5颗爱心」）。"""
+    needle = '_quest_tick(d, "heart_collect", n=clicks)'
+    for fn in (handlers.dorm_receive_favor,
+               handlers.dorm_receive_sangvis_favor):
+        src = inspect.getsource(fn)
+        if needle not in src:
+            raise AssertionError(
+                "%s 没有记 %s —— 每日「收集5颗爱心」推不动"
+                % (fn.__name__, needle))
+        i_tick = src.find(needle)
+        if not (0 <= src.find("clicks <= 0") < i_tick):
+            raise AssertionError(
+                "%s 的 heart_collect 未放在 clicks<=0 失败早退之后"
+                % fn.__name__)
+        if not (0 <= src.find('can_click"] = "0"') < i_tick):
+            raise AssertionError(
+                "%s 的 heart_collect 未放在收好感+can_click 清零之后"
+                % fn.__name__)
+
+
+def t_upgrade_and_adjust_hooks():
+    """B1.5/B1.6：强化/校准类任务埋点到装备与妖精两个入口。"""
+    checks = (
+        (handlers.equip_eat_equip, '_quest_tick(d, "upgrade_equip")',
+         "Equip/eatEquip 缺 5188 identity=11 upgrade_equip"),
+        (handlers.fairy_eat_fairy, '_quest_tick(d, "upgrade_equip")',
+         "Fairy/eatFairy 缺 5188 identity=11 upgrade_equip"),
+        (handlers.fairy_adjust, '_quest_tick(d, "adjust_equip")',
+         "Fairy/adjust 缺 5188 identity=10 adjust_equip"),
+        (handlers.gun_eat_gun, '_quest_tick(d, "upgrade_value")',
+         "Gun/eatGun 缺 5188 identity=9 upgrade_value"),
+        (handlers.fairy_develop, '_quest_tick(d, "upgrade_value"',
+         "Fairy/develop 缺 5188 identity=9 upgrade_value"),
+    )
+    for fn, needle, why in checks:
+        if needle not in inspect.getsource(fn):
+            raise AssertionError(why)
+    gun_src = inspect.getsource(handlers.gun_eat_gun)
+    if '_quest_tick(d, "eat")' not in gun_src:
+        raise AssertionError("Gun/eatGun 拆条后丢了 eat 埋点")
+
+
+def t_borrow_friend_team_and_rescue_hooks():
+    """B1.7：好友支援梯队（5188 identity=17）与救援人形（5188 identity=3）。"""
+    borrow = inspect.getsource(handlers._bump_borrow_team_today)
+    needle = '_quest_tick(d, "borrow_friend_team")'
+    if needle not in borrow:
+        raise AssertionError("_bump_borrow_team_today 缺 borrow_friend_team")
+    if not (0 <= borrow.find('fi["borrow_team_today"] = str(cur + 1)')
+            < borrow.find(needle)):
+        raise AssertionError(
+            "_bump_borrow_team_today 的 tick 未放在日限内计数之后")
+    rescue = inspect.getsource(handlers.mission_save_hostage)
+    needle_r = 'state.mutate(lambda d: _quest_tick(d, "rescue")'
+    if needle_r not in rescue:
+        raise AssertionError(
+            "mission_save_hostage 缺 rescue 埋点（5188 identity=3）")
+    if not (0 <= rescue.find("if hid not in hs:")
+            < rescue.find("hs.append(hid)")
+            < rescue.find(needle_r)):
+        raise AssertionError(
+            "mission_save_hostage 的 rescue 未放在新增 hostage_id 分支")
+
+
+def t_vehicle_component_hooks():
+    """B1.10/B1.11：5828 identity=5 get_vehicle_component 两个来源。"""
+    train_src = inspect.getsource(handlers._automission_settle)
+    needle = '_quest_tick(d, "get_vehicle_component", n=comp_made)'
+    if needle not in train_src:
+        raise AssertionError(
+            "_automission_settle 缺按组件行数计数的 get_vehicle_component")
+    if not (0 <= train_src.find("_new_component_row(")
+            < train_src.find("comp_made += 1")
+            < train_src.find(needle)):
+        raise AssertionError(
+            "_automission_settle 的 get_vehicle_component 未按新建组件行累计")
+    if 'if comp_made:' not in train_src:
+        raise AssertionError("_automission_settle 没有 comp_made 非零才 tick")
+    daily_src = inspect.getsource(handlers._daily_grant_component)
+    if '_quest_tick(d, "get_vehicle_component")' not in daily_src:
+        raise AssertionError(
+            "_daily_grant_component 缺 get_vehicle_component（灰域组件）")
+    if not (0 <= daily_src.find("_new_component_row(")
+            < daily_src.find('_quest_tick(d, "get_vehicle_component")')):
+        raise AssertionError(
+            "_daily_grant_component 的 tick 未放在组件行落账之后")
+
+
+def t_simulation_coin_mission_and_sangvis_combat_hooks():
+    """B1.8/B1.9：模拟作战（5188 identity=13）与融合演习的周模拟作战
+    （5189 identity=7 combat_simulation）。"""
+    for fn in (handlers._simulation_grant, handlers._trial_sweep):
+        src = inspect.getsource(fn)
+        c_old = '_quest_tick(d, "combat_simulation"'
+        c_new = '_quest_tick(d, "coin_mission"'
+        if c_old not in src or c_new not in src:
+            raise AssertionError(
+                "%s 缺 combat_simulation/coin_mission 埋点" % fn.__name__)
+        if not (0 <= src.find(c_old) < src.find(c_new)):
+            raise AssertionError(
+                "%s 的 coin_mission 未放在 combat_simulation 之后"
+                % fn.__name__)
+    sang = inspect.getsource(handlers.sangvis_duplicate_battlefinish)
+    if '_quest_tick(d, "combat_simulation")' not in sang:
+        raise AssertionError(
+            "sangvis_duplicate_battlefinish 缺 5189 identity=7 combat_simulation")
+    if sang.count('_quest_tick(d, "combat_simulation")') != 1:
+        raise AssertionError("融合演习 combat_simulation 埋点应只在成功首胜分支一次")
+    if not (0 <= sang.find('_quest_tick(d, "sangvis_exercise")')
+            < sang.find('_quest_tick(d, "combat_simulation")')):
+        raise AssertionError(
+            "融合演习 combat_simulation 未与 sangvis_exercise 同处记")
+
+
+def t_settle_mission_win_normal_kills_hook():
+    """B1.7：_settle_mission_win 用 ctx.enemydie_num 记 win_normal/win_enemy
+    （5188/5189 identity=1「消灭 N 个普通单位」），不再每场胜利固定 +1，
+    也不再由资源关触发模拟作战（coin_mission 改在 defense.py）。"""
+    src = inspect.getsource(handlers._settle_mission_win)
+    for needle in (
+        '_mi_int(ctx or {}, "enemydie_num", 0)',
+        'normal_kills = max(0, kills - (1 if boss_killed else 0))',
+        '_quest_tick(d, "win_normal", n=normal_kills)',
+        '_quest_tick(d, "win_enemy", n=normal_kills)',
+        'win_keys = ["mission"]',
+    ):
+        if needle not in src:
+            raise AssertionError("_settle_mission_win 缺少 %s" % needle)
+    if 'win_keys.append("coin_mission")' in src:
+        raise AssertionError(
+            "_settle_mission_win 仍把资源关胜利当作模拟作战记 coin_mission")
+    if "coin_mission" in src:
+        raise AssertionError(
+            "_settle_mission_win 不应再出现 coin_mission（模拟作战埋点已迁 defense.py）")
+    if '["win_normal", "win_enemy"' in src:
+        raise AssertionError(
+            "_settle_mission_win 仍把 win_normal/win_enemy 当每场胜利泛键")
+    if "boss_killed" not in src:
+        raise AssertionError("_settle_mission_win 没有 boss_killed 布尔")
+
+
+def t_settle_mission_win_kill_count_behavior():
+    """B1.7 行为：按 enemydie_num 记 win_normal/win_enemy n，击杀 BOSS 时
+    普通击杀数减 1；boss 未击杀时 win_boss 不记；coin_mission 永不记。"""
+    import contextlib
+    import io
+    smod = sys.modules[handlers._settle_mission_win.__module__]
+
+    class _FS:
+        def __init__(self, data):
+            self.data = data
+            self.mutates = 0
+
+        def load(self):
+            return self.data
+
+        def mutate(self, fn, note=""):
+            self.mutates += 1
+            return fn(self.data)
+
+        def ui(self, d):
+            return d.setdefault("user_info", {})
+
+        def add_item(self, d, item_id, num):
+            items = d.setdefault("item_with_user_info", [])
+            for it in items:
+                if str(it.get("item_id")) == str(item_id):
+                    it["number"] = str(int(it.get("number") or 0) + int(num))
+                    return it
+            if num > 0:
+                items.append({"id": str(9000000 + len(items)),
+                              "item_id": str(item_id),
+                              "number": str(num),
+                              "last_recover_time": "0"})
+                return items[-1]
+            return None
+
+        def next_id(self, d, key):
+            return "1"
+
+        def now(self):
+            return _QUEST_NOW
+
+        def log_note(self, note):
+            pass
+
+    def run_case(ctx, mrow, killed):
+        data = {
+            "user_info": {"id": "u1", "experience": "1000"},
+            "gun_with_user_info": [
+                {"id": "100", "gun_exp": "0", "gun_level": "1",
+                 "life": "100", "number": "1"}],
+            "fairy_with_user_info": [],
+            "mission_with_user_info": [],
+            "item_with_user_info": [],
+            "outhouse_establish_info": [],
+            "battle_exp_log": {},
+        }
+        fake = _FS(data)
+        saved = []
+        ticks = []
+
+        def patch(mod, name, val):
+            saved.append((mod, name, getattr(mod, name)))
+            setattr(mod, name, val)
+
+        try:
+            patch(smod, "state", fake)
+            patch(smod, "_battle_type5_score", lambda mid: None)
+            patch(smod, "_mission_exp", lambda *a, **k: {
+                "user_exp": 0, "gun_exp": 0, "fairy_exp": 0, "free_exp": 0,
+                "per_gun": {}, "meta": {}})
+            patch(smod, "_mission_rank", lambda mid, ctx: 3)
+            patch(smod, "_mission_silver_ok", lambda *a, **k: False)
+            patch(smod, "_mission_row", lambda mid: mrow)
+            patch(smod, "_gun_level_by_exp", lambda exp: 7)
+            patch(smod, "_quest_tick",
+                  lambda *a, **k: ticks.append(
+                      (tuple(x for x in a if isinstance(x, str)),
+                       k.get("n"))))
+            patch(smod, "_grant_mission_rewards", lambda *a, **k: None)
+            patch(smod, "_score_prize_grant", lambda *a, **k: [])
+            patch(smod, "_battle_settle_log", lambda *a, **k: None)
+            patch(smod, "_remember_mission_result", lambda *a, **k: None)
+            patch(smod, "_finish_battle", lambda mid: None)
+            patch(smod, "_BATTLE", {
+                "mission_id": 90001, "turn": 1, "seed": 1,
+                "battle_gun_ids": ["100"], "team_spots": {},
+                "spot_act_info": [], "belong": {},
+                "killed_enemy_teams": killed})
+            with contextlib.redirect_stdout(io.StringIO()):
+                handlers._settle_mission_win(
+                    90001, ctx, "Mission/startTurn")
+            return list(ticks)
+        finally:
+            for mod, name, val in reversed(saved):
+                setattr(mod, name, val)
+
+    mrow = {"win_spot_id": "0", "if_emergency": "0", "coin_type": "5",
+            "boss_team_id": "222", "type5_score": "0"}
+    got = run_case({"turn": 1, "enemydie_num": 5}, mrow, [222])
+    eq(got, [(("mission", "win_boss"), None),
+             (("win_normal",), 4), (("win_enemy",), 4)],
+       "击杀 BOSS 时普通击杀应扣 1（5-1=4），且记 win_boss")
+    got2 = run_case({"turn": 1, "enemydie_num": 5}, mrow, [])
+    eq(got2, [(("mission",), None),
+              (("win_normal",), 5), (("win_enemy",), 5)],
+       "BOSS 未击杀时普通击杀=5，不记 win_boss")
+    got3 = run_case({"turn": 1, "enemydie_num": 1}, mrow, [222])
+    eq(got3, [(("mission", "win_boss"), None)],
+       "击杀数 1 且为 BOSS 时 normal_kills=0，不应 tick win_normal/win_enemy")
+
+
+def t_weekly_accum_value_rules():
+    """B3.3a：_weekly_accum_value 跨周 0 / 键缺失按账本基线 / 键存在取值。"""
+    claimed = {
+        "daily": {"4": {"time": _QUEST_NOW},
+                  "8": {"time": _QUEST_NOW}},
+        "weekly": {"2": {"time": _QUEST_NOW}},
+    }
+    with _TempQuestLedger(claimed):
+        d_old = {"quest_progress": {
+            "week": _QUEST_WEEK_END - 86400, "daily": {}, "weekly": {},
+            "weekly_accum": 55}}
+        eq(handlers._weekly_accum_value(d_old, _QUEST_NOW), 0,
+           "跨周应返回 0（即使 weekly_accum 有旧值）")
+        eq(handlers._weekly_accum_baseline(_QUEST_NOW), 50,
+           "基线应为 40×1 weekly + 5×2 daily = 50")
+        d_missing = {"quest_progress": {
+            "week": _QUEST_WEEK_END, "daily": {}, "weekly": {}}}
+        eq(handlers._weekly_accum_value(d_missing, _QUEST_NOW), 50,
+           "首次部署缺 weekly_accum 键应回账本基线 50")
+        d_present = {"quest_progress": {
+            "week": _QUEST_WEEK_END, "daily": {}, "weekly": {},
+            "weekly_accum": 55}}
+        eq(handlers._weekly_accum_value(d_present, _QUEST_NOW), 55,
+           "键存在应返回账本值 55")
+        d_bad = {"quest_progress": {
+            "week": _QUEST_WEEK_END, "daily": {}, "weekly": {},
+            "weekly_accum": "bad"}}
+        eq(handlers._weekly_accum_value(d_bad, _QUEST_NOW), 0,
+           "坏值应返回 0")
+        eq(handlers._weekly_accum_value({}, _QUEST_NOW), 0,
+           "无 quest_progress 应返回 0")
+
+
+def t_weekly_accum_apply_claim_sync_item():
+    """B3.3c 纯函数部分：领奖后 weekly_accum 增加（每日+5/每周+40），
+    item 10605 的 number 被同步为新累计值；另一件 10606 不动。"""
+    claimed = {
+        "daily": {"4": {"time": _QUEST_NOW},
+                  "8": {"time": _QUEST_NOW}},
+        "weekly": {"2": {"time": _QUEST_NOW}},
+    }
+    with _TempQuestLedger(claimed):
+        data = {
+            "user_info": {"id": "2184747"},
+            "item_with_user_info": [
+                {"id": "1", "item_id": "10605", "number": "255",
+                 "last_recover_time": "0"},
+                {"id": "2", "item_id": "10606", "number": "1815",
+                 "last_recover_time": "0"}],
+            "quest_progress": {
+                "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+                "daily": {}, "weekly": {}},
+        }
+        qmod = sys.modules[handlers._weekly_accum_value.__module__]
+        saved_state = qmod.state
+        qmod.state = _QuestFakeState(data, _QUEST_NOW)
+        try:
+            new1 = handlers._weekly_accum_apply_claim(
+                data, _QUEST_NOW, 5)
+            eq(new1, 55, "首次缺失基线 50 + 每日 5 = 55")
+            eq(data["quest_progress"]["weekly_accum"], 55, "weekly_accum 写回 55")
+            eq(handlers._weekly_accum_item_num(data), 55,
+               "item 10605 应从历史 255 同步为 55")
+            eq(str(data["item_with_user_info"][0]["number"]), "55",
+               "item 10605 number 字符串应为新累计值")
+            eq(str(data["item_with_user_info"][1]["number"]), "1815",
+               "item 10606 不应被改动")
+            new2 = handlers._weekly_accum_apply_claim(
+                data, _QUEST_NOW, 40)
+            eq(new2, 95, "再领一条每周任务 +40 = 95")
+            eq(handlers._weekly_accum_item_num(data), 95,
+               "item 10605 应同步为 95")
+        finally:
+            qmod.state = saved_state
+
+
+def t_weekly_blocks_and_row_accumulation():
+    """B3.3b：_weekly_block / _weekly_row 的 weekly_accumulation 等于
+    str(_weekly_accum_value(d)) 而不是硬编码 "0"。"""
+    claimed = {
+        "daily": {"4": {"time": _QUEST_NOW},
+                  "8": {"time": _QUEST_NOW}},
+        "weekly": {"2": {"time": _QUEST_NOW}},
+    }
+    with _TempQuestLedger(claimed):
+        data = {
+            "user_info": {"id": "2184747"},
+            "quest_progress": {
+                "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+                "daily": {}, "weekly": {}},
+        }
+        qmod = sys.modules[handlers._weekly_accum_value.__module__]
+        saved_state = qmod.state
+        qmod.state = _QuestFakeState(data, _QUEST_NOW)
+        try:
+            val = handlers._weekly_accum_value(data)
+            eq(val, 50, "缺键基线值 50")
+            block = handlers._weekly_block(data, "2184747", _QUEST_WEEK_END)
+            row = handlers._weekly_row(data, "2184747", _QUEST_WEEK_END)
+            eq(block.get("weekly_accumulation"), str(val),
+               "_weekly_block weekly_accumulation 应等于 str(值)")
+            eq(row.get("weekly_accumulation"), str(val),
+               "_weekly_row weekly_accumulation 应等于 str(值)")
+            if block.get("weekly_accumulation") == "0":
+                raise AssertionError("_weekly_block 仍发硬编码 0")
+            data["quest_progress"]["weekly_accum"] = 55
+            eq(handlers._weekly_accum_value(data), 55, "键存在值 55")
+            eq(handlers._weekly_block(
+                data, "2184747", _QUEST_WEEK_END).get("weekly_accumulation"),
+               "55", "_weekly_block 应发 55")
+            eq(handlers._weekly_row(
+                data, "2184747", _QUEST_WEEK_END).get("weekly_accumulation"),
+               "55", "_weekly_row 应发 55")
+        finally:
+            qmod.state = saved_state
+
+
+def t_daily_weekly_claim_handlers_response_int():
+    """B3.3c 领奖端到端（临时账本+假 state）：每日领 20 从基线 50→55、
+    每周领 1 从基线 50→90；响应顶层 weekly_accumulation 为 int 新累计值，
+    weekly 块为字符串值，item 10605 同步；重复请求幂等仍回当前总数。"""
+    claimed = {
+        "daily": {"4": {"time": _QUEST_NOW},
+                  "8": {"time": _QUEST_NOW}},
+        "weekly": {"2": {"time": _QUEST_NOW}},
+    }
+    daily_rec = {"day": _QUEST_DAY_END,
+                 "list": [1, 4, 8, 11, 12, 16, 20, 21],
+                 "counts": [0] * 8, "refreshed": []}
+
+    data_d = {
+        "user_info": {"id": "2184747"},
+        "item_with_user_info": [
+            {"id": "1", "item_id": "10605", "number": "255"},
+            {"id": "2", "item_id": "10606", "number": "1815"}],
+        "quest_progress": {
+            "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+            "daily": {"heart_collect": 5}, "weekly": {}},
+    }
+
+    def run_daily(fake, qmod):
+        resp = handlers.index_accomplish_daily_quest(
+            "2184747", {"daily_quest_id": 20})
+        eq(type(resp.get("weekly_accumulation")), int,
+           "日领取响应 weekly_accumulation 必须是 int")
+        eq(resp.get("weekly_accumulation"), 55,
+           "基线 50 + 每日一条 5 = 55（不得因账本先落盘变 60）")
+        eq(fake.data["quest_progress"]["weekly_accum"], 55,
+           "L1 weekly_accum 应写 55")
+        eq(handlers._weekly_accum_item_num(fake.data), 55,
+           "item 10605 应同步为 55")
+        resp2 = handlers.index_accomplish_daily_quest(
+            "2184747", {"daily_quest_id": 20})
+        eq(type(resp2.get("weekly_accumulation")), int,
+           "重复领取响应 weekly_accumulation 仍须是 int")
+        eq(resp2.get("weekly_accumulation"), 55,
+           "重复领取应回当前总数 55（差值 0）")
+
+    _with_quest_claim_env(data_d, claimed, daily_rec, run_daily)
+
+    data_w = {
+        "user_info": {"id": "2184747"},
+        "item_with_user_info": [
+            {"id": "1", "item_id": "10605", "number": "0"}],
+        "quest_progress": {
+            "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+            "daily": {}, "weekly": {"win_normal": 50}},
+    }
+
+    def run_weekly(fake, qmod):
+        resp = handlers.index_accomplish_weekly_quest(
+            "2184747", {"weekly_quest_id": 1})
+        eq(type(resp.get("weekly_accumulation")), int,
+           "周领取响应 weekly_accumulation 必须是 int")
+        eq(resp.get("weekly_accumulation"), 90,
+           "基线 50 + 每周一条 40 = 90")
+        eq(resp.get("weekly", {}).get("weekly_accumulation"), "90",
+           "weekly 块 weekly_accumulation 应为字符串 90")
+        eq(fake.data["quest_progress"]["weekly_accum"], 90,
+           "L1 weekly_accum 应写 90")
+        eq(handlers._weekly_accum_item_num(fake.data), 90,
+           "item 10605 应同步为 90")
+        resp2 = handlers.index_accomplish_weekly_quest(
+            "2184747", {"weekly_quest_id": 1})
+        eq(type(resp2.get("weekly_accumulation")), int,
+           "重复周领取响应仍须是 int")
+        eq(resp2.get("weekly_accumulation"), 90,
+           "重复周领取应回当前总数 90")
+
+    _with_quest_claim_env(data_w, claimed, daily_rec, run_weekly)
+
+
+def t_all_quests_claim_handler_response_int():
+    """B3.3c：accomplishAllQuests 顶层 weekly_accumulation 为 int 新累计值
+    （每日 +5、每周 +40 合计 45），item 10605 同步。"""
+    daily_rec = {"day": _QUEST_DAY_END,
+                 "list": [1, 4, 8, 11, 12, 16, 20, 21],
+                 "counts": [0] * 8, "refreshed": []}
+    data = {
+        "user_info": {"id": "2184747"},
+        "item_with_user_info": [
+            {"id": "1", "item_id": "10605", "number": "0"}],
+        "quest_progress": {
+            "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+            "daily": {"heart_collect": 5}, "weekly": {"win_boss": 1}},
+    }
+
+    def run(fake, qmod):
+        resp = handlers.index_accomplish_all_quests("2184747", {})
+        eq(type(resp.get("weekly_accumulation")), int,
+           "一键全领顶层 weekly_accumulation 必须是 int")
+        eq(resp.get("weekly_accumulation"), 45,
+           "一键全领 每日 5 + 每周 40 = 45")
+        eq(fake.data["quest_progress"]["weekly_accum"], 45,
+           "L1 weekly_accum 应写 45")
+        eq(handlers._weekly_accum_item_num(fake.data), 45,
+           "item 10605 应同步为 45")
+
+    _with_quest_claim_env(data, {"daily": {}, "weekly": {}},
+                          daily_rec, run)
+
+
+def t_quest_ensure_period_cross_week_reset():
+    """B3.3d/B1.1：_quest_ensure_period 跨周把 weekly_accum 归 0 并把
+    item 10605 number 置 "0"（10606 不动）；跨日重置 daily；同周不补键；
+    _quest_tick 先 ensure 再累加。"""
+    eq(handlers._quest_period_ends(_QUEST_NOW),
+       (_QUEST_DAY_END, _QUEST_WEEK_END), "固定时钟周期端点")
+    d = {
+        "quest_progress": {
+            "day": _QUEST_DAY_END,
+            "week": _QUEST_WEEK_END - 7 * 86400,
+            "daily": {"x": 1}, "weekly": {"y": 2},
+            "weekly_accum": 50},
+        "item_with_user_info": [
+            {"id": "1", "item_id": "10605", "number": "255"},
+            {"id": "2", "item_id": "10606", "number": "1815"}],
+    }
+    rec, day_ok, week_ok = handlers._quest_ensure_period(d, _QUEST_NOW)
+    eq((day_ok, week_ok), (True, False), "仅跨周时 day_ok=True/ week_ok=False")
+    eq(rec["day"], _QUEST_DAY_END, "跨周不清 day")
+    eq(rec["daily"], {"x": 1}, "仅跨周时 daily 桶保留")
+    eq(rec["week"], _QUEST_WEEK_END, "week 更新为本周结束")
+    eq(rec["weekly"], {}, "跨周 weekly 桶清空")
+    eq(rec["weekly_accum"], 0, "跨周 weekly_accum 归 0")
+    eq(str(d["item_with_user_info"][0]["number"]), "0",
+       "跨周 item 10605 number 置 0")
+    eq(str(d["item_with_user_info"][1]["number"]), "1815",
+       "跨周不清 item 10606")
+
+    d2 = {
+        "quest_progress": {
+            "day": _QUEST_DAY_END - 86400,
+            "week": _QUEST_WEEK_END - 7 * 86400,
+            "daily": {"a": 1}, "weekly": {"b": 2},
+            "weekly_accum": 30},
+        "item_with_user_info": [
+            {"item_id": "10605", "number": "255"}],
+    }
+    rec2, day_ok2, week_ok2 = handlers._quest_ensure_period(d2, _QUEST_NOW)
+    eq((day_ok2, week_ok2), (False, False), "跨日+跨周都重置")
+    eq(rec2["daily"], {}, "跨日 daily 桶清空")
+    eq(rec2["weekly"], {}, "跨周 weekly 桶清空")
+    eq(rec2["weekly_accum"], 0, "跨周 weekly_accum 归 0")
+    eq(str(d2["item_with_user_info"][0]["number"]), "0",
+       "跨周 item 10605 置 0")
+
+    d3 = {"quest_progress": {
+        "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+        "daily": {"z": 2}, "weekly": {"w": 1}}}
+    rec3, day_ok3, week_ok3 = handlers._quest_ensure_period(d3, _QUEST_NOW)
+    eq((day_ok3, week_ok3), (True, True), "同周期不应重置")
+    eq("weekly_accum" in rec3, False,
+       "首次部署缺键不在此补键（留给基线回推）")
+    eq(rec3["daily"], {"z": 2}, "同周期 daily 保留")
+    eq(rec3["weekly"], {"w": 1}, "同周期 weekly 保留")
+
+    cmod = sys.modules[handlers._quest_ensure_period.__module__]
+    saved_state = cmod.state
+    cmod.state = _QuestFakeState({"user_info": {}}, _QUEST_NOW)
+    try:
+        d4 = {
+            "quest_progress": {
+                "day": _QUEST_DAY_END,
+                "week": _QUEST_WEEK_END - 7 * 86400,
+                "daily": {}, "weekly": {},
+                "weekly_accum": 50},
+            "item_with_user_info": [
+                {"item_id": "10605", "number": "255"}],
+        }
+        handlers._quest_tick(d4, "heart_collect", n=3)
+        eq(d4["quest_progress"]["weekly_accum"], 0,
+           "_quest_tick 跨周应先 ensure 归 0")
+        eq(d4["item_with_user_info"][0]["number"], "0",
+           "_quest_tick 跨周应先 ensure 清 item 10605")
+        eq(d4["quest_progress"]["daily"].get("heart_collect"), 3,
+           "_quest_tick 跨周后 daily 累加 3")
+        eq(d4["quest_progress"]["weekly"].get("heart_collect"), 3,
+           "_quest_tick 跨周后 weekly 累加 3")
+    finally:
+        cmod.state = saved_state
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -2108,7 +2831,7 @@ CHECKS = [
     ("通关记 mission", t_mission_hook_on_win),
     ("拆解记 recycle", t_recycle_hook_on_retire),
     ("送礼记 gift", t_gift_hook_on_gift),
-    ("点赞记 like 且只记正向", t_like_hook_only_on_like_true),
+    ("点赞任务只随宿舍点赞成功记", t_like_hook_only_on_like_true),
     ("start_time=0 视为制造完成", t_develop_start_time_zero_is_finished),
     ("领取全部包 equip_with_user", t_equip_finish_all_wraps_equip_with_user),
     ("批量制造任意空槽", t_multi_slots_falls_back_to_any_free),
@@ -2150,6 +2873,26 @@ CHECKS = [
     ("缺 type 旧妖精/融合势力行结算", t_settle_legacy_fairy_sangvis_upgrade),
     ("登录到点结算落盘与幂等", t_settle_gun_upgrade_now_behavior),
     ("训练完成入口过滤与写入字段", t_upgrade_entry_filters_legacy_rows),
+    ("宿舍收好感记 heart_collect", t_heart_collect_hooks_on_dorm_clicks),
+    ("装备/妖精强化校准埋点", t_upgrade_and_adjust_hooks),
+    ("借支援梯队与救援埋点", t_borrow_friend_team_and_rescue_hooks),
+    ("机动装甲组件埋点", t_vehicle_component_hooks),
+    ("模拟作战与融合演习埋点",
+     t_simulation_coin_mission_and_sangvis_combat_hooks),
+    ("胜利结算按击杀数记普通单位",
+     t_settle_mission_win_normal_kills_hook),
+    ("胜利结算击杀数行为", t_settle_mission_win_kill_count_behavior),
+    ("周活跃度取值规则", t_weekly_accum_value_rules),
+    ("周活跃度领奖累加与 item 10605 同步",
+     t_weekly_accum_apply_claim_sync_item),
+    ("weekly 块/行下发周活跃度字符串",
+     t_weekly_blocks_and_row_accumulation),
+    ("每日/每周领奖响应周活跃度 int 新总数",
+     t_daily_weekly_claim_handlers_response_int),
+    ("一键全领响应顶层周活跃度 int 新总数",
+     t_all_quests_claim_handler_response_int),
+    ("跨周重置周活跃度与 item 10605",
+     t_quest_ensure_period_cross_week_reset),
 ]
 
 
