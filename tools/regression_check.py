@@ -1020,6 +1020,1084 @@ def t_surround_clears_garrison_and_wins():
         battle_dict.update(saved_contents)
 
 
+# ------------------------------------------------------------------ A2 敌方路径点占领时序
+
+def _battle_modules_a2():
+    """返回 (battle 模块, battle_settle 模块)。"""
+    bmod = sys.modules[handlers._battle_spot_act.__module__]
+    smod = sys.modules[handlers._mission_win_check3.__module__]
+    return bmod, smod
+
+
+def _enemy_test_row(sid, belong=3, team=0, iid=0, ai=0, para="", **extra):
+    row = {
+        "spot_id": sid, "team_id": 0, "sangvis_team_id": 0,
+        "vehicle_with_user_id": 0, "enemy_team_id": team,
+        "enemy_instance_id": iid, "boss_hp": 0,
+        "enemy_hp_percent": 1.0 if team else 0.0,
+        "enemy_ai": ai, "enemy_ai_para": para,
+        "hostage_id": 0, "hostage_hp": 0, "hostage_max_hp": 0,
+        "belong": belong, "supply_count": 0, "fix_count": 0,
+        "if_random": 0, "ally_instance_ids": [], "squad_instance_ids": [],
+        "seed": 1,
+    }
+    row.update(extra)
+    return row
+
+
+def t_enemy_ai_route_and_team_ai():
+    """A2：101/201 路线解析、闭环首跳、`|` 后缀与 5035 真源。"""
+    eq(handlers._enemy_ai_route_points("8965,8964|6400000, bad, 0, 8963"),
+       [8965, 8964, 8963], "路线解析（201 | 后缀/非法项）")
+    route = "8965,8964,8963,8967,8962,8961,8966,8969,8965"
+    eq(handlers._enemy_route_successor(route, 8965), 8964,
+       "闭环首尾同点应按首次出现取下一跳")
+    eq(handlers._enemy_route_successor(route, 8961), 8966,
+       "路线中间点下一跳")
+    eq(handlers._enemy_route_successor(route, 8969), 8965,
+       "路线末段重复点下一跳")
+    eq(handlers._enemy_route_successor(route, 99999), 0,
+       "current 不在路线中应原地不动")
+    eq(handlers._enemy_route_successor("1,2,3", 3), 0,
+       "路线末项无下一跳应原地不动")
+    eq(handlers._enemy_route_successor("1,1,2", 1), 0,
+       "下一项等于自身应原地不动")
+    ai, para = handlers._enemy_team_ai(2228)
+    eq(ai, 101, "STC 5035 team 2228 ai")
+    eq(handlers._enemy_route_successor(para, 8964), 8963,
+       "2228 路线当前 8964 下一跳")
+    ai2, para2 = handlers._enemy_team_ai(750401)
+    eq(ai2, 201, "STC 5035 team 750401 ai")
+    eq(handlers._enemy_ai_route_points(para2), [87393, 87394, 87395],
+       "201 的 |750000 后缀应剥离")
+    eq(handlers._enemy_route_successor(para2, 87393), 87394,
+       "201 路线下一跳")
+
+
+def t_enemy_move_ledger_identity_and_log():
+    """A2.1/A2.2：101 同 team 多实例保留 enemy_instance_id、旧点清空、新点
+    写入且 belong 不变、落盘/日志、night_enemy from=旧/to=新。"""
+    bmod, _smod = _battle_modules_a2()
+    battle_dict = bmod._BATTLE
+    saved_contents = dict(battle_dict)
+    saved_attrs = []
+    logs = []
+    persists = []
+
+    def patch(name, value):
+        saved_attrs.append((name, getattr(bmod, name)))
+        setattr(bmod, name, value)
+
+    try:
+        rows = [
+            _enemy_test_row(10, belong=2, team=700, iid=10, ai=101,
+                            para="10,11,20,12", seed=11),
+            _enemy_test_row(11, belong=3, hostage_id=77, hostage_hp=1,
+                            hostage_max_hp=1, seed=22, if_random=1),
+            _enemy_test_row(12, belong=3, seed=33),
+            _enemy_test_row(20, belong=2, team=700, iid=20, ai=101,
+                            para="10,11,20,12", seed=44),
+        ]
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": 90002, "turn": 1, "spot_id": 0, "seed": 1,
+            "belong": {10: 2, 11: 3, 12: 3, 20: 2},
+            "spot_act_info": rows, "ally_instances": [],
+        })
+        patch("_map_spot_routes",
+              lambda mid: {10: {11}, 11: {10, 12}, 12: {11, 20},
+                           20: {12}})
+        patch("_enemy_team_ai",
+              lambda tid: (101, "10,11,20,12") if int(tid) == 700 else (0, ""))
+        patch("_battle_settle_log",
+              lambda *a, **k: logs.append(a))
+        patch("_persist_battle", lambda: persists.append(1))
+        moves = handlers._enemy_move_turn(90002, "Mission/startEnemyTurn")
+        eq(len(moves), 2, "同 team 两实例都应移动")
+        by_iid = {int(m["enemy_instance_id"]): m for m in moves}
+        eq(by_iid[10]["from_spot_id"], 10, "实例 10 起点")
+        eq(by_iid[10]["to_spot_id"], 11, "实例 10 终点")
+        eq(by_iid[20]["to_spot_id"], 12, "实例 20 终点")
+        for iid in (10, 20):
+            m = by_iid[iid]
+            eq(m["enemy_team_id"], 700, "move enemy_team_id")
+            eq(m["hp_percent"], 1.0, "move hp_percent")
+            eq(m["squad_instance_id"], 0, "move squad_instance_id")
+            eq(set(m.keys()) >= {
+                "enemy_instance_id", "enemy_team_id", "from_spot_id",
+                "to_spot_id", "hp_percent", "hostage_id", "hostage_hp",
+                "squad_instance_id"}, True, "move 必需键")
+        eq(by_iid[10]["hostage_id"], 77, "move 人质随目标点")
+        eq(by_iid[10]["hostage_hp"], 1, "move 人质血量随目标点")
+        # 旧行：敌方字段清零，行仍在，belong 不变。
+        old = rows[0]
+        for k in ("enemy_team_id", "enemy_instance_id", "boss_hp",
+                  "enemy_ai"):
+            eq(int(old.get(k) or 0), 0, "旧行 %s 未清零" % k)
+        eq(str(old.get("enemy_ai_para") or ""), "", "旧行 enemy_ai_para 未清零")
+        eq(float(old.get("enemy_hp_percent") or 0.0), 0.0,
+           "旧行 enemy_hp_percent 未清零")
+        eq(old.get("belong"), 2, "旧行 belong 不应变化")
+        # 目标行：写入实例字段（继承 iid），不覆盖目标点自身数据/belong。
+        tgt = rows[1]
+        eq(int(tgt.get("enemy_team_id") or 0), 700, "目标行 enemy_team_id")
+        eq(int(tgt.get("enemy_instance_id") or 0), 10, "目标行应保留原 iid")
+        eq(int(tgt.get("enemy_ai") or 0), 101, "目标行 enemy_ai")
+        eq(tgt.get("enemy_ai_para"), "10,11,20,12", "目标行 enemy_ai_para")
+        eq(float(tgt.get("enemy_hp_percent") or 0.0), 1.0,
+           "目标行 enemy_hp_percent")
+        eq(tgt.get("belong"), 3, "移动时目标 belong 不应变化")
+        eq(tgt.get("hostage_id"), 77, "目标点人质字段不能被覆盖")
+        eq(tgt.get("hostage_hp"), 1, "目标点人质血量不能被覆盖")
+        eq(tgt.get("seed"), 22, "目标点 seed 不能被覆盖")
+        eq(tgt.get("if_random"), 1, "目标点 if_random 不能被覆盖")
+        eq(int(rows[3].get("enemy_instance_id") or 0), 0,
+           "实例 20 旧点应清零")
+        eq(int(rows[2].get("enemy_instance_id") or 0), 20,
+           "实例 20 写入目标行 12")
+        eq(battle_dict.get("enemy_turn_moves"), {
+            "10": {"from": 10, "to": 11},
+            "20": {"from": 20, "to": 12}}, "enemy_turn_moves 映射")
+        eq(persists, [1], "位置变化必须调用 _persist_battle")
+        eq(len(logs), 1, "enemy_move 日志行数")
+        eq(logs[0][0], "enemy_move", "日志 event")
+        eq(logs[0][2], "Mission/startEnemyTurn", "日志 endpoint")
+        eq(logs[0][3], [11, 12], "日志 spots 应为移动目标点")
+        eq(logs[0][4], "move", "日志 result")
+        ne = {int(x["enemy_instance_id"]): x
+              for x in handlers._night_enemy_rows(90002)}
+        eq(ne[10]["from_spot_id"], 10, "night_enemy 实例 10 from=旧点")
+        eq(ne[10]["to_spot_id"], 11, "night_enemy 实例 10 to=新点")
+        eq(ne[20]["from_spot_id"], 20, "night_enemy 实例 20 from=旧点")
+        eq(ne[20]["to_spot_id"], 12, "night_enemy 实例 20 to=新点")
+        eq(ne[10]["enemy_instance_id"], 10, "night_enemy 保留原实例 id")
+        # 不再移动时：moves=[]、不写日志/不落盘、night_enemy to=from=当前。
+        logs[:] = []
+        persists[:] = []
+        patch("_enemy_team_ai",
+              lambda tid: (101, "99,98") if int(tid) == 700 else (0, ""))
+        moves2 = handlers._enemy_move_turn(90002, "Mission/startEnemyTurn")
+        eq(moves2, [], "current 不在路线/无合法下一跳应原地不动")
+        eq(logs, [], "无移动不记 enemy_move 日志")
+        eq(persists, [], "无移动不触发落盘")
+        ne2 = {int(x["enemy_instance_id"]): x
+               for x in handlers._night_enemy_rows(90002)}
+        eq(ne2[10]["from_spot_id"], 11, "不动者 night from=当前")
+        eq(ne2[10]["to_spot_id"], 11, "不动者 night to=当前")
+    finally:
+        for name, val in reversed(saved_attrs):
+            setattr(bmod, name, val)
+        battle_dict.clear()
+        battle_dict.update(saved_contents)
+
+
+def t_enemy_move_101_blocked_and_collision():
+    """A2.2：101/201 禁止进入己方点、禁止两个敌实例同点（已规划占位）。"""
+    bmod, _smod = _battle_modules_a2()
+    battle_dict = bmod._BATTLE
+    saved_contents = dict(battle_dict)
+    saved_attrs = []
+    logs = []
+    persists = []
+
+    def patch(name, value):
+        saved_attrs.append((name, getattr(bmod, name)))
+        setattr(bmod, name, value)
+
+    try:
+        patch("_map_spot_routes",
+              lambda mid: {10: {11}, 11: {10, 13}, 13: {11},
+                           20: {11}, 30: {11}})
+        patch("_battle_settle_log", lambda *a, **k: logs.append(a))
+        patch("_persist_battle", lambda: persists.append(1))
+        # 1) 两实例同 team 同路线都指向 11：按 iid 升序先到先得，冲突者原地。
+        rows = [
+            _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
+            _enemy_test_row(11, belong=3),
+            _enemy_test_row(13, belong=1, team_id=1),
+            _enemy_test_row(20, belong=2, team=701, iid=20, ai=101),
+            _enemy_test_row(30, belong=2, team=702, iid=30, ai=101),
+        ]
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": 90005, "turn": 1, "seed": 1,
+            "belong": {10: 2, 11: 3, 13: 1, 20: 2, 30: 2},
+            "spot_act_info": rows, "ally_instances": [],
+        })
+        route = "10,11,30,20,11"
+        patch("_enemy_team_ai",
+              lambda tid: (101, route) if int(tid) in (700, 701, 702)
+              else (0, ""))
+        moves = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
+        eq([(m["enemy_instance_id"], m["from_spot_id"], m["to_spot_id"])
+            for m in moves], [(10, 10, 11)],
+           "两实例争同点应只一个移动且按 iid 升序")
+        eq(int(rows[0].get("enemy_instance_id") or 0), 0, "先到者旧点清零")
+        eq(int(rows[1].get("enemy_instance_id") or 0), 10, "11 被实例 10 占据")
+        eq(int(rows[3].get("enemy_instance_id") or 0), 20, "冲突实例应原地")
+        eq(int(rows[4].get("enemy_instance_id") or 0), 30, "实例 30 原地")
+        # 2) 下一跳是己方单位所在点 → 原地不动。
+        logs[:] = []
+        persists[:] = []
+        rows2 = [
+            _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
+            _enemy_test_row(13, belong=1, team_id=1),
+        ]
+        battle_dict["belong"] = {10: 2, 13: 1}
+        battle_dict["spot_act_info"] = rows2
+        patch("_enemy_team_ai", lambda tid: (101, "10,13"))
+        moves2 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
+        eq(moves2, [], "禁止移动到有己方单位的点位")
+        eq(int(rows2[0].get("enemy_instance_id") or 0), 10, "被己方阻挡原地")
+        eq(logs, [], "被阻挡无 enemy_move 日志")
+        eq(persists, [], "被阻挡不落盘")
+        # 3) 101/201 口径：ai_content 路线本身是权威，下一项不要求 5002 邻接；
+        #    下一项不在本图（越界）则原地不动（不跳过继续找）。
+        rows3 = [
+            _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
+            _enemy_test_row(15, belong=3),
+        ]
+        battle_dict["belong"] = {10: 2, 15: 3}
+        battle_dict["spot_act_info"] = rows3
+        patch("_map_spot_routes", lambda mid: {10: set(), 15: set()})
+        patch("_enemy_team_ai", lambda tid: (101, "10,15"))
+        moves3 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves3],
+           [(10, 15)], "101 下一项非邻接仍按路线移动")
+        rows4 = [
+            _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
+        ]
+        battle_dict["belong"] = {10: 2}
+        battle_dict["spot_act_info"] = rows4
+        patch("_enemy_team_ai", lambda tid: (101, "10,99"))
+        moves4 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
+        eq(moves4, [], "101 下一项不在本图应原地不动")
+        eq(int(rows4[0].get("enemy_instance_id") or 0), 10, "越界不移动")
+    finally:
+        for name, val in reversed(saved_attrs):
+            setattr(bmod, name, val)
+        battle_dict.clear()
+        battle_dict.update(saved_contents)
+
+
+def t_enemy_move_103_bfs_and_occupancy():
+    """A2.2：103 沿无向邻接 BFS 最近非 2 点、走第一跳、不穿己方/敌方占位、
+    多实例确定性不同点、无路原地。"""
+    bmod, _smod = _battle_modules_a2()
+    battle_dict = bmod._BATTLE
+    saved_contents = dict(battle_dict)
+    saved_attrs = []
+
+    def patch(name, value):
+        saved_attrs.append((name, getattr(bmod, name)))
+        setattr(bmod, name, value)
+
+    def run_case(rows, routes, belong, ai_map, mid=90010):
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": mid, "turn": 1, "seed": 1,
+            "belong": dict(belong), "spot_act_info": rows,
+            "ally_instances": [],
+        })
+        patch("_map_spot_routes", lambda m: routes)
+        patch("_enemy_team_ai",
+              lambda tid: tuple(ai_map.get(int(tid), (0, ""))))
+        patch("_battle_settle_log", lambda *a, **k: None)
+        patch("_persist_battle", lambda: None)
+        return handlers._enemy_move_turn(mid, "Mission/startEnemyTurn")
+
+    try:
+        # a) 最近非2点在距离2，第一跳是 belong=2 的中间点 2（BFS 首跳）。
+        rows = [
+            _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
+            _enemy_test_row(2, belong=2),
+            _enemy_test_row(3, belong=3),
+            _enemy_test_row(4, belong=3),
+        ]
+        moves = run_case(rows,
+                         {1: {2}, 2: {1, 3, 4}, 3: {2}, 4: {2}},
+                         {1: 2, 2: 2, 3: 3, 4: 3}, {800: (103, "")})
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves],
+           [(1, 2)], "103 应走 BFS 第一跳 2")
+        eq(int(rows[1].get("enemy_instance_id") or 0), 1, "实例落到第一跳")
+        eq(rows[1].get("belong"), 2, "移动不改 belong")
+        # b) 中间点 2 有己方单位 → 不能穿过占位，原地不动。
+        rows_b = [
+            _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
+            _enemy_test_row(2, belong=2, team_id=1),
+            _enemy_test_row(3, belong=3),
+            _enemy_test_row(4, belong=3),
+        ]
+        moves_b = run_case(rows_b,
+                           {1: {2}, 2: {1, 3, 4}, 3: {2}, 4: {2}},
+                           {1: 2, 2: 2, 3: 3, 4: 3}, {800: (103, "")})
+        eq(moves_b, [], "103 不应穿过己方占位")
+        eq(int(rows_b[0].get("enemy_instance_id") or 0), 1, "被己方阻挡原地")
+        # c) 最近目标路径被其它敌方占位 → 绕到另一条可达路 (5→6)，走 5。
+        rows_c = [
+            _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
+            _enemy_test_row(2, belong=2, team=801, iid=2, ai=102),
+            _enemy_test_row(3, belong=3),
+            _enemy_test_row(5, belong=2),
+            _enemy_test_row(6, belong=3),
+        ]
+        moves_c = run_case(
+            rows_c,
+            {1: {2, 5}, 2: {1, 3}, 3: {2}, 5: {1, 6}, 6: {5}},
+            {1: 2, 2: 2, 3: 3, 5: 2, 6: 3},
+            {800: (103, ""), 801: (102, "3")})
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves_c],
+           [(1, 5)], "103 应避开敌方占位 2 绕行 5")
+        eq(int(rows_c[1].get("enemy_instance_id") or 0), 2, "敌方占位保持")
+        # d) 两 103 实例争同一最近目标：按 iid 升序先到 3，后到改找 4。
+        rows_d = [
+            _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
+            _enemy_test_row(2, belong=2, team=800, iid=2, ai=103),
+            _enemy_test_row(3, belong=3),
+            _enemy_test_row(4, belong=3),
+        ]
+        moves_d = run_case(
+            rows_d,
+            {1: {3}, 2: {3, 4}, 3: {1, 2}, 4: {2}},
+            {1: 2, 2: 2, 3: 3, 4: 3}, {800: (103, "")})
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves_d],
+           [(1, 3), (2, 4)], "两 103 实例应占不同点且确定性")
+        eq(int(rows_d[2].get("enemy_instance_id") or 0), 1, "3 归实例 1")
+        eq(int(rows_d[3].get("enemy_instance_id") or 0), 2, "4 归实例 2")
+        # e) 反向边也按 5002 邻接处理（2→1 / 3→2 使 1-2-3 连通）。
+        rows_e = [
+            _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
+            _enemy_test_row(2, belong=2),
+            _enemy_test_row(3, belong=3),
+        ]
+        moves_e = run_case(
+            rows_e,
+            {1: set(), 2: {1}, 3: {2}},
+            {1: 2, 2: 2, 3: 3}, {800: (103, "")})
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves_e],
+           [(1, 2)], "103 反向邻接边应可通行")
+        # f) 孤立点/无路 → 原地不动。
+        rows_f = [
+            _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
+            _enemy_test_row(2, belong=3),
+        ]
+        moves_f = run_case(
+            rows_f, {1: set(), 2: set()}, {1: 2, 2: 3}, {800: (103, "")})
+        eq(moves_f, [], "无路应原地不动")
+    finally:
+        for name, val in reversed(saved_attrs):
+            setattr(bmod, name, val)
+        battle_dict.clear()
+        battle_dict.update(saved_contents)
+
+
+def t_enemy_turn_endpoints_ledger_timing():
+    """A2.2/A2.3：startEnemyTurn 移动+下发 enemy_move 不改 belong；
+    endEnemyTurn 才把敌方守军点 belong→2 并下发 change_belong/night_spots；
+    重复调用幂等；不结算合围/不挂整关结果；日志 event 契约。"""
+    bmod, smod = _battle_modules_a2()
+    battle_dict = bmod._BATTLE
+    saved_contents = dict(battle_dict)
+    saved_attrs = []
+    logs = []
+    persists = []
+
+    def patch(mod, name, value):
+        saved_attrs.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, value)
+
+    try:
+        rows = [
+            _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
+            _enemy_test_row(11, belong=3, hostage_id=5, hostage_hp=1),
+            _enemy_test_row(20, belong=2, team=701, iid=20, ai=0),
+        ]
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": 90002, "turn": 1, "spot_id": 0, "seed": 1,
+            "belong": {10: 2, 11: 3, 20: 2},
+            "spot_act_info": rows, "ally_instances": [], "team_spots": {},
+        })
+        ai_map = {700: (101, "10,11"), 701: (0, "")}
+        patch(bmod, "_map_spot_routes",
+              lambda mid: {10: {11}, 11: {10, 20}, 20: {11}})
+        patch(bmod, "_enemy_team_ai",
+              lambda tid: ai_map.get(int(tid), (0, "")))
+        patch(bmod, "_battle_settle_log",
+              lambda *a, **k: logs.append(a))
+        patch(bmod, "_persist_battle", lambda: persists.append(1))
+        patch(bmod, "_mission_special_type", lambda mid: 0)
+        patch(bmod, "_refresh_type5_score", lambda mid=None: 0)
+        patch(bmod, "_SUMMON_ENABLED", False)
+        patch(smod, "_refresh_type5_score", lambda mid=None: 0)
+        resp = handlers.mission_start_enemy_turn("u1", {})
+        eq(resp.get("change_belong2"), [], "startEnemyTurn change_belong2 为空")
+        eq(len(resp.get("enemy_move") or []), 1, "enemy_move 只列真正换点")
+        em = resp["enemy_move"][0]
+        eq(em["enemy_instance_id"], 10, "enemy_move iid")
+        eq(em["enemy_team_id"], 700, "enemy_move team")
+        eq(em["from_spot_id"], 10, "enemy_move from")
+        eq(em["to_spot_id"], 11, "enemy_move to")
+        eq(em["hp_percent"], 1.0, "enemy_move hp_percent")
+        eq(em["hostage_id"], 5, "enemy_move hostage_id")
+        eq(em["hostage_hp"], 1, "enemy_move hostage_hp")
+        eq(em["squad_instance_id"], 0, "enemy_move squad_instance_id")
+        eq(int(rows[1].get("enemy_instance_id") or 0), 10,
+           "startEnemyTurn 后 spot_act_info 已是新位置")
+        eq(rows[1].get("belong"), 3, "startEnemyTurn 时目标 belong 仍不变")
+        eq(battle_dict["belong"].get(11), 3, "startEnemyTurn 不改运行时 belong")
+        ein = resp.get("enemy_instance_info") or {}
+        eq(sorted(ein.keys()), ["10", "20"], "enemy_instance_info 键=实例 id")
+        eq(ein["10"]["spot_id"], 11, "enemy_instance_info 新位置")
+        eq(ein["10"]["enemy_instance_id"], 10, "enemy_instance_info 保留 iid")
+        eq(ein["20"]["spot_id"], 20, "不动的实例位置不变")
+        ne = {int(x["enemy_instance_id"]): x
+              for x in (resp.get("night_enemy") or [])}
+        eq((ne[10]["from_spot_id"], ne[10]["to_spot_id"]), (10, 11),
+           "night_enemy 移动实例 from=旧/to=新")
+        eq((ne[20]["from_spot_id"], ne[20]["to_spot_id"]), (20, 20),
+           "night_enemy 不动实例 to=from")
+        eq(len(logs), 1, "startEnemyTurn 一条 enemy_move 日志")
+        eq(logs[0][:5], ("enemy_move", 90002, "Mission/startEnemyTurn",
+                         [11], "move"), "enemy_move 日志内容")
+        eq(persists, [1], "startEnemyTurn 位置变化落盘")
+        # endEnemyTurn：只有非2敌方点 11 进 change_belong，20 已是2不重复。
+        logs[:] = []
+        persists[:] = []
+        eet = handlers.mission_end_enemy_turn("u1", {})
+        eq(eet.get("change_belong"), {"11": 2},
+           "endEnemyTurn 只列非2→2点位（字符串键→2）")
+        eq(rows[1].get("belong"), 2, "endEnemyTurn 后行 belong=2")
+        eq(battle_dict["belong"].get(11), 2, "_battle_belong 同步 11→2")
+        eq(rows[2].get("belong"), 2, "原本 belong=2 的敌点保持 2")
+        eq("mission_win_result" in eet, False, "endEnemyTurn 不挂胜利结果")
+        eq("mission_lose_result" in eet, False, "endEnemyTurn 不挂失败结果")
+        eq(logs[0][:5], ("enemy_capture", 90002, "Mission/endEnemyTurn",
+                         [11], "capture"), "enemy_capture 日志内容")
+        eq(len(persists), 1, "endEnemyTurn 归属结算落盘")
+        # 重复调用幂等：不再列出 11。
+        logs[:] = []
+        eet2 = handlers.mission_end_enemy_turn("u1", {})
+        eq(eet2.get("change_belong"), {}, "重复 endEnemyTurn 不再列出变化点")
+        eq(logs[0][:5], ("enemy_capture", 90002, "Mission/endEnemyTurn",
+                         [], "capture"), "重复 endEnemyTurn 日志 spots=[]")
+        # 下一次 startEnemyTurn：无人可动 → enemy_move=[]，night to=from=当前位置。
+        logs[:] = []
+        persists[:] = []
+        resp2 = handlers.mission_start_enemy_turn("u1", {})
+        eq(resp2.get("enemy_move"), [], "无移动时 enemy_move 为 []")
+        ne2 = {int(x["enemy_instance_id"]): x
+               for x in (resp2.get("night_enemy") or [])}
+        eq((ne2[10]["from_spot_id"], ne2[10]["to_spot_id"]), (11, 11),
+           "无移动回合 night_enemy 应为 to=from=当前点")
+        eq(logs, [], "无移动不记 enemy_move")
+        eq(persists, [], "无移动不落盘")
+        # 端点源码时序契约：endEnemyTurn 不结算合围/判胜/挂结果；
+        # startTurn 仍只在 startTurn 结算合围、不重复占领。
+        eet_src = inspect.getsource(handlers.mission_end_enemy_turn)
+        for needle in ("_settle_surround(", "_mission_win_check3(",
+                       "_attach_mission_result(", "_replay_pending_result("):
+            if needle in eet_src:
+                raise AssertionError("endEnemyTurn 不应调用 %s" % needle)
+        st_src = inspect.getsource(handlers.mission_start_turn)
+        if "_settle_surround(mid" not in st_src:
+            raise AssertionError("startTurn 丢失合围结算")
+        if "_settle_spot_capture(" in st_src:
+            raise AssertionError("startTurn 不应重复结算占领")
+        ms_src = inspect.getsource(handlers.mission_start)
+        i_clear = ms_src.find('_BATTLE["spot_act_info"] = []')
+        i_enemy = ms_src.find("rows += _enemy_spot_rows(mid)")
+        if not (0 <= i_clear < i_enemy):
+            raise AssertionError(
+                "mission_start 必须先清空运行时账本再走静态敌行初始化")
+        # 夜战 endEnemyTurn：下发全量 night_spots（belong 字符串）。
+        nrows = [
+            _enemy_test_row(30, belong=3, team=700, iid=30, ai=0),
+            _enemy_test_row(31, belong=3),
+        ]
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": 90003, "turn": 2, "spot_id": 0, "seed": 7,
+            "belong": {30: 3, 31: 3}, "spot_act_info": nrows,
+            "ally_instances": [],
+        })
+        patch(bmod, "_mission_special_type", lambda mid: 1)
+        patch(bmod, "_map_spots",
+              lambda mid: [[30, 2, 3, "", 700, 0], [31, 3, 3, "", 0, 0]])
+        patch(bmod, "_map_spot_extras", lambda mid: {})
+        patch(bmod, "_spot_hostage_fields",
+              lambda mid, sid: {"hostage_id": 0, "hostage_hp": 0,
+                                "hostage_max_hp": 0})
+        logs[:] = []
+        neet = handlers.mission_end_enemy_turn("u1", {})
+        ns = neet.get("night_spots") or []
+        eq(all(isinstance(x.get("belong"), str) for x in ns), True,
+           "夜战 night_spots belong 必须是字符串")
+        nsmap = {int(x["spot_id"]): x.get("belong") for x in ns}
+        eq(nsmap.get(30), "2", "夜战 endEnemyTurn 后敌点 belong='2'")
+        eq(nsmap.get(31), "3", "夜战未占领点保持原归属字符串")
+        eq("change_belong" in neet, False,
+           "夜战 endEnemyTurn 不下发 change_belong（走 night_spots）")
+        eq(logs[0][:5], ("enemy_capture", 90003, "Mission/endEnemyTurn",
+                         [30], "capture"), "夜战 enemy_capture 日志")
+    finally:
+        for mod, name, val in reversed(saved_attrs):
+            setattr(mod, name, val)
+        battle_dict.clear()
+        battle_dict.update(saved_contents)
+
+
+def t_settle_mission_win_per_gun_dict():
+    """A2.4：_settle_mission_win 无 battleFinish 分支必须按 per_gun dict 的
+    exp 取经验（兼容旧 int），不再抛 TypeError；并正确入账 add_gun_exp/free_exp。"""
+    bmod, smod = _battle_modules_a2()
+    battle_dict = bmod._BATTLE
+    saved_contents = dict(battle_dict)
+    saved_attrs = []
+    calls = []
+
+    class _FakeState:
+        def __init__(self, data):
+            self.data = data
+            self.mutates = 0
+
+        def load(self):
+            return self.data
+
+        def mutate(self, fn, note=""):
+            self.mutates += 1
+            return fn(self.data)
+
+        def ui(self, d):
+            return d.setdefault("user_info", {})
+
+        def add_item(self, d, item_id, num):
+            items = d.setdefault("item_with_user_info", [])
+            for it in items:
+                if str(it.get("item_id")) == str(item_id):
+                    it["number"] = str(int(it.get("number") or 0) + int(num))
+                    return it
+            items.append({"id": str(9000000 + len(items)),
+                          "item_id": str(item_id),
+                          "number": str(num),
+                          "last_recover_time": "0"})
+            return items[-1]
+
+        def next_id(self, d, key):
+            return "1"
+
+        def now(self):
+            return 123456
+
+        def log_note(self, note):
+            pass
+
+    def patch(mod, name, value):
+        saved_attrs.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, value)
+
+    def make_data():
+        return {
+            "user_info": {"id": "u1", "experience": "1000"},
+            "gun_with_user_info": [
+                {"id": "100", "gun_exp": "0", "gun_level": "1",
+                 "life": "100", "number": "1"},
+                {"id": "200", "gun_exp": "5", "gun_level": "1",
+                 "life": "100", "number": "1"},
+            ],
+            "fairy_with_user_info": [],
+            "mission_with_user_info": [],
+            "item_with_user_info": [],
+            "outhouse_establish_info": [],
+        }
+
+    try:
+        patch(smod, "_battle_type5_score", lambda mid: None)
+        patch(smod, "_mission_exp", lambda *a, **k: {})
+        patch(smod, "_mission_rank", lambda mid, ctx: 3)
+        patch(smod, "_mission_silver_ok", lambda *a, **k: False)
+        patch(smod, "_mission_row",
+              lambda mid: {"win_spot_id": "0", "if_emergency": "0",
+                           "coin_type": "0", "boss_team_id": "0"})
+        patch(smod, "_gun_level_by_exp", lambda exp: 7)
+        patch(smod, "_quest_tick", lambda *a, **k: None)
+        patch(smod, "_grant_mission_rewards", lambda *a, **k: None)
+        patch(smod, "_score_prize_grant", lambda *a, **k: [])
+        patch(smod, "_battle_settle_log", lambda *a, **k: calls.append(a))
+        patch(smod, "_remember_mission_result", lambda *a, **k: None)
+        patch(smod, "_finish_battle", lambda mid: calls.append(("finish", mid)))
+        battle_dict.clear()
+        battle_dict.update({
+            "mission_id": 90001, "turn": 1, "seed": 1,
+            "battle_gun_ids": ["100", "200"], "team_spots": {},
+            "spot_act_info": [], "belong": {},
+        })
+        # 1) per_gun 值为 {"exp": n, "free": m} 的 dict。
+        data1 = make_data()
+        fake1 = _FakeState(data1)
+        patch(smod, "state", fake1)
+        patch(smod, "_mission_exp", lambda *a, **k: {
+            "user_exp": 100, "gun_exp": 40, "fairy_exp": 60,
+            "free_exp": 30,
+            "per_gun": {"100": {"exp": 40, "free": 20},
+                        "200": {"exp": 30, "free": 10}},
+            "meta": {},
+        })
+        payload = handlers._settle_mission_win(
+            90001, {"turn": 1, "enemydie_num": 0}, "Mission/startTurn")
+        guns = {str(g["id"]): g for g in data1["gun_with_user_info"]}
+        eq(guns["100"]["gun_exp"], "40", "per_gun dict exp 应加到枪经验")
+        eq(guns["200"]["gun_exp"], "35", "per_gun dict exp 应加到旧经验")
+        eq(guns["100"]["gun_level"], "7", "枪等级按新经验重算")
+        eq(data1["user_info"]["experience"], "1100", "指挥官经验入账")
+        item507 = [it for it in data1["item_with_user_info"]
+                   if str(it.get("item_id")) == "507"]
+        eq(str(item507[0]["number"]) if item507 else "", "30",
+           "全局经验应入账 item507")
+        add_rows = {int(r["gun_id"]): int(r["exp"])
+                    for r in (payload.get("add_gun_exp") or [])}
+        eq(add_rows, {100: 40, 200: 30}, "add_gun_exp 应按 per_gun exp")
+        eq(payload.get("free_exp"), 30, "free_exp 应为实加值")
+        eq(fake1.mutates, 1, "整关结算应只落盘一次")
+        # 2) 兼容旧 per_gun 直接给 int 的形态。
+        data2 = make_data()
+        fake2 = _FakeState(data2)
+        patch(smod, "state", fake2)
+        patch(smod, "_mission_exp", lambda *a, **k: {
+            "user_exp": 10, "gun_exp": 12, "fairy_exp": 5, "free_exp": 4,
+            "per_gun": {"100": 12, "200": 3}, "meta": {},
+        })
+        payload2 = handlers._settle_mission_win(
+            90001, {"turn": 1, "enemydie_num": 0}, "Mission/startTurn")
+        guns2 = {str(g["id"]): g for g in data2["gun_with_user_info"]}
+        eq(guns2["100"]["gun_exp"], "12", "旧 int per_gun 兼容 100")
+        eq(guns2["200"]["gun_exp"], "8", "旧 int per_gun 兼容 200")
+        eq({int(r["gun_id"]): int(r["exp"])
+            for r in (payload2.get("add_gun_exp") or [])},
+           {100: 12, 200: 3}, "旧 int per_gun add_gun_exp")
+        eq(fake2.mutates, 1, "旧 int per_gun 也正常落盘")
+    finally:
+        for mod, name, val in reversed(saved_attrs):
+            setattr(mod, name, val)
+        battle_dict.clear()
+        battle_dict.update(saved_contents)
+
+
+# ------------------------------------------------------------------ B RFB 训练完毕重复提示
+
+def _upgrade_fake_state(data, now=1797306059):
+    """B 节断言用的假 state：mutate 只改内存 data，绝不落盘真实 L1。"""
+    class _FakeState:
+        def __init__(self):
+            self.mutates = []
+            self.notes = []
+
+        def now(self):
+            return now
+
+        def mutate(self, fn, note=""):
+            self.mutates.append(note)
+            return fn(data)
+
+        def log_note(self, note):
+            self.notes.append(note)
+
+        def load(self):
+            return data
+
+        def ui(self, d):
+            return d.setdefault("user_info", {})
+
+        def add_item(self, d, item_id, num):
+            items = d.setdefault("item_with_user_info", [])
+            for it in items:
+                if str(it.get("item_id")) == str(item_id):
+                    it["number"] = str(int(it.get("number") or 0) + int(num))
+                    return it
+            it = {"id": str(9000000 + len(items)),
+                  "item_id": str(item_id), "number": str(num),
+                  "last_recover_time": "0"}
+            items.append(it)
+            return it
+    return _FakeState()
+
+
+def t_upgrade_act_type_infer():
+    """B2.1：显式 type 1/2/3 优先；缺 type 旧行按非零 fairy/sangvis/gun
+    id 推断 2/3/1；都无则跳过（None）。"""
+    eq(handlers._upgrade_act_type({"type": "1"}), "1", "显式 type=1")
+    eq(handlers._upgrade_act_type({"type": 2}), "2", "显式 type=2(int)")
+    eq(handlers._upgrade_act_type(
+        {"type": "3", "gun_with_user_id": "99",
+         "fairy_with_user_id": "88", "sangvis_with_user_id": "77"}),
+       "3", "显式 type 优先于 id 推断")
+    eq(handlers._upgrade_act_type(
+        {"fairy_with_user_id": "5", "sangvis_with_user_id": "6",
+         "gun_with_user_id": "7"}), "2", "缺 type → fairy 非零推 2")
+    eq(handlers._upgrade_act_type(
+        {"fairy_with_user_id": "0", "sangvis_with_user_id": "6",
+         "gun_with_user_id": "7"}), "3", "缺 type → sangvis 非零推 3")
+    eq(handlers._upgrade_act_type(
+        {"fairy_with_user_id": "0", "sangvis_with_user_id": "0",
+         "gun_with_user_id": "7"}), "1", "缺 type → gun 非零推 1")
+    eq(handlers._upgrade_act_type(
+        {"fairy_with_user_id": "0", "sangvis_with_user_id": "0",
+         "gun_with_user_id": "0"}), None, "缺 type 且 id 全 0 → 跳过")
+    eq(handlers._upgrade_act_type({}), None, "空行 → 跳过")
+    eq(handlers._upgrade_act_type(None), None, "非 dict → 跳过")
+
+
+def t_settle_gun_upgrade_legacy_row():
+    """B2.2/B3.1：缺 type 的旧人形行到点结算 skill1+1（或 to_level）、
+    行移除；新格式行/未到点行不动；幂等；快照 RFB 9→10。"""
+    fmod = sys.modules[handlers.settle_gun_upgrade.__module__]
+    saved_state = fmod.state
+    try:
+        old_due = {
+            "user_id": "u1", "gun_with_user_id": "185661043",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "1", "fairy_with_user_id": "0",
+            "end_time": "1795038699"}  # 无 type / to_level / timed
+        old_due_to_level = {
+            "user_id": "u1", "gun_with_user_id": "200",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "2", "fairy_with_user_id": "0",
+            "end_time": "1795038699", "to_level": "7"}
+        old_not_due = {
+            "user_id": "u1", "gun_with_user_id": "300",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "3", "fairy_with_user_id": "0",
+            "end_time": "9999999999"}
+        new_fmt = {
+            "user_id": "u1", "gun_with_user_id": "400",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "4", "fairy_with_user_id": "0",
+            "end_time": "9999999999", "type": "1",
+            "to_level": "9", "timed": "1"}
+        d = {
+            "user_info": {"id": "u1"},
+            "gun_with_user_info": [
+                {"id": "185661043", "gun_id": "172",
+                 "skill1": "9", "skill2": "0", "skill3": "0"},
+                {"id": "200", "gun_id": "172",
+                 "skill1": "3", "skill2": "0", "skill3": "0"},
+                {"id": "300", "gun_id": "172",
+                 "skill1": "4", "skill2": "0", "skill3": "0"},
+                {"id": "400", "gun_id": "172",
+                 "skill1": "5", "skill2": "0", "skill3": "0"},
+            ],
+            "upgrade_act_info": [old_due, old_due_to_level,
+                                 old_not_due, new_fmt],
+        }
+        fmod.state = _upgrade_fake_state(d, now=1797306059)
+        eq(handlers.settle_gun_upgrade(d), 2, "旧人形两行到点应结算")
+        guns = {str(g["id"]): g for g in d["gun_with_user_info"]}
+        eq(guns["185661043"]["skill1"], "10", "缺 to_level 旧行按 cur+1")
+        eq(guns["200"]["skill1"], "7", "旧行带 to_level 按其值结算")
+        eq(guns["300"]["skill1"], "4", "未到点旧行不得提前结算")
+        eq(guns["400"]["skill1"], "5", "新格式未到点行不动")
+        eq(d["upgrade_act_info"], [old_not_due, new_fmt],
+           "已结算旧行移除；未到点/新格式行原样保留")
+        # 幂等：第二次不再结算/不再变化。
+        eq(handlers.settle_gun_upgrade(d), 0, "第二次 settle 返回 0")
+        eq(guns["185661043"]["skill1"], "10", "重复结算不再加级")
+        eq(d["upgrade_act_info"], [old_not_due, new_fmt],
+           "重复结算不破坏剩余行")
+
+        # 设备快照（深拷贝模拟，不落真实 L1）：RFB 实例 185661043 9→10。
+        import copy
+        import json
+        snap = os.path.join(ROOT, ".tmp", "dev_l1_20261215.json")
+        if not os.path.exists(snap):
+            raise AssertionError("缺少快照 .tmp/dev_l1_20261215.json")
+        with open(snap, encoding="utf-8") as f:
+            data = copy.deepcopy(json.load(f))
+        snap_acts = data.get("upgrade_act_info") or []
+        rfb_rows = [a for a in snap_acts
+                    if str(a.get("gun_with_user_id")) == "185661043"]
+        eq(len(rfb_rows), 1, "快照应有 1 条 RFB 旧格式训练行")
+        eq("type" in rfb_rows[0], False, "快照旧行应缺 type")
+        fmod.state = _upgrade_fake_state(data, now=1797306059)
+        n = handlers.settle_gun_upgrade(data)
+        eq(n >= 1, True, "快照旧行应被结算")
+        rfb = [g for g in data["gun_with_user_info"]
+               if str(g.get("id")) == "185661043"]
+        eq(len(rfb), 1, "快照应有 RFB 实例 185661043")
+        eq(rfb[0].get("skill1"), "10", "快照 RFB skill1 应由 9→10")
+        eq([a for a in (data.get("upgrade_act_info") or [])
+            if str(a.get("gun_with_user_id")) == "185661043"], [],
+           "快照 upgrade_act_info 不再含 RFB 旧行")
+        eq(handlers.settle_gun_upgrade(data), 0, "快照重复结算幂等")
+    finally:
+        fmod.state = saved_state
+
+
+def t_settle_legacy_fairy_sangvis_upgrade():
+    """B2.2/B3.1：缺 type 旧妖精行（fairy_with_user_id 非 0）与旧融合势力行
+    （sangvis_with_user_id 非 0）结算 skill_lv / skillN 并移除。"""
+    fmod = sys.modules[handlers.settle_gun_upgrade.__module__]
+    saved = []
+    try:
+        saved.append(("_fairy_skill_group", fmod._fairy_skill_group))
+        fmod._fairy_skill_group = lambda fid: 900110
+        saved.append(("_fairy_skill_max", fmod._fairy_skill_max))
+        fmod._fairy_skill_max = lambda group=None: 10
+        saved.append(("_sangvis_skill_max", fmod._sangvis_skill_max))
+        fmod._sangvis_skill_max = lambda sid, skill=1: 10
+        saved.append(("state", fmod.state))
+        old_fairy = {
+            "user_id": "u1", "gun_with_user_id": "0",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "1", "fairy_with_user_id": "9001",
+            "end_time": "1795038699"}
+        old_sangvis = {
+            "user_id": "u1", "gun_with_user_id": "0",
+            "sangvis_with_user_id": "9002", "skill": "2",
+            "upgrade_slot": "2", "fairy_with_user_id": "0",
+            "end_time": "1795038699"}
+        new_fairy = {
+            "user_id": "u1", "gun_with_user_id": "0",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "9", "fairy_with_user_id": "9001",
+            "end_time": "9999999999", "type": "2",
+            "to_level": "9", "timed": "1"}
+        new_sangvis = {
+            "user_id": "u1", "gun_with_user_id": "0",
+            "sangvis_with_user_id": "9002", "skill": "2",
+            "upgrade_slot": "9", "fairy_with_user_id": "0",
+            "end_time": "9999999999", "type": "3",
+            "to_level": "9", "timed": "1"}
+        d = {
+            "user_info": {"id": "u1"},
+            "fairy_with_user_info": {
+                "9001": {"id": "9001", "fairy_id": "1", "skill_lv": "3"}},
+            "sangvis_with_user_info": [
+                {"id": "9002", "sangvis_id": "1",
+                 "skill1": "0", "skill2": "2", "skill3": "0"}],
+            "upgrade_act_info": [old_fairy, old_sangvis,
+                                 new_fairy, new_sangvis],
+        }
+        fmod.state = _upgrade_fake_state(d, now=1797306059)
+        eq(handlers.settle_gun_upgrade(d), 2,
+           "旧妖精/旧融合势力行都应结算")
+        eq(d["fairy_with_user_info"]["9001"]["skill_lv"], "4",
+           "旧妖精行 skill_lv 应 +1")
+        sv = {str(r["id"]): r for r in d["sangvis_with_user_info"]}["9002"]
+        eq(sv["skill2"], "3", "旧融合势力行 skill2 应 +1")
+        eq(d["upgrade_act_info"], [new_fairy, new_sangvis],
+           "旧妖精/融合势力行移除、新格式行保留")
+        eq(handlers.settle_gun_upgrade(d), 0, "重复结算幂等")
+    finally:
+        for name, val in reversed(saved):
+            setattr(fmod, name, val)
+
+
+def t_settle_gun_upgrade_now_behavior():
+    """B2.2/B3.1：settle_gun_upgrade_now 对缺 type 旧行到点触发一次
+    state.mutate 落盘；第二次返回 0 且无变化；未到点不触发 mutate。"""
+    fmod = sys.modules[handlers.settle_gun_upgrade_now.__module__]
+    saved = []
+    try:
+        old = {
+            "user_id": "u1", "gun_with_user_id": "9001",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "1", "fairy_with_user_id": "0",
+            "end_time": "1795038699"}
+        data = {
+            "user_info": {"id": "u1"},
+            "gun_with_user_info": [
+                {"id": "9001", "gun_id": "172", "skill1": "9"}],
+            "upgrade_act_info": [dict(old)],
+        }
+        fake = _upgrade_fake_state(data, now=1797306059)
+        saved.append(("l1", fmod.l1))
+        saved.append(("state", fmod.state))
+        fmod.l1 = lambda d=data: d
+        fmod.state = fake
+        eq(handlers.settle_gun_upgrade_now(), 1, "到点旧行应返回 1")
+        eq(len(fake.mutates), 1, "到点旧行应触发一次 mutate 落盘")
+        eq(data["gun_with_user_info"][0]["skill1"], "10",
+           "落盘后 skill1 9→10")
+        eq(data["upgrade_act_info"], [], "落盘后旧行移除")
+        eq(handlers.settle_gun_upgrade_now(), 0, "第二次调用返回 0")
+        eq(len(fake.mutates), 1, "第二次不再 mutate")
+        # 未到点旧行：返回 0、不 mutate、行原样。
+        old_future = {
+            "user_id": "u1", "gun_with_user_id": "9001",
+            "sangvis_with_user_id": "0", "skill": "1",
+            "upgrade_slot": "1", "fairy_with_user_id": "0",
+            "end_time": "9999999999"}
+        data2 = {
+            "user_info": {"id": "u1"},
+            "gun_with_user_info": [
+                {"id": "9001", "gun_id": "172", "skill1": "9"}],
+            "upgrade_act_info": [dict(old_future)],
+        }
+        fake2 = _upgrade_fake_state(data2, now=1797306059)
+        fmod.l1 = lambda d=data2: d
+        fmod.state = fake2
+        eq(handlers.settle_gun_upgrade_now(), 0, "未到点旧行返回 0")
+        eq(len(fake2.mutates), 0, "未到点不触发 mutate")
+        eq(data2["upgrade_act_info"], [old_future], "未到点旧行不被改动")
+    finally:
+        for name, val in reversed(saved):
+            setattr(fmod, name, val)
+
+
+def t_upgrade_entry_filters_legacy_rows():
+    """B2.2/B3.1：train.gun_finish_upgrade/gun_quick_upgrade、
+    fairy._settle_fairy_upgrade、sangvis._settle_sangvis_upgrade 对缺 type
+    旧行按 slot 选中并结算；新写入行仍保留 type/to_level/timed。"""
+    tmod = sys.modules[handlers.gun_finish_upgrade.__module__]
+    fmod = sys.modules[handlers.settle_gun_upgrade.__module__]
+    famod = sys.modules[handlers._settle_fairy_upgrade.__module__]
+    smod = sys.modules[handlers._settle_sangvis_upgrade.__module__]
+    saved = []
+
+    def patch(mod, name, value):
+        saved.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, value)
+
+    try:
+        # 1) train 两个入口：缺 type 旧行按 slot 选中；其它 slot 旧行不动。
+        for label, fn in (("finishUpgrade", handlers.gun_finish_upgrade),
+                          ("quickUpgrade", handlers.gun_quick_upgrade)):
+            data = {
+                "user_info": {"id": "u1"},
+                "gun_with_user_info": [
+                    {"id": "9001", "gun_id": "172", "skill1": "5"},
+                    {"id": "9002", "gun_id": "172", "skill1": "2"},
+                ],
+                "upgrade_act_info": [
+                    {"user_id": "u1", "gun_with_user_id": "9001",
+                     "sangvis_with_user_id": "0",
+                     "fairy_with_user_id": "0", "skill": "1",
+                     "upgrade_slot": "1", "end_time": "1795038699"},
+                    {"user_id": "u1", "gun_with_user_id": "9002",
+                     "sangvis_with_user_id": "0",
+                     "fairy_with_user_id": "0", "skill": "1",
+                     "upgrade_slot": "2", "end_time": "1795038699"},
+                ]}
+            fake = _upgrade_fake_state(data, now=1797306059)
+            patch(tmod, "state", fake)
+            eq(fn("u1", {"upgrade_slot": 1}), [], "%s 明文 ack []" % label)
+            guns = {str(g["id"]): g for g in data["gun_with_user_info"]}
+            eq(guns["9001"]["skill1"], "6", "%s 缺 type 旧行按 slot 结算" % label)
+            eq(guns["9002"]["skill1"], "2", "%s 其它 slot 旧行不动" % label)
+            eq([str(a.get("upgrade_slot"))
+                for a in data["upgrade_act_info"]], ["2"],
+               "%s 只移除被选中旧行" % label)
+
+        # 2) fairy._settle_fairy_upgrade：缺 type 旧行按 slot 选中。
+        patch(fmod, "_fairy_skill_group", lambda fid: 900110)
+        patch(fmod, "_fairy_skill_max", lambda group=None: 10)
+        fdata = {
+            "user_info": {"id": "u1"},
+            "fairy_with_user_info": {
+                "9001": {"id": "9001", "fairy_id": "1", "skill_lv": "3"}},
+            "upgrade_act_info": [
+                {"user_id": "u1", "gun_with_user_id": "0",
+                 "sangvis_with_user_id": "0", "skill": "1",
+                 "upgrade_slot": "1", "fairy_with_user_id": "9001",
+                 "end_time": "1795038699"},
+                {"user_id": "u1", "gun_with_user_id": "0",
+                 "sangvis_with_user_id": "0", "skill": "1",
+                 "upgrade_slot": "2", "fairy_with_user_id": "9001",
+                 "end_time": "1795038699"},
+            ]}
+        ffake = _upgrade_fake_state(fdata, now=1797306059)
+        patch(famod, "state", ffake)
+        res = handlers._settle_fairy_upgrade(fdata, 1, False)
+        eq(str(res).startswith("done"), True, "fairy 旧行应结算")
+        eq(fdata["fairy_with_user_info"]["9001"]["skill_lv"], "4",
+           "fairy 缺 type 旧行 skill_lv 3→4")
+        eq([str(a.get("upgrade_slot"))
+            for a in fdata["upgrade_act_info"]], ["2"],
+           "fairy 只移除 slot=1 旧行")
+
+        # 3) sangvis._settle_sangvis_upgrade：缺 type 旧行按 slot 选中。
+        patch(fmod, "_sangvis_skill_max", lambda sid, skill=1: 10)
+        sdata = {
+            "user_info": {"id": "u1"},
+            "sangvis_with_user_info": [
+                {"id": "9002", "sangvis_id": "1", "skill1": "0",
+                 "skill2": "2", "skill3": "0"}],
+            "upgrade_act_info": [
+                {"user_id": "u1", "gun_with_user_id": "0",
+                 "sangvis_with_user_id": "9002", "skill": "2",
+                 "upgrade_slot": "3", "fairy_with_user_id": "0",
+                 "end_time": "1795038699"},
+                {"user_id": "u1", "gun_with_user_id": "0",
+                 "sangvis_with_user_id": "9002", "skill": "2",
+                 "upgrade_slot": "4", "fairy_with_user_id": "0",
+                 "end_time": "1795038699"},
+            ]}
+        sfake = _upgrade_fake_state(sdata, now=1797306059)
+        patch(smod, "state", sfake)
+        res = handlers._settle_sangvis_upgrade(sdata, 3, False)
+        eq(str(res).startswith("done"), True, "sangvis 旧行应结算")
+        eq(sdata["sangvis_with_user_info"][0]["skill2"], "3",
+           "sangvis 缺 type 旧行 skill2 2→3")
+        eq([str(a.get("upgrade_slot"))
+            for a in sdata["upgrade_act_info"]], ["4"],
+           "sangvis 只移除 slot=3 旧行")
+
+        # 4) 新写入行仍保留 type/to_level/timed。
+        # 4a) 人形 Gun/skillUpgrade
+        gdata = {
+            "user_info": {"id": "u1"},
+            "gun_with_user_info": [
+                {"id": "9001", "gun_id": "172", "skill1": "5"}],
+            "upgrade_act_info": []}
+        patch(tmod, "state", _upgrade_fake_state(gdata, now=1000))
+        patch(tmod, "_skill_train_plan",
+              lambda gid, skill, cur, to: (36000, 1, {}))
+        handlers.gun_skill_upgrade(
+            "u1", {"gun_with_user_id": "9001", "skill": 1,
+                   "upgrade_slot": 1, "to_level": 6, "if_quick": 0})
+        ga = gdata["upgrade_act_info"][0]
+        eq((ga.get("type"), ga.get("to_level"), ga.get("timed")),
+           ("1", "6", "1"), "新人形训练行保留 type/to_level/timed")
+        # 4b) 妖精 Fairy/skillUpgrade
+        fdata2 = {
+            "user_info": {"id": "u1"},
+            "fairy_with_user_info": {
+                "9001": {"id": "9001", "fairy_id": "1", "skill_lv": "3"}},
+            "upgrade_act_info": []}
+        patch(famod, "state", _upgrade_fake_state(fdata2, now=1000))
+        patch(famod, "_fairy_skill_group", lambda fid: 900110)
+        patch(famod, "_fairy_skill_max", lambda group=None: 10)
+        patch(famod, "_skill_train_plan_group",
+              lambda group, cur, to: (36000, 1, {}))
+        handlers.fairy_skill_upgrade(
+            "u1", {"fairy_with_user_id": "9001", "upgrade_slot": 1,
+                   "skill_to_level": 5, "trainIfQuick": 0})
+        fa = fdata2["upgrade_act_info"][0]
+        eq((fa.get("type"), fa.get("to_level"), fa.get("timed")),
+           ("2", "5", "1"), "新妖精训练行保留 type/to_level/timed")
+        # 4c) 融合势力 Sangvis/skillUpgrade
+        sdata2 = {
+            "user_info": {"id": "u1"},
+            "sangvis_with_user_info": [
+                {"id": "9002", "sangvis_id": "1", "skill2": "2",
+                 "is_locked": "0"}],
+            "sangvis_team_with_user_info": [],
+            "upgrade_act_info": []}
+        patch(smod, "state", _upgrade_fake_state(sdata2, now=1000))
+        patch(smod, "_sangvis_in_team", lambda d, key: False)
+        patch(smod, "_sangvis_skill_max", lambda sid, skill=1: 10)
+        patch(smod, "_sangvis_skill_plan", lambda cur, to: (36000, 1, {}))
+        handlers.sangvis_skill_upgrade(
+            "u1", {"sangvis_with_user_id": "9002", "skill": 2,
+                   "upgrade_slot": 1, "to_level": 5, "if_quick": 0})
+        sa = sdata2["upgrade_act_info"][0]
+        eq((sa.get("type"), sa.get("to_level"), sa.get("timed")),
+           ("3", "5", "1"), "新融合势力训练行保留 type/to_level/timed")
+    finally:
+        for mod, name, val in reversed(saved):
+            setattr(mod, name, val)
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -1061,6 +2139,17 @@ CHECKS = [
     ("合围易手清守军并同回合判胜", t_surround_clears_garrison_and_wins),
     ("领奖返回已处理回执", t_quest_claim_returns_already),
     ("领奖下发 weekly_accumulation", t_weekly_accumulation_ack),
+    ("敌方 101/201 路线与 5035 真源", t_enemy_ai_route_and_team_ai),
+    ("敌方移动账本：实例身份/清旧写新/日志", t_enemy_move_ledger_identity_and_log),
+    ("敌方 101 阻挡与占位冲突", t_enemy_move_101_blocked_and_collision),
+    ("敌方 103 BFS 与占位确定性", t_enemy_move_103_bfs_and_occupancy),
+    ("敌方回合两端点时序与日志", t_enemy_turn_endpoints_ledger_timing),
+    ("整关结算 per_gun dict 不抛 TypeError", t_settle_mission_win_per_gun_dict),
+    ("训练记录类型推断（缺 type 旧行）", t_upgrade_act_type_infer),
+    ("缺 type 旧人形行结算与移除", t_settle_gun_upgrade_legacy_row),
+    ("缺 type 旧妖精/融合势力行结算", t_settle_legacy_fairy_sangvis_upgrade),
+    ("登录到点结算落盘与幂等", t_settle_gun_upgrade_now_behavior),
+    ("训练完成入口过滤与写入字段", t_upgrade_entry_filters_legacy_rows),
 ]
 
 

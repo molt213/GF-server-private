@@ -8,6 +8,7 @@ import state
 from .common import (l1, stc, handler, _stc_objs, _stc_rows, _arg_int,
                      _game_config_int, _game_config_str,
                      _ensure_plain_ack, _item_num, _quest_tick)
+from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
 
 
 # ------------------------------------------------------------- 妖精门槛/权重
@@ -1174,7 +1175,8 @@ def _settle_fairy_upgrade(d, slot, force_quick=False):
     """结算一条 type=2 妖精技能训练；到点（或 force_quick）才动账。"""
     acts = _upgrade_acts(d)
     for a in list(acts):
-        if str(a.get("type")) != "2" or str(a.get("upgrade_slot")) != str(slot):
+        if _upgrade_act_type(a) != "2" or \
+                str(a.get("upgrade_slot")) != str(slot):
             continue
         try:
             due = int(a.get("end_time") or 0)
@@ -1265,7 +1267,7 @@ def fairy_skill_upgrade(uid, req):
                                % (ck, cnum, have, take))
         acts = _upgrade_acts(d)
         for a in list(acts):
-            if str(a.get("type")) == "2" and \
+            if _upgrade_act_type(a) == "2" and \
                     str(a.get("upgrade_slot")) == str(slot):
                 acts.remove(a)
         if dur <= 0 or quick:

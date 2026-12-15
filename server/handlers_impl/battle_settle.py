@@ -1307,7 +1307,8 @@ def _mission_exp(mid, ctx, mvp=None, gun_ids=None, d=None):
     2026-12-14 A 节改口径：
       · user_exp（A3）：逐关官方值表 COMMANDER_EXP_BY_STAGE；
       · gun_exp / per_gun（A1）：给了 d + gun_ids 时逐把枪套
-        基础 × 队长 × MVP × 衰减 × 编制 × 誓约，per_gun 是 {gun_id: exp}；
+        基础 × 队长 × MVP × 衰减 × 编制 × 誓约，
+        per_gun 是 {gun_id: {"exp": n, "free": m}}；
       · free_exp（A2）：per_gun 存在时 = Σ(该枪 exp × 202/203 比例)，
         满级按 203、未满级按 202；否则回退旧 user_exp×50% 口径；
       · fairy_exp 仍用基础值（规格 A 节未改妖精经验）。
@@ -1873,6 +1874,8 @@ def _finish_battle(mid):
         "turn_ended": 0,
         # 第 4 轮 T4：battleFinish 登记的待结算合围快照也随本局清空。
         "pending_surround": [],
+        # 规格 A2：敌方回合移动 from/to 映射随本局清空。
+        "enemy_turn_moves": {},
         "win_spot_start_occupied": False,
         "win_spot_left": False, "gundie_num": 0,
         "mysquad_die_num": 0, "sangvisdie_num": 0, "battle_gun_ids": [],
@@ -2265,8 +2268,16 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                     old = int(g.get("gun_exp") or 0)
                 except (TypeError, ValueError):
                     old = 0
-                add = int(_no_fight_per_gun.get(
-                    str(g.get("id")), exp.get("gun_exp") or 0))
+                _raw_add = _no_fight_per_gun.get(
+                    str(g.get("id")), exp.get("gun_exp") or 0)
+                # 规格 A2.4：_mission_exp 的 per_gun 是
+                # {"exp": n, "free": m}（兼容旧口径直接给 int）。
+                if isinstance(_raw_add, dict):
+                    _raw_add = _raw_add.get("exp")
+                try:
+                    add = int(_raw_add or 0)
+                except (TypeError, ValueError):
+                    add = 0
                 new = old + add
                 g["gun_exp"] = str(new)
                 g["gun_level"] = str(_gun_level_by_exp(new))
@@ -5065,6 +5076,12 @@ def mission_start(uid, req):
     # 随机种子：每局新取（随机地格结果由服务端按 seed 派生，客户端只做表现）。
     # 必须在下方的 spot_act_info 行构造之前赋值，行内 seed 与随机事件同源。
     _BATTLE["seed"] = secrets.randbelow(2 ** 31 - 1) or 1
+    # A2.1/A2.2：构造本局初始行前必须让上一局（可能同 mid）的运行时账本
+    # 失效，否则夜战分支的 _enemy_spot_rows(mid) 会把上一局移动后的位置当
+    # 新局初始行（此时 mission_id/spot_act_info 尚未写入新值）。
+    _BATTLE["mission_id"] = 0
+    _BATTLE["spot_act_info"] = []
+    _BATTLE["enemy_turn_moves"] = {}
     stype = _mission_special_type(mid)
     day = stype == 0
     if stype == 9:
@@ -5158,6 +5175,8 @@ def mission_start(uid, req):
         "enemy_kills": 0, "killed_enemy_teams": [], "captured_spots": [],
         # 未下发的占领变化：新一局必须从空开始（见 _settle_spot_capture）。
         "pending_spot_change": [],
+        # 规格 A2：敌方回合移动 from/to 映射（仅本回合敌回合响应判读用）。
+        "enemy_turn_moves": {},
         # 规格 C：endTurn 已结算的回合号（迟到 teamMove 兜底用，新局清零）。
         "turn_ended": 0,
         # 友军 101/103 走过的点（只用于归属/日志，不参与 win_spot 判定）。
@@ -5662,6 +5681,8 @@ def mission_battle_finish(uid, req):
                     row[k] = 0
                 row["enemy_hp_percent"] = 0.0
                 row["hp_percent"] = 0.0
+                row["enemy_ai"] = 0
+                row["enemy_ai_para"] = ""
         if killed:
             _BATTLE["enemy_kills"] = _battle_enemy_kills() + 1
         # 合围改到回合开始结算（AnalysisDaySpot 演出在 startTurn），见
@@ -7407,9 +7428,17 @@ def mission_start_enemy_turn(uid, req):
     # summon_enemy1 / night_spots / type5_score / spot_act_info。
     # change_belong1/2 保留空集合做 schema 兼容（客户端 RequestStartEnemyTurnHandle
     # 会 Contains/读取 change_belong2）；不挂 mission_win_result。
+    # 规格 A2.2：敌方移动在本端点结算（不改 belong）。必须先生成移动结果，
+    # 后面的 enemy_instance_info / night_enemy / spot_act_info 才是移动后的位置。
+    mid = int(mid or 0)
+    enemy_moves = _enemy_move_turn(mid, "Mission/startEnemyTurn")
     resp = {
         "change_belong1": [],
         "change_belong2": [],
+        "enemy_move": enemy_moves,
+        # 客户端 AnalysicsEnemyAllyMove 同时读 ally_move（规格 A1.2）；本轮
+        # 无敌方/友军回合移动联动，给空数组保持 schema 完整。
+        "ally_move": [],
         "enemy_instance_info": _enemy_instance_map(mid),
         "ally_instance_info": _ally_instance_rows(),
         # 出兵点刷敌：只有 GF_SUMMON_ENEMY=1 且本图 5002→5031→5030

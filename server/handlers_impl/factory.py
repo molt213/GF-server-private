@@ -2903,12 +2903,45 @@ def _apply_sangvis_skill_act(d, act):
     return True
 
 
+def _upgrade_act_type(a):
+    """upgrade_act_info 行类型：显式 type（"1" 人形 / "2" 妖精 / "3"
+    融合势力）优先；缺 type 的旧格式残留行按非零 id 字段推断：
+    fairy_with_user_id → "2"，sangvis_with_user_id → "3"，
+    gun_with_user_id → "1"；都没有/显式非法 type → None（调用方跳过）。"""
+    if not isinstance(a, dict):
+        return None
+    raw_typ = a.get("type")
+    typ = str(raw_typ) if raw_typ is not None else ""
+    if typ in ("1", "2", "3"):
+        return typ
+    if raw_typ not in (None, ""):
+        return None
+
+    def _nonzero(field):
+        v = a.get(field)
+        if v in (None, "", 0, "0"):
+            return False
+        try:
+            return int(v) != 0
+        except (TypeError, ValueError):
+            return False
+
+    if _nonzero("fairy_with_user_id"):
+        return "2"
+    if _nonzero("sangvis_with_user_id"):
+        return "3"
+    if _nonzero("gun_with_user_id"):
+        return "1"
+    return None
+
+
 def settle_gun_upgrade(d):
     """把**到点**的技能训练结算掉（人形 type=1 / 妖精 type=2 / 融合势力
     type=3 共用 upgrade_act_info），返回结算条数。幂等。
 
     G5/G8：type=2 写 fairy.skill_lv，type=3 写 sangvis.skillN；到点才结算，
-    未到点的行原样保留。
+    未到点的行原样保留。2026-12-15：缺 type 的旧格式残留行经
+    `_upgrade_act_type` 按非零 id 推断类型后同样结算并移除。
     """
     acts = d.get(UPGRADE_ACT_KEY)
     if not isinstance(acts, list) or not acts:
@@ -2918,7 +2951,7 @@ def settle_gun_upgrade(d):
     for a in list(acts):
         if not isinstance(a, dict):
             continue
-        typ = str(a.get("type") or "")
+        typ = _upgrade_act_type(a)
         if typ not in ("1", "2", "3"):
             continue
         try:
@@ -2942,7 +2975,7 @@ def settle_gun_upgrade_now():
     """登录/进主界面路径的到点结算（没到点不写盘）。
 
     G5/G8 扩展：type 1/2/3（人形/妖精/融合势力）都在这里结算，避免到点训练
-    不落账。
+    不落账。缺 type 的旧格式行按 `_upgrade_act_type` 推断后同样计入到点判断。
     """
     acts = l1().get(UPGRADE_ACT_KEY)
     if not isinstance(acts, list) or not acts:
@@ -2952,7 +2985,7 @@ def settle_gun_upgrade_now():
     for a in acts:
         if not isinstance(a, dict):
             continue
-        if str(a.get("type") or "") not in ("1", "2", "3"):
+        if _upgrade_act_type(a) not in ("1", "2", "3"):
             continue
         try:
             if int(a.get("end_time") or 0) <= now:

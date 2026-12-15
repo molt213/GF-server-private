@@ -8,6 +8,7 @@ import state
 
 from .common import l1, stc, handler, _cache, _lock, _stc_objs, _stc_rows, _arg_int, _gun_row_by_id, _req_int, _fi_int, _ensure_plain_ack, _quest_tick, _game_config_int, STC_DIR, _gun_collect_add, _impulse_due, _new_gun_row, settle_impulse
 from .common import (_game_config_str, _item_num, _mi_int)
+from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
 
 
 # ================================================================ A6 自律作战
@@ -308,7 +309,8 @@ def gun_finish_upgrade(uid, req):
     def apply(d):
         acts = _upgrade_acts(d)
         for a in list(acts):
-            if str(a.get("upgrade_slot")) != slot or str(a.get("type")) != "1":
+            if str(a.get("upgrade_slot")) != slot or \
+                    _upgrade_act_type(a) != "1":
                 continue
             try:
                 due = int(a.get("end_time") or 0)
@@ -339,7 +341,8 @@ def gun_quick_upgrade(uid, req):
     def apply(d):
         acts = _upgrade_acts(d)
         for a in list(acts):
-            if str(a.get("upgrade_slot")) != slot or str(a.get("type")) != "1":
+            if str(a.get("upgrade_slot")) != slot or \
+                    _upgrade_act_type(a) != "1":
                 continue
             try:
                 timed = int(a.get("timed") or 0)

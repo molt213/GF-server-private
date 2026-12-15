@@ -5,6 +5,7 @@ import math
 import state
 
 from .common import l1, stc, handler, _stc_rows, _quest_tick, _ensure_plain_ack, _item_num, _game_config_int, _fi_int, _bj_day_start, _grant_package, _package, _req_int
+from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
 
 # ---------------------------------------------------------------- 融合势力（G7/G8）
 # 5093（StcSangvis_chip）不在盘时用 _SANGVIS_CHIP_FALLBACK（14 行，取自
@@ -585,7 +586,8 @@ def _sangvis_upgrade_key(req):
 def _settle_sangvis_upgrade(d, slot, force_quick=False):
     acts = _upgrade_acts(d)
     for a in list(acts):
-        if str(a.get("type")) != "3" or str(a.get("upgrade_slot")) != str(slot):
+        if _upgrade_act_type(a) != "3" or \
+                str(a.get("upgrade_slot")) != str(slot):
             continue
         try:
             due = int(a.get("end_time") or 0)
@@ -660,7 +662,7 @@ def sangvis_skill_upgrade(uid, req):
                                "实扣 %d" % (iid, need, have, take))
         acts = _upgrade_acts(d)
         for a in list(acts):
-            if str(a.get("type")) == "3" and \
+            if _upgrade_act_type(a) == "3" and \
                     str(a.get("upgrade_slot")) == str(slot):
                 acts.remove(a)
         if dur <= 0 or quick:
