@@ -2136,7 +2136,7 @@ def dorm_get_data_cell(uid, req):
             buf = d["surplus_datacell_info"] = {
                 "user_id": state.ui(d).get("id"), "base": 0, "senior": 0}
         elif str(buf.get("user_id") or "") != str(state.ui(d).get("id")):
-            # 官方档残留的 user_id 与私服账号不同，顺手归一（客户端按账号读该块）
+            # 官方档残留的 user_id 与本地移植账号不同，顺手归一（客户端按账号读该块）
             buf["user_id"] = state.ui(d).get("id")
         items = d.setdefault("item_with_user_info", [])
         by_id = {str(it.get("item_id")): it for it in items}

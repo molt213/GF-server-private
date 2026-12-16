@@ -983,7 +983,7 @@ def _auto_supply_on_supply_spots(mid=None):
     """回合结束：停在**己方**机场/指挥部上的梯队自动补给 → 被补给的 team_id 列表。
 
     为什么需要（2026-11-25 第 9 轮）：GFL 官方口径里机场/指挥部就是补给点，
-    梯队走上去即补满弹药口粮。私服此前只实现了 `Mission/supplyTeam`（由
+    梯队走上去即补满弹药口粮。本地移植此前只实现了 `Mission/supplyTeam`（由
     客户端 UI 主动发），但实机日志证明 90001 上客户端**从不发** supplyTeam
     （设备 requests.log 里 29 次 supplyTeam 全部是 mid=5、target 3/4、spot 88；
     90001 一次都没有），关卡内也没有补给按钮 —— 于是服务端 L1 弹药只减不增，

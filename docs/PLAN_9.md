@@ -210,7 +210,7 @@
 ### 5.2 皮肤
 
 - `_blackcard_skins()` 改为按 5048 `skin_source==3` 选取，去掉 `id<1000` 和 60 条截断；排除已拥有/隐藏。
-- 黑卡行必须混在 `Dorm/gasha.reward_list`（pool 含 `gasha_commonPool=1`，item_type=2，is_blackcard_exchange=1，cost 按官方/私服定值）。
+- 黑卡行必须混在 `Dorm/gasha.reward_list`（pool 含 `gasha_commonPool=1`，item_type=2，is_blackcard_exchange=1，cost 按官方/本地移植定值）。
 - 商城渠道：确认 `skin_source==1` 的皮肤都有 `mall_info` 礼包行；购买后按 5087 gift.skin 解锁（若客户端不是本地开礼包）。
 - 补 `user_info.blackCardPieces/blackCardExchange` 镜像（若客户端登录后依赖）。
 - 验收：MP5“小小的一步”等 PC 有黑卡渠道的皮肤显示黑卡兑换并可兑换；商城皮肤可购买解锁。

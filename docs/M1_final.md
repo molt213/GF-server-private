@@ -1,4 +1,4 @@
-# M1 终版报告 —— 原版客户端 + 本地私服打通（2026-10-01）
+# M1 终版报告 —— 原版客户端 + 本地移植打通（2026-10-01）
 
 ## 结论：**M1 完成并超出验收** ✅
 
@@ -54,7 +54,7 @@ client_version，缺失即 NullReference。）
   `IllegalArgumentException: Expected URL scheme` 崩溃。
 - **正确格式**（反编译 smali 实证）：`user_protocol` = 逗号分隔，条目 =
   `hashcode#isConfirm#url#标题`（split("#") 长度 > 3 才有效）。
-  私服给一条指向本地的条目（`http://10.0.2.2/passport/agreement`），服务器同时提供该
+  本地移植给一条指向本地的条目（`http://10.0.2.2/passport/agreement`），服务器同时提供该
   HTML 页。SDK 登录活动（UserCenterLoginActivity）随后正常启动（本机因已有缓存账号
   自动返回），游戏进入 Login 场景。
 

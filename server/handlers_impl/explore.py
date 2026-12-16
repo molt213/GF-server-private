@@ -2236,7 +2236,7 @@ CHESS_GATEWAY = "10.0.2.2:19711"
 def _chess_guid(uid):
     """C_VerifySession.Uid 的来源：客户端用 LitJson get_Long 读 guid。
 
-    私服没有官方 guid 分配，直接用 uid 的数字（非数字 uid 退化成稳定的小整数，
+    本地移植没有官方 guid 分配，直接用 uid 的数字（非数字 uid 退化成稳定的小整数，
     保证同一账号每次进大厅拿到同一个 guid）。
     """
     try:
@@ -2284,7 +2284,7 @@ CHESS_TICKET_ITEM = 53           # 票 = 道具 53
 CHESS_TEAM_KEY = "chess_team"    # L1 自定键：{"队伍id":[成员行...]}
 CHESS_ACQ_KEY = "chess_gasha_acquired"   # 已获得（acquired_bonus 的真相源）
 CHESS_DAILY_KEY = "chess_ticket_daily"   # {"time":上次刷新,"num":剩余每日票}
-CHESS_DEFAULT_DAILY_GRANT = 100  # 私服口径（官方时间票公式未解析，见 remaining）
+CHESS_DEFAULT_DAILY_GRANT = 100  # 本地移植口径（官方时间票公式未解析，见 remaining）
 CHESS_TEAM_MAX = 5               # 5146 chess_team_num
 CHESS_MEMBER_MAX = 8             # 5146 chess_member_num
 # 默认芯片：客户端自己 setTeam 用的就是 20101（requests.log:132073
@@ -2477,7 +2477,7 @@ def _chess_team_list(d):
 
 
 def _chess_daily(d):
-    """票的每日刷新（私服口径）：每满 86400s 往**道具 53** 里补 CHESS_DAILY_GRANT
+    """票的每日刷新（本地移植口径）：每满 86400s 往**道具 53** 里补 CHESS_DAILY_GRANT
     张，并把状态写回 L1。返回 (剩余每日票, 上次刷新时间)。
 
     官方的时间票换算（FlightChessGasha::SetTicketCount，6 参）语义未解析（见
@@ -2637,7 +2637,7 @@ def chess_index(uid, req):
                                         返回，元素按 PlayerChessData..ctor
                                         （VA 0x3790484，7 键全 get_Int）解析。
 
-    私服口径（2026-10-14 改）：team_list 从 L1 `chess_team`（Chess/setTeam 落库）
+    本地移植口径（2026-10-14 改）：team_list 从 L1 `chess_team`（Chess/setTeam 落库）
     组出，空队按 5146 default_gun 第 1 组预填 8 人（编成页不再空白）；**并补发
     team_id=0 的 8 行**（编成页「默认梯队」页签的槽位只认 team_id=0，见
     _chess_team_list 注释）；
@@ -2683,7 +2683,7 @@ def chess_log(uid, req):
         → get_Count（0x2b23a98，EnsureCollection：**必须是数组或对象**，
                     否则抛上面那条异常）
         → Count>=1 时逐元素 new ChessRecordInfo(elem)
-    私服没有对局记录 → 空数组（Count=0，循环不执行，页面显示空列表）。
+    本地移植没有对局记录 → 空数组（Count=0，循环不执行，页面显示空列表）。
     """
     return {"chess_log_with_user": []}
 
@@ -2712,7 +2712,7 @@ def chess_get_user_info(uid, req):
             uid  = elem["user_id"]（get_Long）      // 0x2b230e8/0x2b23100
             user = FlightChessData.GetUserByUid(uid)   // 取不到就 NRE
             user.DecodeDetailInfo(elem)
-      空数组 → Count=0 → 不进入循环（私服没有其它玩家数据）。
+      空数组 → Count=0 → 不进入循环（本地移植没有其它玩家数据）。
     """
     return []
 

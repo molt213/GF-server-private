@@ -745,10 +745,10 @@ def sangvis_duplicate_index(uid, req):
     challenge_type, enemy_team_id, gun_in_allys, pass_time, is_night,
     map_type, map_code, default_team, award_item, item_cost, start_time,
     end_time；award_item 条目 {reward_type, reward_id, reward_num}。
-    **奖励数值为私服定值**：tables2 全目录无 sangvis_duplicate 奖励表
+    **奖励数值为本地移植定值**：tables2 全目录无 sangvis_duplicate 奖励表
     （仅 5016 duplicate_type），客户端也不查表（award_item 直接随行下发），
     见 SANGVIS_DUPLICATE_ROWS 注释。win 计数持久化在 L1 顶层
-    sangvis_duplicate_win（官方 dump 无此键，私服新增）。
+    sangvis_duplicate_win（官方 dump 无此键，本地移植新增）。
     """
     d = l1()
     wins = d.get("sangvis_duplicate_win") or {}
@@ -1115,7 +1115,7 @@ def _sangvis_fix_ids(req):
     `0x028274c0 bl 0x4a29c70`（Int32.ToString）→ `WritePropertyName`，
     再 `0x02827504 bl 0x59693f4` 取值 → `[x23+0x18]` → `JsonWriter::Write`。
     即 **{实例 id: <值>} 的字典**，键就是 sangvis 实例 id —— 与 Gun/fixGuns
-    的 `fix_guns={人形实例 id: 1}`（handlers.py:16802）同构，值内容私服忽略。
+    的 `fix_guns={人形实例 id: 1}`（handlers.py:16802）同构，值内容本地移植忽略。
     """
     raw = req.get("fix_sangvis_list")
     if not isinstance(raw, dict):
@@ -1966,7 +1966,7 @@ def gun_develop_collect_del(uid, req):
     请求键：`log_id`（RequestDelCollect meta 78560 / VA 0x24267dc，keyscan
     在 0x24268d8 实证）。响应键：无。
 
-    私服没有制造日志表（Gun/developLog 恒回空数组，handlers.py:34466），
+    本地移植没有制造日志表（Gun/developLog 恒回空数组，handlers.py:34466），
     没有可取消标记的行 → 只留痕，不改状态。
     """
     state.log_note("Gun/developCollectDel log_id=%r（无日志表，仅留痕）"
@@ -1987,7 +1987,7 @@ def gun_develop_log_collect(uid, req):
     item1_num/core/input_level/dev_uname/dev_lv/gun_id/mp/ammo/mre/part，
     见 RequestCollect meta 78558 / VA 0x2425ff8）。响应键：无。
 
-    私服没有制造日志表（Gun/developLog 恒回空数组，handlers.py:34466）
+    本地移植没有制造日志表（Gun/developLog 恒回空数组，handlers.py:34466）
     → 只留痕，不改状态。
     """
     state.log_note("Gun/developLogCollect log_id=%r（无日志表，仅留痕）"

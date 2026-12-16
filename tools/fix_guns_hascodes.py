@@ -7,7 +7,7 @@
   （charactergagerswimwear → charactergagerswimwear1），而缇/白烨戈只加载了
   character_teal_1 / character_beluga_1，character_teal / character_beluga /
   character_m16a1_boss 一次都没被加载 → 跨包 Sprite PPtr 解为 null（画白剪影）。
-- 这 6 行（Teal_1_big/small、Beluga_big/small、Beluga_1_big/small）是私服自补行，
+- 这 6 行（Teal_1_big/small、Beluga_big/small、Beluga_1_big/small）是本地移植自补行，
   hasCodes 全空，且它们跨包引用的精灵在清单里没有行：
   * Teal_1_big/small  → character_teal 包里的 Sprite pic_Teal_LL_1 / pic_Teal_SS_1
   * Beluga_big/small  → character_m16a1_boss 包里的 Sprite pic_M16A1_Boss_LL / _SS

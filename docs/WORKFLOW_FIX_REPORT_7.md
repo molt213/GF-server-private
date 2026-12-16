@@ -133,7 +133,7 @@
 - `l1.changes.log:3445`（2026-10-24 17:20:37）`settleSimulationMissions: 补 mission 行 [1301,1302,1303,1501,1502,1503] + trial user_id 归一`。
 - `requests.log` 里 `Mission/startTrial`、`startTrialExercise`、`endTrialExercise`、`abortTrial`、`Sangvis/duplicateAward`、`duplicateBattlefinish` **计数均为 0**；`Mission/simulation` 最后一条是 166018（旧代码期 16:24），`Sangvis/duplicateIndex` 最后 166243。→ 防御/融合演习没有本窗口实机证据，符合“阻塞”。
 
-**风险/未定案**：防御演习扫荡是私服口径（按 max_trial 当前行发 voucher×count 后推进，检查点 prize 可重复得）；`recover_bp_and_item603` 子键名未定案不发；`guns_dps` 内层键未逐键解出；融合演习奖励全为服务端定值、`item_cost=0`、时间窗固定宽窗常开；`duplicateBattlefinish` 请求体按 Lua 键串推定 `{challenge_type,if_win}`；`startTrialExercise` 只记 battle_team 不扣费。
+**风险/未定案**：防御演习扫荡是本地移植口径（按 max_trial 当前行发 voucher×count 后推进，检查点 prize 可重复得）；`recover_bp_and_item603` 子键名未定案不发；`guns_dps` 内层键未逐键解出；融合演习奖励全为服务端定值、`item_cost=0`、时间窗固定宽窗常开；`duplicateBattlefinish` 请求体按 Lua 键串推定 `{challenge_type,if_win}`；`startTrialExercise` 只记 battle_team 不扣费。
 
 ### 2.4 常驻活动面板
 
@@ -185,7 +185,7 @@
 - 实看 `r1_118_11988_dialog.png`：SpecialOPSPanel 纯黑 + 一条橙色装饰条，与“战役图全黑、任务详情不渲染”一致。
 - `verify_plan2` item58 PASS（闸门/计分/结算/score_prize/档位/响应键）。
 
-**风险/未定案**：计分公式为私服口径（客户端无解码器，官方公式不可对照）；槽语义为推断；`score_prize` 前缀 `'1-0'/'3-1'` 未定案，只取右段；`score_prize` 只入账背包，`mission_win_result` 未加掉落显示键；未实机点按；首场单测曾污染 `battle_state.json`，已恢复（见 §6.4）。
+**风险/未定案**：计分公式为本地移植口径（客户端无解码器，官方公式不可对照）；槽语义为推断；`score_prize` 前缀 `'1-0'/'3-1'` 未定案，只取右段；`score_prize` 只入账背包，`mission_win_result` 未加掉落显示键；未实机点按；首场单测曾污染 `battle_state.json`，已恢复（见 §6.4）。
 
 ### 2.6 前线协议
 
@@ -365,7 +365,7 @@
 
 ### 4.4 评审独立复核
 
-材料未附本轮独立评审的逐条结论；本报告只记录本 ask 给出的 1 条 low 遗留。其余风险（规格偏差、私服定值、未实机项）见 §6，不冒充评审结论。
+材料未附本轮独立评审的逐条结论；本报告只记录本 ask 给出的 1 条 low 遗留。其余风险（规格偏差、本地移植定值、未实机项）见 §6，不冒充评审结论。
 
 ---
 
@@ -468,15 +468,15 @@ docs/shots_r9/_zb.png
 - 材料披露：首次换期验收曾把宿主机时间拨到 2026-11-23，已恢复；修订后的验收改为“只拨模拟器时间 + `GF_BP_NOW`”，不再改宿主时钟。
 - 本阶段复核：当前宿主时间 `2026-10-25 14:00`（正常）；模拟器侧材料记录已 `auto_time=1` 并回到 10-25 11:39。`GF_BP_NOW` 是测试钩子（handlers.py:8475-8493，默认关闭），**正式启动不要设置**。
 
-### 6.6 私服定值/口径未定案
+### 6.6 本地移植定值/口径未定案
 
 - **强化练习胶囊**按用户口径 1/2/6；官方表 `duplicate2_win_item9="1-2-3"`，常量处已留一行切换写法（handlers.py:17167-17175）。
 - **融合演习奖励**全为服务端定值（44/200001/9，自选 10/20/40、通关 44×5/10/20 + 四资 20/40/60），`item_cost=0`（形状未定案）、时间窗固定宽窗常开；`duplicateBattlefinish` 请求体按 Lua 键串推定 `{challenge_type,if_win}`，真实形状待实抓。
-- **防御演习扫荡**为私服口径：按 `max_trial` 当前行发 `voucher×count` 后推进，检查点 `prize` 随扫荡重复可再得（未做一次性语义）；`recover_bp_and_item603` 子键名未定案不发；`guns_dps` 内层键未逐键解出；`startTrialExercise` 只记 `battle_team` 不扣费（扣费语义未定案）。
+- **防御演习扫荡**为本地移植口径：按 `max_trial` 当前行发 `voucher×count` 后推进，检查点 `prize` 随扫荡重复可再得（未做一次性语义）；`recover_bp_and_item603` 子键名未定案不发；`guns_dps` 内层键未逐键解出；`startTrialExercise` 只记 `battle_team` 不扣费（扣费语义未定案）。
 - **随机增益**用北京日种子（同日确定、跨日换套）、只并正值；全部点位掷负的当日无增益。
-- **积分公式**为私服口径（100×击杀+500×占领+剩余回合×200+无阵亡 1000+槽18 事件分，clamp 50000）；槽语义为推断；`score_prize` 前缀 `'1-0'/'3-1'` 未定案，只取右段；`score_prize` 只入账背包，`mission_win_result` 未加掉落显示键（payload 形状未定案）。
+- **积分公式**为本地移植口径（100×击杀+500×占领+剩余回合×200+无阵亡 1000+槽18 事件分，clamp 50000）；槽语义为推断；`score_prize` 前缀 `'1-0'/'3-1'` 未定案，只取右段；`score_prize` 只入账背包，`mission_win_result` 未加掉落显示键（payload 形状未定案）。
 - **前线协议** 5187 最后一期 46（2027-01-31 结束）之后客户端无新期；`battlepass_pt_base` 是新增顶层键（客户端不可见）；老期买过付费轨的玩家在当期未解锁时会看到客户端“已解锁”但一键领取跳过付费轨（单格仍可领，不炸客户端）。
-- **常驻活动** 202602 之后客户端无表无资源；活动 PV 官方死路（OSS 清单无 ActivityPV 资产 + android3060 包树 404），Lua 补丁占用 3010/AppstoreLog 槽（全 PatchList 零引用、iOS 商店日志与私服无关）。
+- **常驻活动** 202602 之后客户端无表无资源；活动 PV 官方死路（OSS 清单无 ActivityPV 资产 + android3060 包树 404），Lua 补丁占用 3010/AppstoreLog 槽（全 PatchList 零引用、iOS 商店日志与本地移植无关）。
 
 ### 6.7 未实机项汇总
 

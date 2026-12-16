@@ -1,4 +1,4 @@
-"""从 PC 全量 stc dump 生成私服要用的家具静态表（带列名）。
+"""从 PC 全量 stc dump 生成本地移植要用的家具静态表（带列名）。
 
 产出（gfserver/server/data/stc/）：
   furniture.json          表 5071（StcFurniture，3107 行）

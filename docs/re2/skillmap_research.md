@@ -665,7 +665,7 @@ next_skill_cd_turn
 | B1 过场触发 | 服务端只有 `furniture[]`；影片名 `GLN_GC_white/rainbow` 客户端写死；`.ab` 不是影片 | confirmed |
 | B1 不播原因 | 热更目录缺 `GLN_GC_white.usm` → `GetFilePathInPersist` 报错 → `Show` NRE | confirmed |
 | B2 2023–2025 | 全 rank5（2023 5 套装/65 件、2024 1/14、2025 4/56） | confirmed |
-| B2 官方规则 | 按年份套装成池，稀有度是单件属性；无独立 3/4★池；当前并集是私服偏差 | confirmed（数据）/inferred（官方意图） |
+| B2 官方规则 | 按年份套装成池，稀有度是单件属性；无独立 3/4★池；当前并集是本地移植偏差 | confirmed（数据）/inferred（官方意图） |
 | B2 预览字段 | Gasha 10 键 + GashaPrize 8 键；概率文字本地算 | confirmed |
 | B3 兑换端点 | `Dorm/gasha_exchange`，消费 `dorm_with_user_id`/`exchange_tickets`；`exchange_skin` 是埋点名 | confirmed |
 | B3 皮肤到账 | 写 L1 `skin_with_user_info`，靠 `Index/index` 整包 L1 下发 | confirmed（代码/数据）；同会话立即生效 inferred |

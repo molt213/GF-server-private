@@ -265,7 +265,7 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 之后、`normalize` / `validate` 之前跑一次 `official.sanitize_for_export`（`official.py`；
 主流程 `official_entry.py:230-238`）。目的：导出包不能带**导出者自己的**进度、实例 id、凭据。
 
-规则一句话：**34 个私服专有键的键名一个都不删、类型一个都不改**（服务端按固定类型读，
+规则一句话：**34 个本地移植专有键的键名一个都不删、类型一个都不改**（服务端按固定类型读，
 错类型直接 500），值一律换成中性空态或按目标号重建。服务端空态类型约束（已逐个验证）：
 `dorm_build_coin` 必须 dict、`battlepass_with_user` 必须 list、`battlepass_pt_base` 必须 dict。
 
@@ -276,7 +276,7 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 也要保持空结构与类型（模板共 34 键，全员空态）。
 注意表里第 8 项 `daily_status_with_user_info` 不在 34 键内（它属于官方 83 键），
 但灰域三键必须一起空，所以同样要清。第 25–28 项是 2026-11-18 独立复核揪出的漏网键；
-第 33–34 项是 2026-12-15 补齐的私服账本键。
+第 33–34 项是 2026-12-15 补齐的本地移植账本键。
 
 | # | 键 | 处置值 | 理由 |
 |---|---|---|---|
@@ -295,7 +295,7 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 | 13 | `daily_event_state` | `{}` | 灰域 |
 | 14 | `battlepass_with_user` | `[]`（必须 list） | 战令进度 |
 | 15 | `battlepass_pt_item` | `{}` | 战令进度 |
-| 16 | `battlepass_pt_base` | `{}`（必须 dict） | 私服基线配置，接不了 |
+| 16 | `battlepass_pt_base` | `{}`（必须 dict） | 本地移植基线配置，接不了 |
 | 17 | `chess_team` | `{}` | 兵棋（服务端会补默认 8 人） |
 | 18 | `chess_gasha_acquired` | `[]` | 兵棋（服务端补 100 票） |
 | 19 | `chess_ticket_daily` | `{}` | 兵棋 |
@@ -308,18 +308,18 @@ uid 红线：B 拉到的 uid 与 A（`l1.user_info.id`）不一致 → PackError
 | 26 | `_build_pending` | `{}` | 模板空，但 `derive_local` 从 `develop_act_info` 推算 |
 | 27 | `_equip_build_pending` | `{}` | 同上，源是 `develop_equip_act_info` |
 | 28 | `_fairy_build_pending` | `{}` | 同上，源是 `develop_fairy_act_info` |
-| 29 | `event_prize_got` | `{}` | 活动已领 prizeId；官方号导出恒空，私服包会带导出者进度 |
+| 29 | `event_prize_got` | `{}` | 活动已领 prizeId；官方号导出恒空，本地移植包会带导出者进度 |
 | 30 | `event_score_prize_got` | `{}` | 战斗积分奖防重标记，同上 |
 | 31 | `sangvis_exchange_with_user` | `{}` | 内核商店兑换次数，同上 |
 | 32 | `sangvis_gasha_with_user` | `{}` | 铁血捕获池状态，同上（服务端按 5099/5100 重建） |
-| 33 | `quest_progress` | `{}` | 私服任务进度与每周活跃度账本；官方 83 键不带，模板补齐键名 |
-| 34 | `battle_exp_log` | `{}` | 私服战斗逐场经验幂等标记；官方 83 键不带，模板补齐键名 |
+| 33 | `quest_progress` | `{}` | 本地移植任务进度与每周活跃度账本；官方 83 键不带，模板补齐键名 |
+| 34 | `battle_exp_log` | `{}` | 本地移植战斗逐场经验幂等标记；官方 83 键不带，模板补齐键名 |
 
 唯一**保留**的模板键是 `friend_with_user_info`：它在真实包里恒为 `[]`，好友本体在
 `data/friends.json`（用户已决定导出包保留好友）。键名一个都不能删。
 
 第 25–32 项的共性：**模板里本来是 `{}`，静态看模板完全看不出污染**，值只可能来自
-导出链路运行时写入或私服包本身。清空后的服务端行为都读过消费点（`or {}` /
+导出链路运行时写入或本地移植包本身。清空后的服务端行为都读过消费点（`or {}` /
 `setdefault`，不会 500），并用隔离副本跑过 11 个相关端点冒烟（活动三件 + 收归五件 +
 `Friend/dormInfo` / `Daily/index` / `Battlepass/index`）。
 
@@ -405,7 +405,7 @@ python tools/savepack/audit_pack.py <pack.zip> --strict      # 有 high 级发�
 前提：APK minSdk 26+（`java.nio.Files/Path` 需要，`SaveImport.java:36`）。
 导入动作发生在**服务启动流程**里，最终生效靠一次服务启动。
 
-1. **按钮**：打开「GF 私服（服务端）」App，按钮行里点「导入存档」
+1. **按钮**：打开「GF服务端」App，按钮行里点「导入存档」
    （`MainActivity.java:119-127`；同排还有 启动 / 停止 / 清日志）。
 2. **选包**：弹系统文件选择器（`ACTION_OPEN_DOCUMENT`，类型 `application/zip`，
    SAF 不需要存储权限，`MainActivity.java:173-183`），选

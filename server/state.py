@@ -175,7 +175,7 @@ def add_skin(d, skin_id):
 
 
 def next_id(d, key):
-    """给新行分配一个本地唯一 id（私服单机，够用）。"""
+    """给新行分配一个本地唯一 id（本地移植单机，够用）。"""
     rows = d.get(key) or []
     best = 5000000
     for r in rows:

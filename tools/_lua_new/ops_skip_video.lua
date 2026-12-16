@@ -1,4 +1,4 @@
--- 活动页首视频缺失跳过热修（私服专用，2026-10-24 初版；2026-10-25 fix8：
+-- 活动页首视频缺失跳过热修（本地移植专用，2026-10-24 初版；2026-10-25 fix8：
 -- 跳过视频但保留 UI 初始化，不再整段替换为空操作）
 --
 -- 背景：OPSPanelController.LoadFirstVideo（VA 0x249ee64）按 OPSConfig 的
@@ -15,7 +15,7 @@
 -- → ShowPanelUI。此前把 LoadFirstVideo 整个替换为空操作，导致
 -- CloseUI 置三个 CanvasGroup alpha=0 后再无人调用 ShowPanelUI，面板永久黑屏。
 -- 槽位说明：占用 3010/AppStoreLog（官方 3010 补丁清单早已废弃、该脚本
--- 无任何 PatchList 引用，iOS 商店日志助手与私服无关）；加载入口 =
+-- 无任何 PatchList 引用，iOS 商店日志助手与本地移植无关）；加载入口 =
 -- PatchList.lua 的 patch3060 列表新增 "3010/AppStoreLog" 条目。
 local util = require 'xlua.util'
 xlua.private_accessible(CS.OPSPanelController)

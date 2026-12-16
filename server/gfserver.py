@@ -1,4 +1,4 @@
-"""GF 本地私服（M1：版本链路打通到 SDK 登录页）。
+"""GF 本地移植（M1：版本链路打通到 SDK 登录页）。
 
 默认只监听 127.0.0.1 —— MuMu 的 QEMU SLIRP 网络里 guest 用 10.0.2.2 就能打到宿主机
 回环，整条游戏链不出网。设备侧用 hosts(bind-mount) 把 sunborngame 域名指到
@@ -1014,7 +1014,7 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     # AuthCode::Decode（0x27aba28，不剥 '#'/不解压）后与常量比，
                     # 常量经 lit_slot 解出（slot 0x7a01c28）= "[]"。
                     # ⇒ 必须明文 ack 且 handler 回 []（handlers.gun_skill_upgrade）。
-                    # 客户端字面量表里只有 'Gun/skillUpgrade' 一个；后两个是私服
+                    # 客户端字面量表里只有 'Gun/skillUpgrade' 一个；后两个是本地移植
                     # 自造别名（客户端不调），一并按同口径处理。
                     "Gun/skillUpgrade", "Gun/skillUpgradeFinish",
                     "Gun/finishSkillUpgrade",
@@ -1248,7 +1248,7 @@ PUBLIC_BASE = (os.environ.get("GF_PUBLIC_ADDR")
                or ("http://" + PUBLIC_HOST
                    + ("" if PORT_HTTP == 80 else ":%d" % PORT_HTTP))).rstrip("/")
 
-# 私服自己定值的字段（token 每次登录新生成，不碰任何真实账号）。uid 不写死：
+# 本地移植自己定值的字段（token 每次登录新生成，不碰任何真实账号）。uid 不写死：
 # 按优先级 GF_UID 环境变量 → 存档 l1.json 的 user_info.id → 默认 9900001。
 # 导入别人的存档（覆盖 content/player/l1.json）后重启（或下次登录），会话
 # uid 自动变成存档里的 id，与客户端本地存档一致。
@@ -2607,8 +2607,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.rstrip("/").endswith("agreement"):
             html = ("<!doctype html><html><head><meta charset='utf-8'>"
                     "<title>用户协议</title></head><body style='font-family:sans-serif;"
-                    "padding:24px;line-height:1.8'><h2>用户协议（本地私服）</h2>"
-                    "<p>本页面由本地私服提供，仅用于本机研究。继续使用即表示同意"
+                    "padding:24px;line-height:1.8'><h2>用户协议（本地移植）</h2>"
+                    "<p>本页面由本地移植服务端提供，仅用于本机研究。继续使用即表示同意"
                     "不将本服务用于任何商业或分发用途。</p></body></html>")
             logline("   -> 200 passport agreement page")
             return self._send(200, html, "text/html; charset=utf-8")
@@ -2717,7 +2717,7 @@ class Handler(BaseHTTPRequestHandler):
             plain = gfcrypto.decode(req, sign) if req else b""
             logline("   -> 200 gw index uid=%s req=%r"
                     % (uid, plain[:200].decode("utf-8", "replace")))
-            # 登录结算：到期的修复把生命补满（私服没有常驻定时器，见
+            # 登录结算：到期的修复把生命补满（本地移植没有常驻定时器，见
             # handlers.settle_fixes）。没到期项时不写盘。
             settled = handlers.settle_fixes_now()
             if settled:

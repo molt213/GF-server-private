@@ -1,6 +1,6 @@
 """四方路由差集审计 —— 静态表 × 实抓路由 × 服务端 handler × l1 数据量。
 
-回答一个问题：**安卓私服客户端会打、而服务端没实现的端口到底有哪些**。
+回答一个问题：**安卓本地移植客户端会打、而服务端没实现的端口到底有哪些**。
 
 四路输入各自解决一个盲区：
 
@@ -11,7 +11,7 @@
   抓包 .tmp/routes/routes-*.json
       PC 客户端实抓。代表「玩家真的点到的」，但 PC 与安卓的界面不完全相同。
   请求日志 .tmp/dev/requests.log
-      安卓设备打本地私服的真实记录。代表「安卓客户端真的发过的」，
+      安卓设备打本地移植的真实记录。代表「安卓客户端真的发过的」，
       但只覆盖玩家操作过的路径。
   server/handlers.py + PLAIN_ACK_ROUTES
       服务端注册面。差集里的「有」以 @handler 为准，
@@ -343,7 +343,7 @@ def audit(static: list, cap: dict, log: dict, handlers: set,
 
     missing = {r for r in observed if not implemented(r)} - alias_covered
     # 静态表（= 安卓客户端 RequestUrls）里没有、只有 PC 抓包有的端点：
-    # 安卓客户端永远不会发，私服不用补。
+    # 安卓客户端永远不会发，本地移植不用补。
     pc_only = {r for r in missing if r not in static_set
                and observed[r]["log"] == 0 and observed[r]["history"] == 0}
     missing = missing - pc_only
@@ -476,7 +476,7 @@ def render_md(data: dict, inputs: dict) -> str:
     L.append("| S0 别名 | %d | 服务端用另一个名字实现了 |" % c["alias"])
     L.append("| **S1 实证缺口** | **%d** | 安卓客户端真的打过、服务端没有 → 点到就弹错误 |"
              % c["s1"])
-    L.append("| S1p 仅 PC | %d | 只有 PC 抓包有、安卓静态表没有 → 私服不用补 |"
+    L.append("| S1p 仅 PC | %d | 只有 PC 抓包有、安卓静态表没有 → 本地移植不用补 |"
              % c["s1_pc"])
     L.append("| S1s 静态表缺口 | %d | 客户端发过、服务端也有，静态表里没有（证明表不全） |"
              % c["static_gap"])
@@ -518,7 +518,7 @@ def render_md(data: dict, inputs: dict) -> str:
         L.append("（无 —— 客户端打过的全部有 handler）")
     L.append("")
 
-    L.append("## S1p 仅 PC 客户端（安卓静态表里没有，私服不用补）")
+    L.append("## S1p 仅 PC 客户端（安卓静态表里没有，本地移植不用补）")
     L.append("")
     if data["s1_pc"]:
         L.append("| 路由 | 抓包 | 日志 | 历史 |")

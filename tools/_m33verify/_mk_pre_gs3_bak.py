@@ -57,7 +57,7 @@ def gun_contract(uid, req):
 OLD = '''@handler("Gun/contract")
 def gun_contract(uid, req):
     """誓约（17:36:41 实抓 {gun_with_user_id}；该枪 favor 已满格、soul_bond=0
-    → 契约即誓约）。有戒指（道具 7）扣 1 枚，无戒也放行（私服口径）。"""
+    → 契约即誓约）。有戒指（道具 7）扣 1 枚，无戒也放行（本地移植口径）。"""
     gun_key = str(req.get("gun_with_user_id") or "")
 
     def apply(d):

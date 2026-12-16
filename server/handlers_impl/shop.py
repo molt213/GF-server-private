@@ -352,7 +352,7 @@ def _gem_convert(r):
     """把「活动」页的代币价商品改写成钻石价并搬进「礼包 → 特惠礼包」（用户要求，2026-10-08）。
 
     活动页（classification 1001~1008）的商品原本 pay_type=1 + itemprice=
-    "道具id-数量"（真核面具/蚀心面具/各种活动代币），玩家在私服拿不到这些代币。
+    "道具id-数量"（真核面具/蚀心面具/各种活动代币），玩家在本地移植拿不到这些代币。
     这里把价格 1:1 折成钻石：数量 → gemprice，pay_type/itemprice 清 0。
 
     客户端价格显示走 gemprice（MallGood 解析 + MallGoodController.SetGemPriceText，
@@ -2518,7 +2518,7 @@ def _develop_finished(kind, ident, start_time):
 
     判据 = start_time + _develop_duration(kind, ident) <= now。这是领取路径
     唯一该看的「能不能领」条件：导入的官方存档只带 develop_*_act_info
-    （start_time/产物 id），私服内部键 _*_build_pending 在导出时被清洗掉，
+    （start_time/产物 id），本地移植内部键 _*_build_pending 在导出时被清洗掉，
     旧实现拿 pending ∪ act 的并集去领 → 把还在倒计时的槽也直接出货。
 
     **start_time <= 0 一律视为已完成**（2026-11-20 实机定案）：客户端用
@@ -3616,7 +3616,7 @@ def battlepass_all_bonus(uid, req):
 
 @handler("Battlepass/getBonus")
 def battlepass_get_bonus(uid, req):
-    """单级领取 / 私服购买通道（客户端 RequestGetBonus → Battlepass/getBonus）。
+    """单级领取 / 本地移植购买通道（客户端 RequestGetBonus → Battlepass/getBonus）。
 
     请求（RequestGetBonus::Request 反汇编定案）：
       {"battlepass_id": X, "type": T, "param": P}
@@ -3624,7 +3624,7 @@ def battlepass_get_bonus(uid, req):
     PassOrderDynamicData 合并键集合，值传 Package::AddPackageJson；
     与 getAllBonus 同款「值填 1 不炸」实证口径，奖包本体服务端落账。
 
-    - type=99（私服约定）：**购买增量补给**。当期行未解锁
+    - type=99（本地移植约定）：**购买增量补给**。当期行未解锁
       （row.extra_bonus!="1"）时扣 content/battlepass.json 的 price_gem
       （默认 30）钻石并发标记道具，**只解锁不代领**——等级奖励仍留给玩家
       逐格/一键领取（v1 在这里批量写 paid_bonus，结果客户端格子显示可领、

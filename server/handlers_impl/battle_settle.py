@@ -667,7 +667,7 @@ def _es_table(slots, i):
 
 
 def _battle_type5_score(mid):
-    """积分关计分（私服口径，非官方复刻）→ int；非规则1积分关回 None。
+    """积分关计分（本地移植口径，非官方复刻）→ int；非规则1积分关回 None。
 
     客户端从不解析 event_score 数值（get_ShowScore 只判空；分数全部由服务端
     经 type5_score 下发，DeploymentController.CheckEndlessScore @0x20c5f10
@@ -4753,7 +4753,7 @@ def mission_combination_info(uid, req):
 # GFL 口径：梯队弹药/口粮挂在每把枪上（gun_with_user_info.ammo/mre，上限
 # 10），battleFinish 每战 -2 弹药 -1 口粮（见 mission_battle_finish 的
 # 消费块）。官服在**部署梯队时自动补满**（部署补给免费、不扣仓库）；
-# 本私服此前无人补给，枪一旦被战斗扣光（如 1-1 的 M327 ammo=0/mre=0），
+# 本地移植此前无人补给，枪一旦被战斗扣光（如 1-1 的 M327 ammo=0/mre=0），
 # 客户端战斗模拟里弹药 0 的枪不能攻击 → 双方零伤害 → 战斗永不超时、
 # battleFinish 永不发出（验收单 C2 死锁放大器，2026-11-22 实锤：
 # l1.json team1 枪 ammo=0/mre=0 与「部署后弹药 0/10」完全吻合）。
@@ -5302,7 +5302,7 @@ def mission_start(uid, req):
         # 按 from_spot_id 建队并 CreateTeam（见 _night_enemy_rows）。
         # 9 类剧情图/白天图一律空数组，避免残留上一场夜战敌队。
         "night_enemy": _night_enemy_rows(mid) if stype == 1 else [],
-        # night_ally：客户端 AnalysisNightAllyData/night_ally 字面量；私服没有
+        # night_ally：客户端 AnalysisNightAllyData/night_ally 字面量；本地移植没有
         # 夜战友军数据，给空数组（缺键会在重开夜战图时留下上一场残留）。
         "night_ally": [],
         # fairy_effect：MissionAction 解析字面量；缺键会留下上一场妖精效果。
@@ -6318,7 +6318,7 @@ def mission_ally_my_side_move(uid, req):
                          CheckBuildCastSkillOnDeath/CheckBattle + UI「ally友方移动完毕」
                          + CheckMissionTeamBuffStepMove(1)
 
-    私服口径：按 5061 ai 首段判断是否允许移动（默认 101,103，见
+    本地移植口径：按 5061 ai 首段判断是否允许移动（默认 101,103，见
     `_ally_ai_move_codes`）；无论是否移动都返回 all_ally_team_moved=True，
     避免客户端 0.1s 轮询空转（docs 11.6 的 4930 次死循环）。"""
     mid = int(_BATTLE.get("mission_id") or 0)

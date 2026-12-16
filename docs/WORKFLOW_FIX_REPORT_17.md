@@ -103,7 +103,7 @@
 - `pc_friend_scan.py` 按 ASCII/UTF-16LE 统计 `f_userid`/`headpic_id`/`max_dorm`/`is_return_user` 等 key，扫描 2,432,471,040 字节、33.9 s。
 - `pc_raw_friend_list.py` 在 UTF-16LE 文本中定位客户端 `[Log]` 打印的 `{"list":[...]}`，括号配对后 `json.loads`，取行数最多的一份原样输出（`elapsed=10.7s rows=99 chars=64146`）。
 - `build_friends.py` 以原始 `Friend/list` 为骨架，叠加 5 份 `Friend/visit` 详情，输出最终数组；校验输出为 `is_array True (99)`、`all_required_keys True`、`unique_uids 99`、`detail_known 5`、`teams_total 35`、`bad_group_ids [1,2]`、`empty_names []`、`max_dorm_range 2 14`、`return_users 1`。
-- 采集时《少女前线》PC 客户端连的是官方 CN 端（`netstat` 显示 3 条 ESTABLISHED 到 `23.11.38.161:80`，没有到 `127.0.0.1`），所以这 99 人是真实好友，不是私服造的数据。
+- 采集时《少女前线》PC 客户端连的是官方 CN 端（`netstat` 显示 3 条 ESTABLISHED 到 `23.11.38.161:80`，没有到 `127.0.0.1`），所以这 99 人是真实好友，不是本地移植造的数据。
 
 ## 3 客户端契约结论
 

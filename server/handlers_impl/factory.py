@@ -652,7 +652,7 @@ def _vehicle_full_life(row):
 
 
 def _vehicle_fix_rows(l1):
-    """vehicle_fix_act_info 行列表（私服新键，行 schema 照 Gun 的
+    """vehicle_fix_act_info 行列表（本地移植新键，行 schema 照 Gun 的
     fix_act_info：fix_slot / vehicle_with_user_id / end_time）。"""
     rows = l1.setdefault("vehicle_fix_act_info", [])
     if not isinstance(rows, list):
@@ -793,7 +793,7 @@ def vehicle_preset(uid, req):
     get_Int、无字符串字面量，只要求能被 JsonWWWResultHandler 解析成
     JsonData）→ 回空对象 {}；请求体无键（Request 方法无 JsonWriter
     调用，反汇编复核 0x2830acc），预设内容由客户端本地提交。
-    私服口径：把当前展示载具（user_friend_info.vehicle_id）固化成一条
+    本地移植口径：把当前展示载具（user_friend_info.vehicle_id）固化成一条
     预设行追加进 vehicle_preset_info（上限 vehicle_preset_max=10）；
     首次（vehicle_preset_info 为空）先按 vehicle_with_user_info 生成
     默认预设行（实现要求 3）。行 schema 契约未证实（见 _vehicle_preset_row）。
@@ -1049,7 +1049,7 @@ def vehicle_maintain(uid, req):
     回其余键。visit_message 取值 = game_config vehicle_visitmessage 的
     首个文案 id（本档 31965；取值语义契约未证实，回 0 会让文案下标
     落空，取配置首键是最小合理口径）。
-    落账：vehicle_maintain_info（私服留档键）{to_user_id: {num,last_time}}。
+    落账：vehicle_maintain_info（本地移植留档键）{to_user_id: {num,last_time}}。
     """
     fuid = _fi_int(req.get("to_user_id") or req.get("toUserId")
                    or req.get("f_userid") or req.get("user_id"), 0)
@@ -1467,7 +1467,7 @@ def equip_unequip(uid, req):
     开关，不进 JSON）。响应 = 明文 []（SuccessHandleData 0x2b12b8c 先
     CheckONE 0x2b12c4c，且本地结算只用请求对象自身字段）。
 
-    私服口径：逐件解绑 —— equip 行 gun_with_user_id=0，并按该行反查枪槽位
+    本地移植口径：逐件解绑 —— equip 行 gun_with_user_id=0，并按该行反查枪槽位
     清 0（不影响其它装备）。找不到的 id 跳过，全部找不到时在变更日志留痕。"""
     raw = req.get("equip_with_user_ids") or []
     if not isinstance(raw, list):
@@ -2036,7 +2036,7 @@ def equip_adjust(uid, req):
     `adjust_count` += 1。
 
     可重掷属性与值域见 _equip_rollable_attrs / _equip_adjust_reroll —— 契约
-    blocker② 明说这两条规则未定，本实现是标注过的私服口径。
+    blocker② 明说这两条规则未定，本实现是标注过的本地移植口径。
     """
     key = str(req.get("equip_with_user_id") or "")
 
@@ -2229,7 +2229,7 @@ def gun_contract(uid, req):
 #    train_coin_type 币种 × train_coin_number（1/2/3 = user_info.coin1/2/3）。
 #    训练态存 L1 `upgrade_act_info`（官方样本 schema：user_id/gun_with_user_id/
 #    skill/upgrade_slot/fairy_with_user_id/sangvis_with_user_id/end_time/type；
-#    type 1=人形 2=妖精 3=融合势力）+ 私服扩展键 to_level/timed/coin。
+#    type 1=人形 2=妖精 3=融合势力）+ 本地移植扩展键 to_level/timed/coin。
 
 GUN_COMBINE_MULT = {1: 1, 2: 1, 3: 2, 4: 3}           # 实机序列（编制 1..4）
 GUN_COMBINE_LEVEL_REQ = {1: 10, 2: 30, 3: 70, 4: 90}   # 实机「扩编条件」

@@ -453,7 +453,7 @@ def _cost_quad(costs):
 
 
 # --------------------------------------- 制造状态对账（Index/index 登录结算）
-# 导入官方存档时只带 develop_*_act_info（客户端可见的制造记录），私服内部键
+# 导入官方存档时只带 develop_*_act_info（客户端可见的制造记录），本地移植内部键
 # _*_build_pending 在导出时被清洗掉 → 导入后是空的。旧「领取全部」遍历
 # pending ∪ act 的并集、_collect_equip 又从 act 兜底取 equip_id，于是把 act
 # 里的记录当成品白送（不扣资源/契约，也不看倒计时）——「2 个栏位却领出 4 个」
@@ -1397,7 +1397,7 @@ def establish_build_finish(uid, req):
 
 # ---------------------------------------------------------------- 自己的名片设置
 # 这 6 个端点没有抓到响应样本（URL 表 static+0x1f0..0x250 有请求名，方法体
-# 未逐一逆向），按私服写端点惯例回空 ack；数据全部落 L1 user_friend_info，
+# 未逐一逆向），按本地移植写端点惯例回空 ack；数据全部落 L1 user_friend_info，
 # Friend/usercard（自己）与后续 Friend/list 的「自己」名片即读这里。
 def _friend_profile_set(field, value_fn):
     """把一个名片字段写进 L1 user_friend_info（字段不存在则新建）。"""
@@ -1480,7 +1480,7 @@ def friend_set_medal_visible(uid, req):
 # Gun/likeList 3），但 handlers.py 里从来没注册 → 全部落到未注册兜底
 # `{"gfserver_unhandled": …}`。那是**诊断载荷**，客户端会当数据取键（Friend/mall
 # 的 NRE 就是这么来的）。下面按「有反汇编证据的照证据、没有的铺多别名空壳」的口径
-# 收口，语义都取「私服里没有这份数据」的合法答案。
+# 收口，语义都取「本地移植里没有这份数据」的合法答案。
 
 @handler("Sangvis/gashaRecover")
 def sangvis_gasha_recover(uid, req):
@@ -1521,7 +1521,7 @@ def index_rank(uid, req):
     （VA 0x3abacec 起，lit_slot --scan 实证）：`rank_list`（行数组，行内
     rank/num/score/duration/last_time/user_info/server_name/reload_ratio/trial）、
     `count`、`rank_count`、`ranking_onlist_number`、`refresh_time`、`user_info`。
-    私服没有别人的成绩 → 空榜合法；`user_info` 给自己的零成绩行，免得 UI 取键
+    本地移植没有别人的成绩 → 空榜合法；`user_info` 给自己的零成绩行，免得 UI 取键
     空引用（照 Friend/* 那次的教训）。"""
     d = l1()
     fi = d.get("user_friend_info", {}) or {}
@@ -1543,7 +1543,7 @@ def gun_like_list(uid, req):
     `json.Contains("rank")` 成立时才做后续解析；不成立就整段跳过。字符面量里
     另有 Available/user_like/gun_like/gun_tag_like，但它们出现在**无条件**的
     「拼字符串」块里（il2cpp_string_new + Concat → 写静态字段），不是响应键。
-    私服没有玩家喜好数据 → 回空对象（= 版本一致、不刷新），与未注册兜底在客户端
+    本地移植没有玩家喜好数据 → 回空对象（= 版本一致、不刷新），与未注册兜底在客户端
     侧等价，但不再回诊断载荷；真要做需要先把 rank 那支的 schema 逆向出来。"""
     return {}
 
@@ -1560,7 +1560,7 @@ def gun_like(uid, req):
     所以口径与 Gun/exchangeTeam 相同：明文 AuthCode 载荷 `[]`
     （gfserver.py PLAIN_ACK_ROUTES 里也必须有 "Gun/like"，否则会被包成
     '#'+gzip 信封，解出来不是 "[]"）。
-    点赞状态由客户端本地即时切换；私服不做榜单，Gun/likeList 仍回空对象。
+    点赞状态由客户端本地即时切换；本地移植不做榜单，Gun/likeList 仍回空对象。
     """
     # 任务进度：5188 identity=16「点赞5个其他玩家的宿舍」（type=like）的官方
     # 文案是**其他玩家宿舍**，对应 Friend/praise（social.py::_friend_claim 的
@@ -1635,7 +1635,7 @@ def vehicle_team_up(uid, req):
 #     是样本账号残留（本服 L1 user_info.id=9900001），保存时按 preset_no
 #     整体覆盖（不分会是谁的旧行），统一写当前 uid 规范化；
 #   · sangvis_preset_info（新键，官方 L1/客户端字面量表都没有铁血预设键，
-#     客户端也没有解析它的代码——纯私服留档）；行形同 gun_preset_info，
+#     客户端也没有解析它的代码——纯本地移植留档）；行形同 gun_preset_info，
 #     预设 dict 键名按请求原样（sangvis/team_set/guns 兼容）；
 #   · equip_preset_info（新键）：行 {user_id, gun_with_user_id, preset_no,
 #     equips:{equip1,equip2,equip3}}（存装备实例 id，0=空槽）；
@@ -2120,7 +2120,7 @@ def gun_develop_log(uid, req):
 
     **响应根必须是数组**（客户端对根做 foreach；回对象会在 LitJson 迭代处
     抛「Instance of JsonData is not a dictionary」→ 制造记录面板卡死）。
-    私服没有存制造日志（历史出货只在客户端会话内可见），回空数组保证
+    本地移植没有存制造日志（历史出货只在客户端会话内可见），回空数组保证
     「打开记录不弹错」；要显示历史需要在制造成功时落一份日志表。
     """
     return []
@@ -2781,7 +2781,7 @@ def index_check_order(uid, req):
       · 信封：SuccessHandleData（meta 94839 / VA 0x27e8f1c），keyscan 全空
         → 明文 ack。
     响应键：无。
-    落账：只记日志。私服没有订单库（products.json 只是货架静态表），无从
+    落账：只记日志。本地移植没有订单库（products.json 只是货架静态表），无从
     核对；客户端只 CheckONE、不读响应体。
     接线：需由接线脚本把 'Index/checkOrder' 加进 gfserver.PLAIN_ACK_ROUTES。
     """
@@ -2849,10 +2849,10 @@ def index_heart_beat(uid, req):
         SunBornUserCenter::SetUserCurrentPlayTime（0x2e9bad8）。
       · 请求体：RequestHeartPackage.Request（meta 95699 / VA 0x2e9b194）
         keyscan 无 JSON 键。
-    响应（私服口径 = 不限制）：time=0 / max_time=0（`0 < 0` 不成立 → 不限时）、
+    响应（本地移植口径 = 不限制）：time=0 / max_time=0（`0 < 0` 不成立 → 不限时）、
     status=False（未受限）、play_start="" / play_end=""（无限制时段）、
     is_legal_holidays=0。
-    **数值口径是推断**（私服不做防沉迷，取「零时长 + 未受限」这组自洽值），
+    **数值口径是推断**（本地移植不做防沉迷，取「零时长 + 未受限」这组自洽值），
     契约未实证，实机验证后再定形：若客户端把 max_time=0 当「已用完」而弹
     限制窗，改回 86400 量级再验。
     """
@@ -2996,7 +2996,7 @@ def index_notice_read(uid, req):
         keyscan 全空 → 明文 ack。
     响应键：无。
     落账：**不落库**。L1 没有「公告已读集合」容器（本轮实跑 l1.json 顶层
-    115 键中无 notice*），请求值无处安放；只记日志。私服公告由静态表驱动，
+    115 键中无 notice*），请求值无处安放；只记日志。本地移植公告由静态表驱动，
     重登再弹一次不影响功能。
     接线：需由接线脚本把 'Index/noticeRead' 加进 gfserver.PLAIN_ACK_ROUTES。
     """
@@ -3019,7 +3019,7 @@ def index_questionnaire(uid, req):
         VA 0x27db8a4），本轮 keyscan 实跑打出 `KEY 'token'`（另有 '<token>'
         的 UI 占位字面量，非 JSON 键）。
     响应：{"token": <确定性派生串>}，派生口径见 _index_questionnaire_token。
-    **token 的语义/格式未实证**（是否要能过问卷站校验不知道，私服也没有问卷
+    **token 的语义/格式未实证**（是否要能过问卷站校验不知道，本地移植也没有问卷
     站），故只保证「稳定的不透明字符串、同 uid + 同问卷每次一致」，不编造
     JWT/签名格式。实机验证点：若客户端把 token 拼进外部 URL，按实际报错定形。
     """
@@ -3078,7 +3078,7 @@ def index_rank_guns(uid, req):
         rank_list/count/rank_count/ranking_onlist_number/refresh_time/user_info
         来自 RankingListUIController::AnalysisRankData 反汇编字面量。
     响应：**直接复用 index_rank(uid, req)** 的空榜结构（空 rank_list + 自己的
-    零成绩行）—— 私服没有别人的成绩，空榜合法，且与 Index/rank 完全同形，
+    零成绩行）—— 本地移植没有别人的成绩，空榜合法，且与 Index/rank 完全同形，
     客户端用同一套解析器时不会踩键。
     ⚠ 本路由的响应键集**未单独取证**（契约 confidence=low），若实机发现
     rankGuns 读的是别的容器名，按 crashlog 定形。
@@ -3302,11 +3302,11 @@ def index_transfer_zone(uid, req):
       · 信封：SuccessHandleData（meta 95278 / VA 0x27e8120），本轮 keyscan
         实跑只打出 'MessageBox'（UI 字面量，非 JSON 键）→ 明文 ack。
     响应键：无。
-    落账：**不改状态**。私服只有单区（user_info.transit_zone_status 存在但
+    落账：**不改状态**。本地移植只有单区（user_info.transit_zone_status 存在但
     语义未取证），换区无处可去；只记日志，客户端拿到 ack 后自行弹提示。
     接线：需由接线脚本把 'Index/transferZone' 加进 gfserver.PLAIN_ACK_ROUTES。
     """
-    state.log_note("Index/transferZone 请求（单区私服，无迁移目标，只回 ack）"
+    state.log_note("Index/transferZone 请求（单区本地移植，无迁移目标，只回 ack）"
                    " req=%r" % (str(req)[:200],))
     return []
 

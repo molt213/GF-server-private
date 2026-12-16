@@ -201,9 +201,9 @@ def mission_auto_mission_presets(uid, req):
 #   ⇒ 本端点与 Gun/teamGun、Gun/fixFinish 同口径：登记进 gfserver.PLAIN_ACK_ROUTES
 #     且 handler 回 `[]`（客户端不解析响应体，本地按请求参数更新）。
 #   注：客户端字面量表里只有 'Gun/skillUpgrade' 一个（idx 5890），
-#   Gun/skillUpgradeFinish / Gun/finishSkillUpgrade 是私服自造的别名（客户端从不调），
+#   Gun/skillUpgradeFinish / Gun/finishSkillUpgrade 是本地移植自造的别名（客户端从不调），
 #   一并按明文 ack 处理以保持一致。
-# 私服口径（2026-10-15 重做，见下面 gun_skill_upgrade 的 docstring）：有计时的训练
+# 本地移植口径（2026-10-15 重做，见下面 gun_skill_upgrade 的 docstring）：有计时的训练
 # 写 L1 `upgrade_act_info`（type=1，end_time = now + Σ该档各级 5001.skill_up_time，
 # **不是 now**），到点由 Gun/finishUpgrade / Gun/quickUpgrade / 登录结算落账；
 # if_quick=1（或该档全为 0 秒）时立即把 skillN 置到 to_level，并按**计时级数**扣
@@ -279,7 +279,7 @@ def gun_skill_upgrade(uid, req):
             "skill": str(skill), "upgrade_slot": str(slot),
             "fairy_with_user_id": "0", "sangvis_with_user_id": "0",
             "end_time": str(state.now() + dur), "type": "1",
-            # 私服扩展键（客户端只读它认识的键）
+            # 本地移植扩展键（客户端只读它认识的键）
             "to_level": str(to_level), "timed": str(timed), "dur": str(dur)})
         return "start dur=%d timed=%d coins=%s" % (dur, timed, coins)
 
@@ -295,7 +295,7 @@ def gun_finish_upgrade(uid, req):
     """技能训练正常完成（计时到点后客户端来领）。明文 ack `[]`
     （SkillNormalFinishHandle meta 63126 → CheckONE）。未到点回 [] 不动账。
 
-    `Gun/skillUpgradeFinish` / `Gun/finishSkillUpgrade` 是**私服自造别名**
+    `Gun/skillUpgradeFinish` / `Gun/finishSkillUpgrade` 是**本地移植自造别名**
     （客户端字面量表里只有 'Gun/skillUpgrade' 一个，从不调这两个），原先它们
     只去清 `squad_skill_slot`（旧设计残留，与 upgrade_act_info 无关）；按契约
     deviation⑤「改指 upgrade_act_info」改为与 Gun/finishUpgrade 同一实现。
@@ -359,7 +359,7 @@ def gun_quick_upgrade(uid, req):
     return []
 
 
-# 注：Gun/skillUpgradeFinish / Gun/finishSkillUpgrade 两个私服自造别名已并入
+# 注：Gun/skillUpgradeFinish / Gun/finishSkillUpgrade 两个本地移植自造别名已并入
 # gun_finish_upgrade（见上），原先只清 squad_skill_slot 的死实现已删除
 # ——契约 deviation⑤。
 
@@ -697,7 +697,7 @@ def fairy_team_fairy(uid, req):
 # 生产：本档 90110（等级10）parameter_1='43200:1'（12 小时 1 枚）、parameter_2='14'
 # （上限）。客户端显示「3/14 00:00:00」= 道具 604 的 number/上限 + 距下一枚的倒计时
 # （倒计时由客户端本地算：last_recover_time + 周期 - now；进协议控制中心时
-# Sangvis/gashaRecover 连打 3 次拉数据）。私服没有常驻定时器 → 登录与捕获屏请求时
+# Sangvis/gashaRecover 连打 3 次拉数据）。本地移植没有常驻定时器 → 登录与捕获屏请求时
 # 按时间戳补算（与 settle_fixes / Dorm/get_data_cell 同套路）。
 IMPULSE_ITEM = "604"
 IMPULSE_PERIOD = 43200    # 秒/枚（反应堆等级 10 口径，兜底用）
@@ -719,7 +719,7 @@ def gun_fix_guns(uid, req):
       {"if_quick":0,"fix_guns":{"419284751":1}}   ← 普通修复（旧会话实抓）
 
     `if_quick`=1 = 修复弹窗里勾了「开启快速修复」（消耗 1 个快速修复契约，
-    立即修完）；`fix_guns` = {人形实例 id: 1}（值实测恒 1，私服忽略）。
+    立即修完）；`fix_guns` = {人形实例 id: 1}（值实测恒 1，本地移植忽略）。
     服务端口径（与客户端本地口径一致，重登不回涨）：
       · **人力/零件开工即扣**（客户端弹窗扣的就是开工扣，`fixcost.fix_cost`
         = 客户端 GetFixInformation 同式；快速修复同样扣）；
@@ -806,7 +806,7 @@ def _complete_fix(l1, slot, pay):
 
     槽位 → 人形 映射现在从 `fix_act_info` 行取（fix_slot 匹配）；行缺失
     （旧数据/槽位写满被跳过）时按 `fix_end_time` 升序取第 slot 个未完成的
-    修复兜底——私服单槽位场景无歧义。
+    修复兜底——本地移植单槽位场景无歧义。
     """
     now = state.now()
 
@@ -905,7 +905,7 @@ def index_fix_unbroken_targets(uid, req):
 @handler("Squad/train")
 @handler("Squad/SquadTraining")
 def squad_training(uid, req):
-    """梯队训练开始。私服口径：num 本训练报告书 → 立即加 exp=num×1000，
+    """梯队训练开始。本地移植口径：num 本训练报告书 → 立即加 exp=num×1000，
     扣电池 num×100 与报告书 num 本；写 squad_train_act_info 行（客户端据此
     显示训练中的梯队）。响应键：real_cost_power/real_cost_item/add_exp/life。"""
     key = req.get("squad_with_user_id")
@@ -957,7 +957,7 @@ def squad_training(uid, req):
 @handler("Squad/SquadTrainFinish")
 def squad_train_finish(uid, req):
     """训练完成/领取（{train_slot, if_quick}）与放弃（{train_slot}，同函数）。
-    经验在开始时已入账（私服口径），这里只清 act 行并把该次的经验原样回报。
+    经验在开始时已入账（本地移植口径），这里只清 act 行并把该次的经验原样回报。
 
     槽位口径：**命中（slot 相等）即删，不命中删第一条**（防止 act 残留导致客户端
     重发）。唯一实抓（mission_bodies.log 10-11 18:49:18）是 {"train_slot":1,...}
@@ -968,7 +968,7 @@ def squad_train_finish(uid, req):
         json["life"].GetInt() → Squad::set_life；键缺失 get_Item 返回空引用直接
         抛异常，所以根必须带 life（取本次 act 行所属梯队的 life）。
       · RequestSquadTrainGiveUp::SuccessJsonHandleData(0x263aeec) 读
-        "item_500"（建造币）与 "item_46"（梯队报告）累加到本地；私服放弃不退料，
+        "item_500"（建造币）与 "item_46"（梯队报告）累加到本地；本地移植放弃不退料，
         回 0 让加成成为 no-op（缺键同样会抛空引用）。"""
     slot = str(int(req.get("train_slot") or req.get("skill_slot") or 0))
 
@@ -998,7 +998,7 @@ def squad_train_finish(uid, req):
 @handler("Squad/SquadStrengthen")
 def squad_strengthen(uid, req):
     """梯队强化（{squad_with_user_id, strengthen_info:{属性: 数量}}）。
-    私服口径：属性键直接对应 squad 行字段（damage/atk_speed/hit/def/...），
+    本地移植口径：属性键直接对应 squad 行字段（damage/atk_speed/hit/def/...），
     按数量累加；胶囊消耗待实机校准（先不扣道具）。"""
     key = req.get("squad_with_user_id")
     info = req.get("strengthen_info") or {}
@@ -1149,7 +1149,7 @@ def settle_squad_skill_now():
 @handler("Squad/SquadUpSkill")
 def squad_up_skill(uid, req):
     """技能训练开始（{squad_with_user_id, skill_slot, skill, if_quick, to_level}）。
-    私服口径（2026-10-14 改）：按 5001 表**计时**（end_time = now + Σ
+    本地移植口径（2026-10-14 改）：按 5001 表**计时**（end_time = now + Σ
     skill_up_time(当前等级+1..to_level)），开始时扣训练币 + 电池，
     **等级不在开始时生效**（由 finishSkill/quickSkill/登录结算置 to_level）。
 
@@ -2205,7 +2205,7 @@ def _new_equip_row(d, equip_id):
 
 @handler("Equip/produceRecover")
 def equip_produce_recover(uid, req):
-    """装备生产回收（实抓无参查询，进装备制造屏时打）。私服口径：无待回收
+    """装备生产回收（实抓无参查询，进装备制造屏时打）。本地移植口径：无待回收
     产物，回空表（客户端按空列表跳过）。"""
     d = state.load()
     return {"equip_with_user_recover_list": [], "fairy_with_user_recover_list": [],
@@ -3154,7 +3154,7 @@ def equip_sp_produce_recover(uid, req):
     响应键：复用 handlers.py:18313-18316 的六键空表口径
     （equip_with_user_recover_list / fairy_with_user_recover_list /
     recover_list / list / equip_with_user / user_info）。
-    私服无待回收产物 → 回空表，客户端按空列表跳过。
+    本地移植无待回收产物 → 回空表，客户端按空列表跳过。
     """
     return equip_produce_recover(uid, req)
 
@@ -3539,7 +3539,7 @@ def settle_fixes(l1):
     对应的 `fix_act_info` 行（槽位随结算清空）。
 
     调用点：登录（Index/index，gfserver.py）与修复开始。真实服务端是在
-    定时器到点时把 life 写满；私服没有常驻定时器，就在下次登录时补算。
+    定时器到点时把 life 写满；本地移植没有常驻定时器，就在下次登录时补算。
     """
     now = state.now()
     n = 0

@@ -3,7 +3,7 @@
 
 背景
 ----
-tools/savepack/official_template.json 的 32 个私服专有键原本是早期私服
+tools/savepack/official_template.json 的 32 个本地移植专有键原本是早期本地移植
 l1（user_id=1000001）的切片：20 键与 save-2184747-20261112.gfsave.zip
 逐字节相同，12 键只有时间戳差异。把它当模板导出，会把导出者自己的家具、
 预设实例 id、灰域进度、战令/兵棋/宿舍/咖啡店进度一起塞进别人的存档。

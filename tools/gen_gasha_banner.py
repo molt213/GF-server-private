@@ -1,4 +1,4 @@
-"""生成宿舍采购横幅图（私服自制，避免客户端「资源下载失败」）。
+"""生成宿舍采购横幅图（本地移植自制，避免客户端「资源下载失败」）。
 
 产出：server/data/cdn/GashaBanner_2016.png（826×606，与 battlepass 横幅同尺寸）。
 """
@@ -21,7 +21,7 @@ def main():
     d.text((42, 60), "FURNITURE PROCUREMENT", fill=(235, 220, 180))
     d.text((42, 96), "宿舍家具采购", fill=(255, 236, 190))
     d.text((42, H - 90), "2016 - 2025 SETS", fill=(200, 190, 170))
-    d.text((42, H - 62), "私服自制横幅", fill=(150, 145, 140))
+    d.text((42, H - 62), "本地移植自制横幅", fill=(150, 145, 140))
     img.save(OUT)
     print("写出", OUT, OUT.stat().st_size, "字节")
 

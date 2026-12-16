@@ -1,4 +1,4 @@
-# 少女前线私服 · 战斗导航手册（mission 5 普通 1-1 / mission 6 普通 1-2 实测）
+# 少女前线本地移植 · 战斗导航手册（mission 5 普通 1-1 / mission 6 普通 1-2 实测）
 
 - 设备：MuMu 模拟器，序列号 `emulator-5554`，Android 15，横屏截图 1920×1080。
 - 客户端：`com.sunborn.girlsfrontline.cn`（MainActivity：`com.sunborn.girlsfrontline.MainActivity`）。

@@ -331,7 +331,7 @@ M33 第二轮只按 crashlog 出现过的包零散修了 15 个，本次做全�
 - `RequestSquadTrainFinish::SuccessJsonHandleData`(0x263a918) 末尾
   `json["life"].GetInt()` → `Squad::set_life`（缺键时 get_Item 返回空引用 → 抛异常）；
 - `RequestSquadTrainGiveUp::SuccessJsonHandleData`(0x263aeec) 读 `item_500`（建造币）/
-  `item_46`（梯队报告）累加到本地 → 私服放弃不退料，回 0 做 no-op（缺键同样抛空引用）。
+  `item_46`（梯队报告）累加到本地 → 本地移植放弃不退料，回 0 做 no-op（缺键同样抛空引用）。
 - 槽位口径订正：唯一实抓是 `{"train_slot":1}`（1 基、带空格疑手工直连），**不要再按
   「请求 0 基」理解**；代码语义 = 命中即删、不命中删第一条。
 
@@ -421,7 +421,7 @@ if ([this+0x50]) Action::Invoke(...);                                    // 誓�
   soul_bond_time）；响应仍是三键（gun_with_user_info/item_with_user_info/user_info）。
 - **戒指钳位**：改为按行扣减且仅在 `number > 0` 时 `-1`；无行/`0` 时不写负数，
   改走 `state.log_note("Gun/contract 无戒指仍放行 …")` 留痕。
-- docstring 把「私服口径」改写成上面第 1 条的反汇编依据（附 VA），避免后人再按
+- docstring 把「本地移植口径」改写成上面第 1 条的反汇编依据（附 VA），避免后人再按
   「拒绝」方向改。备份：`server/handlers.py.pre_gs3.bak`（由当前文件反推 G-S3 前
   原文生成，diff 仅本函数块 —— 生成脚本 tools/_m33verify/_mk_pre_gs3_bak.py）。
 
@@ -550,12 +550,12 @@ surplus 450，紧接着第二次回 0——缓冲被抹掉）。
 - **功能技能的缩减（8%）服务端仍无来源**（客户端 `Data::GetReductionFactorByFunctonSkillType`
   从功能技能激活态现算；L1 里没有对应字段，`org_department_info.function_skill_id` 全空，
   `game_config_info` 也无该项）→ 暂时以常量 8% 兜底并写明 TODO：技能一旦变化必须同步。
-  当前私服里芯片研发未打通、功能技能不会变，实际影响为零。
+  当前本地移植里芯片研发未打通、功能技能不会变，实际影响为零。
 
 ## 3. 枢纽缓冲持久化 + 时钟只按整周期推进（handlers.dorm_get_data_cell）
 - 新模型（与客户端同构）：`have = min(暂存上限, 缓冲 + 产量×(now-ts)//周期)`；
   `got = min(have, 仓库余量)`；`缓冲 = have - got` **写回 L1 `surplus_datacell_info`**
-  （官方档同名字段，顺手把残留 user_id 归一为私服账号）；`last_recover_time += 整周期×周期`
+  （官方档同名字段，顺手把残留 user_id 归一为本地移植账号）；`last_recover_time += 整周期×周期`
   （相位保留，原来是无条件 `= now`）。
 - 与复核建议的一点差异（**有意**）：复核建议「got<accrued 时不推进时钟」；但客户端拿到
   响应后会按 `min(缓冲 + 产量×(now-ts), 上限)` 自己再算一遍，若 ts 不推进，刚收完条又会

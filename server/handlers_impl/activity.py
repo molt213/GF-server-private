@@ -19,7 +19,7 @@ from .common import _fi_int, _grant_prize, _gun_collect_add, _new_gun_row, _impu
 # 回流账号」打的活动状态标记；客户端读到它就弹主界面横幅「欢迎回来 指挥官」，
 # 点进去依次请求 Returnback/userInfo、Returnback/getReturnInfo。
 #
-# 以前私服的做法是把该标记清 0（没有活动数据，不清会卡在加载画面）。
+# 以前本地移植的做法是把该标记清 0（没有活动数据，不清会卡在加载画面）。
 # 现在改为**在登录结算时补齐活动运行时字段**（rt_ 前缀，避免和客户端读的
 # 存档键冲突），数据仍放在同一个 returnback_event_info dict 里：
 #   rt_start_time / rt_end_time       活动起止（秒，start + 365 天）
@@ -262,7 +262,7 @@ def settle_returnback_init(d):
     changed = 0
     if _returnback_event(info) != 1:
         # 官方导出形状（r37 device_l1.json 实测 return_back_event=0）与被
-        # 旧私服清零的存档都停在这里 → CheckReturnRed 永远不亮黄三角，
+        # 旧本地移植清零的存档都停在这里 → CheckReturnRed 永远不亮黄三角，
         # 主界面无回归入口（r42 第 1 轮实机卡点）。开关开=1 时一律点亮；
         # GF_RETURNBACK=0 的旧行为已在上方分支单独处理并 return。
         info["return_back_event"] = 1
@@ -769,7 +769,7 @@ def _rb_task_def(task_id):
 def _rb_plot_tiers():
     """game_config_info.return_player_plot：'60:5:140005;…'。
 
-    格式 = "活跃度阈值:官方档位序号:奖励id"；私服按 rt_active_value 从高到低
+    格式 = "活跃度阈值:官方档位序号:奖励id"；本地移植按 rt_active_value 从高到低
     取档，只保留 (阈值, 奖励 id)，按阈值升序返回。
     """
     out = []
@@ -1268,7 +1268,7 @@ def returnback_get_quest_active_prize(uid, req):
     """活跃度档位领奖。请求 {"index":int}（1..6 档序号或活跃度阈值原值）。
 
     响应顶层 "returnquestactiveprize"（包列表）+ "return_wish_gun_event_info"
-    （数组；私服没有心愿枪活动数据，回空数组）。
+    （数组；本地移植没有心愿枪活动数据，回空数组）。
     """
     index = _rb_req_int(req, "index")
     out = {"returnquestactiveprize": [], "return_wish_gun_event_info": []}
@@ -1424,7 +1424,7 @@ def returnback_invite_info(uid, req):
 
     研究稿：SuccessJsonHandleData @0x2e9e328 直接把**顶层 JSON 数组**逐元素
     UpdateData，元素键 invited_user_id/name/invited_active/frame_id/headpic_id。
-    私服没有跨账号数据，回空数组。
+    本地移植没有跨账号数据，回空数组。
     """
     try:
         return []

@@ -1,4 +1,4 @@
-# gfserver —— 原安卓客户端 + 私服
+# gfserver —— 原安卓客户端 + 本地移植
 
 > **目标**：让停服前的国服手机客户端**原封不动**地连上我们自建的服务器，在手机上以
 > **官方原版的触屏 UI/交互/手感**玩《少女前线》。**客户端不重写**——只打补丁；
@@ -53,7 +53,7 @@ Dragalipatch 补丁器改原包重定向流量，原版客户端复活，公开�
 | 反作弊客户端侧硬校验（**M1 第一颗雷**） | 先探后投：M1 阶段就真机实测，不行再评估脱钩成本 |
 | 内容停在 APK 冻结版本 | M5 重打包可追新；PC 端全量内容在本地（`gfport\play` 同机客户端） |
 | 法律灰区 | **仅限本机研究用途**；不分发改包、不公开服务端 |
-| 账号 | 私服的号 ≠ 官方号（官方进度在 PC 继承版）；不碰官方服务器 |
+| 账号 | 本地移植的号 ≠ 官方号（官方进度在 PC 继承版）；不碰官方服务器 |
 
 ## 约定（沿用全仓库）
 
@@ -67,7 +67,7 @@ Dragalipatch 补丁器改原包重定向流量，原版客户端复活，公开�
 > 不经过 `sanitize_for_export`，导出的包会带本机存档的进度与实例 id —— 不要再拿它出包。
 > 本节仅作历史记录保留。
 
-放私服根目录双击即用，把 `server/` 里的用户数据打成 `save-<uid>-<yyyymmdd>.gfsave.zip`，
+放本地移植根目录双击即用，把 `server/` 里的用户数据打成 `save-<uid>-<yyyymmdd>.gfsave.zip`，
 目标机器不需要装 Python。源码形态仍可用 `cd tools && python -m savepack.auto`。
 
 重建（在 `tools/` 下）：
@@ -90,14 +90,14 @@ python -m PyInstaller --onefile --console --name GFSavePack --paths . ^
 
 ## 官方账号导出 exe（`GF存档导出.exe`）
 
-把 Steam 账号的当前进度导成私服可导入的 gfsave.zip。**不需要旁边有私服目录**，可以单独发给别人。
+把 Steam 账号的当前进度导成本地移植可导入的 gfsave.zip。**不需要旁边有本地移植目录**，可以单独发给别人。
 
 链路（除最后一步截获外全部实测过）：
 
 ```
 pktmon 抓登录流量 → pcapng 里取 Index/getUidPC 表单（first_getuidpc_form）
 → 改 req_id 重放（openid/sid/ticket → uid/sign，yundoudou 解）
-→ Index/index（uid + outdatacode，sign 解）→ 补私服专有 34 键（空态模板打底）→
+→ Index/index（uid + outdatacode，sign 解）→ 补本地移植专有 34 键（空态模板打底）→
   官方补充接口同名直搬 → 本地推算 → sanitize → normalize → validate → 打包
 ```
 
@@ -114,7 +114,7 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 → 取 Index/getUidPC 的**响应**，yundoudou 解出 uid/sign
 → 自己构造 Index/index 请求拉 83 键（失败则退回抓包里客户端自己收到的那份）
 → 好友列表单独取 Friend/list（抓包里有就白拿，没有就用 sign 补拉一次）→ data/friends.json
-→ 补私服专有 34 键（空态模板打底）→ 补充接口直搬 / 本地推算 → sanitize → normalize → validate → 打包
+→ 补本地移植专有 34 键（空态模板打底）→ 补充接口直搬 / 本地推算 → sanitize → normalize → validate → 打包
 ```
 
 **好友列表为什么要单独取**：`Index/index` 的 83 键里 `friend_with_user_info` 官方本来就是空表，
@@ -123,12 +123,12 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 转换时只搬 `Friend/list` 本来就带的字段（uid/name/lv/头图/最后登录/收集数…），
 名片、梯队、妖精详情不在这个响应里，留空并标 `detail_known=false` —— 不拿 0 或配置去造合成数据。
 
-**官方 83 键之外的补充数据（2026-12-15 修订）**：私服 l1 比官方多 34 个键（其中 `quest_progress` / `battle_exp_log` 两个账本键为 2026-12-15 新增，导出包顶层键数 117 = 83 + 34，与当前存档一致）。
+**官方 83 键之外的补充数据（2026-12-15 修订）**：本地移植 l1 比官方多 34 个键（其中 `quest_progress` / `battle_exp_log` 两个账本键为 2026-12-15 新增，导出包顶层键数 117 = 83 + 34，与当前存档一致）。
 **模板只提供空结构**（34 键的键名与类型固定，值一律中性空态），真实数据只来自
 三处：官方补充接口同名直搬、本地推算、结构转换；**这三处都接不了（或接到的东西
 本身就带导出者痕迹）的键，由导出末端的 `sanitize_for_export` 统一清空**。
 
-> 历史坑（已修）：模板原先不是中性空态，而是早期私服 l1（`user_id=1000001`）的切片。
+> 历史坑（已修）：模板原先不是中性空态，而是早期本地移植 l1（`user_id=1000001`）的切片。
 > 与 `save-2184747-20261112.gfsave.zip` 逐键比对：20 键逐字节相同、12 键只有时间戳
 > 差异；模板里 0 处 `2184747`、34 处 `1000001`，旧 32 键模板里 17 个非空（家具 3205 行、
 > 每日地图 66 行、战线 31 行…）。直接当默认值用，等于把导出者自己的进度塞给别人。
@@ -142,12 +142,12 @@ pktmon 抓登录流量（filter 只留网关 IP:80，实测约 18 KB）
 2. **本地推算**（5 个，`official.derive_local`）：`_build_pending` ← `develop_act_info` 的
    `build_slot`/`gun_id`；`_equip_build_pending` ← `develop_equip_act_info`；`_fairy_build_pending` ←
    `develop_fairy_act_info`；`furniture_id_seq` = 家具实例 id 最大值；`squad_skill_slot` ←
-   `squad_skill_act_info`。这些私服内部索引的语义和官方 83 键一一对应，不需要额外请求。
+   `squad_skill_act_info`。这些本地移植内部索引的语义和官方 83 键一一对应，不需要额外请求。
 3. **结构转换**（6 个，`official.to_local_from_responses`）：`Chess/index` 的 `chess_info`/`team_list`
    → `chess_ticket_daily`/`chess_gasha_acquired`/`chess_team`；`Sangvis/duplicateIndex` 的
    `{"1"/"2"/"3": {win_counter}}` → `sangvis_duplicate_win`；`Friend/dormInfo.info.dorm_id` →
    `dorm_build_coin_current_room`；`Dorm/spare_name_list` 数组 → `dorm_spare_info` 字典。
-4. **接不了**（7 个，由 `sanitize` 清空）：`battlepass_pt_base`（私服基线配置）、`dorm_build_coin`
+4. **接不了**（7 个，由 `sanitize` 清空）：`battlepass_pt_base`（本地移植基线配置）、`dorm_build_coin`
    （官方只给当前房间可领量，不给按房间累积）、`equip_preset_info`（要按 352 个人形逐个查
    `Equip/presetList`）、`event_prize_got`（只给 `has_get_prize` 逗号串）、`sangvis_exchange_with_user` /
    `sangvis_gasha_with_user`（没有读接口）、`sangvis_preset_info`（只有写接口）。
@@ -172,17 +172,17 @@ id 序列）。单条失败只跳过自己，不影响导出。
 `friend_with_user_info` 保留
 （它在真实包里恒为空，好友本体在 `data/friends.json`，用户已决定保留好友）。
 `daily_status_with_user_info` 不在 34 键里（它属于官方 83 键），但同样必须清空（见灰域那一条）。
-`quest_progress` / `battle_exp_log` 是 2026-12-15 新增的私服账本键（任务进度与战斗经验幂等标记），
+`quest_progress` / `battle_exp_log` 是 2026-12-15 新增的本地移植账本键（任务进度与战斗经验幂等标记），
 模板给空 `{}`、sanitize 同样清空，使导出包顶层键集与当前存档一致。
 
-其中 8 键是「**模板为空、但导出链路会写 / 私服包会带**」，最容易漏（静态看模板全是 `{}`，
+其中 8 键是「**模板为空、但导出链路会写 / 本地移植包会带**」，最容易漏（静态看模板全是 `{}`，
 看不出污染）：
 
 | 键 | 谁写进来的 | 不清的后果 |
 |---|---|---|
 | `sangvis_duplicate_win` | `EXTRA_PULLS` 拉 `Sangvis/duplicateIndex` → 结构转换写导出者胜场 | 融合演习胜场被继承 |
 | `_build_pending` / `_equip_build_pending` / `_fairy_build_pending` | `derive_local` 从导出者的三个 `develop_*_act_info` 推算 | 导出者正在造的枪/装备/妖精带过去 |
-| `event_prize_got` / `event_score_prize_got` | 不在官方 83 键、不走 `EXTRA_PULLS`；**从官方号导出时恒空，但导出源是私服包时会带** | 导入者继承导出者的已领奖状态 |
+| `event_prize_got` / `event_score_prize_got` | 不在官方 83 键、不走 `EXTRA_PULLS`；**从官方号导出时恒空，但导出源是本地移植包时会带** | 导入者继承导出者的已领奖状态 |
 | `sangvis_exchange_with_user` / `sangvis_gasha_with_user` | 同上 | 导入者继承导出者的兑换次数与捕获池进度 |
 
 这 8 键清空后的服务端行为逐个读过消费点（都是 `or {}` / `setdefault`，不会 500）：
@@ -257,7 +257,7 @@ id 序列）。单条失败只跳过自己，不影响导出。
 
 三个内置数据（打在 exe 里）：
 
-- `official_template.json` — **空态模板**：私服专有 **34 键**（2026-12-15 新增
+- `official_template.json` — **空态模板**：本地移植专有 **34 键**（2026-12-15 新增
   `quest_progress` / `battle_exp_log`），键名与类型固定，
   值一律中性空态（家具 0 行、每日地图 0 行、战令/兵棋/宿舍/咖啡店全空、黑卡 0）。
   由 `tools/blank_template.py` 生成（幂等）。真实数据只来自官方补充接口 + 本地推算 +

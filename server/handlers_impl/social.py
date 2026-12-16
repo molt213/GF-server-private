@@ -79,7 +79,7 @@ GASHA_SKIN_WEIGHT_RISK = 0.005
 #   2021-2025 的套装全部 rank5（2023=65 件/2024=14 件/2025=56 件，全 rank5）；
 #   rank3/4 只存在于 2016-2020：2016 90+73、2017 17+172、2018 96、2019 18、
 #   2020 13，共 479 件。官方没有独立「3/4★池」——池 = 该年套装全部家具，
-#   稀有度是单件属性（skillmap §2.2）；当前私服按「年份 ∪ 低星」并集补充。
+#   稀有度是单件属性（skillmap §2.2）；当前本地移植按「年份 ∪ 低星」并集补充。
 # GF_GASHA_LOWSTAR=1（默认）保留并集；设 0 回官方年份池，仅用于对照。
 GASHA_EXTRA_YEARS = (2023, 2024)
 GASHA_EXTRA_RANKS = (3, 4)
@@ -453,7 +453,7 @@ def _bc_can_get(d, room, now=None):
 #
 # 官方样本当天挑中的家具（= build_tmp_data 第 1 段）：102→40105、103→40202、
 # 104→40404、105→40503。挑哪一件是服务端每日随机，样本只留下那一天的值；这里
-# 照样本复现，让私服状态与官方样本逐字可比。
+# 照样本复现，让本地移植状态与官方样本逐字可比。
 RESCUE_PET_FURNITURE = {"102": "40105", "103": "40202",
                         "104": "40404", "105": "40503"}
 
@@ -798,7 +798,7 @@ def dorm_change(uid, req):
     # 两个键各是「放置家具后好感提升」的行数组：
     #   all_favorup_gun[]     = {gun_with_user_id, favor_afteradd}
     #   all_favorup_sangvis[] = {sangvis_with_user_id, favor_afteradd}
-    # 私服不做家具好感加成，回空数组即可。
+    # 本地移植不做家具好感加成，回空数组即可。
     return {"all_favorup_gun": [], "all_favorup_sangvis": []}
 
 
@@ -3046,7 +3046,7 @@ def _friend_battery_collect(uid, fuid, req):
 def friend_empty_lists(uid, req):
     """好友系统的列表端点（申请/私信/随机推荐/点赞奖励/随机访问）。
 
-    私服里没有别人的账号；合法答案就是「空列表」。键名用多别名铺开，
+    本地移植里没有别人的账号；合法答案就是「空列表」。键名用多别名铺开，
     避免客户端取键 NRE（同 Friend/mall 的坑）。
     """
     return {"friend_list": [], "apply_list": [], "message_list": [],
@@ -3057,13 +3057,13 @@ def friend_empty_lists(uid, req):
 
 @handler("Friend/cosmetic")
 def friend_cosmetic(uid, req):
-    """好友装扮列表（URL 表 static+0x2xx）。私服没有好友装扮 → 空列表。"""
+    """好友装扮列表（URL 表 static+0x2xx）。本地移植没有好友装扮 → 空列表。"""
     return {"cosmetic_list": [], "list": [], "user_list": []}
 
 
 @handler("Friend/search")
 def friend_search(uid, req):
-    """好友搜索（URL 表 static+0x298）。私服没有可搜索的在线账号 → 空结果。"""
+    """好友搜索（URL 表 static+0x298）。本地移植没有可搜索的在线账号 → 空结果。"""
     return {"user_list": [], "friend_list": [], "search_list": [],
             "list": [], "count": 0}
 
@@ -3093,7 +3093,7 @@ def friend_message_get(uid, req):
 def friend_write_ack(uid, req):
     """好友写动作（申请/添加/删除/拒绝/备注/私信/友情点购买）→ 空 ack。
 
-    私服只有单账号，这些动作没有可作用的第二个玩家；返回 [] 让客户端
+    本地移植只有单账号，这些动作没有可作用的第二个玩家；返回 [] 让客户端
     按「请求已受理」收尾，不再落到 `{"gfserver_unhandled": …}` 诊断载荷。
     """
     print("[friend] 写动作 ack（单机无第二账号）uid=%s" % uid, flush=True)
@@ -3473,7 +3473,7 @@ def vehicle_visit_info(uid, req):
     to_user_frame_id / log_time / visit_message（r17 keyscan 复核）。
 
     实抓 8 次请求体都是 {}（requests.log:213601/214101/214585/215145 等）
-    → 查自己车间；单账号私服没有第二个玩家来访，空数组是合法结果
+    → 查自己车间；单账号本地移植没有第二个玩家来访，空数组是合法结果
     （客户端 get_Count<1 直接跳过，0x2378610）。旧实现与 Vehicle/visit 共用
     handler，返回的是 Vehicle/visit 的 12 键，这三个根键全部缺失。
     """
