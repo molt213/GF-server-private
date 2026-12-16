@@ -51,7 +51,9 @@ def want(rel):
 # 代码包除 *.py 外还额外带这几份「必须随包更新」的数据文件。
 # 热更清单原本只在 server.zip 首次解压时落地，装完一次就再也不会更新；
 # 放进代码包，才能靠 ensureCode 的 sha256 版本判定把新清单送到已装机的设备。
-CODE_EXTRA = {"data/cdn/ResConfigLocal"}
+# daily_enabled.json 是 2026-11-27 新增的灰域数据层开关：旧 APK 解压的树里没有它，
+# 覆盖安装时若不随 code 包补上，旧设备升级后灰域功能会被禁用。
+CODE_EXTRA = {"data/cdn/ResConfigLocal", "data/daily_enabled.json"}
 
 
 def code_want(rel):

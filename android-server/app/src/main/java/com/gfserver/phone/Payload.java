@@ -44,9 +44,12 @@ final class Payload {
      * 代码包里允许随包覆盖的非 .py 文件（相对 gfserver 根）。
      * 热更清单原本只在 server.zip 首次解压时落地，之后不会再更新；
      * 放进代码包，才能靠 sha256 版本判定把新清单送到已装机。
+     * daily_enabled.json 是灰域数据层开关（2026-11-27 新增）：旧 APK 解压的树里
+     * 没有它，覆盖安装时随 code 包补上，避免旧设备升级后灰域被禁用。
      */
     private static final java.util.Set<String> CODE_EXTRA =
-            java.util.Collections.singleton("data/cdn/ResConfigLocal");
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "data/cdn/ResConfigLocal", "data/daily_enabled.json"));
 
     private Payload() {
     }
