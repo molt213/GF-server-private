@@ -31,8 +31,9 @@ import java.util.zip.ZipInputStream;
  *
  * 代码与数据分离：server.zip 里带着 content/player 等玩家数据，重解会覆盖存档，
  * 所以既不能每次启动都重解，也让老设备在升级 APK 后拿不到新 .py。APK 另外内置
- * 只含 *.py 的 server-code.zip：ensureCode() 按 sha256 判断版本，不同才解到同级
- * 临时目录，再只把 *.py 逐个搬进 dir。玩家数据一个字节都不会被碰。
+ * server-code.zip：ensureCode() 按 sha256 判断版本，不同才解到同级临时目录，
+ * 再只把 *.py 与 CODE_EXTRA 白名单文件逐个搬进 dir（含 5 个最新资源包，
+ * 用于设备 android3060 按清单精确名供应）。玩家数据一个字节都不会被碰。
  */
 final class Payload {
 
@@ -46,10 +47,27 @@ final class Payload {
      * 放进代码包，才能靠 sha256 版本判定把新清单送到已装机。
      * daily_enabled.json 是灰域数据层开关（2026-11-27 新增）：旧 APK 解压的树里
      * 没有它，覆盖安装时随 code 包补上，避免旧设备升级后灰域被禁用。
+     * 2026-12-16 资源更新修复：清单 190301 的 5 个最新资源包按清单「精确文件名」
+     * 随 code 包下发到设备 android3060，设备本地服务端即可按精确名返回 200，
+     * 客户端只需再补下其余约 90 MB 即可完成资源更新（否则会卡加载/报 501）。
+     * 另带 4 个清单 resname 别名文件（xG7/DAprl/vgbq/G7iq）：客户端按 resname+".ab"
+     * 请求，存量 res-v1 设备上的旧名字节会被 lookup_android 精确命中，必须用新版
+     * 字节覆盖，否则新清单 SHA1 校验失败会反复重下。
+     * 必须与 android-server/tools/make_assets.py 的 CODE_EXTRA 逐项一致。
      */
     private static final java.util.Set<String> CODE_EXTRA =
             new java.util.HashSet<>(java.util.Arrays.asList(
-                    "data/cdn/ResConfigLocal", "data/daily_enabled.json"));
+                    "data/cdn/ResConfigLocal",
+                    "data/daily_enabled.json",
+                    "data/cdn/android3060/1709853a05f7ba67748d33211dcf3fd3asset_particlesother.ab",
+                    "data/cdn/android3060/f9cdb7d85d80eb73511a5463fc4a047easset_shader.ab",
+                    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+                    "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
+                    "data/cdn/android3060/7e2f43c11be5882912e64c4708df74aeasset_texttable.ab",
+                    "data/cdn/android3060/xG7RvJaXDJwoSNSPxTRlI1niSup30SJTsCCnVXKJxmo0AzkbVUxPAAVopjJ1Swassetparticlesother.ab",
+                    "data/cdn/android3060/DAprl1hjnOZg5GkP4B0VZNleIjc5Ur3fhTqSe8NFYWpx25Yfc3MeC3ozKKQDnassetshader.ab",
+                    "data/cdn/android3060/vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage.ab",
+                    "data/cdn/android3060/G7iqZDXwSgeXBnYLU7pbqZtNoOVx31ka9mAr4vJ1V3K0iGSLviKpPwNyJbVRyassettexttable.ab"));
 
     private Payload() {
     }
@@ -101,16 +119,17 @@ final class Payload {
     }
 
     /**
-     * 只升级服务端 *.py 代码，不碰任何数据文件。
+     * 升级服务端 *.py 代码与 CODE_EXTRA 白名单文件，不碰其他数据文件。
      *
      * 必须由 ServerService 在 ensure() 之后单独调用：ensure() 在 ready() 为真时
      * 提前 return，老设备升级后走的正是那条路径，代码包不能被那个 return 挡掉。
      * 本方法幂等——sha256 相同直接返回，重复调用无副作用。
      *
      * 版本判定 = assets 里 server-code.zip 的 sha256 与 gfserver.code-ok 的内容比较。
-     * 不同才解包：先解到 <dir>.code.tmp/，再把其中每个 *.py 用 Files.move
-     * (REPLACE_EXISTING) 搬到 dir 对应路径，全部成功后才写标记。
-     * 失败清理临时目录并抛 IOException；现有 .py 最多被覆盖一部分，不会出现
+     * 不同才解包：先解到 <dir>.code.tmp/，再把其中每个 *.py 及 CODE_EXTRA 白名单
+     * 文件用 Files.move(REPLACE_EXISTING) 搬到 dir 对应路径（子目录自动创建），
+     * 全部成功后才写标记。
+     * 失败清理临时目录并抛 IOException；现有文件最多被覆盖一部分，不会出现
      * 半截文件（Files.move 是同一卷内的原子 rename，不是边读边写目标文件）。
      */
     static void ensureCode(Context ctx, File dir) throws IOException {
@@ -160,7 +179,8 @@ final class Payload {
             }
             int moved = movePy(tmp, tmp, dir);
             writeMark(mark, sha);
-            AppLog.i("代码包已更新：" + moved + " 个 .py，标记 " + mark.getName());
+            AppLog.i("代码包已更新：" + moved + " 个文件（*.py + CODE_EXTRA），标记 "
+                    + mark.getName());
         } catch (IOException e) {
             deleteTree(tmp);
             throw e;
@@ -172,8 +192,8 @@ final class Payload {
     }
 
     /**
-     * 把 tmp 树里的 *.py 搬到 dir 对应位置，返回搬动的文件数。
-     * 只认 .py：.pyc、数据文件以及任何别的条目都留在 tmp 里，随后整个删掉。
+     * 把 tmp 树里的 *.py 与 CODE_EXTRA 白名单文件搬到 dir 对应位置，返回搬动数。
+     * 只认 *.py 与 CODE_EXTRA：.pyc、其他数据文件都留在 tmp 里，随后整个删掉。
      */
     private static int movePy(File node, File root, File dir) throws IOException {
         File[] kids = node.listFiles();

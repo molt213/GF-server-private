@@ -1,12 +1,25 @@
 """把 server/ 打进 app/src/main/assets/server.zip，
-并额外产出一份只含 *.py 的 server-code.zip（老设备代码热升级用）。
+并额外产出一份只含 *.py 与 CODE_EXTRA 的 server-code.zip（老设备热升级用）。
 
-只放代码、配置、内容表和证书；8 GB 的 android3060 由 adb 单独推。
-排除：历史备份、日志、__pycache__、开发期抓包产物。
+只放代码、配置、内容表和最小证书集；8 GB 的 android3060 由 adb 单独推。
+排除：历史备份、日志、__pycache__、开发期抓包产物、私密玩家数据与多余证书。
+
+干净发布硬约束（2026-12-16 固化，防止从 live server/ 重建时泄漏真实存档/密钥）：
+  * certs 只收 server.crt/server.key（由客户端信任 CA 签发的本地 leaf，SAN 含
+    127.0.0.1）；CA 私钥 molt_ca.key 与 molt_ca.pem/leaf2.key/server.orig.key/
+    *.csr/*.srl/*.bak 一律不得进公开 APK；
+  * content/player 只收脱敏 l1.json、products.json 与空白 mail.json 模板；
+  * data 不随包 friends/battle/claim/daily/friend_state 等玩家状态；
+  * 所有文本（*.py/*.json/...）逐字节脱敏：2184747→1000001、水木艚泥→指挥官，
+    l1.json 的 user_info.sign 清零；
+  * 根目录/data 根部的 _*.json 调试文件不收。
 
 代码与数据分离：server.zip 里含 content/player 等玩家数据，重解会覆盖存档；
-server-code.zip 只有 server/ 下的 *.py，只用于覆盖设备上已有的服务端代码。
+server-code.zip 只有 server/ 下的 *.py，另加 CODE_EXTRA 白名单（热更清单、
+灰域开关、5 个最新资源包及其客户端 resname 别名），只用于覆盖设备上已有的
+服务端代码/数据。资源包目录 android3060 不进 server.zip，由 CODE_EXTRA 精确放行。
 """
+import json
 import os
 import sys
 import zipfile
@@ -17,7 +30,9 @@ ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 OUT = os.path.join(ASSETS, "server.zip")
 CODE_OUT = os.path.join(ASSETS, "server-code.zip")
 
-SKIP_DIRS = {"android3060", "_bak_android", "__pycache__", "logs", ".mimosa", ".zcode",
+# android3060 不在此处剪枝：server-code.zip 的 CODE_EXTRA 需要精确收录其中
+# 资源包；server.zip 由 want() 显式拒绝 android3060 下任何文件。
+SKIP_DIRS = {"_bak_android", "__pycache__", "logs", ".mimosa", ".zcode",
              "saves"}  # 存档槽目录（r47）：开发机测试槽不随 server.zip 分发
 SKIP_SUFFIX = (".bak", ".orig", ".pyc")
 SKIP_MARKS = (".bak_", ".pre_", "_bak", ".changes.log")
@@ -26,12 +41,56 @@ SKIP_MARKS = (".bak_", ".pre_", "_bak", ".changes.log")
 SKIP_NAMES = {"android_dedup.json", "android_dedup.json.tmp",
               "android_dedup.plan.json", "android_dedup.progress.json"}
 
+# 可随 server.zip 下发的证书白名单（2026-12-16）：
+#   launcher.py 使用 certs/server.crt / certs/server.key：由客户端内嵌信任锚
+#   （molt_ca.pem）签发的本地 leaf（CN=gfserver-local、CA:FALSE、serverAuth、
+#   SAN 含 127.0.0.1），gfserver.make_tls_context 直接加载。
+#   CA 私钥 molt_ca.key 绝不进公开 APK；molt_ca.pem 只在客户端/构建机；
+#   leaf2.key / server.orig.key / *.csr / *.srl / *.bak 等开发证书一律排除。
+CLEAN_CERTS = {
+    "certs/server.crt",
+    "certs/server.key",
+}
+# server.zip 的 content/player 只收这三项；其余存档/备份/调试 json 全部排除。
+CLEAN_PLAYER_FILES = {
+    "content/player/l1.json",
+    "content/player/products.json",
+    "content/player/mail.json",
+}
+# 玩家/私密状态，绝不随 server.zip 分发（新部署由服务端首次登录自行初始化）。
+PRIVATE_DATA_PATHS = {
+    "data/friends.json",
+    "data/battle_state.json",
+    "data/career_claim_ledger.json",
+    "data/daily_quest_state.json",
+    "data/friend_state.json",
+}
+# 全新安装时 mail.json 缺失会让 mails_content() 无缓存、邮件奖励永久跳过，
+# 且 explore.settle_daily_mail_now() 直接 return 0 永不创建；固定下发空白模板。
+GENERATED_FILES = {
+    "content/player/mail.json": b"[]",
+}
+
+UID_OLD, UID_NEW = "2184747".encode("utf-8"), "1000001".encode("utf-8")
+NAME_OLD, NAME_NEW = "水木艚泥".encode("utf-8"), "指挥官".encode("utf-8")
+# 文本文件统一脱敏（证书是 PEM 且不进此集合，避免误改）。
+TEXT_CLEAN_EXTS = {
+    ".py", ".json", ".txt", ".cfg", ".ini", ".md", ".html", ".htm", ".js",
+    ".css", ".csv", ".log", ".xml", ".yml", ".yaml", ".lua", ".bat", ".sh",
+    ".properties", ".tmpl",
+}
+
 
 def want(rel):
-    parts = rel.replace("\\", "/").split("/")
+    rel_norm = rel.replace("\\", "/")
+    parts = rel_norm.split("/")
+    name = parts[-1]
+    # 8 GB 资源包不随 server.zip 分发：android3060 下任何文件都拒绝。
+    # 仅 CODE_EXTRA 里的精确文件名可经 code_want() 进入 server-code.zip。
+    if "android3060" in parts:
+        return False
     if any(p in SKIP_DIRS for p in parts[:-1]):
         return False
-    name = parts[-1]
     if name in SKIP_NAMES:
         return False
     if name.lower() in ("nul", "con", "prn", "aux"):
@@ -45,6 +104,19 @@ def want(rel):
         return False
     if name.startswith("resp_") and name.endswith(".txt"):
         return False
+    # 根目录 / data 根目录的 _*.json 调试文件（data/stc/_*.json 是表元数据，保留）。
+    if (name.startswith("_") and name.endswith(".json")
+            and (len(parts) == 1
+                 or (len(parts) == 2 and parts[0] == "data"))):
+        return False
+    # 证书白名单：只留 launcher/服务端必需的最小集。
+    if parts[0] == "certs":
+        return rel_norm in CLEAN_CERTS
+    # content/player 白名单：不把真实存档/备份/邮件正文带进公开 APK。
+    if len(parts) >= 2 and parts[0] == "content" and parts[1] == "player":
+        return rel_norm in CLEAN_PLAYER_FILES
+    if rel_norm in PRIVATE_DATA_PATHS:
+        return False
     return True
 
 
@@ -53,30 +125,111 @@ def want(rel):
 # 放进代码包，才能靠 ensureCode 的 sha256 版本判定把新清单送到已装机的设备。
 # daily_enabled.json 是 2026-11-27 新增的灰域数据层开关：旧 APK 解压的树里没有它，
 # 覆盖安装时若不随 code 包补上，旧设备升级后灰域功能会被禁用。
-CODE_EXTRA = {"data/cdn/ResConfigLocal", "data/daily_enabled.json"}
+# 2026-12-16 资源更新修复：
+#   * 清单 190301 比旧设备本地 res-v1 多 5 个最新资源包（约 96 MB，哈希/大小与
+#     清单一致）。按清单「精确文件名」hashString+assetBundleName+".ab" 随代码包
+#     下发，覆盖安装时 Payload.ensureCode 自动搬到设备 android3060。
+#   * 存量 res-v1 设备上已有旧 resname 文件（xG7/DAprl/vgbq，旧字节）；客户端按
+#     清单 resname+".ab" 请求时，lookup_android 精确名会优先返回旧文件并导致新
+#     清单 SHA1 校验失败。因此把清单 resname 对应的 4 个别名名（含 texttable 的
+#     G7iq...）也用新版字节随代码包下发，ensureCode 原子覆盖设备旧文件。
+CODE_EXTRA = {
+    "data/cdn/ResConfigLocal",
+    "data/daily_enabled.json",
+    # 5 个精确文件名（hashString+assetBundleName+".ab"）
+    "data/cdn/android3060/1709853a05f7ba67748d33211dcf3fd3asset_particlesother.ab",
+    "data/cdn/android3060/f9cdb7d85d80eb73511a5463fc4a047easset_shader.ab",
+    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+    "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
+    "data/cdn/android3060/7e2f43c11be5882912e64c4708df74aeasset_texttable.ab",
+    # 客户端按清单 resname+".ab" 请求的别名（覆盖存量 res-v1 旧字节）
+    "data/cdn/android3060/xG7RvJaXDJwoSNSPxTRlI1niSup30SJTsCCnVXKJxmo0AzkbVUxPAAVopjJ1Swassetparticlesother.ab",
+    "data/cdn/android3060/DAprl1hjnOZg5GkP4B0VZNleIjc5Ur3fhTqSe8NFYWpx25Yfc3MeC3ozKKQDnassetshader.ab",
+    "data/cdn/android3060/vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage.ab",
+    "data/cdn/android3060/G7iqZDXwSgeXBnYLU7pbqZtNoOVx31ka9mAr4vJ1V3K0iGSLviKpPwNyJbVRyassettexttable.ab",
+}
 
 
 def code_want(rel):
     """server-code.zip 收 *.py 以及 CODE_EXTRA 里的数据文件。
 
-    与 want() 保持一致很重要：代码包是 server.zip 的子集，
-    只会覆盖设备上已有的文件，不会凭空引入 logs/ 等新文件。
+    CODE_EXTRA 是精确白名单：资源包位于 data/cdn/android3060，
+    want() 会显式拒绝该目录（server.zip 不得带资源包），这里要单独放行。
+    其余路径仍走 want()，保证不会凭空引入 logs/ 等被排除目录下的文件。
     """
     rel_norm = rel.replace("\\", "/")
     parts = rel_norm.split("/")
     if "__pycache__" in parts:
         return False
-    if not parts[-1].endswith(".py") and rel_norm not in CODE_EXTRA:
+    if rel_norm in CODE_EXTRA:
+        return True
+    if parts[-1].endswith(".py"):
+        return want(rel)
+    return False
+
+
+def _clean_obj(v):
+    if isinstance(v, str):
+        return v.replace("2184747", "1000001").replace("水木艚泥", "指挥官")
+    if isinstance(v, int) and not isinstance(v, bool) and v == 2184747:
+        return 1000001
+    if isinstance(v, float) and v == 2184747:
+        return 1000001
+    if isinstance(v, list):
+        return [_clean_obj(x) for x in v]
+    if isinstance(v, dict):
+        return {_clean_obj(k): _clean_obj(val) for k, val in v.items()}
+    return v
+
+
+def clean_text(data):
+    return data.replace(UID_OLD, UID_NEW).replace(NAME_OLD, NAME_NEW)
+
+
+def clean_l1(data):
+    obj = json.loads(data.decode("utf-8"))
+    obj = _clean_obj(obj)
+    ui = obj.get("user_info")
+    if not isinstance(ui, dict):
+        ui = obj["user_info"] = {}
+    ui["sign"] = ""
+    out = json.dumps(obj, ensure_ascii=False,
+                     separators=(",", ":")).encode("utf-8")
+    # 最后再按字节兜底：整数型 user_id 或转义字符串也不得残留旧 uid/名字。
+    return clean_text(out)
+
+
+def _needs_clean(rel_norm):
+    if rel_norm == "content/player/l1.json" or rel_norm in GENERATED_FILES:
+        return True
+    if rel_norm.startswith("certs/"):
         return False
-    return want(rel)
+    return os.path.splitext(rel_norm)[1].lower() in TEXT_CLEAN_EXTS
 
 
-def build_zip(accept, out, label):
+def clean_bytes(rel, data):
+    """对即将写入 zip 的条目执行脱敏/模板替换（幂等，可供验收脚本复用）。"""
+    rel_norm = rel.replace("\\", "/")
+    if rel_norm in GENERATED_FILES:
+        return GENERATED_FILES[rel_norm]
+    if rel_norm == "content/player/l1.json":
+        return clean_l1(data)
+    if rel_norm.startswith("certs/"):
+        return data
+    if os.path.splitext(rel_norm)[1].lower() in TEXT_CLEAN_EXTS:
+        return clean_text(data)
+    return data
+
+
+def build_zip(accept, out, label, generated=None):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     n = 0
     raw = 0
+    written = set()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for root, dirs, files in os.walk(SRC):
+            # android3060 不在 SKIP_DIRS 里，必须走进它才能让 code_want()
+            # 拿到精确/别名资源包；want() 会在 accept 层拒绝其余所有文件。
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
             for f in files:
                 full = os.path.join(root, f)
@@ -86,11 +239,26 @@ def build_zip(accept, out, label):
                     rel = os.path.relpath(full, SRC)
                 except ValueError:
                     continue
+                rel_norm = rel.replace("\\", "/")
                 if not accept(rel):
                     continue
-                z.write(full, rel.replace("\\", "/"))
+                if _needs_clean(rel_norm):
+                    with open(full, "rb") as fh:
+                        data = clean_bytes(rel_norm, fh.read())
+                    z.writestr(rel_norm, data)
+                    raw += len(data)
+                else:
+                    z.write(full, rel_norm)
+                    raw += os.path.getsize(full)
                 n += 1
-                raw += os.path.getsize(full)
+                written.add(rel_norm)
+        for rel_norm, data in (generated or {}).items():
+            if rel_norm in written:
+                continue
+            z.writestr(rel_norm, data)
+            n += 1
+            raw += len(data)
+            written.add(rel_norm)
     zipped = os.path.getsize(out)
     print("%s：%d 个文件，原始 %.1f MB -> zip %.1f MB"
           % (label, n, raw / 1048576.0, zipped / 1048576.0))
@@ -99,7 +267,7 @@ def build_zip(accept, out, label):
 
 
 def main():
-    build_zip(want, OUT, "server.zip")
+    build_zip(want, OUT, "server.zip", generated=GENERATED_FILES)
     build_zip(code_want, CODE_OUT, "server-code.zip")
     return 0
 
