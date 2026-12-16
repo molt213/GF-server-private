@@ -2,6 +2,7 @@
 import json
 import os
 import random
+import sys
 import threading
 
 import state
@@ -60,6 +61,20 @@ GASHA_PRICE_1 = 10               # 单抽价（采购币）
 GASHA_PRICE_10 = 100             # 十连价
 GASHA_EXCHANGE_COST = 10         # 兑换券换家具单价
 SKIN_EXCHANGE_COST = 100         # 兑换券换皮肤单价（池子里的装扮只能这么拿）
+# 抽奖皮肤权重（2026-12-16 独立复核修正）：
+#   · 客户端可完整展示名单（gasha_skin_ok.json）内的年份自身皮肤：0.02；
+#   · 名单外的年份自身皮肤（2023-2025 的 PC 重打包批客户端 spine 包缺失，
+#     GashaSkinDisplayController.UpdateSkin 有 NRE 风险）：0.005（按可展示
+#     名单降权到 1/4，仍 >0；保留「该池年份自身皮肤可抽」路径，未实机前
+#     不排除）。
+#   · 家具权重保持原口径 max(1, 6 - _furniture_rank(item_id))（1..3）。
+# 在这个量级下各池单抽出皮率最高 ≈0.85%（2021），旧池（2016-2022）不再
+# 是固定 skin=1 时的 1/6~2/5；2023≈0.27%、2024≈0.25%、2025≈0.002%
+# （最新池 596 件家具里 5 只名单外皮肤，只作极低概率保底）。
+# 兑换券口径：皮肤 100 券 ≈ 100 单抽 ≈ 1000 采购币，出皮率 ≤1%/抽 时
+# 直接抽不会比攒券兑换更划算。
+GASHA_SKIN_WEIGHT_OK = 0.02
+GASHA_SKIN_WEIGHT_RISK = 0.005
 # 最新限时池补入低星家具的口径。数据事实（furniture_classes.json，confirmed）：
 #   2021-2025 的套装全部 rank5（2023=65 件/2024=14 件/2025=56 件，全 rank5）；
 #   rank3/4 只存在于 2016-2020：2016 90+73、2017 17+172、2018 96、2019 18、
@@ -1127,6 +1142,34 @@ def dorm_spare_exchange(uid, req):
 
 
 _EXTRA_SKINS = None
+# 每个采购池「年份自身」的皮肤 id 集合（_gasha_pools 每次重算并填充）。
+# 注意：不含只为限时兑换额外挂到最新池的 _extra_gasha_skins() 历史皮肤。
+_POOL_NATIVE_SKINS = {}
+
+
+def _gasha_grant_gift(d, gid, num):
+    """重复皮肤分解补偿的礼物入账：gift_with_user_info 行形 {item_id, number}，
+    与 server/handlers_impl/explore.py 的 _chess_grant_gift 同口径（这里写小
+    helper，避免跨模块 import 循环依赖）。"""
+    gifts = d.setdefault("gift_with_user_info", [])
+    for r in gifts:
+        if isinstance(r, dict) and str(r.get("item_id")) == str(gid):
+            r["number"] = str(int(r.get("number") or 0) + int(num))
+            return r
+    row = {"item_id": str(gid), "number": str(int(num))}
+    gifts.append(row)
+    return row
+
+
+def _gasha_prize_weight(p, displayable=None):
+    """抽奖候选权重：家具沿用 max(1, 6-rank)；皮肤按客户端可展示名单分档。"""
+    if int(p["item_type"]) == 2:
+        if displayable is None:
+            displayable = _extra_gasha_skins()
+        if int(p["item_id"]) in displayable:
+            return GASHA_SKIN_WEIGHT_OK
+        return GASHA_SKIN_WEIGHT_RISK
+    return max(1, 6 - _furniture_rank(p["item_id"]))
 
 
 def _extra_gasha_skins():
@@ -1161,7 +1204,23 @@ def _gasha_pools():
     铺出来的 —— 以前池子里一条皮都没有，预览里只剩黑卡货架那 60 张 2016
     万圣节礼物，跟当前池子对不上（用户报的「显示有误」）。
     """
-    global _GASHA_LOWSTAR_LOGGED
+    global _GASHA_LOWSTAR_LOGGED, _POOL_NATIVE_SKINS
+    # handlers.py 拆成 facade 后，测试改的是 facade 上的同名属性
+    # （handlers.GASHA_LOWSTAR_ENABLED / handlerse._GASHA_LOWSTAR_LOGGED）；
+    # 拆分前它们与实现同模块。这里优先读已加载的 facade，并在置位时同步写回
+    # facade，保持 verify_plan2 item28 的 LOWSTAR=0 对照与日志重臂仍生效；
+    # 未加载 facade（生产外单测本模块）时回落到本模块默认值。
+    _facade = sys.modules.get("handlers")
+    lowstar = (getattr(_facade, "GASHA_LOWSTAR_ENABLED", None)
+               if _facade else None)
+    if lowstar is None:
+        lowstar = GASHA_LOWSTAR_ENABLED
+    lowstar = bool(lowstar)
+    log_done = (getattr(_facade, "_GASHA_LOWSTAR_LOGGED", None)
+                if _facade else None)
+    if log_done is None:
+        log_done = _GASHA_LOWSTAR_LOGGED
+    log_done = bool(log_done)
     classes = stc("furniture_classes")
     years, class_year = {}, {}
     for c in classes:
@@ -1179,6 +1238,13 @@ def _gasha_pools():
         y = class_year.get(int(s.get("class_id") or 0))
         if y:
             skins_by_year.setdefault(y, []).append(int(s["id"]))
+    # 缓存每个池「年份自身」的皮肤 id 集合；dorm_gasha_draw 的皮肤候选按它筛，
+    # 这样额外挂到最新池的 _extra_gasha_skins() 历史皮肤不会被抽出来。
+    # 必须**就地**更新这个 dict：facade（handlers._POOL_NATIVE_SKINS）在
+    # import 时复制的是同一个 dict 引用，重新绑定会让 facade 读到空表。
+    _POOL_NATIVE_SKINS.clear()
+    _POOL_NATIVE_SKINS.update(
+        {y: set(sids) for y, sids in skins_by_year.items()})
     pools, prizes, pid = [], [], 0
     newest = max(years) if years else 0
     for y in sorted(years, reverse=True):
@@ -1231,7 +1297,7 @@ def _gasha_pools():
             have_fur = {p["item_id"] for p in prizes
                         if p["item_type"] == 1 and str(p["pool"]) == str(y)}
             extra_classes, year_classes, rank_classes = set(), set(), set()
-            if GASHA_LOWSTAR_ENABLED:
+            if lowstar:
                 for c in classes:
                     if int(c.get("is_showed") or 0) != 1:
                         continue
@@ -1255,9 +1321,11 @@ def _gasha_pools():
                                "pool": str(y), "exchange_cost": GASHA_EXCHANGE_COST,
                                "is_exchange": 1, "blackcard_exchange_cost": 0,
                                "is_blackcard_exchange": 0})
-            if (GASHA_LOWSTAR_ENABLED and not _GASHA_LOWSTAR_LOGGED
-                    and (add_year or add_rank)):
+            if (lowstar and not log_done and (add_year or add_rank)):
                 _GASHA_LOWSTAR_LOGGED = True
+                log_done = True
+                if _facade:
+                    setattr(_facade, "_GASHA_LOWSTAR_LOGGED", True)
                 state.log_note(
                     "Dorm/gasha %s 低星补充: year=%d rank=%d "
                     "(GF_GASHA_LOWSTAR=1)" % (y, add_year, add_rank))
@@ -1348,22 +1416,43 @@ def dorm_gasha(uid, req):
 def dorm_gasha_draw(uid, req):
     """采购抽奖。请求：gasha_id / draw_type(1|10)。
 
-    响应键（RequestDrawRewardHandle 反汇编 + 实机 crashlog 定案）：
-      furniture[] 行只被读两个键：
+    抽取份数：单抽 1 份；十连放 10 份 + **赠送 1 份 = 11 份**（num=11）。
+    候选池 = 该池家具 + 该池「年份自身」的皮肤（皮肤可直接抽出）。
+
+    响应键（RequestDrawRewardHandle 反汇编 + 实机定案）：
+      furniture[] = 本次全部奖品行（家具与皮肤各占一行）：
         id               = **奖品 id**（Dorm/gasha reward_list 行的 id）——
-                           客户端拿它查 GashaPrize 表；给家具 id 会查空，
-                           FurniturePerformanceNewController.Show 排序时 NRE
-        dorm_with_user_id= 本次入袋的家具**实例 id**；重复（已分解）的行必须
-                           **省略**该键（客户端 dict.Add 不做去重，两个 0 会抛
-                           ArgumentException 中断结算），缺键时客户端自己补随机键
+                           客户端拿它查 GashaPrize 表，GetReward 0x3499ab8
+                           按 item_type 分派（1=家具 / 2=皮肤）；给家具 id
+                           会查空，排序时 NRE
+        num              = 1
+        decompose /
+        decompose_list   = 重复标记 / 行内分解清单（置空，券走顶层固定赠送）
+        dorm_with_user_id= 本次的唯一实例 id（重复行也要烧一个新号；客户端
+                           Dictionary 去重，撞号会抛异常中断结算）
+      皮肤行（item_type=2）同样占 furniture[] 一行，演出由这一行驱动
+      （GetReward/CheckSkinShow 扫描奖品行），但不写 furniture_with_user_info；
+      未拥有写 skin_with_user_info，已拥有进分解补偿并给 gift_with_user_info +1。
       exchange_tickets = 本次共得兑换券
-      cosmetic/cosmetic_item/decompose/decompose_list/gift_id/num = 非家具奖品，
-                           家具池全给空数组/0
+      cosmetic = **item id 数组**：RequestDrawRewardHandle 0x3498fac 逐项调
+      GameData::AddItem(id, 1)；皮肤 id 不是 item（item 表没有 11701..11705），
+      放进来会抛 ArgumentOutOfRangeException 并中断皮肤演出（2026-12-16 实机
+      logcat：item 表不存在 id 11705/11702/11703/11701）。因此本端点恒回空表；
+      皮肤展示只走 furniture[] 的 item_type==2 奖品行 + 顶层 decompose。
+      decompose = 重复皮肤分解补偿数组。客户端解析时内层 gift 循环也用
+      decompose 数组长度做上界（0x349921c-0x34993e8），所以按「每只重复皮肤
+      一行」+ D×D 对角矩阵编码：
+      decompose[i] = {"cosmetic_item": skin_i,
+      "decompose_list": [{"gift_id": skin_j,
+                          "num": count_i if i == j else 0}, ...]}；
+      每行 decompose_list 长度都 == D，客户端累加后每件礼物数量正确。
+      否则 D>1 时 decompose_list[1] 越界（2026-12-16 实机 v1/v2 的
+      ArgumentOutOfRangeException: LitJson.JsonData.get_Item(Int32)）。
+      cosmetic_item/decompose_list/gift_id/num = 保留既有形态（空数组/0）。
 
     兑换券口径（2026-10-19）：**固定赠送**单抽 1、十连 11，与抽到多少重复
-    家具无关；重复家具不再逐件 +1 券（旧实现会 1+重复数）。重复行仍带新鲜的
-    dorm_with_user_id（避免客户端实例 id 撞车），但 decompose_list 置空，
-    防止客户端按本地分解再显示/入账一次兑换券。
+    家具/皮肤无关。重复家具不再逐件 +1 券。重复行仍带新鲜 dorm_with_user_id，
+    但 decompose_list 置空，防止客户端按本地分解再入账一次兑换券。
 
     过场动画取证（未改响应，先记录）：客户端请求
       GET .../android3060/<hash>atlasclipsgashapon.ab
@@ -1379,14 +1468,29 @@ def dorm_gasha_draw(uid, req):
     draw = int(req.get("draw_type") or req.get("drawType") or 1)
     draw = 10 if draw >= 10 else 1
     pools, prizes = _gasha_pools()
-    # 抽奖只出家具：皮肤是池子里的「兑换券兑换」目标（item_type 2），不直接抽。
+    # 抽奖候选 = 家具 + 该池「年份自身」的皮肤：
+    #   · 家具保持原口径：pool==本池 且 item_type==1（含最新池的低星补充）。
+    #   · 皮肤只取 _gasha_pools() 按该年份套装原生生成的 item_type==2 行
+    #     （_POOL_NATIVE_SKINS）；绝不把只为限时兑换额外挂到最新池的
+    #     _extra_gasha_skins() 那批历史皮肤算进候选。
+    #   · 黑卡行 pool="1"，不属于任何年份池。
+    native_skins = _POOL_NATIVE_SKINS.get(pool, set())
     cand = [p for p in prizes
-            if int(p["pool"]) == pool and int(p["item_type"]) == 1]
+            if int(p["pool"]) == pool
+            and (int(p["item_type"]) == 1
+                 or (int(p["item_type"]) == 2
+                     and int(p["item_id"]) in native_skins))]
     if not cand:
         cand = [p for p in prizes if int(p["item_type"]) == 1] or prizes
     cost = GASHA_PRICE_10 if draw == 10 else GASHA_PRICE_1
+    # 十连 = 10 抽 + 赠送 1 抽，共 11 份（单抽 1 份）。
+    n = draw + (1 if draw == 10 else 0)
 
     import random
+
+    displayable = _extra_gasha_skins()
+    weights = [_gasha_prize_weight(p, displayable) for p in cand]
+    stats = {"new_fur": 0, "new_skin": 0, "dup_skin": 0}
 
     def apply(d):
         if _item_num(d, ITEM_FURNITURE_COIN) < cost:
@@ -1394,14 +1498,46 @@ def dorm_gasha_draw(uid, req):
         state.add_item(d, ITEM_FURNITURE_COIN, -cost)
         rows = d.setdefault("furniture_with_user_info", [])
         owned = {int(r.get("furniture_id") or 0) for r in rows}
+        skins = d.get("skin_with_user_info")
+        if not isinstance(skins, dict):
+            skins = d["skin_with_user_info"] = {}
         # 实例 id 用持久计数器：烧掉的号（重复行）也要占位，否则下一次抽奖会
         # 复用同一个号，而客户端本地家具表里那个号还在 → 又撞「重复id」。
         next_id = max([int(r.get("id") or 0) for r in rows]
                       + [int(d.get("furniture_id_seq") or 0)]) + 1
-        weights = [max(1, 6 - _furniture_rank(p["item_id"])) for p in cand]
-        got_fur = []
-        for _ in range(draw):
+        got_fur, deecompose = [], []
+        dup_order, dup_counts = [], {}
+        for _ in range(n):
             p = random.choices(cand, weights=weights, k=1)[0]
+            if int(p["item_type"]) == 2:
+                # 皮肤行：客户端把 furniture[] 当全部奖品列表，按奖品 id 查
+                # GashaPrize，item_type==2 → CheckSkinShow 皮肤演出 +
+                # item_id 查 5087 表 GetGift。所以皮肤也占一行、占掉一个
+                # 唯一 dorm_with_user_id，但不写 furniture_with_user_info。
+                sid = int(p["item_id"])
+                if str(sid) in skins:              # 已拥有 → 分解成礼物补偿
+                    if sid not in dup_counts:
+                        dup_counts[sid] = 0
+                        dup_order.append(sid)
+                    dup_counts[sid] += 1
+                    _gasha_grant_gift(d, sid, 1)
+                    got_fur.append({"id": p["id"], "num": 1, "decompose": 1,
+                                    "decompose_list": [],
+                                    "dorm_with_user_id": next_id})
+                    stats["dup_skin"] += 1
+                else:                              # 未拥有 → 入皮肤库 + 演出
+                    state.add_skin(d, sid)
+                    # 不要把 sid 塞进顶层 cosmetic：客户端把 cosmetic 当 item id
+                    # 数组逐项 GameData::AddItem(id, 1)，皮肤 id 不在 item 表里
+                    # （2026-12-16 实机 logcat），会抛 ArgumentOutOfRangeException
+                    # 并中断整单演出。皮肤演出由下面这行 furniture[] 的
+                    # item_type==2 奖品行（id=奖品 id）驱动。
+                    got_fur.append({"id": p["id"], "num": 1, "decompose": 0,
+                                    "decompose_list": [],
+                                    "dorm_with_user_id": next_id})
+                    stats["new_skin"] += 1
+                next_id += 1
+                continue
             fid = int(p["item_id"])
             if fid in owned:                       # 重复 → 分解（不再额外给券）
                 # 重复行**也要**给一个新鲜的 dorm_with_user_id：客户端把它当家具
@@ -1422,15 +1558,33 @@ def dorm_gasha_draw(uid, req):
             got_fur.append({"id": p["id"], "num": 1, "decompose": 0,
                             "decompose_list": [], "dorm_with_user_id": next_id})
             next_id += 1
+            stats["new_fur"] += 1
+        # 顶层 decompose：客户端 RequestDrawRewardHandle 的内层 gift 循环
+        # 0x349921c-0x34993e8 用 **decompose 数组长度** 做上界（不是
+        # decompose_list 长度）。若 D 行重复皮肤每行只放 1 条 gift，十连出
+        # 多个重复皮肤时 decompose_list[1] 就越界 → 实机 2026-12-16 v1/v2
+        # ArgumentOutOfRangeException: LitJson.JsonData.get_Item(Int32)。
+        # 这里按「每只重复皮肤一行」+ D×D 对角矩阵编码：第 i 行第 i 列
+        # num=该皮肤的重复次数、其余列 num=0（gift_id 全用真实 id，5087
+        # 有行）。客户端累加后每件礼物数量正确，每行 decompose_list 长度
+        # == D，cosmetic_item 也不会重复出现。
+        for i, dsid in enumerate(dup_order):
+            dlist = []
+            for j, gsid in enumerate(dup_order):
+                dlist.append({"gift_id": gsid,
+                              "num": dup_counts[dsid] if i == j else 0})
+            deecompose.append({"cosmetic_item": dsid,
+                               "decompose_list": dlist})
         # 固定赠送：单抽 1、十连 11（与价格/重复数无关，无条件入账）
         tickets = draw + (1 if draw == 10 else 0)
         state.add_item(d, ITEM_EXCHANGE_COIN, tickets)
         d["furniture_id_seq"] = next_id - 1
         _refresh_dorm_meta(d)
         _quest_tick(d, "procurement", n=max(1, draw))
-        return {"furniture": got_fur, "cosmetic": [], "cosmetic_item": [],
-                "decompose": [], "decompose_list": [], "gift_id": 0,
-                "num": draw, "exchange_tickets": tickets,
+        return {"furniture": got_fur, "cosmetic": [],
+                "cosmetic_item": [], "decompose": deecompose,
+                "decompose_list": [], "gift_id": 0,
+                "num": n, "exchange_tickets": tickets,
                 "purchase_coin": _item_num(d, ITEM_FURNITURE_COIN)}
 
     res = state.mutate(apply, "Dorm/gasha_draw pool=%s x%d" % (pool, draw))
@@ -1438,9 +1592,10 @@ def dorm_gasha_draw(uid, req):
         return {"furniture": [], "cosmetic": [], "cosmetic_item": [],
                 "decompose": [], "decompose_list": [], "gift_id": 0,
                 "num": 0, "exchange_tickets": 0}
-    state.log_note("Dorm/gasha_draw pool=%s 抽 %d 得 %d 新家具，兑换券 +%d"
-                   % (pool, draw, sum(1 for r in res["furniture"]
-                                      if not r["decompose"]), res["exchange_tickets"]))
+    state.log_note("Dorm/gasha_draw pool=%s 抽 %d 得 %d 新家具 / %d 新皮肤"
+                   " / %d 重复皮肤，兑换券 +%d"
+                   % (pool, n, stats["new_fur"], stats["new_skin"],
+                      stats["dup_skin"], res["exchange_tickets"]))
     return res
 
 
