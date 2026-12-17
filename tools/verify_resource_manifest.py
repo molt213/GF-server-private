@@ -1,17 +1,21 @@
-"""资源清单 / 资源包 / 干净 APK 产物一致性验收（2026-12-16 修订）。
+"""资源清单 / 资源包 / 干净 APK 产物一致性验收（2026-12-17 修订）。
 
 用法：
     python -X utf8 -I tools/verify_resource_manifest.py
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190301：回环 resUrl / 空 resHttpsUrl / 条目数 / 5 条目字段与 resname；
+  * 清单 190302：回环 resUrl / 空 resHttpsUrl / 条目数 / 5 条目字段与 resname；
+  * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
+    sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 5 个精确资源包 + 4 个客户端 resname 别名文件（本地与 APK 内 sha256/size）；
   * make_assets / Payload.java CODE_EXTRA 精确一致（11 项）与过滤/脱敏规则；
   * 干净 APK：certs 白名单 + launcher GF_CERT/GF_KEY 契约、mail.json 模板、
     全条目敏感串扫描、source assets 与 APK 内嵌资产同源、server-code 代码新鲜度。
 """
+import binascii
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -19,6 +23,8 @@ import os
 import re
 import ssl
 import sys
+import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -28,6 +34,10 @@ SERVER = ROOT / "server"
 CDN_DIR = SERVER / "data" / "cdn"
 ANDROID3060 = CDN_DIR / "android3060"
 MANIFEST = CDN_DIR / "ResConfigLocal"
+AUDIO_DAT = SERVER / "audio_dat.py"
+AUDIO_INDEX = SERVER / "audio_index.py"
+AUDIO_SEED_ROWS = TOOLS / "audio_seed_rows.json"
+GFSERVER = SERVER / "gfserver.py"
 MAKE_ASSETS = ROOT / "android-server" / "tools" / "make_assets.py"
 PAYLOAD_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
                 / "com" / "gfserver" / "phone" / "Payload.java")
@@ -49,11 +59,12 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import trim_manifest as TM  # noqa: E402
 
-EXPECTED_VISON = "190301"
+EXPECTED_VISON = "190302"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
 EXPECTED_ADD_LEN = 3146
+EXPECTED_AUDIO_ROWS = 986
 
 EXPECTED_ENTRIES = {
     "asset_particlesother": {
@@ -324,6 +335,498 @@ def check_manifest_no_official_domain():
     return "无官方域名"
 
 
+# ---------------------------------------------------------------- 音频 .dat
+_AUDIO_DAT_MOD = None
+_AUDIO_INDEX_ROWS = None
+
+
+def load_audio_dat_module():
+    global _AUDIO_DAT_MOD
+    if _AUDIO_DAT_MOD is None:
+        spec = importlib.util.spec_from_file_location("gf_audio_dat_verify",
+                                                      str(AUDIO_DAT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _AUDIO_DAT_MOD = mod
+    return _AUDIO_DAT_MOD
+
+
+def load_audio_index_rows():
+    """按路径导入 server/audio_index.py 读 AUDIO_ROWS。"""
+    global _AUDIO_INDEX_ROWS
+    if _AUDIO_INDEX_ROWS is None:
+        if not AUDIO_INDEX.is_file():
+            raise AssertionError("缺少 %s（请运行 regen_audio_dat.py --all）"
+                                 % AUDIO_INDEX)
+        spec = importlib.util.spec_from_file_location("gf_audio_index_verify",
+                                                      str(AUDIO_INDEX))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rows = getattr(mod, "AUDIO_ROWS", None)
+        if not isinstance(rows, dict):
+            raise AssertionError("audio_index.py 未导出 dict AUDIO_ROWS")
+        _AUDIO_INDEX_ROWS = rows
+    return _AUDIO_INDEX_ROWS
+
+
+def _file_protocol_digest(path):
+    """文件自身的清单协议摘要（复用 audio_dat，SHA-1 为客户端口径）。"""
+    return load_audio_dat_module().sha1_dashed_file(str(path))
+
+
+def _stream_protocol_digest(fp):
+    """已打开文件的协议摘要（复用 audio_dat.protocol_digest）。"""
+    mod = load_audio_dat_module()
+    return mod.protocol_digest(iter(lambda: fp.read(1 << 20), b""))
+
+
+def _audio_rows():
+    _, _, lists = load_manifest()
+    rows = lists["bytes"]
+    if len(rows) != EXPECTED_AUDIO_ROWS:
+        raise AssertionError("bytes 行数 %d != %d"
+                             % (len(rows), EXPECTED_AUDIO_ROWS))
+    return rows
+
+
+def check_manifest_audio_rows_shape():
+    rows = _audio_rows()
+    bad_flag = [r["fileName"] for r in rows if r["fileInABC"] != 0]
+    if bad_flag:
+        raise AssertionError("存在 fileInABC!=0 的音频行：%s" % bad_flag[:5])
+    seen_fn, seen_res = set(), set()
+    problems = []
+    for r in rows:
+        if r["fileName"] in seen_fn:
+            problems.append("duplicate fileName %s" % r["fileName"])
+        if r["resname"] in seen_res:
+            problems.append("duplicate resname %s" % r["resname"])
+        seen_fn.add(r["fileName"])
+        seen_res.add(r["resname"])
+        if not r.get("fileHashs"):
+            problems.append("%s: fileHashs 为空" % r["fileName"])
+        if not r["fileHash"] or not r["sizeOriginal"]:
+            problems.append("%s: fileHash/sizeOriginal 缺失" % r["fileName"])
+    if problems:
+        raise AssertionError("；".join(problems[:8]))
+    exts = {}
+    for r in rows:
+        ext = r["fileName"].rsplit(".", 1)[-1].lower()
+        exts[ext] = exts.get(ext, 0) + 1
+    return "986 行 fileInABC=0、fileName/resname 无重复（扩展名 %s）" % exts
+
+
+def _check_one_audio_row(r, problems):
+    fn = r["fileName"]
+    resname = r["resname"]
+    dat = ANDROID3060 / (resname + ".dat")
+    bare = ANDROID3060 / resname
+    if not dat.is_file():
+        problems.append("%s: .dat 缺失" % fn)
+        return
+    if dat.stat().st_size != r["sizeCompress"]:
+        problems.append("%s: .dat size %d != sizeCompress %d"
+                        % (fn, dat.stat().st_size, r["sizeCompress"]))
+    if not r["fileHashs"]:
+        problems.append("%s: fileHashs 为空" % fn)
+    else:
+        got = _file_protocol_digest(dat)
+        if got != r["fileHashs"][0]:
+            problems.append("%s: .dat sha1 %s != fileHashs[0] %s"
+                            % (fn, got, r["fileHashs"][0]))
+    try:
+        with zipfile.ZipFile(dat) as z:
+            if z.namelist() != [fn, fn + ".bytes"]:
+                problems.append("%s: .dat 条目 %r 非预期的 2 条"
+                                % (fn, z.namelist()))
+                return
+            real = z.getinfo(fn)
+            zero = z.getinfo(fn + ".bytes")
+            if real.file_size != r["sizeOriginal"]:
+                problems.append("%s: zip real size %d != sizeOriginal %d"
+                                % (fn, real.file_size, r["sizeOriginal"]))
+            with z.open(fn) as f:
+                got = _stream_protocol_digest(f)
+            if got != r["fileHash"]:
+                problems.append("%s: zip real sha1 %s != fileHash %s"
+                                % (fn, got, r["fileHash"]))
+            if zero.file_size != r["sizeOriginal"]:
+                problems.append("%s: zip zero size %d != sizeOriginal %d"
+                                % (fn, zero.file_size, r["sizeOriginal"]))
+            with z.open(fn + ".bytes") as f:
+                left = r["sizeOriginal"]
+                bad_zero = False
+                while left > 0:
+                    chunk = f.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    if chunk.count(0) != len(chunk):
+                        bad_zero = True
+                        break
+                    left -= len(chunk)
+                if bad_zero:
+                    problems.append("%s: .bytes 非全零" % fn)
+                elif left != 0:
+                    problems.append("%s: .bytes 短于 sizeOriginal" % fn)
+                elif f.read(1) != b"":
+                    problems.append("%s: .bytes 超长" % fn)
+    except zipfile.BadZipFile as exc:
+        problems.append("%s: .dat 非合法 zip（%s）" % (fn, exc))
+        return
+    if not bare.is_file():
+        problems.append("%s: 裸文件缺失 %s" % (fn, resname))
+        return
+    if bare.stat().st_size != r["sizeOriginal"]:
+        problems.append("%s: 裸文件 size %d != sizeOriginal %d"
+                        % (fn, bare.stat().st_size, r["sizeOriginal"]))
+    got = _file_protocol_digest(bare)
+    if got != r["fileHash"]:
+        problems.append("%s: 裸文件 sha1 %s != fileHash %s"
+                        % (fn, got, r["fileHash"]))
+
+
+def check_manifest_audio_rows_dat():
+    """逐行全量：.dat size/sha1 与清单一致、zip 2 条目且 real 摘要匹配；
+    裸文件 size/sha1 与清单 fileHash 一致。"""
+    rows = _audio_rows()
+    problems = []
+    for r in rows:
+        _check_one_audio_row(r, problems)
+    if problems:
+        raise AssertionError("；".join(problems[:10]))
+    return ("986 行：.dat size/sha1==清单、zip 2 条目 real 摘要匹配、"
+            "零占位长度正确、裸文件 size/sha1 匹配")
+
+
+def check_audio_index_matches_manifest():
+    rows = _audio_rows()
+    idx = load_audio_index_rows()
+    if len(idx) != len(rows):
+        raise AssertionError("audio_index 条目 %d != 清单 %d"
+                             % (len(idx), len(rows)))
+    want = {r["resname"]: (r["fileName"], r["sizeOriginal"], r["fileHash"],
+                           r["fileHashs"][0] if r["fileHashs"] else None,
+                           r["sizeCompress"]) for r in rows}
+    problems = []
+    if set(idx) != set(want):
+        problems.append("键集合不一致：多 %s；缺 %s"
+                        % (sorted(set(idx) - set(want))[:3],
+                           sorted(set(want) - set(idx))[:3]))
+    for resname in sorted(set(idx) & set(want)):
+        if tuple(idx[resname]) != want[resname]:
+            problems.append("%s: 索引 %r != 清单 %r"
+                            % (resname[:24], tuple(idx[resname]),
+                               want[resname]))
+        if len(problems) > 8:
+            break
+    if problems:
+        raise AssertionError("；".join(problems[:8]))
+    return ("audio_index 986 条与清单 fileName/sizeOriginal/fileHash/"
+            "datSha1/datSize 精确一致")
+
+
+def check_audio_dat_deterministic():
+    """小样本单测：同一输入两次生成字节一致，且等于本地 .dat（抽 3 条）。"""
+    mod = load_audio_dat_module()
+    rows = _audio_rows()
+    import tempfile
+    picks = [rows[0], rows[len(rows) // 2], rows[-1]]
+    with tempfile.TemporaryDirectory() as td:
+        for r in picks:
+            resname = r["resname"]
+            a_size, a_sha = mod.generate(
+                str(ANDROID3060), resname, r["fileName"], r["sizeOriginal"],
+                td, "a.dat")
+            b_size, b_sha = mod.generate(
+                str(ANDROID3060), resname, r["fileName"], r["sizeOriginal"],
+                td, "b.dat")
+            if (a_size, a_sha) != (b_size, b_sha):
+                raise AssertionError("%s: 两次生成不一致" % r["fileName"])
+            local = ANDROID3060 / (resname + ".dat")
+            if (a_size, a_sha) != (local.stat().st_size,
+                                   mod.sha1_dashed_file(str(local))):
+                raise AssertionError("%s: 生成字节与本地 .dat 不一致"
+                                     % r["fileName"])
+    return "3 条样本：同输入两次一致且等于本地 .dat 字节"
+
+
+def check_audio_dat_module_contract():
+    mod = load_audio_dat_module()
+    if not hasattr(mod, "generate") or not hasattr(mod, "deflate_zeros"):
+        raise AssertionError("audio_dat.py 缺少 generate/deflate_zeros")
+    import zlib
+    for n in (0, 1, 258, 259, 1000, 100000):
+        raw = mod.deflate_zeros(n)
+        d = zlib.decompressobj(-15)
+        out = d.decompress(raw) + d.flush()
+        if len(out) != n or (n and out.count(0) != n):
+            raise AssertionError("deflate_zeros(%d) 解压长度/内容不符" % n)
+        if not d.eof or d.unused_data:
+            raise AssertionError("deflate_zeros(%d) 流未正常结束" % n)
+    if not AUDIO_SEED_ROWS.is_file():
+        raise AssertionError("缺少 %s" % AUDIO_SEED_ROWS)
+    seed = json.loads(AUDIO_SEED_ROWS.read_text(encoding="utf-8"))
+    if len(seed) != EXPECTED_AUDIO_ROWS:
+        raise AssertionError("audio_seed_rows.json 行数 %d != %d"
+                             % (len(seed), EXPECTED_AUDIO_ROWS))
+    return "audio_dat 导出 generate/deflate_zeros；零流可解；种子 986 行"
+
+
+def check_gfserver_audio_dat_path():
+    src = GFSERVER.read_text(encoding="utf-8")
+    if "audio_index" not in src or "AUDIO_ROWS" not in src:
+        raise AssertionError("gfserver.py 未引用 audio_index.AUDIO_ROWS")
+    if not re.search(r"audio_dat\s*\.\s*generate\s*\(", src):
+        raise AssertionError("gfserver.py 未调用 audio_dat.generate()")
+    if not re.search(r"audio_dat\s*\.\s*sha1_dashed_file\s*\(", src):
+        raise AssertionError("gfserver.py 未调用 audio_dat.sha1_dashed_file()")
+    m = re.search(r"def serve_android_file\s*\(self[^)]*\):(.*?)\n    def ",
+                  src, re.S)
+    if not m:
+        raise AssertionError("找不到 serve_android_file")
+    body = m.group(1)
+    dat_idx = body.find('name.endswith(".dat")')
+    lookup_idx = body.find("lookup_android(name)")
+    if dat_idx < 0:
+        raise AssertionError("serve_android_file 缺 .dat 分支")
+    if lookup_idx < 0 or dat_idx > lookup_idx:
+        raise AssertionError(".dat 分支未在 lookup_android 之前")
+    if "_serve_audio_dat" not in body:
+        raise AssertionError("serve_android_file 的 .dat 分支未调用 _serve_audio_dat")
+    # 生成/重生成路径在 _serve_audio_dat 方法体内。
+    m2 = re.search(r"def _serve_audio_dat\s*\(self[^)]*\):(.*?)\n    def ", src,
+                   re.S)
+    if not m2:
+        raise AssertionError("找不到 _serve_audio_dat")
+    helper = m2.group(1)
+    if "audio_dat.generate(" not in helper:
+        raise AssertionError("_serve_audio_dat 未调用 audio_dat.generate()")
+    if "stale" not in helper and "regenerate" not in helper:
+        raise AssertionError("_serve_audio_dat 无 stale→重生成路径")
+    if "_AUDIO_FILES" not in src and "_ANDROID_FILES[name] = target" not in src:
+        raise AssertionError("生成后未更新索引缓存")
+    # 并发：每名一把锁，锁内做校验/生成/替换。
+    if "_audio_dat_lock(" not in src or "_AUDIO_DAT_LOCKS" not in src:
+        raise AssertionError("_serve_audio_dat 未用每名锁保护并发生成")
+    if "with _audio_dat_lock(name):" not in src:
+        raise AssertionError("并发锁未包住校验/生成/替换路径")
+    # 缺失索引时不得把目录里残留的旧 .dat 交给精确名查找下发。
+    if "_handled, resp = self._serve_audio_dat(name)" not in body:
+        raise AssertionError("serve_android_file .dat 分支未无条件交给 _serve_audio_dat")
+    if not re.search(r"if _handled:\s*\n\s*return resp", body):
+        raise AssertionError("serve_android_file .dat 分支未返回 _serve_audio_dat 的响应")
+    # 去重回退：裸文件取不到时用别名表解析保留者。
+    if "_DEDUP_ALIAS.get(resname)" not in helper:
+        raise AssertionError("_serve_audio_dat 未对裸文件做去重别名回退")
+    # 流式输出：不得把整份 .dat f.read() 后整块写出。
+    if "def _serve_local_file" not in src:
+        raise AssertionError("缺少流式下发 _serve_local_file")
+    if "data = f.read()" in helper:
+        raise AssertionError("_serve_audio_dat 仍整份读取 .dat")
+    return ("serve_android_file .dat 先分支 → 每名锁内 校验/别名回退/生成/替换 → "
+            "流式下发；索引未命中即 404")
+
+
+_GFSERVER_MOD = None
+
+
+def load_gfserver_module():
+    """按路径导入 server/gfserver.py（不启动服务，仅取 Handler 真实代码）。"""
+    global _GFSERVER_MOD
+    if _GFSERVER_MOD is None:
+        if str(SERVER) not in sys.path:
+            sys.path.insert(0, str(SERVER))
+        _GFSERVER_MOD = importlib.import_module("gfserver")
+    return _GFSERVER_MOD
+
+
+class _StubHandler:
+    """最小 Handler 替身：只提供 _send/_serve_local_file 需要的槽位。"""
+
+    def __init__(self):
+        self.wfile = io.BytesIO()
+        self.code = None
+        self.headers = []
+
+    def send_response(self, code):
+        self.code = code
+
+    def send_header(self, k, v):
+        self.headers.append((k, v))
+
+    def endheaders(self):
+        pass
+
+    def end_headers(self):
+        pass
+
+
+def _install_stub_methods(stub):
+    mod = load_gfserver_module()
+    h = mod.Handler
+    stub._send = h._send.__get__(stub, type(stub))
+    stub._serve_local_file = h._serve_local_file.__get__(stub, type(stub))
+    stub._serve_audio_dat = h._serve_audio_dat.__get__(stub, type(stub))
+    stub._serve_android_file = h.serve_android_file.__get__(stub, type(stub))
+    return stub
+
+
+class _GfGlobals:
+    """保存/恢复 gfserver 的全局索引状态，避免污染其它检查。"""
+
+    NAMES = ("ANDROID_DIR", "_ANDROID_FILES", "_ANDROID_KEYS", "_ANDROID_STAMP",
+             "_AUDIO_INDEX", "_DEDUP_ALIAS", "_CONTENT_KEYS")
+
+    def __enter__(self):
+        self.mod = load_gfserver_module()
+        self.saved = {n: getattr(self.mod, n) for n in self.NAMES}
+        return self.mod
+
+    def __exit__(self, *exc):
+        for n, v in self.saved.items():
+            setattr(self.mod, n, v)
+        return False
+
+
+def _small_audio_row():
+    rows = _audio_rows()
+    return min(rows, key=lambda r: r["sizeOriginal"])
+
+
+def _dat_digest(data):
+    """清单协议摘要（客户端固定 SHA-1，见 server/audio_dat.py 说明）。"""
+    return load_audio_dat_module().protocol_digest([data])
+
+
+def _safe_child(root_dir, name):
+    """在 root_dir 内构造 <name> 的路径；name 必须是纯文件名、不得越界。"""
+    if (not name or name in (".", "..") or "/" in name or "\\" in name
+            or ".." in name):
+        raise AssertionError("非法文件名：%r" % (name,))
+    root = Path(root_dir).resolve()
+    full = (root / name).resolve()
+    if full.parent != root:
+        raise AssertionError("路径越界：%r 不在 %r 内" % (name, root))
+    return full
+
+
+def check_audio_dat_concurrent_requests():
+    """8 线程同时请求同一条 .dat：全部 200，且字节与清单 datSha1/datSize
+    一致（并发不再争用临时文件 → 不再抛 WinError 32/5 / 500）。"""
+    load_gfserver_module()
+    row = _small_audio_row()
+    resname, fn = row["resname"], row["fileName"]
+    size_orig, dat_size = row["sizeOriginal"], row["sizeCompress"]
+    dat_sha = row["fileHashs"][0]
+    name = resname + ".dat"
+    with tempfile.TemporaryDirectory() as td:
+        bare = _safe_child(td, resname)
+        bare.write_bytes((ANDROID3060 / resname).read_bytes())
+        with _GfGlobals() as g:
+            g.ANDROID_DIR = td
+            g._ANDROID_FILES.clear()
+            g._ANDROID_FILES[resname] = str(bare)
+            g._AUDIO_INDEX = {resname: (fn, size_orig, row["fileHash"],
+                                        dat_sha, dat_size)}
+            results = []
+            lock = threading.Lock()
+
+            def worker():
+                stub = _install_stub_methods(_StubHandler())
+                try:
+                    stub._serve_audio_dat(name)
+                    body = stub.wfile.getvalue()
+                    with lock:
+                        results.append((stub.code, len(body),
+                                        _dat_digest(body) if body else ""))
+                except Exception as exc:   # noqa: BLE001
+                    with lock:
+                        results.append(("EXC", repr(exc), ""))
+
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        if len(results) != 8:
+            raise AssertionError("并发结果数 %d != 8" % len(results))
+        bad = [r for r in results if r[0] != 200 or r[2] != dat_sha
+               or r[1] != dat_size]
+        if bad:
+            raise AssertionError("并发请求存在非 200/错字节：%r" % bad[:4])
+        final = _safe_child(td, name)
+        if not final.is_file():
+            raise AssertionError("并发后 .dat 不存在")
+        data = final.read_bytes()
+        if _dat_digest(data) != dat_sha or len(data) != dat_size:
+            raise AssertionError("最终 .dat 字节/摘要与清单不符")
+        leftovers = [p.name for p in Path(td).iterdir()
+                     if p.name.endswith(".part")]
+        if leftovers:
+            raise AssertionError("残留临时文件：%r" % leftovers[:4])
+    return "8 并发同一条 .dat 全部 200 且字节==清单 datSha1/datSize，无 .part 残留"
+
+
+def check_audio_dat_dedup_alias_fallback():
+    """去重删掉裸 resname 后，_serve_audio_dat 仍能经别名表取到同内容保留者
+    并生成正确 .dat（不再永久 404）。"""
+    load_gfserver_module()
+    row = _small_audio_row()
+    resname, fn = row["resname"], row["fileName"]
+    size_orig, dat_size = row["sizeOriginal"], row["sizeCompress"]
+    dat_sha = row["fileHashs"][0]
+    name = resname + ".dat"
+    keeper = "Rico.acb.bytes"           # 故意用非 resname 名做去重保留者
+    with tempfile.TemporaryDirectory() as td:
+        keeper_path = _safe_child(td, keeper)
+        keeper_path.write_bytes((ANDROID3060 / resname).read_bytes())
+        with _GfGlobals() as g:
+            g.ANDROID_DIR = td
+            g._ANDROID_FILES.clear()
+            g._ANDROID_FILES[keeper] = str(keeper_path)
+            g._DEDUP_ALIAS = {resname: keeper}     # 裸 resname 已删
+            g._AUDIO_INDEX = {resname: (fn, size_orig, row["fileHash"],
+                                        dat_sha, dat_size)}
+            stub = _install_stub_methods(_StubHandler())
+            handled, _ = stub._serve_audio_dat(name)
+            body = stub.wfile.getvalue()
+        if not handled:
+            raise AssertionError("去重场景未处理 %s" % name)
+        if stub.code != 200:
+            raise AssertionError("去重后裸文件缺失 → %r（应为别名回退 200）"
+                                 % stub.code)
+        if len(body) != dat_size or _dat_digest(body) != dat_sha:
+            raise AssertionError("别名回退生成字节与清单不符")
+    return "裸 resname 被去重删除后经 _DEDUP_ALIAS 回退生成正确 .dat（200）"
+
+
+def check_audio_dat_missing_index_404():
+    """索引缺失时不把目录里残留的旧配方 .dat 以 200 下发，而是 404。"""
+    load_gfserver_module()
+    row = _small_audio_row()
+    resname = row["resname"]
+    name = resname + ".dat"
+    stale = b"OLD-RECIPE-WRONG-DAT" * 10       # 200 字节，绝不该被下发
+    with tempfile.TemporaryDirectory() as td:
+        _safe_child(td, name).write_bytes(stale)
+        with _GfGlobals() as g:
+            g.ANDROID_DIR = td
+            g._ANDROID_STAMP = None
+            g._ANDROID_FILES.clear()
+            g._AUDIO_INDEX = {}                 # 模拟 audio_index 导入失败
+            stub = _install_stub_methods(_StubHandler())
+            stub._serve_android_file("/android3060/" + name)
+            body = stub.wfile.getvalue()
+        if stub.code == 200:
+            raise AssertionError("索引缺失时仍 200 下发了旧 .dat（%dB）"
+                                 % len(body))
+        if body == stale:
+            raise AssertionError("索引缺失时下发了陈旧 .dat 字节")
+        if stub.code != 404:
+            raise AssertionError("索引缺失应 404，实际 %r" % stub.code)
+    return "索引缺失时 .dat 返回 404，未下发目录里残留的旧配方字节"
+
+
 def check_bundle_file(name, kind):
     def run():
         exp = EXPECTED_ENTRIES[name]
@@ -431,6 +934,41 @@ def check_apk_exists():
             "APK 不存在，请先构建：python -X utf8 -I tools/build_clean_apk.py"
             "（期望 %s）" % APK)
     return "%s (%d B)" % (APK.name, APK.stat().st_size)
+
+
+def check_apk_no_audio_dat():
+    """APK 内不得含 986 个 .dat（音频按需由设备端生成，不随包膨胀）。"""
+    with zipfile.ZipFile(APK) as z:
+        names = z.namelist()
+        dat = [n for n in names if n.split("/")[-1].endswith(".dat")]
+        part = [n for n in names if n.split("/")[-1].endswith(".part")]
+        if dat or part:
+            raise AssertionError("APK 内出现 .dat/.part 条目：%s"
+                                 % (dat + part)[:5])
+    return "APK 内无 .dat/.part（音频不进包）"
+
+
+def check_apk_audio_code_present():
+    """新索引/配方以 *.py 进入 server-code.zip 与 server.zip。"""
+    with _open_asset_zip("assets/server-code.zip") as z:
+        code_names = set(z.namelist())
+    with _open_asset_zip("assets/server.zip") as z:
+        full_names = set(z.namelist())
+    need = {"audio_dat.py", "audio_index.py"}
+    missing_code = sorted(need - code_names)
+    missing_full = sorted(need - full_names)
+    if missing_code or missing_full:
+        raise AssertionError("缺少音频模块：server-code=%s server=%s"
+                             % (missing_code, missing_full))
+    # server.zip 内这两个 py 与仓库脱敏源一致（防陈旧）。
+    ma = load_make_assets()
+    for rel in sorted(need):
+        src = (SERVER / rel).read_bytes()
+        want = ma.clean_bytes(rel, src)
+        with _open_asset_zip("assets/server.zip") as z:
+            if z.read(rel) != want:
+                raise AssertionError("server.zip 内 %s 与仓库脱敏源不一致" % rel)
+    return "audio_dat.py/audio_index.py 进入 server-code.zip 与 server.zip 且同源"
 
 
 def check_source_assets_same_as_apk():
@@ -985,7 +1523,8 @@ def check_apk_freshness():
         raise AssertionError("APK 不存在：%s" % APK)
     apk_mtime = APK.stat().st_mtime_ns
     required = [PAYLOAD_JAVA, ADMIN_ACTIVITY_JAVA, SERVER_SERVICE_JAVA,
-                MAKE_ASSETS, ROOT / "tools" / "verify_resource_manifest.py"]
+                MAKE_ASSETS, ROOT / "tools" / "verify_resource_manifest.py",
+                AUDIO_DAT, AUDIO_INDEX, ROOT / "tools" / "regen_audio_dat.py"]
     newest_path = None
     newest = -1
     for path in required:
@@ -1037,10 +1576,19 @@ def check_build_clean_apk_contract():
 
 
 CHECKS = [
-    ("清单 resVison==190301", check_manifest_vison),
+    ("清单 resVison==190302", check_manifest_vison),
     ("清单 resUrl 为本地回环", check_manifest_url),
     ("清单 resHttpsUrl 为空", check_manifest_https_url),
     ("清单 Base/Add 条目数 3175/3146", check_manifest_lists_len),
+    ("清单 986 行音频结构（fileInABC=0/无重复）", check_manifest_audio_rows_shape),
+    ("清单 986 行音频与 .dat/裸文件全量自洽", check_manifest_audio_rows_dat),
+    ("server/audio_index.py 与清单 986 行一致", check_audio_index_matches_manifest),
+    ("audio_dat 确定性（样本与本地字节一致）", check_audio_dat_deterministic),
+    ("audio_dat 模块契约 + 种子 986 行", check_audio_dat_module_contract),
+    ("gfserver .dat 按需生成代码路径", check_gfserver_audio_dat_path),
+    ("音频 .dat 并发请求全部成功", check_audio_dat_concurrent_requests),
+    ("音频 .dat 去重别名回退", check_audio_dat_dedup_alias_fallback),
+    ("音频 .dat 索引缺失 404 不喂旧字节", check_audio_dat_missing_index_404),
     ("清单条目 asset_particlesother", check_manifest_entry("asset_particlesother")),
     ("清单条目 asset_shader", check_manifest_entry("asset_shader")),
     ("清单条目 resource_avglanguage", check_manifest_entry("resource_avglanguage")),
@@ -1062,6 +1610,8 @@ CHECKS = [
     ("make_assets 脱敏/mail 模板规则", check_make_assets_clean_rules),
     ("Payload.java CODE_EXTRA 与 make_assets 一致", check_payload_code_extra_matches),
     ("APK 存在", check_apk_exists),
+    ("APK 内无 .dat/.part（音频不进包）", check_apk_no_audio_dat),
+    ("APK 含 audio_dat/audio_index 模块", check_apk_audio_code_present),
     ("source assets 与 APK 内嵌资产同源", check_source_assets_same_as_apk),
     ("APK server.zip ResConfigLocal 与本地一致", check_server_zip_resconfig),
     ("APK server.zip 无 android3060 条目", check_server_zip_no_android3060),

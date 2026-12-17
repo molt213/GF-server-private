@@ -36,6 +36,7 @@ from pathlib import Path
 import handlers  # 业务接口注册表（server/handlers.py）
 import mall_admin_store as mall_store  # /admin 商城管理的落盘层（固定路径）
 
+import audio_dat as audio_dat  # 音频 .dat 确定性配方（与 host 工具共用）
 import gfcrypto
 import state  # 单一时钟源（GF_CLIENT_NOW 测试钩子，默认关闭）
 
@@ -1420,6 +1421,42 @@ _ANDROID_KEYS = []
 _ANDROID_STAMP = None
 _CONTENT_KEYS = []
 
+# 音频 .dat 索引：resname -> (fileName, sizeOriginal, fileHash, dat_sha1,
+# dat_size)，由 tools/regen_audio_dat.py 写入 server/audio_index.py（随
+# server-code.zip 下发）。索引缺失时为 None，.dat 逻辑仍能按清单外的
+# 「无索引」路径安全返回 404（不会喂错误字节）。
+_AUDIO_INDEX = None
+
+
+def load_audio_index():
+    """加载音频 .dat 索引；缺失/损坏时不崩（返回 {}）。"""
+    global _AUDIO_INDEX
+    if _AUDIO_INDEX is not None:
+        return _AUDIO_INDEX
+    try:
+        import audio_index
+        rows = getattr(audio_index, "AUDIO_ROWS", None)
+        _AUDIO_INDEX = dict(rows) if isinstance(rows, dict) else {}
+    except Exception:                      # noqa: BLE001 - 索引缺失不能拖垮启动
+        _AUDIO_INDEX = {}
+    return _AUDIO_INDEX
+
+
+# 每条音频 .dat 一把锁：客户端热更会开 20+ 连接，同一条 .dat 被并发请求时
+# 若都去生成会争用临时文件/替换目标（Windows 上 os.replace 抛 WinError 32/5）。
+# 锁只覆盖「校验/生成/原子替换/取最终路径」，不覆盖向 socket 写出。
+_AUDIO_DAT_LOCKS = {}
+_AUDIO_DAT_LOCKS_GUARD = threading.Lock()
+
+
+def _audio_dat_lock(name):
+    with _AUDIO_DAT_LOCKS_GUARD:
+        lock = _AUDIO_DAT_LOCKS.get(name)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDIO_DAT_LOCKS[name] = lock
+        return lock
+
 # 重复资源去重后的别名表：{被删掉的文件名: 保留的文件名}。
 #
 # 为什么需要它：目录里有大量「同内容、不同资源名」的副本（实测 1,055 组 /
@@ -1474,6 +1511,11 @@ def refresh_android_index():
                     continue
                 name = entry.name
                 _ANDROID_FILES[name] = entry.path
+                # .dat 是服务端按需生成的派生包（大小通常与任何 .ab 都不同），
+                # 只参与精确名查找，不进内容名兜底表：否则 .ab 请求的
+                # endswith 兜底可能误命中 <resname>.dat。
+                if name.endswith(".dat") or name.endswith(".part"):
+                    continue
                 key = _norm_key(name[:-3] if name.endswith(".ab") else name)
                 _ANDROID_KEYS.append((key, name))
     _ANDROID_STAMP = stamp
@@ -1534,12 +1576,19 @@ _DEDUP_RUNNING = [False]
 
 
 def _android_entries():
-    """{文件名: 绝对路径}，只收 android3060 顶层的普通文件。"""
+    """{文件名: 绝对路径}，只收 android3060 顶层的普通文件。
+
+    跳过 <resname>.dat / *.part：它们是服务端按需生成的派生包（见
+    _serve_audio_dat），不是可直接下发的原始资源，去重/删除不应碰。
+    """
     out = {}
     with os.scandir(ANDROID_DIR) as it:
         for entry in it:
-            if entry.is_file():
-                out[entry.name] = entry.path
+            if not entry.is_file():
+                continue
+            if entry.name.endswith(".dat") or entry.name.endswith(".part"):
+                continue
+            out[entry.name] = entry.path
     return out
 
 
@@ -2466,9 +2515,23 @@ class Handler(BaseHTTPRequestHandler):
         包名里可能有空格（如 `character_202505activity_ 1_spine`）：客户端会把
         它百分号编码成 `%20`，不先解码的话归一化后 `%20` 变成 `20`，键就再也
         匹配不上（实机 404 实证，2026-10-08）。
+
+        另外：音频行（清单 bytes 里 fileInABC==0）的下载名是 <resname>.dat。
+        res-v1 资源卷只含裸音频文件（没有 .dat），所以这里按需用
+        audio_dat 的确定性配方由裸文件生成，保证新装/真机客户端也能拿到
+        与清单 fileHashs[0]/sizeCompress 完全一致的 .dat（见
+        _serve_audio_dat）。.dat 必须在精确名/别名/内容名兜底之前分支，
+        否则 `.dat` 后缀会被内容名兜底误命中到别的包。
         """
         refresh_android_index()
         name = urllib.parse.unquote(os.path.basename(path))
+        if name.endswith(".dat"):
+            # .dat 一律由音频逻辑裁决（命中索引则校验/生成，不命中或索引缺失
+            # 就 404）。绝不能落到下面的精确名查找：那会把目录里可能残留的
+            # 旧配方 .dat 以 200 直接下发（摘要与清单不符 → 客户端反复重下）。
+            _handled, resp = self._serve_audio_dat(name)
+            if _handled:
+                return resp
         full, via_suffix = lookup_android(name)
         if full is None:
             # 索引静默过期（目录 mtime 粒度问题）→ 强制重扫一次再查
@@ -2484,6 +2547,115 @@ class Handler(BaseHTTPRequestHandler):
         logline("   -> 200 android3060 %s%s (%dB)"
                 % (name[-70:], " [suffix]" if via_suffix else "", len(data)))
         self._send(200, data, "application/octet-stream")
+
+    def _serve_audio_dat(self, name):
+        """音频 .dat 按需生成/校验。返回 (是否已处理, 响应)。
+
+        name 是 basename（已 unquote，必然以 .dat 结尾）。命中索引的音频行：
+          1. 目录里已有 <name> 且 size/sha1 与索引一致 → 直接 200；
+          2. 否则用裸文件 <resname>（去重后的别名会先解析到真实保留者）按
+             确定性配方生成、原子替换、再 200；
+          3. 裸文件缺失/不符 → 404 + 日志。
+        索引缺失或本行不在索引里 → 404：.dat 只可能是音频派生包，绝不把
+        目录里残留的旧配方 .dat 当作 200 下发（那会让客户端摘要不符、反复
+        重下）。并发请求同一 .dat 时用每名一把锁串行「校验/生成/替换」。
+        """
+        index = load_audio_index()
+        resname = name[:-4]                  # 去掉 ".dat"
+        meta = index.get(resname)
+        if meta is None:
+            logline("   -> 404 audio dat %s (%s)"
+                    % (name[-70:],
+                       "audio index unavailable" if not index
+                       else "not an indexed audio row"))
+            return True, self._send(404, "missing\n", "text/plain")
+        file_name, size_orig, file_hash, dat_sha1, dat_size = meta
+        with _audio_dat_lock(name):
+            existing = _ANDROID_FILES.get(name)
+            if existing is not None:
+                try:
+                    ok = (os.path.getsize(existing) == dat_size
+                          and audio_dat.sha1_dashed_file(existing) == dat_sha1)
+                except OSError:
+                    ok = False
+                if ok:
+                    logline("   -> 200 audio dat %s (%dB, cached)"
+                            % (name[-70:], dat_size))
+                    return self._serve_local_file(existing, dat_size, "audio dat"
+                                                   " %s (cached)" % name[-70:])
+                logline("   -> audio dat %s stale (size/sha1 != index), "
+                        "regenerate" % name[-70:])
+            # 裸文件：去重可能删掉裸 resname、只留下同内容的保留者（别名表里
+            # 指向它）。先按精确名取，取不到再解析别名，避免去重后永久 404。
+            bare = _ANDROID_FILES.get(resname)
+            if bare is None:
+                keep = _DEDUP_ALIAS.get(resname)
+                if keep is not None:
+                    bare = _ANDROID_FILES.get(keep)
+                    if bare is not None:
+                        logline("   -> audio dat %s bare via dedup alias %s"
+                                % (name[-70:], keep[-50:]))
+            if bare is None:
+                logline("   -> 404 audio dat %s (bare %s missing)"
+                        % (name[-70:], resname[-50:]))
+                return True, self._send(404, "missing\n", "text/plain")
+            try:
+                bare_size = os.path.getsize(bare)
+                if (bare_size != size_orig
+                        or audio_dat.sha1_dashed_file(bare) != file_hash):
+                    logline("   -> 404 audio dat %s (bare size/sha1 != manifest:"
+                            " %d/%s)" % (name[-70:], bare_size, file_hash[:11]))
+                    return True, self._send(404, "missing\n", "text/plain")
+                try:
+                    gen_size, gen_sha = audio_dat.generate(
+                        ANDROID_DIR, os.path.basename(bare), file_name,
+                        size_orig, ANDROID_DIR, name)
+                except OSError as exc:       # 并发下的 replace 竞争等，退避重试
+                    logline("   -> audio dat %s generate OSError (%s), retry"
+                            % (name[-70:], exc))
+                    time.sleep(0.05)
+                    gen_size, gen_sha = audio_dat.generate(
+                        ANDROID_DIR, os.path.basename(bare), file_name,
+                        size_orig, ANDROID_DIR, name)
+                if (gen_size != dat_size) or (gen_sha != dat_sha1):
+                    logline("   -> 500 audio dat %s (generated size/sha1 != "
+                            "index: %d/%s != %d/%s)"
+                            % (name[-70:], gen_size, gen_sha[:11], dat_size,
+                               dat_sha1[:11]))
+                    return True, self._send(500, "audio dat mismatch\n",
+                                            "text/plain")
+            except Exception as exc:         # noqa: BLE001 - 生成失败不得喂错字节
+                logline("   -> 500 audio dat %s (generate failed: %s)"
+                        % (name[-70:], exc))
+                return True, self._send(500, "audio dat failed\n",
+                                        "text/plain")
+            target = os.path.join(ANDROID_DIR, name)
+            _ANDROID_FILES[name] = target
+        logline("   -> 200 audio dat %s (generated %dB from bare %s)"
+                % (name[-70:], dat_size, resname[-40:]))
+        return self._serve_local_file(target, dat_size, "audio dat %s"
+                                      % name[-70:])
+
+    def _serve_local_file(self, full, size, label):
+        """流式下发本地文件（不整份读入内存），返回 (True, None)。
+
+        音频 .dat 最大约 45 MB，客户端热更 20+ 并发；整块 f.read() 再写会让
+        设备进程瞬时占用数百 MB。这里按 256 KB 分块直写 socket。
+        """
+        with open(full, "rb") as f:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            remaining = size
+            while remaining > 0:
+                chunk = f.read(min(262144, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        return True, None
 
     def serve_oss(self, path):
         """OSS 配置表域名。配置表 URL 是哈希文件名（随 ab_version 变化，无法
