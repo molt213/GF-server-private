@@ -3,6 +3,9 @@ package com.gfserver.phone;
 import android.content.Context;
 import android.content.res.AssetManager;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -16,6 +19,13 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeSet;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -34,12 +44,24 @@ import java.util.zip.ZipInputStream;
  * server-code.zip：ensureCode() 按 sha256 判断版本，不同才解到同级临时目录，
  * 再只把 *.py 与 CODE_EXTRA 白名单文件逐个搬进 dir（含 5 个最新资源包，
  * 用于设备 android3060 按清单精确名供应）。玩家数据一个字节都不会被碰。
+ * 2026-12-17 自愈修复：资源卷 res-v1 解压可能把 CODE_EXTRA 覆盖回旧字节，
+ * ensureCode() 每次启动都会（与版本是否变化无关）按 code-extra-index.json 校验
+ * 并从 server-code.zip 原子修复不一致项，同时清理旧卷残留的旧名文件。
  */
 final class Payload {
 
     static final String ASSET = "server.zip";
     static final String CODE_ASSET = "server-code.zip";
+    static final String INDEX_ASSET = "code-extra-index.json";
     static final String MARK = "gfserver.py";
+
+    /**
+     * 2026-12-17 自愈修复：旧资源卷 res-v1 里残留的旧名资源包。
+     * 客户端按 190301 清单只认 b8cda06c...asset_textlpatch.ab，这个旧名文件
+     * 只会在解压旧卷时被带回，任何启动/修复路径发现它都应删除。
+     */
+    private static final String LEGACY_TEXTLPATCH_REL =
+            "data/cdn/android3060/00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab";
 
     /**
      * 代码包里允许随包覆盖的非 .py 文件（相对 gfserver 根）。
@@ -89,6 +111,17 @@ final class Payload {
         return sideFile(dir, ".code-ok");
     }
 
+    /** code-extra-index.json 中单条 CODE_EXTRA 的期望大小与 sha256。 */
+    private static final class IndexEntry {
+        final long size;
+        final String sha256;
+
+        IndexEntry(long size, String sha256) {
+            this.size = size;
+            this.sha256 = sha256;
+        }
+    }
+
     static boolean ready(File dir) {
         return new File(dir, MARK).isFile() && okMark(dir).isFile();
     }
@@ -119,16 +152,22 @@ final class Payload {
     }
 
     /**
-     * 升级服务端 *.py 代码与 CODE_EXTRA 白名单文件，不碰其他数据文件。
+     * 升级服务端 *.py 代码与 CODE_EXTRA 白名单文件，并自愈资源包，不碰其他数据文件。
      *
      * 必须由 ServerService 在 ensure() 之后单独调用：ensure() 在 ready() 为真时
      * 提前 return，老设备升级后走的正是那条路径，代码包不能被那个 return 挡掉。
-     * 本方法幂等——sha256 相同直接返回，重复调用无副作用。
+     * 本方法幂等，可重复调用。
      *
      * 版本判定 = assets 里 server-code.zip 的 sha256 与 gfserver.code-ok 的内容比较。
-     * 不同才解包：先解到 <dir>.code.tmp/，再把其中每个 *.py 及 CODE_EXTRA 白名单
+     * 不同才解包：先解到 &lt;dir&gt;.code.tmp/，再把其中每个 *.py 及 CODE_EXTRA 白名单
      * 文件用 Files.move(REPLACE_EXISTING) 搬到 dir 对应路径（子目录自动创建），
      * 全部成功后才写标记。
+     * 2026-12-17 自愈修复：sha 相同（代码已是新版）时也不能直接 return —— 管理台
+     * 解压旧资源卷 res-v1 后会把 3 个同名 CODE_EXTRA 覆盖回旧字节并带回旧名
+     * 00a0cd...assettextlpatch.ab，若不校验就会永久卡在客户端反复重下。现在无论
+     * sha 是否变化，最后都会执行 repairExtrasIfNeeded()：按 APK 内
+     * code-extra-index.json 校验 11 项 CODE_EXTRA，不一致/缺失就从 server-code.zip
+     * 原子重写，并清理旧名残留。
      * 失败清理临时目录并抛 IOException；现有文件最多被覆盖一部分，不会出现
      * 半截文件（Files.move 是同一卷内的原子 rename，不是边读边写目标文件）。
      */
@@ -159,36 +198,244 @@ final class Payload {
             }
         }
         if (mark.isFile() && sha.equals(old)) {
-            AppLog.i("服务端代码已是新版（" + sha.substring(0, 12) + "...），跳过代码包");
-            return;
+            // 2026-12-17：这里不能提前 return，必须继续执行资源包校验/修复与旧名清理。
+            AppLog.i("服务端代码已是新版（" + sha.substring(0, 12) + "...），校验资源包");
+        } else {
+            File parent = dir.getParentFile();
+            if (parent == null) {
+                throw new IOException("定位不到 " + dir + " 的父目录，无法创建代码临时目录");
+            }
+            final File tmp = new File(parent, dir.getName() + ".code.tmp");
+            deleteTree(tmp);
+            AppLog.i("更新服务端代码：" + sha.substring(0, 12) + "...");
+            try {
+                InputStream raw = am.open(CODE_ASSET);
+                try {
+                    unzip(raw, tmp);   // 复用既有的 zip-slip 拦截
+                } finally {
+                    closeQuietly(raw);
+                }
+                int moved = movePy(tmp, tmp, dir);
+                writeMark(mark, sha);
+                AppLog.i("代码包已更新：" + moved + " 个文件（*.py + CODE_EXTRA），标记 "
+                        + mark.getName());
+            } catch (IOException e) {
+                deleteTree(tmp);
+                throw e;
+            } catch (RuntimeException e) {
+                deleteTree(tmp);
+                throw e;
+            }
+            deleteTree(tmp);
+        }
+        // 无论 sha 是否变化，结束时设备上的 11 项 CODE_EXTRA 都必须与代码包一致，
+        // 旧资源卷残留的旧名文件也必须清理干净。
+        repairExtrasIfNeeded(ctx, dir);
+    }
+
+    /** 读取 APK 内 code-extra-index.json，校验并返回 CODE_EXTRA 的期望值表。 */
+    private static Map<String, IndexEntry> readIndex(AssetManager am) throws IOException {
+        InputStream in = null;
+        try {
+            in = am.open(INDEX_ASSET);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            String text = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            JSONObject root = new JSONObject(text);
+            JSONObject entries = root.optJSONObject("entries");
+            if (entries == null) {
+                throw new IOException("索引缺少 entries 对象");
+            }
+            Map<String, IndexEntry> map = new HashMap<>();
+            Iterator<String> keys = entries.keys();
+            while (keys.hasNext()) {
+                String rel = keys.next();
+                JSONObject o = entries.optJSONObject(rel);
+                if (o == null) {
+                    throw new IOException("索引条目格式错误：" + rel);
+                }
+                long size = o.optLong("size", -1L);
+                String sha = o.optString("sha256", "").toLowerCase(Locale.US);
+                if (size < 0 || !isSha256Hex(sha)) {
+                    throw new IOException("索引条目字段非法：" + rel);
+                }
+                map.put(rel, new IndexEntry(size, sha));
+            }
+            for (String rel : CODE_EXTRA) {
+                if (!map.containsKey(rel)) {
+                    throw new IOException("索引缺少 CODE_EXTRA 条目：" + rel);
+                }
+            }
+            return map;
+        } catch (JSONException e) {
+            throw new IOException("解析 " + INDEX_ASSET + " 失败：" + e.getMessage(), e);
+        } finally {
+            closeQuietly(in);
+        }
+    }
+
+    private static boolean isSha256Hex(String s) {
+        if (s == null || s.length() != 64) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String sha256File(File f) throws IOException {
+        try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
+            return sha256(in);
+        }
+    }
+
+    private static boolean matches(File dir, String rel, IndexEntry expect) {
+        if (!CODE_EXTRA.contains(rel) || rel.contains("..")) {
+            return false;
+        }
+        File f = new File(dir, rel);
+        if (!f.isFile() || f.length() != expect.size) {
+            return false;
+        }
+        try {
+            return expect.sha256.equalsIgnoreCase(sha256File(f));
+        } catch (IOException e) {
+            AppLog.e("校验资源包失败 " + rel + "：" + e);
+            return false;
+        }
+    }
+
+    /** 删除旧资源卷残留的旧名文件；不碰正常资源与别名文件。 */
+    private static boolean cleanupLegacyResidue(File dir) {
+        if (!dir.exists() || !dir.isDirectory()) {
+            return false;
+        }
+        File legacy = new File(dir, LEGACY_TEXTLPATCH_REL);
+        if (!legacy.exists()) {
+            return false;
+        }
+        if (legacy.isFile() && legacy.delete()) {
+            AppLog.i("已清理旧资源卷残留文件：" + LEGACY_TEXTLPATCH_REL);
+            return true;
+        }
+        AppLog.e("旧资源卷残留文件清理失败：" + legacy);
+        return false;
+    }
+
+    /**
+     * 2026-12-17 自愈修复：校验设备上 11 项 CODE_EXTRA 与 APK 内代码包字节一致，
+     * 不一致/缺失的条目从 server-code.zip 解到 &lt;dir&gt;.code.tmp 后原子搬回，
+     * 并清理旧资源卷残留的旧名文件。返回修复摘要，失败项记 AppLog.e 后继续其余项。
+     * 索引读取失败时回退为全量重写 CODE_EXTRA（并对照代码包字节重校），不静默跳过。
+     */
+    static String repairExtrasIfNeeded(Context ctx, File dir) throws IOException {
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IOException("建不了目录 " + dir);
+        }
+        cleanupLegacyResidue(dir);
+        AssetManager am = ctx.getAssets();
+
+        Map<String, IndexEntry> index = null;
+        try {
+            index = readIndex(am);
+        } catch (IOException e) {
+            AppLog.e("读取 " + INDEX_ASSET + " 失败，回退全量重写 CODE_EXTRA：" + e);
+        }
+
+        List<String> bad = new ArrayList<>();
+        if (index != null) {
+            for (String rel : new TreeSet<>(CODE_EXTRA)) {
+                if (!matches(dir, rel, index.get(rel))) {
+                    bad.add(rel);
+                }
+            }
+            if (bad.isEmpty()) {
+                String msg = "资源包校验通过：" + CODE_EXTRA.size() + " 项与代码包一致";
+                AppLog.i(msg);
+                return msg;
+            }
+        } else {
+            bad.addAll(new TreeSet<>(CODE_EXTRA));
         }
 
         File parent = dir.getParentFile();
         if (parent == null) {
-            throw new IOException("定位不到 " + dir + " 的父目录，无法创建代码临时目录");
+            throw new IOException("定位不到 " + dir + " 的父目录，无法创建修复临时目录");
         }
-        final File tmp = new File(parent, dir.getName() + ".code.tmp");
+        File tmp = new File(parent, dir.getName() + ".code.tmp");
         deleteTree(tmp);
-        AppLog.i("更新服务端代码：" + sha.substring(0, 12) + "...");
+        AppLog.i("开始修复资源包：" + bad.size() + " 项不一致或缺失");
+        int fixed = 0;
+        int failed = 0;
+        Map<String, IndexEntry> expected = new HashMap<>();
         try {
-            InputStream raw = am.open(CODE_ASSET);
+            InputStream raw;
+            try {
+                raw = am.open(CODE_ASSET);
+            } catch (IOException e) {
+                throw new IOException("APK 里没有 assets/" + CODE_ASSET + "，无法修复资源包", e);
+            }
             try {
                 unzip(raw, tmp);   // 复用既有的 zip-slip 拦截
             } finally {
                 closeQuietly(raw);
             }
-            int moved = movePy(tmp, tmp, dir);
-            writeMark(mark, sha);
-            AppLog.i("代码包已更新：" + moved + " 个文件（*.py + CODE_EXTRA），标记 "
-                    + mark.getName());
-        } catch (IOException e) {
+            for (String rel : bad) {
+                try {
+                    if (!CODE_EXTRA.contains(rel) || rel.contains("..")) {
+                        throw new IOException("非法 CODE_EXTRA 条目：" + rel);
+                    }
+                    File src = new File(tmp, rel);
+                    if (!src.isFile()) {
+                        throw new IOException("代码包内缺少条目 " + rel);
+                    }
+                    if (index == null) {
+                        expected.put(rel, new IndexEntry(src.length(), sha256File(src)));
+                    }
+                    File dst = new File(dir, rel);
+                    File outParent = dst.getParentFile();
+                    if (outParent != null && !outParent.exists() && !outParent.mkdirs()) {
+                        throw new IOException("建不了目录 " + outParent);
+                    }
+                    Files.move(src.toPath(), dst.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                    fixed++;
+                } catch (IOException | RuntimeException e) {
+                    failed++;
+                    AppLog.e("修复资源包条目失败 " + rel + "：" + e);
+                }
+            }
+        } finally {
             deleteTree(tmp);
-            throw e;
-        } catch (RuntimeException e) {
-            deleteTree(tmp);
-            throw e;
         }
-        deleteTree(tmp);
+
+        // 修复后重校一次
+        int remaining = 0;
+        for (String rel : bad) {
+            IndexEntry expect = index != null ? index.get(rel) : expected.get(rel);
+            if (expect == null || !matches(dir, rel, expect)) {
+                remaining++;
+                AppLog.e("修复后仍不一致：" + rel);
+            }
+        }
+        String msg = "资源包校验修复：修复 " + fixed + " 项，失败 " + failed
+                + " 项，重校仍异常 " + remaining + " 项";
+        AppLog.i(msg);
+        if (remaining > 0) {
+            throw new IOException(msg);
+        }
+        return msg;
     }
 
     /**

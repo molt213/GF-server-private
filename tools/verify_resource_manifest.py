@@ -36,6 +36,14 @@ LAUNCHER_PY = (ROOT / "android-server" / "app" / "src" / "main" / "python"
 ASSETS_DIR = ROOT / "android-server" / "app" / "src" / "main" / "assets"
 APK = (ROOT / "android-server" / "app" / "build" / "outputs" / "apk"
        / "debug" / "app-debug.apk")
+APK_COPY = ROOT / ".tmp" / "relfix" / "app-debug.apk"
+ADMIN_ACTIVITY_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
+                       / "com" / "gfserver" / "phone" / "AdminActivity.java")
+SERVER_SERVICE_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
+                       / "com" / "gfserver" / "phone" / "ServerService.java")
+INDEX_JSON = ASSETS_DIR / "code-extra-index.json"
+BUILD_CLEAN_APK = ROOT / "tools" / "build_clean_apk.py"
+LEGACY_TEXTLPATCH_NAME = "00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab"
 
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
@@ -706,6 +714,328 @@ def check_code_zip_no_banned_strings():
     return "全 %d 个条目逐字节扫描无 2184747/水木艚泥" % count
 
 
+def strip_java_comments(src):
+    """去掉 // 与 /* */ 注释，保留字符串/字符字面量（避免静态检查被注释骗过）。"""
+    out = []
+    i = 0
+    n = len(src)
+    state = "code"
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if c == "/" and nxt == "/":
+                state = "line"
+                out.append("  ")
+                i += 2
+                continue
+            if c == "/" and nxt == "*":
+                state = "block"
+                out.append("  ")
+                i += 2
+                continue
+            if c == '"':
+                state = "str"
+            elif c == "'":
+                state = "char"
+            out.append(c)
+            i += 1
+        elif state == "line":
+            if c == "\n":
+                state = "code"
+                out.append(c)
+            else:
+                out.append(" ")
+            i += 1
+        elif state == "block":
+            if c == "*" and nxt == "/":
+                state = "code"
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+        elif state == "str":
+            out.append(c)
+            i += 1
+            if c == "\\" and i < n:
+                out.append(src[i])
+                i += 1
+            elif c == '"':
+                state = "code"
+        else:  # char
+            out.append(c)
+            i += 1
+            if c == "\\" and i < n:
+                out.append(src[i])
+                i += 1
+            elif c == "'":
+                state = "code"
+    return "".join(out)
+
+
+def _brace_block(text, open_idx):
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
+        raise AssertionError("定位花括号失败（idx=%d）" % open_idx)
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i], i + 1
+    raise AssertionError("花括号不匹配")
+
+
+def java_method_body(code, name):
+    m = re.search(
+        r"\b%s\s*\([^)]*\)\s*(?:throws\s+[\w.,\s]+)?\{" % re.escape(name), code)
+    if not m:
+        raise AssertionError("找不到 Java 方法 %s" % name)
+    open_idx = code.find("{", m.end() - 1)
+    body, _ = _brace_block(code, open_idx)
+    return body
+
+
+def check_code_extra_index_contract():
+    ma_src = MAKE_ASSETS.read_text(encoding="utf-8")
+    if "code-extra-index.json" not in ma_src:
+        raise AssertionError("make_assets.py 未生成 code-extra-index.json")
+    m = re.search(r"def build_code_extra_index\s*\([^)]*\):(.*?)(?=\ndef |\Z)",
+                  ma_src, re.S)
+    if not m:
+        raise AssertionError("make_assets.py 缺少 build_code_extra_index()")
+    fn = m.group(1)
+    if "raise" not in fn or "CODE_EXTRA" not in fn or "sha256" not in fn:
+        raise AssertionError(
+            "build_code_extra_index 必须按 CODE_EXTRA 计算 sha256 并在缺项时抛异常")
+    if not re.search(r"\bENCODING\b|\bensure_ascii\b|\"utf-8\"|'utf-8'", fn):
+        raise AssertionError("build_code_extra_index 未显式按 UTF-8 输出")
+    if not re.search(r"\\n", fn):
+        raise AssertionError("build_code_extra_index 输出未以 LF 结尾")
+    return "make_assets 生成索引：读取 CODE_EXTRA 实际字节、缺项抛异常、UTF-8+LF"
+
+
+def check_code_extra_index_asset():
+    if not INDEX_JSON.is_file():
+        raise AssertionError("索引资产不存在：%s" % INDEX_JSON)
+    raw = INDEX_JSON.read_bytes()
+    if not raw.endswith(b"\n"):
+        raise AssertionError("code-extra-index.json 未以 LF 结尾")
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError("code-extra-index.json 非合法 UTF-8 JSON：%s" % exc)
+    if not isinstance(obj, dict) or set(obj.keys()) != {"entries"}:
+        raise AssertionError("索引顶层必须只有 entries 键：%r" % list(obj)[:5])
+    entries = obj["entries"]
+    if not isinstance(entries, dict):
+        raise AssertionError("entries 必须是 JSON 对象")
+    if set(entries.keys()) != CODE_EXTRA_EXPECTED:
+        raise AssertionError(
+            "索引条目与 CODE_EXTRA 不一致：缺 %s；多 %s"
+            % (sorted(CODE_EXTRA_EXPECTED - set(entries)),
+               sorted(set(entries) - CODE_EXTRA_EXPECTED)))
+    if list(entries.keys()) != sorted(entries.keys()):
+        raise AssertionError("索引 entries 键未按字典序输出")
+    with _open_asset_zip("assets/server-code.zip") as z:
+        names = set(z.namelist())
+        for rel in sorted(CODE_EXTRA_EXPECTED):
+            if rel not in names:
+                raise AssertionError("server-code.zip 缺少索引列出的条目：%s" % rel)
+            meta = entries[rel]
+            if not isinstance(meta, dict) or set(meta.keys()) != {"size", "sha256"}:
+                raise AssertionError("%s 索引字段必须只有 size/sha256" % rel)
+            size = meta["size"]
+            sha = meta["sha256"]
+            if not isinstance(size, int) or isinstance(size, bool):
+                raise AssertionError("%s 索引 size 非整数：%r" % (rel, size))
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                raise AssertionError("%s 索引 sha256 非 64 位小写 hex：%r" % (rel, sha))
+            real_size = z.getinfo(rel).file_size
+            real_sha = zip_sha256(z, rel)
+            if size != real_size:
+                raise AssertionError("%s 索引 size 期望 %d，实际 %d"
+                                     % (rel, real_size, size))
+            if sha != real_sha:
+                raise AssertionError("%s 索引 sha256 期望 %s，实际 %s"
+                                     % (rel, real_sha, sha))
+    return "11 项 size/sha256 与 server-code.zip 实际字节一致"
+
+
+def check_apk_code_extra_index():
+    if not INDEX_JSON.is_file():
+        raise AssertionError("本地索引资产不存在：%s" % INDEX_JSON)
+    local = INDEX_JSON.read_bytes()
+    embedded = apk_asset("assets/code-extra-index.json")
+    if local != embedded:
+        raise AssertionError(
+            "APK 内 assets/code-extra-index.json 与本地不一致：本地 sha256=%s APK sha256=%s"
+            % (sha256_bytes(local)[:16], sha256_bytes(embedded)[:16]))
+    return "APK 内 code-extra-index.json 与 source 逐字节一致 (%s...)" \
+        % sha256_bytes(local)[:16]
+
+
+def check_payload_self_heal_contract():
+    src = PAYLOAD_JAVA.read_text(encoding="utf-8")
+    code = strip_java_comments(src)
+    if "code-extra-index.json" not in code:
+        raise AssertionError("Payload.java 未读取 code-extra-index.json 索引资产")
+    if 'MessageDigest.getInstance("SHA-256")' not in code:
+        raise AssertionError("Payload.java 缺少 SHA-256 流式校验")
+    if "repairExtrasIfNeeded" not in code:
+        raise AssertionError("Payload.java 缺少资源包校验修复方法 repairExtrasIfNeeded")
+    # 索引读取失败时必须有回退，不能静默跳过
+    repair_body = java_method_body(code, "repairExtrasIfNeeded")
+    for token in ("readIndex(", "unzip(", "Files.move(",
+                  "StandardCopyOption.REPLACE_EXISTING", "deleteTree(",
+                  "AppLog.e(", "AppLog.i(", "CODE_EXTRA"):
+        if token not in repair_body:
+            raise AssertionError("repairExtrasIfNeeded 缺少关键行为：%s" % token)
+    if not re.search(r"catch\s*\(\s*IOException", repair_body):
+        raise AssertionError("repairExtrasIfNeeded 未捕获索引读取失败并回退")
+    if not re.search(r"bad\.addAll\s*\(\s*new\s+TreeSet", repair_body):
+        raise AssertionError("repairExtrasIfNeeded 索引失败时未回退为 CODE_EXTRA 全量重写")
+    # sha 相同分支不能提前 return 跳过校验/修复
+    ensure_body = java_method_body(code, "ensureCode")
+    sm = re.search(r"sha\.equals\s*\(\s*old\s*\)", ensure_body)
+    if not sm:
+        raise AssertionError("ensureCode 找不到 sha.equals(old) 分支")
+    if_start = None
+    for im in re.finditer(r"\bif\s*\(", ensure_body[:sm.start()]):
+        if_start = im
+    if if_start is None:
+        raise AssertionError("sha.equals(old) 不在 if 条件内")
+    # if 条件里带 sha.equals(old) 的括号，花括号取该 if 条件结束后的第一个 {
+    open_idx = ensure_body.find("{", sm.end())
+    if open_idx < 0:
+        raise AssertionError("定位 sha.equals(old) 分支的代码块失败")
+    if_block, end_idx = _brace_block(ensure_body, open_idx)
+    repair_call = r"\b(?:repairExtrasIfNeeded|verifyAndRepairExtras)\s*\("
+    if re.search(repair_call, if_block):
+        after_ok = True
+    else:
+        if re.search(r"\breturn\b", if_block):
+            raise AssertionError(
+                "ensureCode 在 sha.equals(old) 分支提前 return，会跳过资源校验修复")
+        after = ensure_body[end_idx:]
+        if not re.search(repair_call, after):
+            raise AssertionError(
+                "ensureCode 在 sha 相同分支之后未无条件执行资源校验修复")
+        after_ok = True
+    if not after_ok:
+        raise AssertionError("ensureCode 自愈调用检查失败")
+    # 旧名残留清理
+    if LEGACY_TEXTLPATCH_NAME not in code:
+        raise AssertionError("Payload.java 未包含旧资源卷残留文件名 %s"
+                             % LEGACY_TEXTLPATCH_NAME)
+    cleanup_body = java_method_body(code, "cleanupLegacyResidue")
+    if ".delete()" not in cleanup_body or (
+            LEGACY_TEXTLPATCH_NAME not in cleanup_body
+            and "LEGACY_TEXTLPATCH_REL" not in cleanup_body):
+        raise AssertionError("Payload.java 缺少旧名残留文件的删除逻辑")
+    if "cleanupLegacyResidue(" not in repair_body:
+        raise AssertionError("repairExtrasIfNeeded 未调用旧名残留清理")
+    # 既有 zip-slip 防护与原子 move 约定保留
+    unzip_body = java_method_body(code, "unzip")
+    if "getCanonicalPath()" not in unzip_body or "越界" not in unzip_body:
+        raise AssertionError("Payload.unzip 丢失 zip-slip 越界防护")
+    return ("索引+sha256 校验、按需解包原子修复、索引失败全量兜底、"
+            "sha 相同不提前 return、旧名残留删除均在代码路径中")
+
+
+def check_admin_activity_repairs_after_fetch():
+    code = strip_java_comments(ADMIN_ACTIVITY_JAVA.read_text(encoding="utf-8"))
+    body = java_method_body(code, "startFetchResources")
+    run_m = re.search(r'callAttr\s*\(\s*"run"', body)
+    if not run_m:
+        raise AssertionError("AdminActivity.startFetchResources 找不到 callAttr(\"run\")")
+    # 找出包含 callAttr("run") 的最内层 try 块，确认修复调用在成功路径同一层
+    best = None
+    for tm in re.finditer(r"\btry\s*\{", body[:run_m.start()]):
+        open_idx = body.find("{", tm.start())
+        content, end_idx = _brace_block(body, open_idx)
+        if open_idx < run_m.start() < end_idx:
+            if best is None or open_idx > best[0]:
+                best = (open_idx, content)
+    if best is None:
+        raise AssertionError("callAttr(\"run\") 不在 try 块内")
+    content = best[1]
+    cm = re.search(r'callAttr\s*\(\s*"run"', content)
+    if not cm:
+        raise AssertionError("try 块内定位不到 callAttr(\"run\")")
+    tail = content[cm.end():]
+    pm = re.search(
+        r"Payload\s*\.\s*(?:repairExtrasIfNeeded|ensureCode)\s*\(", tail)
+    if not pm:
+        raise AssertionError(
+            "AdminActivity 在 fetch_resources.run 成功后未调用 Payload 资源校验修复入口")
+    after_call = tail[pm.start():]
+    if not re.search(r"\bcatch\b", after_call) or "AppLog.e" not in after_call:
+        raise AssertionError(
+            "AdminActivity 的修复调用缺少 catch/AppLog.e 兜底（不能影响成功提示）")
+    if "资源校验修复完成" not in tail:
+        raise AssertionError("AdminActivity 未在摘要/toast 中体现资源校验修复完成")
+    return "fetch_resources.run 成功后同线程调用 Payload 修复并 catch 记日志"
+
+
+def check_apk_freshness():
+    if not APK.is_file():
+        raise AssertionError("APK 不存在：%s" % APK)
+    apk_mtime = APK.stat().st_mtime_ns
+    required = [PAYLOAD_JAVA, ADMIN_ACTIVITY_JAVA, SERVER_SERVICE_JAVA,
+                MAKE_ASSETS, ROOT / "tools" / "verify_resource_manifest.py"]
+    newest_path = None
+    newest = -1
+    for path in required:
+        if not path.is_file():
+            raise AssertionError("新鲜度检查缺少源文件：%s" % path)
+        mt = path.stat().st_mtime_ns
+        if mt > newest:
+            newest, newest_path = mt, path
+    for root, dirs, files in os.walk(str(SERVER)):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for f in files:
+            if not f.endswith(".py"):
+                continue
+            p = Path(root) / f
+            mt = p.stat().st_mtime_ns
+            if mt > newest:
+                newest, newest_path = mt, p
+    if apk_mtime < newest:
+        raise AssertionError(
+            "APK 早于最新源码 mtime，疑似改了源码未重建：APK=%d < %s=%d"
+            % (apk_mtime, newest_path, newest))
+    return "APK mtime 不早于最新源码（%s）" % newest_path.name
+
+
+def check_apk_copy_consistent():
+    if not APK.is_file():
+        raise AssertionError("APK 不存在：%s" % APK)
+    if not APK_COPY.is_file():
+        return "异地副本不存在，仅校验构建产物"
+    h1 = sha256_file(APK)
+    h2 = sha256_file(APK_COPY)
+    if h1 != h2:
+        raise AssertionError(
+            ".tmp/relfix/app-debug.apk 与构建产物不一致：%s != %s" % (h2, h1))
+    return "APK 与 .tmp/relfix/app-debug.apk sha256 一致 (%s...)" % h1[:16]
+
+
+def check_build_clean_apk_contract():
+    src = BUILD_CLEAN_APK.read_text(encoding="utf-8")
+    if not re.search(r"MAKE_ASSETS", src) or "make_assets.py" not in src:
+        raise AssertionError("build_clean_apk.py 未先运行 make_assets.py")
+    if not re.search(r'"--offline"\s*,\s*"clean"\s*,\s*"assembleDebug"', src):
+        raise AssertionError("build_clean_apk.py 未执行 gradle --offline clean assembleDebug")
+    if not re.search(r"copy2\s*\(\s*APK\s*,\s*APK_COPY\s*\)", src):
+        raise AssertionError("build_clean_apk.py 未复制产物到 .tmp/relfix/app-debug.apk")
+    if ".tmp" not in src or "relfix" not in src:
+        raise AssertionError("build_clean_apk.py 未指向 .tmp/relfix")
+    return "先 make_assets 再 clean assembleDebug，并复制到 .tmp/relfix/app-debug.apk"
+
+
 CHECKS = [
     ("清单 resVison==190301", check_manifest_vison),
     ("清单 resUrl 为本地回环", check_manifest_url),
@@ -746,6 +1076,14 @@ CHECKS = [
     ("APK server-code.zip 条目白名单", check_code_zip_allowed_entries),
     ("APK server-code.zip 代码与仓库脱敏源码一致", check_code_zip_py_freshness),
     ("APK server-code.zip 全条目无敏感串", check_code_zip_no_banned_strings),
+    ("make_assets 索引生成契约", check_code_extra_index_contract),
+    ("code-extra-index.json 与 server-code.zip 字节一致", check_code_extra_index_asset),
+    ("APK 内 code-extra-index.json 与 source 同源", check_apk_code_extra_index),
+    ("Payload.java 资源包自愈行为契约", check_payload_self_heal_contract),
+    ("AdminActivity 拉取后调用自愈修复", check_admin_activity_repairs_after_fetch),
+    ("APK 新鲜度（不早于最新源码）", check_apk_freshness),
+    ("APK 与 .tmp/relfix 产物一致", check_apk_copy_consistent),
+    ("build_clean_apk.py 构建链路契约", check_build_clean_apk_contract),
 ]
 
 

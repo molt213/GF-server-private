@@ -19,16 +19,26 @@ server-code.zip 只有 server/ 下的 *.py，另加 CODE_EXTRA 白名单（热�
 灰域开关、5 个最新资源包及其客户端 resname 别名），只用于覆盖设备上已有的
 服务端代码/数据。资源包目录 android3060 不进 server.zip，由 CODE_EXTRA 精确放行。
 """
+import hashlib
 import json
 import os
 import sys
 import zipfile
+from pathlib import Path
 
 SRC = os.environ.get("GF_ASSETS_SRC") or r"D:\claude\gf\gfserver\server"
-ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                      "..", "app", "src", "main", "assets")
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+_ANDROID_SERVER_DIR = os.path.dirname(_TOOLS_DIR)
+ASSETS = os.path.join(_ANDROID_SERVER_DIR, "app", "src", "main", "assets")
 OUT = os.path.join(ASSETS, "server.zip")
 CODE_OUT = os.path.join(ASSETS, "server-code.zip")
+# 设备端 Payload.ensureCode 每次启动用它校验/修复 CODE_EXTRA 11 项。
+INDEX_NAME = "code-extra-index.json"
+ASSETS_ROOT = os.path.realpath(ASSETS)
+INDEX_OUT = os.path.join(ASSETS_ROOT, INDEX_NAME)
+if os.path.dirname(INDEX_OUT) != ASSETS_ROOT or INDEX_OUT != os.path.join(
+        ASSETS_ROOT, INDEX_NAME):
+    raise RuntimeError("索引输出路径非法：" + INDEX_OUT)
 
 # android3060 不在此处剪枝：server-code.zip 的 CODE_EXTRA 需要精确收录其中
 # 资源包；server.zip 由 want() 显式拒绝 android3060 下任何文件。
@@ -266,9 +276,55 @@ def build_zip(accept, out, label, generated=None):
     return n
 
 
+def build_code_extra_index():
+    """从已写好的 server-code.zip 回读 CODE_EXTRA 实际字节，生成校验索引。
+
+    索引必须覆盖全部 11 项；缺任何一项直接抛异常，让 make_assets 非 0 退出。
+    输出格式固定 {"entries":{"<相对路径>":{"size":整数,"sha256":"64位小写hex"},...}}，
+    键按字典序、UTF-8、LF 结尾；重复运行幂等重写同一份字节。
+    """
+    entries = {}
+    missing = []
+    with zipfile.ZipFile(CODE_OUT, "r") as z:
+        infos = {info.filename: info for info in z.infolist()}
+        for rel in sorted(CODE_EXTRA):
+            info = infos.get(rel)
+            if info is None:
+                missing.append(rel)
+                continue
+            h = hashlib.sha256()
+            size = 0
+            with z.open(info) as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+                    size += len(chunk)
+            entries[rel] = {"size": size, "sha256": h.hexdigest()}
+    if missing:
+        raise RuntimeError(
+            "server-code.zip 缺少 CODE_EXTRA 条目，拒绝生成索引：%s"
+            % ", ".join(missing))
+    if len(entries) != len(CODE_EXTRA):
+        raise RuntimeError(
+            "code-extra-index.json 条目数异常：期望 %d，实际 %d"
+            % (len(CODE_EXTRA), len(entries)))
+    # 外层键按字典序插入；内层保持 size、sha256 的固定顺序。
+    ordered = {rel: entries[rel] for rel in sorted(entries)}
+    text = json.dumps({"entries": ordered}, ensure_ascii=False,
+                      separators=(",", ":")) + "\n"
+    data = text.encode("utf-8")
+    root = Path(ASSETS).resolve()
+    target = (root / INDEX_NAME).resolve()
+    if target.parent != root or target.name != INDEX_NAME:
+        raise RuntimeError("索引输出路径越界：" + str(target))
+    target.write_bytes(data)
+    print("code-extra-index.json：%d 项，%d B" % (len(entries), len(data)))
+    print("输出", str(target))
+
+
 def main():
     build_zip(want, OUT, "server.zip", generated=GENERATED_FILES)
     build_zip(code_want, CODE_OUT, "server-code.zip")
+    build_code_extra_index()
     return 0
 
 
