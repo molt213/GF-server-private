@@ -1591,13 +1591,24 @@ def _cn_epoch(text):
 
 def _event_active_rows(now=None):
     """5123 里当前应下发的活动行：常驻行（permanent_type=1 且 id>=10001，
-    即 10001..10016）+ 当期未过期行（start<=now<end，北京时间口径）。"""
+    即 10001..10016）+ 当期未过期行（start<=now<end，北京时间口径），
+    并遵循 event_control 手动开关覆盖。"""
     ts = state.now() if now is None else int(now)
+    try:
+        import event_control
+    except Exception:
+        event_control = None
     out = []
     for r in _ev_5123_rows():
         try:
             rid = int(r.get("id"))
         except (TypeError, ValueError):
+            continue
+        ov = event_control.prize_override(rid) if event_control else None
+        if ov == "off":
+            continue
+        if ov == "on":
+            out.append(r)
             continue
         if str(r.get("permanent_type") or "0") == "1" and rid >= 10001:
             out.append(r)
@@ -1795,6 +1806,11 @@ def carnival(uid, req):
             rows.append({k: r[k] for k in r})
     except Exception:
         rows = []
+    try:
+        import event_control
+        rows = event_control.apply_carnival_rows(rows, now=state.now())
+    except Exception:
+        pass
     return {"carnival_info": rows, "carnival_list": rows, "list": rows}
 
 

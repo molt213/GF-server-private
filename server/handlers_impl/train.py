@@ -6,6 +6,7 @@ import random
 import fixcost
 import state
 
+from .common import _advance_gun_exp, _gun_max_hp, _adjust_gun_hp, _gun_growth_cap
 from .common import l1, stc, handler, _cache, _lock, _stc_objs, _stc_rows, _arg_int, _gun_row_by_id, _req_int, _fi_int, _ensure_plain_ack, _quest_tick, _game_config_int, STC_DIR, _gun_collect_add, _impulse_due, _new_gun_row, settle_impulse
 from .common import (_game_config_str, _item_num, _mi_int)
 from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
@@ -765,7 +766,7 @@ def gun_fix_guns(uid, req):
             total_part += cost[1]
             if if_quick:
                 g["fix_end_time"] = str(now)
-                g["life"] = str(FIX_LIFE_FULL)
+                g["life"] = str(_gun_max_hp(g))
             else:
                 dur = fixcost.fix_duration(gid, lvl, life, num)
                 if dur is None:
@@ -812,7 +813,7 @@ def _complete_fix(l1, slot, pay):
 
     def finish(g):
         g["fix_end_time"] = str(now)
-        g["life"] = str(FIX_LIFE_FULL)
+        g["life"] = str(_gun_max_hp(g))
 
     rows = _fix_rows(l1)
     hit = None
@@ -2704,6 +2705,8 @@ def equip_develop_multi(uid, req):
         quick = False
 
     def apply(d):
+        if min(per.values()) <= 0:
+            return {"why": "invalid-costs", "ids": [], "slots": [], "qrows": []}
         if num > EQUIP_BUILD_MULTI_MAX:
             return {"why": "multi-range:%d>%d"
                            % (num, EQUIP_BUILD_MULTI_MAX), "ids": [],
@@ -2724,15 +2727,11 @@ def equip_develop_multi(uid, req):
         # card_slots=True：客户端每个装备槽位有普通/重型两张卡（slotId
         # = 2n-1 / 2n），批量只能分配奇数，否则产物显示到「装备重型制造」
         # 卡上（2026-11-21 用户报的现象）。详见 _multi_slots 的 docstring。
-        slots = _multi_slots(d, start, num, max_slot, occupied, partial=True,
+        slots = _multi_slots(d, start, num, max_slot, occupied, partial=False,
                              card_slots=True)
         if slots is None:
             return {"why": "slot-range", "ids": [], "slots": [], "qrows": []}
-        # 空槽不足 num 时按实有空槽数制造（partial=True）：客户端 94922 在
-        # 两个分支汇合处**无条件**按 build_multi 本地扣四资源，整单拒绝
-        # 只会让玩家白扣。响应仍按 num 填满（多余项 equip_id=0），客户端
-        # 的 equip_ids 循环不会越界（上界是请求数）。所有扣费/埋点/契约都
-        # 按 made 算，不按名义 num。
+        # 全部槽位就绪后再按整批扣费，避免部分出货。
         made = len(slots)
         total = {k: v * made for k, v in per.items()}
         ok, why = _wallet_payable(d, total)
@@ -3365,16 +3364,10 @@ def _automission_settle(d, mid, number, team_ids):
     # 参战枪/妖精经验（基数 = 5039.experience；官方逐级公式未找到）
     per_gun = _mi_int(row, "experience") * batches
     for g in _automission_team_guns(d, team_ids):
-        try:
-            old = int(g.get("gun_exp") or 0)
-        except (TypeError, ValueError):
-            old = 0
-        new = old + per_gun
-        g["gun_exp"] = str(new)
-        g["gun_level"] = str(_gun_level_by_exp(new))
+        credited = _advance_gun_exp(g, per_gun)
         out["add_gun_exp"].append({
             "gun_with_user_id": int(g.get("id") or 0),
-            "gun_exp": int(per_gun),
+            "gun_exp": credited,
             "gun_life": int(g.get("life") or 0),
         })
     for f in _automission_team_fairies(d, team_ids):
@@ -3544,14 +3537,15 @@ def settle_fixes(l1):
     now = state.now()
     n = 0
     done = set()
+    active_repairs = {str(r.get("gun_with_user_id")) for r in _fix_rows(l1)}
     for g in l1.get("gun_with_user_info") or []:
         try:
             end = int(g.get("fix_end_time") or 0)
             life = int(g.get("life") or 0)
         except (TypeError, ValueError):
             continue
-        if end and end <= now and life < FIX_LIFE_FULL:
-            g["life"] = str(FIX_LIFE_FULL)
+        if end and end <= now and str(g.get("id")) in active_repairs:
+            g["life"] = str(_gun_max_hp(g))
             done.add(str(g.get("id")))
             n += 1
     if done:
@@ -3562,13 +3556,14 @@ def settle_fixes(l1):
 
 def _fixes_due(l1):
     now = state.now()
+    active_repairs = {str(r.get("gun_with_user_id")) for r in _fix_rows(l1)}
     for g in l1.get("gun_with_user_info") or []:
         try:
             end = int(g.get("fix_end_time") or 0)
             life = int(g.get("life") or 0)
         except (TypeError, ValueError):
             continue
-        if end and end <= now and life < FIX_LIFE_FULL:
+        if end and end <= now and str(g.get("id")) in active_repairs:
             return True
     return False
 

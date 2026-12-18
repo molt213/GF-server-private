@@ -1,0 +1,72 @@
+{
+ "banner": [
+  {
+   "id": 9001,
+   "pic": "banner_LetterV2025.jpg",
+   "type": 2,
+   "order": 0,
+   "delay": 5,
+   "start_time": 1700000000,
+   "end_time": 2000000000,
+   "extra": "",
+   "iftimelimit": false
+  },
+  {
+   "id": 9002,
+   "pic": "banner_Wedding2025.jpg",
+   "type": 2,
+   "order": 1,
+   "delay": 5,
+   "start_time": 1700000000,
+   "end_time": 2000000000,
+   "extra": "",
+   "iftimelimit": false
+  },
+  {
+   "id": 9003,
+   "pic": "banner_AnniversaryV2025.jpg",
+   "type": 2,
+   "order": 2,
+   "delay": 5,
+   "start_time": 1700000000,
+   "end_time": 2000000000,
+   "extra": "",
+   "iftimelimit": false
+  },
+  {
+   "id": 9004,
+   "pic": "banner_LostWorldV2024.jpg",
+   "type": 2,
+   "order": 3,
+   "delay": 5,
+   "start_time": 1700000000,
+   "end_time": 2000000000,
+   "extra": "",
+   "iftimelimit": false
+  },
+  {
+   "id": 9005,
+   "pic": "banner_WitchV2024.jpg",
+   "type": 2,
+   "order": 4,
+   "delay": 5,
+   "start_time": 1700000000,
+   "end_time": 2000000000,
+   "extra": "",
+   "iftimelimit": false
+  },
+  {
+   "id": 9006,
+   "pic": "banner_Christmas2024.jpg",
+   "type": 2,
+   "order": 5,
+   "delay": 5,
+   "start_time": 1700000000,
+   "end_time": 2000000000,
+   "extra": "",
+   "iftimelimit": false
+  }
+ ],
+ "spot": [],
+ "_note": "主界面小电视横幅：6张官方1873x596原图轮播 + 动态置顶当前自选采购池横幅（bannerAndSpot 热加载）。"
+}

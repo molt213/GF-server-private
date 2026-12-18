@@ -926,27 +926,81 @@ def _gun_collect_add(d, gun_id):
     return True
 
 
+def _gun_max_hp(gun):
+    import fixcost
+    value = fixcost.max_life(_mi_int(gun, "gun_id"), _mi_int(gun, "gun_level", 1),
+                             _mi_int(gun, "number", 1))
+    return value or max(1, _mi_int(gun, "life", 1))
+
+
+def _adjust_gun_hp(gun, old_max):
+    # Preserve missing HP when the level, link count or model changes.
+    hp = _mi_int(gun, "life")
+    new_max = _gun_max_hp(gun)
+    if hp > 0:
+        gun["life"] = str(max(1, new_max - max(0, old_max - hp)))
+
+
+def _gun_growth_cap(gun, key):
+    """Cap on enhancement points above base, without equipment or affection."""
+    import math
+    r = _gun_5005(_mi_int(gun, "gun_id"))
+    if not r:
+        return _mi_int(gun, key)
+    lv = _mi_int(gun, "gun_level", 1)
+    col = {"pow":21, "rate":22, "hit":24, "dodge":25}[key]
+    stat = "power" if key == "pow" else key
+    growth = _game_config_str(stat + "_grow" + ("_after100" if lv > 100 else ""))
+    slope, scale, denom, intercept = map(float, growth.split(","))
+    coeff = next(float(t["basic_attribute_" + key]) for t in stc("gun_type_info")
+                 if int(t["id"]) == int(r[9]))
+    return max(0, math.ceil(((lv - 1) * slope + intercept) * coeff * float(r[col])
+                            * float(r[30]) / scale / denom - 1e-9))
+
+
+def _advance_gun_exp(gun, gained):
+    """Apply actual XP credit once, respecting MOD caps without trimming legacy XP."""
+    from .battle_settle import _gun_level_by_exp, _gun_level_cap
+    old = _mi_int(gun, "gun_exp")
+    prev = _mi_int(gun, "gun_level", 1)
+    tier = min(3, max(0, _mi_int(gun, "if_modification")))
+    caps = [int(v) for v in _game_config_str("max_gun_exp").split(",")]
+    cap_lv = _gun_level_cap(gun)
+    credited = max(0, min(int(gained), caps[tier] - old))
+    if credited <= 0 or prev >= cap_lv:
+        return 0
+    total = old + credited
+    lv = max(prev, min(cap_lv, _gun_level_by_exp(total)))
+    gun["gun_exp"] = str(total)
+    if prev < lv:
+        old_max = _gun_max_hp(gun)
+        gun["gun_level"] = str(lv)
+        _adjust_gun_hp(gun, old_max)
+    return credited
+
+
 def _new_gun_row(d, gun_id):
     """5005 → 新枪行（Lv1 基础值）。列：r[9]=type r[10]=rank r[11]=建造秒
     r[12]=baseammo r[13]=basemre r[20..25]=life/pow/rate/speed/hit/dodge。"""
     g = _gun_5005(gun_id)
+    life = _gun_max_hp({"gun_id": gun_id, "gun_level": 1, "number": 1, "life": 100})
     uid = str(state.ui(d).get("id") or "")
     return {
         "id": state.next_id(d, "gun_with_user_info"),
         "user_id": uid, "gun_id": str(gun_id),
         "gun_exp": "0", "gun_level": "1", "team_id": "0",
         "if_modification": "0", "location": "0", "position": "0",
-        "life": str(g[20]) if g else "100",
+        "life": str(life),
         "ammo": str(g[12]) if g else "10",
         "mre": str(g[13]) if g else "10",
-        "pow": str(g[21]) if g else "20",
-        "hit": str(g[24]) if g else "20",
-        "dodge": str(g[25]) if g else "20",
-        "rate": str(g[22]) if g else "20",
+        "pow": "0",
+        "hit": "0",
+        "dodge": "0",
+        "rate": "0",
         "skill1": "1", "skill2": "0", "fix_end_time": "0",
         "is_locked": "0", "number": "1",
         "equip1": "0", "equip2": "0", "equip3": "0", "equip4": "0",
-        "favor": "0", "max_favor": "1000000", "favor_toplimit": "1000000",
+        "favor": "500000", "max_favor": "1000000", "favor_toplimit": "1000000",
         "soul_bond": "0", "skin": "0", "can_click": "0",
         "soul_bond_time": "0", "special_effect": "0", "is_collect": "0",
     }

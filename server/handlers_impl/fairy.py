@@ -517,7 +517,7 @@ def fairy_develop(uid, req):
     slot = max(1, slot if slot is not None else 1)
     multi = max(1, multi if multi is not None else 1)
     bad = (None in (mp, ammo, mre, part, level, heavy)
-           or min(mp, ammo, mre, part) < 0 or level < 0 or heavy < 0)
+           or min(mp, ammo, mre, part) <= 0 or level < 0 or heavy < 0)
     if bad:
         state.log_note("Fairy/develop 非法请求，整单拒绝 mp=%r ammo=%r mre=%r "
                        "part=%r level=%r heavy=%r"

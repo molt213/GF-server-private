@@ -2055,61 +2055,216 @@ def gun_set_collect(uid, req):
     return []
 
 
+
+def _wish_rates(d,row,cfg,misses):
+    """本地概率模型，单位万分之一。历史样本 6/22/28 次对应 49/182/232。"""
+    from . import index
+    event,cost,pity,limit=cfg
+    target=str(row["wish_gun"])
+    known=next((int(r["wish_gun_probability"]) for r in reversed(d["wish_gun_with_user_info"])
+                if r is not row and str(r.get("wish_gun"))==target
+                and int(r.get("wish_gun_probability") or 0)>0),0)
+    if not known:
+        known=max(1,round(10000*index.roll_gun(**cost,costs=cost,rate_target=int(target))))
+    params=dict(k.split(":",1) for k in event["condition"].split(";") if ":" in k)
+    pos=params["gun_pool"].split(",").index(target)
+    weights=params.get("rank_weight_add_num","").split(",")
+    weight=int(weights[pos]) if pos<len(weights) and weights[pos].isdigit() else 0
+    # 1200 档按三组样本拟合，其他档按活动权重同比例估算。
+    extra=max(0,misses)*83*weight//12000
+    if misses+1>=pity:
+        extra=10000-known
+    row["wish_gun_probability"]=str(known)
+    row["wish_gun_probability_add"]=str(min(10000-known,extra))
+    return known+int(row["wish_gun_probability_add"])
+
+
+def prepare_wish_login(text,now):
+    """Expose active personal events before the client builds its factory cache."""
+    d=json.loads(text)
+    events=d.get("event_info") or {}
+    rows=d.get("wish_gun_with_user_info")
+    if rows is None:
+        rows=d["wish_gun_with_user_info"]=[]
+    if not isinstance(rows,list):
+        return text
+    changed=False
+    for event in (events.values() if isinstance(events,dict) else events):
+        if not isinstance(event,dict) or event.get("code")!="wishGunDevelop":
+            continue
+        eid=str(event.get("id") or "")
+        if not eid:
+            continue
+        if not _fi_int(event.get("start_time"),0)<=now<=_fi_int(event.get("end_time"),0):
+            continue
+        saved=_wish_row(d,eid)
+        if saved:
+            target=str(saved.get("wish_gun") or "")
+            cfg=_wish_config(d,eid,target)
+            if cfg:
+                _wish_rates(d,saved,cfg,_wish_counts(saved.get("wish_gun_count")).get(target,0))
+                changed=True
+            continue
+        rows.append(dict(id=state.next_id(d,"wish_gun_with_user_info"),
+                         event_id=eid,user_id=str(d["user_info"]["id"]),
+                         start_time=str(event["start_time"]),end_time=str(event["end_time"]),
+                         wish_gun="0",wish_gun_count="",wish_gun_num="",
+                         wish_gun_probability="0",wish_gun_probability_add="0"))
+        changed=True
+    return json.dumps(d,ensure_ascii=False) if changed else text
+
+
+def _wish_config(d, eid, target):
+    from .common import _stc_zip_rows
+    events = d.get("event_info") or {}
+    event = events.get(eid) if isinstance(events, dict) else next(
+        (r for r in events if str(r.get("id")) == eid), None)
+    if not event or event.get("code") != "wishGunDevelop":
+        return
+    now = state.now()
+    if not int(event.get("start_time") or 0) <= now <= int(event.get("end_time") or 0):
+        return
+    cfg = dict(x.split(":", 1) for x in event["condition"].split(";") if ":" in x)
+    pool = cfg.get("gun_pool", "").split(",")
+    if target not in pool or not target.isdecimal() or not int(target):
+        return
+    gun = next((r for r in _stc_rows("5005") if str(r[0]) == target), None)
+    if not gun:
+        return
+    formula = next((r for r in _stc_zip_rows("5068")
+                    if str(r["develop_type"]) == cfg.get("develop_type")
+                    and str(r["type"]) == str(gun[9])), None)
+    limits = cfg.get("wish_griffin_num", "").split(",")
+    pos = pool.index(target)
+    if not formula or pos >= len(limits) or not limits[pos].isdigit() or not int(limits[pos]):
+        return
+    cost = {k:int(formula[k]) for k in ("mp","ammo","mre","part")}
+    if min(cost.values()) > 0:
+        return event, cost, int(limits[pos]), int(cfg["wish_gun_num"])
+
+
+def _wish_counts(raw):
+    return {k:int(v) for item in (raw or "").split(",") if ":" in item
+            for k,v in [item.split(":",1)] if k.isdigit() and v.isdigit()}
+
+
+def _wish_row(d, eid):
+    return next((r for r in d.get("wish_gun_with_user_info") or []
+                 if str(r.get("event_id")) == eid), None)
+
+
 @handler("Gun/setWishGun")
 def gun_set_wish_gun(uid, req):
-    """许愿建造活动：选定期望人形（GunSetWishGunUrl）。
+    eid, target = (str(req.get(k) or "") for k in ("event_id","gun_id"))
+    def select(d):
+        cfg = _wish_config(d, eid, target)
+        if not cfg:
+            return {}
+        event, _, _, limit = cfg
+        row = _wish_row(d, eid)
+        if not row:
+            row = dict(id=state.next_id(d,"wish_gun_with_user_info"),
+                       event_id=eid, user_id=str(state.ui(d)["id"]),
+                       start_time=str(event["start_time"]), end_time=str(event["end_time"]),
+                       wish_gun_probability="0",wish_gun_probability_add="0",
+                       wish_gun_count="",wish_gun_num="")
+            d.setdefault("wish_gun_with_user_info", []).append(row)
+        if _wish_counts(row.get("wish_gun_num")).get(target,0) >= limit:
+            return {}
+        row["wish_gun"] = target
+        _wish_rates(d,row,cfg,_wish_counts(row.get("wish_gun_count")).get(target,0))
+        return row
+    row = state.mutate(select, "Gun/setWishGun event="+eid)
+    return {k:int(row.get(k) or 0) for k in ("wish_gun_probability","wish_gun_probability_add")}
 
-    信封：**json** —— SuccessJsonHandleData（meta 95798 / VA 0x262e4b8）。
-    请求键（Request meta 95797 / VA 0x262e2d0，keyscan 实证）：
-    `event_id`(0x262e378)、`gun_id`(0x262e3c4)。
-    响应键（keyscan 实证两次 get_Item）：`wish_gun_probability`
-    (0x262e5d8)、`wish_gun_probability_add`(0x262e60c)。
 
-    L1 `wish_gun_with_user_info`（实测 24 行）每行含 event_id / wish_gun /
-    wish_gun_probability / wish_gun_probability_add / wish_gun_count /
-    wish_gun_num —— **没有 gun_id 列**，选定的人形存在 `wish_gun` 里
-    （实测值如 "349"/"112"）。故按 event_id 匹配行、把 gun_id 写进
-    wish_gun，再回填该行现成的两个概率值。
-
-    活动行不存在时回 0/0 并留痕（不凭空造行：概率来自客户端活动配置，
-    服务端没有该表）。
-    """
+@handler("Gun/wishGunDevelop")
+def gun_wish_gun_develop(uid, req):
+    from . import index, factory, common
     eid = str(req.get("event_id") or "")
-    gid = str(req.get("gun_id") or "")
-    prob = {"wish_gun_probability": 0, "wish_gun_probability_add": 0}
+    slots = req.get("build_slots")
+    quick = str(req.get("if_quick",0)) == "1"
+    def reject(reason):
+        state.log_note("Gun/wishGunDevelop refused: "+reason)
+        return {"_wish_error":reason}
+    if (not isinstance(slots,list) or not slots or any(type(s) is not int or s<1 for s in slots)
+            or len(set(slots))!=len(slots) or str(req.get("if_quick",0)) not in ("0","1")):
+        return reject("slots")
+    def build(d):
+        row = _wish_row(d,eid)
+        target = str((row or {}).get("wish_gun") or "")
+        cfg = _wish_config(d,eid,target)
+        if not cfg:
+            return reject("event or selection")
+        _, cost, pity, limit = cfg
+        n = len(slots)
+        u = state.ui(d)
+        busy = {str(a.get("build_slot") or a.get("slot")) for a in d.get("develop_act_info") or []}
+        busy.update(d.get("_build_pending") or {})
+        if max(slots)>int(u["max_build_slot"]) or any(str(s) in busy for s in slots):
+            return reject("busy")
+        if quick and len(d.get("gun_with_user_info",[]))+n>int(u["maxgun"]):
+            return reject("capacity")
+        total = {k:v*n for k,v in cost.items()}
+        if not factory._wallet_payable(d,total)[0] or _item_num(d,1)<n or (quick and _item_num(d,3)<n):
+            return reject("funds")
+        counts, wins = (_wish_counts(row.get(k)) for k in ("wish_gun_count","wish_gun_num"))
+        if wins.get(target,0)>=limit:
+            return reject("limit")
+        result = []
+        import random
+        for slot in slots:
+            eligible = wins.get(target,0)<limit
+            hit=False
+            if eligible:
+                rate=_wish_rates(d,row,cfg,counts.get(target,0))
+                hit=random.randrange(10000)<rate
+                counts[target]=counts.get(target,0)+1
+            if hit:
+                gid=int(target)
+            else:
+                # 目标已独立抽取，普通池不能再次命中同一目标。
+                for _ in range(64):
+                    gid=index.roll_gun(**cost,costs=cost.copy())
+                    if int(gid)!=int(target):
+                        break
+                else:
+                    return reject("pool")
+            if hit:
+                wins[target] = wins.get(target,0)+1
+                counts[target] = 0
+            result.append(dict(slot=slot,gun_id=int(gid),wish_gun=int(target) if hit else 0,
+                               gun_with_user_id=0))
+        if any(not r["gun_id"] for r in result):
+            return reject("pool")
+        state.add_wallet(d,**{k:-v for k,v in total.items()})
+        state.add_item(d,1,-n)
+        if quick:
+            state.add_item(d,3,-n)
+        for r in result:
+            gid, slot = r["gun_id"], str(r["slot"])
+            if quick:
+                gun = common._new_gun_row(d,gid)
+                d.setdefault("gun_with_user_info",[]).append(gun)
+                factory._gun_collect_add(d,gid)
+                r["gun_with_user_id"] = int(gun["id"])
+            else:
+                d.setdefault("_build_pending",{})[slot] = str(gid)
+                d.setdefault("develop_act_info",[]).append(dict(
+                    id=state.next_id(d,"develop_act_info"),develop_type="0",item_type="0",
+                    build_slot=slot,start_time=str(state.now()),gun_id=str(gid),
+                    wish_gun=str(r["wish_gun"]),is_produce=False))
+        for key, values in (("wish_gun_count",counts),("wish_gun_num",wins)):
+            row[key] = ",".join(f"{k}:{v}" for k,v in values.items())
+        _quest_tick(d,"develop_gun","develop_all",n=n)
+        _wish_rates(d,row,cfg,counts.get(target,0))
+        info = {k:str(row[k]) for k in ("wish_gun","wish_gun_probability",
+                "wish_gun_probability_add","wish_gun_count","wish_gun_num")}
+        # 快速制造必须绕过客户端的活动对象回写，概率进度由登录和选定目标同步。
+        return {"develop_result":result,"wish_gun_with_user":None if quick else info}
+    return state.mutate(build,"Gun/wishGunDevelop event="+eid)
 
-    def apply(d):
-        rows = d.get("wish_gun_with_user_info")
-        if not isinstance(rows, list):
-            return None
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            if str(r.get("event_id") or "") != eid:
-                continue
-            if gid:
-                r["wish_gun"] = gid
-            try:
-                prob["wish_gun_probability"] = int(
-                    r.get("wish_gun_probability") or 0)
-            except (TypeError, ValueError):
-                pass
-            try:
-                prob["wish_gun_probability_add"] = int(
-                    r.get("wish_gun_probability_add") or 0)
-            except (TypeError, ValueError):
-                pass
-            return str(r.get("wish_gun") or 0)
-        return None
 
-    res = state.mutate(apply, "Gun/setWishGun event=%s gun=%s" % (eid, gid))
-    if res is None:
-        state.log_note("Gun/setWishGun 无活动行 event=%s gun=%s → 回 0/0"
-                       % (eid, gid))
-    else:
-        state.log_note("Gun/setWishGun event=%s -> wish_gun=%s prob=%s"
-                       % (eid, res, prob))
-    return prob
 
 
 @handler("Gun/supplyGun")
@@ -2149,111 +2304,6 @@ def gun_tag_like(uid, req):
     return []
 
 
-@handler("Gun/wishGunDevelop")
-def gun_wish_gun_develop(uid, req):
-    """许愿建造（GunWishGunDevelUrl）。
-
-    信封：**json** —— SuccessJsonHandleData（meta 95802 / VA 0x237de90，
-    size=0x128c，已完整反汇编）。
-
-    请求键（Request meta 95801 / VA 0x237dad8，keyscan + 反汇编双证）：
-      · `event_id`(0x237db98)：0x237dba0 `ldr w21,[x19,#0x38]` 取值后
-        JsonWriter::Write(0x5c30ef4)；
-      · `build_slots`(0x237dbe4)：0x237dc00 WriteArrayStart，0x237dcec
-        逐项 Write(槽号 int)，0x237dd60 WriteArrayEnd；
-      · `if_quick`(0x237dd88)：0x237dd90 `ldr w21,[x19,#0x44]` 后 Write。
-
-    响应键（keyscan 实证）：
-      · `develop_result`(0x237df54) —— **数组**：0x237e784
-        JsonData::get_Item(Int32) 逐项 → 0x237e7b4 DevelopAction::.ctor，
-        元素内读 `gun_id`(0x237e7d8)、`slot`(0x237e820)、
-        `wish_gun`(0x237e858)；
-      · `wish_gun_with_user`(0x237dfa0) —— **对象**：元素内读
-        `wish_gun`(0x237e0ac)、`wish_gun_probability`(0x237e110)、
-        `wish_gun_probability_add`(0x237e164)、`wish_gun_count`(0x237e1b8)、
-        `wish_gun_num`(0x237e270)；后两个是 "槽:数,槽:数" 串，客户端
-        Split(',')→Split(':')→Int32::Parse 建字典，且**空串项会被
-        op_Equality 跳过**（0x237e338），所以无值时给 "" 安全；
-      · 0x237e92c 的 `special_develop_quickInput` 是**本地 game_config 键**
-        （Data::GetInt），不是响应键。
-
-    注意：契约把 `gun_id`/`slot` 列为顶层 requiredKeys，反汇编实证它们是
-    `develop_result[i]` 的键（顶层只取 develop_result 与 wish_gun_with_user）。
-
-    两处**反汇编实证的**响应形状约束（2026-11-19 复核，此前实现踩了两条）：
-      · `develop_result` 的条数必须等于**请求的槽数**，不能恒回空数组：
-        0x237e73c `ldr w8,[x25,#0x40]` / 0x237e740 `cmp w8,#0` / 0x237e744
-        `b.le 0x237e990`（跳过），循环尾 0x237e8f8 `ldr w8,[x8,#0x40]` /
-        0x237e8fc `cmp w21,w8` / 0x237e900 `b.lt 0x237e778` —— 上界是 this
-        （`RequestWishGunDevel`，0x237debc `mov x25,x0`）的槽数字段，**不是**
-        响应数组的 Count；0x237e9c4 `msub w1,w19,w22,w24` 也用它做
-        「槽数 × special_develop_quickInput」扣快速建造券，可交叉印证。
-        第二段循环 0x237e9d4-0x237ea08 同样 `get_Item(i)` 按同一上界遍历，
-        且元素内再读 gun_with_user_id(0x237ea1c) / gun_id(0x237ea9c) /
-        wish_gun(0x237eb5c)。
-        循环体 0x237e784 `bl 0x5c2e1b8` = `JsonData::get_Item(int)`，
-        越界即抛 ArgumentOutOfRangeException（本服 crashlog.txt:162-163
-        实证同一条 List`1.get_Item → JsonData.get_Item 栈）。故空数组 +
-        非空 build_slots = 必崩。
-      · `wish_gun_with_user` 无活动行时必须回 **null**，不能回 `{}`：
-        0x237dfe8 `cbz x22,#0x237e718` 只对 null 跳过解析；`{}` 会继续
-        0x237e0ac `get_Item('wish_gun')` → 0x237e0b4 `cbnz x23` /
-        0x237e0b8 `bl 0x1d37280`（空引用抛出桩）→ NRE。
-
-    本实现：`wish_gun_with_user` 按 event_id 从 L1
-    `wish_gun_with_user_info` 回填（该行 schema 与响应元素一一对应，实测
-    24 行；无匹配行回 None）；`develop_result` 按 build_slots 逐槽回
-    **结构占位**（gun_id/gun_with_user_id/wish_gun 全 0 = 「本次未出货」）
-    ——许愿建造的出货逻辑（星级档由哪个字段决定、保底概率、扣券口径）
-    无证据，不编造具体产物，也不改 L1。契约未实证，实机验证后再定形。
-    """
-    eid = str(req.get("event_id") or "")
-    slots = req.get("build_slots")
-    if not isinstance(slots, list):
-        slots = []
-    info = None
-    d = state.load()
-    rows = d.get("wish_gun_with_user_info")
-    if isinstance(rows, list):
-        for r in rows:
-            if isinstance(r, dict) and str(r.get("event_id") or "") == eid:
-                info = {
-                    "wish_gun": str(r.get("wish_gun") or 0),
-                    "wish_gun_probability":
-                        str(r.get("wish_gun_probability") or 0),
-                    "wish_gun_probability_add":
-                        str(r.get("wish_gun_probability_add") or 0),
-                    "wish_gun_count": str(r.get("wish_gun_count") or ""),
-                    "wish_gun_num": str(r.get("wish_gun_num") or ""),
-                }
-                break
-    # 条数与请求槽数对齐（见 docstring 0x237e740 / 0x237e8f8），否则
-    # 客户端 get_Item(i) 越界抛 ArgumentOutOfRangeException
-    # （本服 crashlog.txt:162-163 有 List`1.get_Item → JsonData.get_Item
-    # (Int32) 的同栈实证）。
-    # 元素键必须齐全：两段循环分别读
-    #   · 第一段（0x237e784 起）：gun_id(0x237e7d8) / slot(0x237e820) /
-    #     wish_gun(0x237e858)，每个 get_Item 后紧跟 cbnz+抛出桩
-    #     （0x237e7e0 / 0x237e82c / 0x237e864）→ 缺键即 NRE；
-    #   · 第二段（0x237e9fc 起）：gun_with_user_id(0x237ea1c) / gun_id
-    #     (0x237ea9c) / wish_gun(0x237eb5c)，同样每个都有 cbnz+抛出桩
-    #     （0x237ea34 / 0x237eaa8 / 0x237eb64）。
-    # 0 = 未出货占位（契约未实证，实机验证后再定形）。
-    result = []
-    for i, s in enumerate(slots):
-        try:
-            slot = int(s)
-        except (TypeError, ValueError):
-            slot = i + 1
-        result.append({"gun_id": 0, "slot": slot, "wish_gun": 0,
-                       "gun_with_user_id": 0})
-    if info is None:
-        state.log_note("Gun/wishGunDevelop 无活动行 event=%s → "
-                       "wish_gun_with_user 回 null" % (eid,))
-    state.log_note("Gun/wishGunDevelop event=%s slots=%r quick=%r"
-                   "（出货未定形，develop_result 回 %d 条占位）"
-                   % (eid, slots, req.get("if_quick"), len(result)))
-    return {"develop_result": result, "wish_gun_with_user": info}
 
 
 # ---- 铁血（sangvis）升级曲线：stc 5105 --------------------------------------
