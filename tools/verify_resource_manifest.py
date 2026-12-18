@@ -51,6 +51,11 @@ ADMIN_ACTIVITY_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
                        / "com" / "gfserver" / "phone" / "AdminActivity.java")
 SERVER_SERVICE_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
                        / "com" / "gfserver" / "phone" / "ServerService.java")
+JAVA_DIR = (ROOT / "android-server" / "app" / "src" / "main" / "java"
+            / "com" / "gfserver" / "phone")
+PY_DIR = ROOT / "android-server" / "app" / "src" / "main" / "python"
+ANDROID_MANIFEST = ROOT / "android-server" / "app" / "src" / "main" / "AndroidManifest.xml"
+BUILD_GRADLE = ROOT / "android-server" / "app" / "build.gradle"
 INDEX_JSON = ASSETS_DIR / "code-extra-index.json"
 BUILD_CLEAN_APK = ROOT / "tools" / "build_clean_apk.py"
 LEGACY_TEXTLPATCH_NAME = "00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab"
@@ -1524,7 +1529,14 @@ def check_apk_freshness():
     apk_mtime = APK.stat().st_mtime_ns
     required = [PAYLOAD_JAVA, ADMIN_ACTIVITY_JAVA, SERVER_SERVICE_JAVA,
                 MAKE_ASSETS, ROOT / "tools" / "verify_resource_manifest.py",
-                AUDIO_DAT, AUDIO_INDEX, ROOT / "tools" / "regen_audio_dat.py"]
+                AUDIO_DAT, AUDIO_INDEX, ROOT / "tools" / "regen_audio_dat.py",
+                # 2026-12-18 内置更新器：这些源码改了必须重打 APK
+                JAVA_DIR / "UpdateApkProvider.java",
+                JAVA_DIR / "SelfUpdate.java",
+                PY_DIR / "self_update.py",
+                ANDROID_MANIFEST, BUILD_GRADLE,
+                ROOT / "tools" / "gen_latest_json.py",
+                ROOT / "tools" / "verify_self_update.py"]
     newest_path = None
     newest = -1
     for path in required:

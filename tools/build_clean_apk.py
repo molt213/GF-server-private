@@ -26,9 +26,13 @@ VERIFY = ROOT / "tools" / "verify_resource_manifest.py"
 APK = (ANDROID_SERVER / "app" / "build" / "outputs" / "apk"
        / "debug" / "app-debug.apk")
 APK_COPY = ROOT / ".tmp" / "relfix" / "app-debug.apk"
+PY_SRC = ANDROID_SERVER / "app" / "src" / "main" / "python"
 
 
 def main():
+    # Chaquopy 会把 python 源目录整个打进 APK：py_compile / 直接 import 留下的
+    # __pycache__/*.pyc 必须先清掉，否则重建出的 APK 会触发载荷清洁检查失败。
+    shutil.rmtree(PY_SRC / "__pycache__", ignore_errors=True)
     # 1) 从仓库 server/ 生成干净 assets。显式指定源目录，避免外部残留 env。
     env = os.environ.copy()
     env["GF_ASSETS_SRC"] = str(SERVER)
