@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import traceback
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HANDLERS_PY = os.path.join(ROOT, "server", "handlers.py")
@@ -2821,6 +2822,319 @@ def t_quest_ensure_period_cross_week_reset():
         cmod.state = saved_state
 
 
+# ------------------------------------------------------------------ 制造、商城和人形成长
+
+def _player():
+    """仅在内存中操作。保留实际钱包、道具和任务记账逻辑。"""
+    return {"user_info": dict(id="42", max_equip_build_slot="3",
+                              mp="5000", ammo="5000", mre="5000", part="5000"),
+            "item_with_user_info": [{"item_id": str(i), "number": "5"}
+                                    for i in (2, 3, 9)]}
+
+
+def _memory_player(d):
+    import state
+    return patch.multiple(state, load=lambda: d, mutate=lambda fn, note="": fn(d),
+                          log_note=lambda msg: None)
+
+
+def t_equip_partial_accounting():
+    """3 个槽里妖精占一个，请求 5 件时只滚 2 次单件配方，回包仍须有 5 项。"""
+    from handlers_impl import train, common
+    per = dict(mp=10, ammo=20, mre=30, part=0)
+    for quick in (0, 1):
+        d = _player()
+        d["_fairy_build_pending"] = {"3": "21"}
+        with _memory_player(d), patch.object(train, "roll_equip_id", return_value=1) as roll:
+            resp = handlers.equip_develop_multi("42", dict(per, build_multi=5, build_quick=quick))
+            eq([c.kwargs["costs"] for c in roll.call_args_list], [per, per])
+            for k, v in per.items():
+                eq(d["explore_info"][k], str(5000 - 2 * v))
+                eq(d["user_info"][k], d["explore_info"][k])
+            eq(common._item_num(d, 2), 3)
+            eq(common._item_num(d, 3), 5 - 2 * quick)
+            eq(d["quest_progress"]["daily"]["develop_equip"], 2)
+            if quick:
+                eq(len(d["equip_with_user_info"]), 2)
+                eq([bool(r.get("equip_with_user")) for r in resp], [True, True, False, False, False])
+                eq(d["_equip_build_pending"], {})
+            else:
+                eq([r["slot"] for r in resp["equip_ids"]], [1, 5, 0, 0, 0])
+                eq(len(resp["equip_with_user_add_list"]), 2)
+                handlers.equip_develop_multi("42", dict(per, build_multi=2))
+                eq(common._item_num(d, 2), 3, "无空槽不得扣费")
+                eq(roll.call_count, 2)
+
+
+def t_fairy_zero_cost_component():
+    """妖精合法配方可含零值，负值及槽不足时整单拒绝。"""
+    from handlers_impl import fairy, common
+    d = _player()
+    req = dict(mp=10, ammo=20, mre=30, part=0)
+    with _memory_player(d), patch.object(fairy, "roll_fairy_id", return_value=1) as roll:
+        handlers.fairy_develop("42", dict(req, part=-1))
+        handlers.fairy_develop("42", dict(req, build_multi=4))
+        eq(roll.call_count, 0)
+        handlers.fairy_develop("42", req)
+        eq(roll.call_count, 1)
+        eq(common._item_num(d, 2), 4)
+        eq(d["user_info"]["mp"], "4990")
+
+
+def t_mall_no_test_offer():
+    """即使旧客户端仍缓存测试商品，两条购买路径也不能扣钻发卡。"""
+    from handlers_impl import shop
+    import event_control
+    d = _player()
+    goods = [{"id": "24", "type": "1", "item_ids": "2-1", "gemprice": "10"}]
+    with patch.multiple(shop, ui=lambda: d["user_info"], l1=lambda: d,
+                        stc=lambda name: goods, max_cost_list=lambda: [],
+                        _bp_pt_view=lambda data: {}), \
+            patch.multiple(event_control, active_shop_rows=lambda: [],
+                           active_shop_row_by_id=lambda mid: None), \
+            patch.object(shop.state, "mutate", side_effect=AssertionError("测试商品触发写盘")):
+        rows = handlers.mall_static_tables("42", {})["mall_list"]
+        eq([r["id"] for r in rows.values()], ["24"])
+        for buy in (handlers.mall_gem_to_giftbag, handlers.mall_gem_to_item):
+            eq(buy("42", {"mall_id": 980043})["status"], 0)
+
+
+def t_gun_exp_fallback():
+    """四档配置缺失、空段、坏值、短表均保持档位，经验表也缺时仍可结算。"""
+    from handlers_impl import common, factory
+    rows = [dict(lv=i, exp=10) for i in range(1, 120)]
+    for tier, level in enumerate((100, 110, 115, 120)):
+        for config in ("", "bad", "0", ",".join(["10"] * tier),
+                       ",".join(["10"] * tier + ["", "20"])):
+            gun = dict(gun_exp="0", gun_level="1", if_modification=tier, life="0")
+            with patch.object(common, "stc", side_effect=lambda name: rows if name == "gun_exp_info" else []), \
+                    patch.object(common, "_game_config_str", return_value=config):
+                eq(common._advance_gun_exp(gun, 5000), (level - 1) * 10)
+                eq(gun["gun_level"], str(level))
+                eq(common._advance_gun_exp(gun, 1), 0)
+    with patch.object(common, "stc", side_effect=FileNotFoundError):
+        gun = dict(gun_exp="0", gun_level="1")
+        eq(common._advance_gun_exp(gun, 99999999), factory.GUN_EAT_MAX_EXP)
+        gun["gun_exp"] = "99999999"
+        eq(common._advance_gun_exp(gun, 5), 0)
+        eq(gun["gun_exp"], "99999999")
+
+
+def t_gun_feed_invalid_growth():
+    """强化配置异常时四维、经验、素材和胶囊一同保持不变。"""
+    import copy
+    from handlers_impl import common
+    d = _player()
+    d["gun_with_user_info"] = [dict(id="1", gun_id="1", gun_level="20", gun_exp="30"),
+                               dict(id="2", gun_id="2", gun_exp="20")]
+    before = copy.deepcopy(d)
+    gtype = dict(id=1, basic_attribute_pow=1, basic_attribute_rate=1,
+                 basic_attribute_hit=1, basic_attribute_dodge=1)
+    for bad in ("", "a,b,c,d", "1,2,3", "1,2,0,4", "nan,2,3,4"):
+        def cfg(name, default=""):
+            if name == "dodge_grow":
+                return bad
+            return "1,1,1,0" if name.endswith("_grow") else default
+        with _memory_player(d), patch.object(common, "_game_config_str", cfg), \
+                patch.object(common, "_gun_5005", return_value=[1] * 31), \
+                patch.object(common, "stc", side_effect=lambda name: [gtype] if name == "gun_type_info" else []):
+            handlers.gun_eat_gun("42", {"gun_with_user_id": 1, "item9_num": 1, "food": [2]})
+            eq(d, before, "失效配置 %r" % bad)
+
+
+def t_login_mission_repair():
+    """不同账号、百行以上的旧档也补关。仅缺邮件时按任务识别，已发过的不重复。"""
+    from handlers_impl import battle_settle as bs, common
+    missions = {str(i): dict(id=i, campaign=1, sub=i-4, if_emergency=0, duplicate_type=0)
+                for i in (5, 6, 7)}
+    idx = {(1, 0, i-4): i for i in (5, 6, 7)}
+    rewards = [dict(type="medal1-0-1-1", identity="1", gun_id="29"),
+               dict(type="medal1-0-1-2", identity="2", gun_id="27")]
+    mails = []
+    for uid in ("42", "43"):
+        d = {"user_info": {"id": uid}, "mission_with_user_info": [
+            {"mission_id": str(i), "win_counter": int(i == 5)} for i in [5] + list(range(200, 305))]}
+        with _memory_player(d), patch.multiple(
+                bs, l1=lambda: d, _mission_index=lambda: missions, _main_story_index=lambda: idx,
+                stc=lambda name: rewards, mails_content=lambda: mails, _save_mails=lambda: None), \
+                patch.object(common, "stc", return_value=rewards), \
+                patch.dict(common._cache, {"mails": (0, mails)}):
+            eq(handlers.settle_mission_unlocks_now(), 2)
+            eq(mails[-1]["user_id"], uid)
+            eq(mails[-1]["gun_id"], "29")
+            eq(handlers.settle_mission_unlocks_now(), 0)
+            # 1-2 已通关且 1-3 已解锁，只有第二封奖励缺失。
+            bs._mission_user_row(d, 6)["win_counter"] = "1"
+            bs._mission_user_row(d, 7)
+            eq(handlers.settle_mission_unlocks_now(), 1)
+            eq(mails[-1]["gun_id"], "27")
+            d.pop("main_quest_mailed")
+            eq(handlers.settle_mission_unlocks_now(), 0, "只剩邮箱记录时不重发")
+            eq(handlers.settle_mission_unlocks_now(), 0)
+            # 旧档中可能只剩图鉴和人形，无法确认历史奖励来源，登录不补同一人形。
+            d.pop("main_quest_mailed")
+            d["user_info"]["gun_collect"] = "29"
+            d["gun_with_user_info"] = [{"gun_id": "27"}]
+            with patch.object(bs, "mails_content", return_value=[]):
+                eq(handlers.settle_mission_unlocks_now(), 0)
+    eq(len(mails), 4)
+
+
+def t_intelligence_point_group():
+    """按 5016 的情报点关卡组扣一次。无效、余额不足、重试都不得额外扣费。"""
+    from handlers_impl import battle_settle as bs, common
+    def mission(mid, group, price):
+        return dict(id=mid, campaign=-32, mapped_mission_id=group, open_mission_items=price)
+    rows = [mission(11, 1, "8002:100"), mission(12, 1, "8002:100"),
+            mission(13, 2, ""), mission(14, 0, "8002:50,bad"),
+            mission(15, 0, "8002:60,8002:50"), mission(16, 0, "8002:1,8003:1")]
+    d = {"item_with_user_info": [{"item_id": "8002", "number": "99"}]}
+    def unlock(mid):
+        return handlers.mission_intelligence_point("42", {"mission_id": mid})
+    with _memory_player(d), patch.object(bs, "_mission_index", return_value={str(r["id"]): r for r in rows}):
+        for mid in ("--1", 0, 999, 11, 13, 14, 15, 16):
+            unlock(mid)
+            eq(common._item_num(d, 8002), 99, "余额不变")
+            eq(d.get("mission_with_user_info", []), [], "不可解锁 %r" % mid)
+        d["item_with_user_info"][0]["number"] = "200"
+        eq(unlock(11), {})
+        eq(common._item_num(d, 8002), 100)
+        eq(unlock(12), {})
+        eq(common._item_num(d, 8002), 100, "同组重试")
+        eq(sorted(r["mission_id"] for r in d["mission_with_user_info"]), ["11", "12"])
+
+
+def t_va11_tips_rewards():
+    """调酒奖励限活动期间每档八次，重复步骤仍回文本 1，不覆盖普通 tips。"""
+    import event_control
+    from handlers_impl import common
+    campaigns = {}
+    def tips(value):
+        return handlers.index_tips("42", {"tips": value})
+    with patch.object(event_control, "load_state", return_value={"campaigns": campaigns}):
+        for d in ({}, {}):
+            with _memory_player(d):
+                campaigns.clear()
+                tips(" item_change:1")
+                eq(common._item_num(d, 8002), 0)
+                campaigns["c_-32"] = "limited"
+                eq(tips(["normal"]), [])
+                for raw in ("item_change:0", "item_change:9", "xitem_change:1", "item_change:1x"):
+                    tips(raw)
+                eq(common._item_num(d, 8002), 0)
+                for step in range(1, 9):
+                    for _ in range(2):
+                        eq(tips(" item_change:%d" % step), {"__raw_text__": "1"})
+                    eq(common._item_num(d, 8002), step * 100)
+                campaigns.clear()
+                tips("item_change:1")
+                campaigns["c_-32"] = "limited"
+                tips("item_change:1")
+                eq(common._item_num(d, 8002), 800)
+                eq(d["tips_info"], ["normal"])
+
+
+def t_admin_event_post_guard():
+    """管理写请求先验来源、请求头和长度，再读 JSON。拒绝路径不得调用任何写操作。"""
+    import io
+    import gfserver
+    import login_bg
+    import event_control
+    from handlers_impl import battle_settle as bs
+    from unittest.mock import Mock
+
+    h = gfserver.Handler.__new__(gfserver.Handler)
+    h.client_address = ("127.0.0.1", 0)
+    h.connection = Mock()
+    h.connection.getsockname.return_value = ("127.0.0.1", 8080)
+    h._admin_json = lambda code, obj: code
+    headers = {"Host": "localhost", "Content-Type": "application/json; charset=utf-8",
+               "X-GF-Admin": "1"}
+
+    def post(data=b"{}", **overrides):
+        h.rfile = io.BytesIO(data)
+        h.headers = {**headers, "Content-Length": str(len(data)), **overrides}
+        return h._do_route("POST")
+
+    with patch.object(gfserver, "logline"), patch.object(gfserver, "refresh_cdn_index"), \
+            patch.object(login_bg, "set_selected", return_value={}) as bg, \
+            patch.object(event_control, "save_state", return_value={}) as save, \
+            patch.object(event_control, "grant_shop_currency", return_value={}) as grant, \
+            patch.object(bs, "_settle_mission_win", return_value={}) as win, \
+            patch.object(bs, "_mission_row", return_value={}), \
+            patch.object(event_control, "stage_clear_tokens", return_value=[]), _memory_player({}):
+        for name, action, data in (("login-bg", bg, b'{"id":"default"}'),
+                                   ("events/", save, b'{"state":{}}'),
+                                   ("events/grant-token", grant, b'{"item_id":123}'),
+                                   ("events/win-stage/", win, b'{"mission_id":5}')):
+            h.path = "/admin/api/" + name
+            for override, status in (({"Origin": "https://example.invalid"}, 403),
+                                     ({"X-GF-Admin": ""}, 403),
+                                     ({"Content-Type": "text/plain"}, 415),
+                                     ({"Content-Length": "-1"}, 400),
+                                     ({"Content-Length": "999999"}, 413)):
+                eq(post(data, **override), status, name)
+                eq(h.rfile.tell(), 0, "拒绝前不得读取 body")
+            for malformed in (b"[]", b"{", b""):
+                eq(post(malformed), 400)
+            eq(action.call_count, 0)
+            eq(post(data), 200)
+            eq(action.call_count, 1)
+        h.path = "/admin/api/events"
+        eq(post(b'{"state":{}}' + b' ' * 2048), 200, "活动设置允许大于 128 字节")
+        h.path = "/admin/api/login-bg"
+        eq(post(b'{}' + b' ' * 2048), 413)
+        eq(h._do_route("GET"), 200, "管理页原有只读访问仍可用")
+
+
+def t_wish_local_rates():
+    """固定样本只约束本地近似值和保底，不将拟合值当成官方百分比。"""
+    from handlers_impl import sangvis
+    row = {"wish_gun": "423"}
+    known = dict(row, wish_gun_probability="20")
+    d = {"wish_gun_with_user_info": [known, row]}
+    event = {"condition": "gun_pool:423;rank_weight_add_num:1200"}
+    for misses, extra in ((6, 49), (22, 182), (28, 232), (99, 9980)):
+        eq(sangvis._wish_rates(d, row, (event, {}, 100, 1), misses), 20 + extra)
+        eq(row["wish_gun_probability_add"], str(extra))
+
+
+def t_audio_dat_bytes_real_payload():
+    """Android 播放读取 .bytes：两个条目都必须是真实音频，不能再用零占位。"""
+    import tempfile
+    import zipfile
+    from pathlib import Path
+    import audio_dat
+    payload = b"CRI@sample-real-audio-payload-not-zero" * 40
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src, out = root / "src", root / "out"
+        src.mkdir(); out.mkdir()
+        (src / "bare").write_bytes(payload)
+        size, sha = audio_dat.generate(str(src), "bare", "voice.acb", len(payload),
+                                       str(out), "voice.dat")
+        dat = out / "voice.dat"
+        eq(size, dat.stat().st_size)
+        eq(sha, audio_dat.sha1_dashed_file(str(dat)))
+        with zipfile.ZipFile(dat) as z:
+            eq(z.namelist(), ["voice.acb", "voice.acb.bytes"])
+            for name in ("voice.acb", "voice.acb.bytes"):
+                eq(z.getinfo(name).compress_type, zipfile.ZIP_STORED)
+                eq(z.read(name), payload, name)
+
+
+def t_base_resource_recovery_caps():
+    """154级四项软上限均为(154+10)*600=98400；人力未满时应继续恢复。"""
+    from handlers_impl import index
+    eq(index._base_resource_caps({"lv": "154"}), (98400, 98400, 98400, 98400))
+    now = 1797617195
+    u = {"lv": "154", "mp": "98390", "ammo": "98400", "mre": "100", "part": "98400",
+         "last_recover_time": str(now - 3 * index.BASE_RESOURCE_PERIOD)}
+    d = {"user_info": u}
+    eq(tuple(index._settle_base_resources(d, now=now)), (9, 0, 9, 0))
+    eq(u["mp"], "98399"); eq(u["ammo"], "98400"); eq(u["mre"], "109"); eq(u["part"], "98400")
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -2836,6 +3150,18 @@ CHECKS = [
     ("领取全部包 equip_with_user", t_equip_finish_all_wraps_equip_with_user),
     ("批量制造任意空槽", t_multi_slots_falls_back_to_any_free),
     ("空槽不足降级为实有空槽", t_multi_slots_partial_degrades),
+    ("装备批量按实造数量扣费并补齐回包", t_equip_partial_accounting),
+    ("妖精制造零值配方与拒单", t_fairy_zero_cost_component),
+    ("测试黑卡商品不展示且不可购买", t_mall_no_test_offer),
+    ("人形经验缺项和改造档位回退", t_gun_exp_fallback),
+    ("强化配置异常不消耗材料", t_gun_feed_invalid_growth),
+    ("不同账号登录补关与首通邮件防重", t_login_mission_repair),
+    ("情报点按表和余额解锁关卡组", t_intelligence_point_group),
+    ("瓦尔哈拉调酒按存档和步骤限领", t_va11_tips_rewards),
+    ("活动与登录背景管理写请求校验", t_admin_event_post_guard),
+    ("定向建造本地样本附加值和保底", t_wish_local_rates),
+    ("音频 .dat 的 .bytes 条目携带真实音频", t_audio_dat_bytes_real_payload),
+    ("四项资源自然恢复上限与客户端条一致", t_base_resource_recovery_caps),
     ("领取全部带 equip_id/build_slot", t_finish_all_equip_carries_slot_fields),
     ("领取全部发两个元素", t_finish_all_equip_sends_two_elements),
     ("build_heavy 是布尔", t_build_heavy_is_boolean),

@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 import random
+import re
 
 import state
 
+from .common import _gun_max_hp
 from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _quest_period_ends, _quest_ensure_period, _quest_tick, _bj_day_start
 
 
@@ -682,7 +684,7 @@ def _gun_row_type(row):
 
 
 def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
-             costs=None):
+             costs=None, rate_target=None):
     """按 GFTool 骨架滚一个人形（5005 表）。
 
     2026-11-16 逻辑重写（用户拍板，骨架取自 iop.js）：
@@ -726,7 +728,8 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
     if heavy:
         rank = _pick_heavy_rank(heavy_tier)
     else:
-        rank = _pick_gun_rank(total)
+        rank = (next((int(r[10]) for r in flagged if int(r[0])==rate_target),0)
+                if rate_target else _pick_gun_rank(total))
 
     # 候选枪种（门槛）+ 乘数
     gates = GUN_GATES_HEAVY if heavy else GUN_GATES
@@ -761,6 +764,10 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
 
     same_rank = [r for r in flagged if int(r[10]) == rank]
     w = _weighted_pool(same_rank)
+    if rate_target:
+        ranks=_tier_weights(GUN_STAR_TIERS,total)
+        return (ranks.get(rank,0)/sum(ranks.values()) *
+                w.get(rate_target,0)/sum(w.values())) if w and sum(w.values()) else 0.0
     picked_id = _wheel(w) if w else 0
     if not picked_id:
         print("[develop] 空池兜底1：rank=%s 候选枪种=%s heavy=%s 资源=%s "
@@ -987,20 +994,18 @@ def develop_multi_gun(uid, req):
     quick = bool(_arg_int(req.get("build_quick"), 0))
     heavy = _arg_int(req.get("build_heavy"), 0)
     heavy = 0 if heavy is None else max(0, heavy)
-    if min(per.values()) < 0:
-        state.log_note("Gun/developMultiGun 非法请求（负成本）%r" % (req,))
-        per = {k: 0 for k in per}
-        total = {k: 0 for k in per}
-
+    qi = max(1, _game_config_int("special_develop_quickInput", 10)) if heavy else 1
     def apply(d):
+        if min(per.values()) <= 0:
+            return {"why": "invalid-costs", "built": [], "qrows": []}
         slots = _multi_gun_slots(d, num)
         if slots is None:
             return {"why": "slot-range", "built": [], "qrows": []}
         # 快速分支要先扣 item 3 × num 才能直接出货：契约不足整单拒绝，
         # 不能先落行再「持有点到为止」（旧实现会白送整单）。
-        if quick and not _develop_quick_ok(d, num):
+        if quick and not _develop_quick_ok(d, num * qi):
             return {"why": "no-quick-contract:%d>%d"
-                           % (num, _item_num(d, QUICK_DEVELOP_ITEM)),
+                           % (num * qi, _item_num(d, QUICK_DEVELOP_ITEM)),
                     "built": [], "qrows": [], "slots": slots}
         ok, why = _wallet_payable(d, total)
         if not ok:
@@ -1045,12 +1050,10 @@ def develop_multi_gun(uid, req):
                                               or (a or {}).get("slot"))
                        not in set(str(s) for s, _g in built)]
             # 契约已在整单预检时确认够扣 num 张（见上方 no-quick-contract 分支）
-            paid, _ok = _pay_quick_item(d, num) if qrows else (0, True)
+            paid, _ok = _pay_quick_item(d, num * qi) if qrows else (0, True)
             # 客户端本地 set_quickDevelop(quick - developNum*qi)：qi 在 type==2
             # （重型）时取 special_develop_quickInput，否则 1。服务端只在存档
             # 里已有该字段时同步扣（缺字段不凭空造，见 open）。
-            qi = _game_config_int("special_develop_quickInput", 10) \
-                if heavy else 1
             u = state.ui(d)
             if u.get("quickDevelop") is not None:
                 try:
@@ -2587,7 +2590,7 @@ def _index_quick_fix_all(d, req):
     if gun_ids:
         for g in d.get("gun_with_user_info") or []:
             if str(g.get("id")) in gun_ids:
-                g["life"] = str(FIX_LIFE_FULL)
+                g["life"] = str(_gun_max_hp(g))
                 g["fix_end_time"] = str(now)
                 n += 1
         d["fix_act_info"] = [r for r in _fix_rows(d)
@@ -3107,39 +3110,92 @@ def index_recover_bp(uid, req):
     return {}
 
 
+BASE_RESOURCE_PERIOD = 180  # 四基础资源自然恢复周期：每 3 分钟 +3/+3/+3/+1
+
+
+def _base_resource_caps(u):
+    """四基础资源自然恢复软上限：(等级 + 10) × 600。
+
+    2026-12-19 实机校准：154 级人力 51776 时顶栏进度条约 172/328 格，
+    对应上限 98400 = (154+10)*600；此前按 1500+lv*300 估算成 47700，
+    误把尚未满的人力当成已超软上限。四项共用同一软上限；已在软上限之上
+    的存货（如本档的弹药/口粮/零件）仍不自然增长，也不会被倒扣。
+    """
+    try:
+        lv = max(1, int(u.get("lv") or 1))
+    except (TypeError, ValueError):
+        lv = 1
+    cap = (lv + 10) * 600
+    return cap, cap, cap, cap
+
+
+def _base_resource_due(d, now=None):
+    u = d.get("user_info") or {}
+    ts = state.now() if now is None else int(now)
+    try:
+        base = int(u.get("last_recover_time") or 0)
+    except (TypeError, ValueError):
+        base = 0
+    if base <= 0 or base > ts:
+        return True
+    return (ts - base) >= BASE_RESOURCE_PERIOD
+
+
+def _settle_base_resources(d, now=None):
+    """按 last_recover_time 每 180 秒自然恢复四基础资源（不超过软上限，不扣减已超上限资源）。"""
+    u = state.ui(d)
+    ts = state.now() if now is None else int(now)
+    try:
+        base = int(u.get("last_recover_time") or 0)
+    except (TypeError, ValueError):
+        base = 0
+    if base <= 0 or base > ts:
+        u["last_recover_time"] = str(ts)
+        return 0, 0, 0, 0
+    ticks = (ts - base) // BASE_RESOURCE_PERIOD
+    if ticks <= 0:
+        return 0, 0, 0, 0
+    caps = _base_resource_caps(u)
+    rates = (3, 3, 3, 1)
+    keys = ("mp", "ammo", "mre", "part")
+    deltas = []
+    wallet = {}
+    for k, rate, cap in zip(keys, rates, caps):
+        try:
+            cur = int(u.get(k) or 0)
+        except (TypeError, ValueError):
+            cur = 0
+        if cur < cap:
+            add = min(cap - cur, ticks * rate)
+        else:
+            add = 0
+        deltas.append(add)
+        if add > 0:
+            wallet[k] = add
+    if wallet:
+        state.add_wallet(d, **wallet)
+    u["last_recover_time"] = str(base + ticks * BASE_RESOURCE_PERIOD)
+    return tuple(deltas)
+
+
+def settle_base_resources_now():
+    """登录结算入口：到期时补算四基础资源，未到期不写盘。"""
+    if not _base_resource_due(l1()):
+        return (0, 0, 0, 0)
+    return state.mutate(_settle_base_resources, "四基础资源自然恢复")
+
+
 @handler("Index/recoverResource")
 def index_recover_resource(uid, req):
-    """四基础资源 + 钻石的恢复查询。**信封 = 标准 JSON**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:169 `static+0x550
-        'Index/recoverResource'`，紧邻 recoverSsoc @0x548 / recoverEnergy @0x558
-        （本轮 grep 实跑）；
-      · 响应键与**写入语义**：RequestRecoverResource.SuccessJsonHandleData
-        （meta 94755 / VA 0x281c410），本轮 dis_one 实跑：
-          recover_mp   → get_Int 后 `UserInfo::set_mp(get_mp() + 值)`（0x281c528）
-          recover_ammo → get_Int 后 `set_ammo(get_ammo() + 值)`（0x281c5ac）
-          recover_mre  → get_Int 后 `set_mre(get_mre() + 值)`（0x281c630）
-          recover_part → get_Int 后 `set_part(get_part() + 值)`（0x281c6b4）
-          gem          → get_Int 后 `UserInfo::set_gem(值)`（0x281c754，
-                         **覆盖写，不是加法**）
-        前四键在 0x281c6dc 有 Contains 守卫，gem 与它们同一守卫。
-      · 请求体：RequestRecoverResource.Request（meta 94754 / VA 0x281c278）
-        keyscan 无 JSON 键（本轮实跑）。
-    响应：{"recover_mp":0,"recover_ammo":0,"recover_mre":0,"recover_part":0,
-    "gem": <user_info.gem 真实值>}。
-      · 四资源回 0：本服四基础资源**没有自然恢复模型**（Index/home 同样回
-        四个 0，handlers.py:3919 本轮读源码确认），回 0 = 不加不改，语义真实；
-      · gem **必须回真实值**：客户端是 set_gem 覆盖写，回 0 会把玩家钻石清零
-        —— 这是本 handler 的关键约束，不是编造。
-    ⚠ 若本路由实际语义是「用钻石购买资源」，那请求里应有金额键，但 keyscan
-    无键 → 契约未实证；本实现退化为「无操作 + 回真实余额」，实机验证后再定形。
-    写法参照 Index/recoverSsoc（handlers.py:3805）/ Index/recoverEnergy
-    （handlers.py:3817）：读真实状态回给客户端。
-    """
-    u = l1().get("user_info") or {}      # 只读，不用 state.ui（避免动缓存对象）
-    return {"recover_mp": 0, "recover_ammo": 0, "recover_mre": 0,
-            "recover_part": 0, "gem": int(u.get("gem") or 0)}
+    """四基础资源 + 钻石的恢复查询（客户端每 3 分钟倒计时归零自动请求）。"""
+    if _base_resource_due(l1()):
+        rmp, rammo, rmre, rpart = state.mutate(
+            _settle_base_resources, "Index/recoverResource 自然恢复")
+    else:
+        rmp = rammo = rmre = rpart = 0
+    u = l1().get("user_info") or {}
+    return {"recover_mp": rmp, "recover_ammo": rammo, "recover_mre": rmre,
+            "recover_part": rpart, "gem": int(u.get("gem") or 0)}
 
 
 @handler("Index/sendGift")
@@ -3273,6 +3329,23 @@ def index_tips(uid, req):
     接线：需由接线脚本把 'Index/tips' 加进 gfserver.PLAIN_ACK_ROUTES。
     """
     raw = req.get("tips")
+    if isinstance(raw, str) and "item_change:" in raw:
+        # VA-11 限时咖啡厅允许回看剧情。每档每位客人只奖励一次，重试仍回文本 1。
+        import event_control
+        match = re.fullmatch(r"item_change:([1-8])", raw.strip())
+        if not match or event_control.load_state()["campaigns"].get("c_-32") != "limited":
+            return []
+        step = int(match.group(1))
+
+        def apply_va11(d):
+            claimed = d.setdefault("va11_reward_steps", [])
+            if step in claimed:
+                return
+            state.add_item(d, 8002, 100)
+            claimed.append(step)
+
+        state.mutate(apply_va11, "Index/tips VA-11 调酒 step=%d" % step)
+        return {"__raw_text__": "1"}
     if isinstance(raw, (list, tuple)):
         value = list(raw)
     elif isinstance(raw, str) and raw:
@@ -3350,22 +3423,25 @@ def home(uid, req):
     settle_gun_collect_now()     # 图鉴收集串迁移（持有但未收集）
     settle_blackcard_mirror_now()  # user_info.blackCardPieces/Exchange 镜像
     d = l1()
-    # 妖精指令 / 机动装甲能源的时间恢复：有整周期到期才落盘，否则只读快照，
+    # 妖精指令 / 机动装甲能源 / 四基础资源的时间恢复：有整周期到期才落盘，否则只读快照，
     # 避免 home 每次请求都写 2.2MB 的 L1（客户端 3 分钟一次心跳就会打 home）。
     if (_recovery_due(d, "user_info", "last_ssoc_change_time", _ssoc_interval())
-            or _recovery_due(d, "user_record", "last_energy_recover_time", 3600)):
-        def _settle_both(x):
-            return _settle_ssoc(x), _settle_energy(x)
+            or _recovery_due(d, "user_record", "last_energy_recover_time", 3600)
+            or _base_resource_due(d)):
+        def _settle_all_res(x):
+            return _settle_ssoc(x), _settle_energy(x), _settle_base_resources(x)
 
-        ssoc, energy = state.mutate(_settle_both, "Index/home 资源自然恢复")
+        ssoc, energy, base_res = state.mutate(_settle_all_res, "Index/home 资源自然恢复")
         d = l1()
     else:
         ssoc = (0, int((d.get("user_info") or {}).get("last_ssoc_change_time") or 0))
         energy = (0, int((d.get("user_record") or {}).get(
             "last_energy_recover_time") or 0))
+        base_res = (0, 0, 0, 0)
     u = d["user_info"]
     return {
-        "recover_mp": 0, "recover_ammo": 0, "recover_mre": 0, "recover_part": 0,
+        "recover_mp": base_res[0], "recover_ammo": base_res[1],
+        "recover_mre": base_res[2], "recover_part": base_res[3],
         "gem": int(u.get("gem", 0)),
         "all_favorup_gun": [],
         "all_favorup_sangvis": [],
@@ -3594,5 +3670,4 @@ def fetter_org_info(uid, req):
     if d.get("org_info_with_user"):
         resp["org_info_with_user"] = d["org_info_with_user"]
     return resp
-
 

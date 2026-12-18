@@ -445,36 +445,16 @@ def _check_one_audio_row(r, problems):
                 problems.append("%s: .dat 条目 %r 非预期的 2 条"
                                 % (fn, z.namelist()))
                 return
-            real = z.getinfo(fn)
-            zero = z.getinfo(fn + ".bytes")
-            if real.file_size != r["sizeOriginal"]:
-                problems.append("%s: zip real size %d != sizeOriginal %d"
-                                % (fn, real.file_size, r["sizeOriginal"]))
-            with z.open(fn) as f:
-                got = _stream_protocol_digest(f)
-            if got != r["fileHash"]:
-                problems.append("%s: zip real sha1 %s != fileHash %s"
-                                % (fn, got, r["fileHash"]))
-            if zero.file_size != r["sizeOriginal"]:
-                problems.append("%s: zip zero size %d != sizeOriginal %d"
-                                % (fn, zero.file_size, r["sizeOriginal"]))
-            with z.open(fn + ".bytes") as f:
-                left = r["sizeOriginal"]
-                bad_zero = False
-                while left > 0:
-                    chunk = f.read(min(left, 1 << 20))
-                    if not chunk:
-                        break
-                    if chunk.count(0) != len(chunk):
-                        bad_zero = True
-                        break
-                    left -= len(chunk)
-                if bad_zero:
-                    problems.append("%s: .bytes 非全零" % fn)
-                elif left != 0:
-                    problems.append("%s: .bytes 短于 sizeOriginal" % fn)
-                elif f.read(1) != b"":
-                    problems.append("%s: .bytes 超长" % fn)
+            for entry in (fn, fn + ".bytes"):
+                info = z.getinfo(entry)
+                if info.file_size != r["sizeOriginal"]:
+                    problems.append("%s: zip %s size %d != sizeOriginal %d"
+                                    % (fn, entry, info.file_size, r["sizeOriginal"]))
+                with z.open(entry) as f:
+                    got = _stream_protocol_digest(f)
+                if got != r["fileHash"]:
+                    problems.append("%s: zip %s sha1 %s != fileHash %s"
+                                    % (fn, entry, got, r["fileHash"]))
     except zipfile.BadZipFile as exc:
         problems.append("%s: .dat 非合法 zip（%s）" % (fn, exc))
         return
@@ -499,8 +479,8 @@ def check_manifest_audio_rows_dat():
         _check_one_audio_row(r, problems)
     if problems:
         raise AssertionError("；".join(problems[:10]))
-    return ("986 行：.dat size/sha1==清单、zip 2 条目 real 摘要匹配、"
-            "零占位长度正确、裸文件 size/sha1 匹配")
+    return ("986 行：.dat size/sha1==清单、zip 两个条目均为真实音频且摘要匹配、"
+            "裸文件 size/sha1 匹配")
 
 
 def check_audio_index_matches_manifest():

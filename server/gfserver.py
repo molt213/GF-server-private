@@ -77,6 +77,14 @@ def data_version():
 # 商城落盘走 mall_admin_store（固定路径，不接受请求传入的文件名）。
 _ADMIN_LOCK = mall_store.admin_lock()
 
+# 仅约束原生设置的 JSON 写接口，文件上传和存档导入有各自的大小限制。
+_ADMIN_JSON_LIMITS = {
+    "/admin/api/login-bg": 1024,
+    "/admin/api/events": 64 * 1024,
+    "/admin/api/events/grant-token": 1024,
+    "/admin/api/events/win-stage": 1024,
+}
+
 
 class AdminError(Exception):
     """管理接口的可预期错误（回 400，不写 traceback）。"""
@@ -239,11 +247,13 @@ def admin_mall_undo():
         return {"ok": True, "rows": len(rows), "used": name}
 
 
+OUTFIT_RATE_HTML = '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>宿舍采购 · GF 本地移植</title>\n<style>\n*{box-sizing:border-box}body{margin:0;padding:clamp(18px,6vw,44px);background:#101215;color:#f5f6fa;font:16px/1.55 system-ui,sans-serif;color-scheme:dark}\nmain{max-width:470px;margin:auto}header{color:#ffb12e;font-weight:700;letter-spacing:2px;border-left:4px solid;padding-left:12px}\nh1{margin:24px 0 8px;font-size:27px}p{margin:6px 0 22px;color:#abb3bd;font-size:14px}b{color:#ffb12e}\nform{padding:20px;background:#1c2026;border:1px solid #343a42;border-radius:12px}\nlabel,section{display:flex;align-items:center;justify-content:space-between;gap:8px}input,button{font:inherit;border-radius:7px;color:inherit;border:1px solid #464c54;background:#282d35;min-height:43px}\ninput[type=number]{text-align:center;font-size:21px;width:100px;color:#ffbb49;background:#13161b}\ninput[type=range]{width:100%;margin:14px 0;accent-color:#ffaf1f}\nbutton{flex:1;padding:6px 0;font-weight:600;cursor:pointer}button:active{border-color:#ffaf1f}\n#save{display:block;width:100%;background:#ffad20;color:#16191c;border:none;padding:12px;margin-top:22px;font-size:17px}\n#msg{display:block;margin-top:14px;color:#ffbf55;font-size:14px}small{display:block;color:#a6b0bd;margin:18px 0}\n@media(max-height:500px){body{padding:12px}h1{font-size:20px;margin:4px 0}form{padding:12px}p,#save,#msg{margin:6px 0}input[type=range]{margin:2px 0}}\n</style><main><header>GF 本地移植\u3000/\u3000宿舍采购</header>\n<h1>装扮礼物掉落概率</h1><p>当前每抽 <b id="active">@RATE@%</b>，适用于全部年份的采购池。</p>\n<form id="form"><label for="rate">每抽概率<span><input id="rate" type="number" min="0" max="100" step="0.01" inputmode="decimal" required value="@RATE@"> %</span></label>\n<input type="range" aria-label="概率滑块" min="0" max="100" step="0.01" id="slider" value="@RATE@">\n<section><button type="button" data-v="2">默认 2%</button><button type="button" data-v="10">10%</button><button type="button" data-v="50">50%</button><button type="button" data-v="100">100%</button></section>\n<button id="save">保存设置</button><output id="msg" role="status">保存后从下一抽生效，重启后保留。</output></form>\n<small>每抽独立计算。0% 只出家具，100% 每抽都出装扮礼物。装扮可能重复，赠送给对应人形后解锁。此设置不影响兑换和采购价格。</small></main>\n<script>\nconst el=id=>document.getElementById(id),box=el("rate"),slider=el("slider"),msg=el("msg");\nfunction edit(v){box.value=v;slider.value=v;msg.textContent="修改后请点保存设置。"}\nslider.oninput=()=>edit(slider.value);\nbox.oninput=()=>{slider.value=box.value;msg.textContent="修改后请点保存设置。"};\ndocument.querySelectorAll("[data-v]").forEach(b=>b.onclick=()=>edit(b.dataset.v));\nel("form").onsubmit=async e=>{e.preventDefault();el("save").disabled=true;\ntry{const r=await fetch("/admin/api/outfit-rate",{method:"POST",headers:{"Content-Type":"application/json","X-GF-Rate":"1"},body:JSON.stringify({percent:box.value})});\nconst data=await r.json();if(!r.ok||!data.ok)throw Error();\nel("active").textContent=data.percent+"%";msg.textContent="已保存 "+data.percent+"%，下一抽生效。";}\ncatch{msg.textContent="保存失败，请确认服务已启动，输入 0 至 100，最多两位小数。";}\nfinally{el("save").disabled=false;}};\nwindow.addEventListener("pageshow",e=>{if(e.persisted)location.reload()});\n</script></html>'
+
 ADMIN_HOME_HTML = (
     "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
     "<title>GF 管理</title></head><body style=\"font:15px/1.6 sans-serif;"
     "padding:24px\"><h1>GF 管理</h1>"
-    "<p>管理功能已改到服务端 App 内的原生界面。</p></body></html>"
+    "<p><a href='/admin/rate'>调整宿舍采购装扮概率</a>　其他管理功能请打开服务端 App。</p></body></html>"
 )
 
 # ---------------------------------------------------------------- 管理接口
@@ -269,6 +279,7 @@ _ADMIN_SAVE_FILES = (
     "data/battle_state.json",
     "data/career_claim_ledger.json",
     "data/daily_quest_state.json",
+    "data/quest_claim_ledger.json",
     "data/friend_state.json",
     "data/friends.json",
 )
@@ -822,7 +833,43 @@ def _admin_apply_slot(name):
             for rel in allowed:
                 dest = zf.extract(rel, tmpdir)   # zipfile 内建 zip-slip 防护
                 items.append((rel, dest))
-            res = _admin_swap_save(items)
+            # Legacy saves predate mail.json. Seed an empty, account-local inbox.
+            if "content/player/mail.json" not in allowed:
+                mail_file = os.path.join(tmpdir, "content", "player", "mail.json")
+                with open(mail_file, "w", encoding="utf-8") as inbox:
+                    inbox.write("[]")
+                items.append(("content/player/mail.json", mail_file))
+            with state._lock:
+                prior_uid = str(account_uid())
+                if prior_uid in ("1000001", "1000002") and prior_uid != str(new_uid):
+                    autoslot = _admin_slot_path("Auto_" + prior_uid)
+                    _, payload, _ = _admin_export_zip()
+                    with zipfile.ZipFile(io.BytesIO(payload)) as snap:
+                        oldinfo = json.loads(snap.read("content/player/l1.json"))["user_info"]
+                        if str(oldinfo["id"]) != prior_uid or snap.testzip() is not None:
+                            raise AdminError("自动备份失败，未切档")
+                    with open(autoslot + ".writing", "wb") as out:
+                        out.write(payload)
+                    os.replace(autoslot + ".writing", autoslot)
+                res = _admin_swap_save(items)
+                # The previous slot has just been backed up. Never inherit
+                # its optional state when the selected slot omits a ledger.
+                selected = {rel for rel, _ in items}
+                for rel in _ADMIN_SAVE_FILES:
+                    if rel not in selected:
+                        path = os.path.join(BASE, rel)
+                        if os.path.isfile(path):
+                            os.remove(path)
+                _UID_CACHE.update(mtime=None, uid=None)
+                try:
+                    from handlers_impl.battle import _BATTLE, _load_battle_state, BATTLE_AP_PER_TURN
+                    _BATTLE.clear()
+                    _BATTLE.update(mission_id=0, spot_id=0, spot_act_info=[], belong=None,
+                                   turn=1, ap=BATTLE_AP_PER_TURN, seed=0, pending_spot_change=[],
+                                   turn_ended=0, support_limit=-1, support_team_ids=[], support_result={})
+                    _load_battle_state()
+                except Exception:
+                    logline("slot: restart for battle cache refresh")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
     logline("admin/slot apply name=%s files=%d backup=%s"
@@ -1390,7 +1437,7 @@ def issue_session(openid):
         SESSIONS[uid] = {"openid": local_openid, "sign": sign}
         return uid, sign
     for u, rec in SESSIONS.items():
-        if rec.get("openid") == openid:
+        if u == uid and rec.get("openid") == openid:
             return u, rec["sign"]
     sign = sign_for(openid)
     SESSIONS[uid] = {"openid": openid, "sign": sign}
@@ -1420,6 +1467,11 @@ _ANDROID_FILES = {}
 _ANDROID_KEYS = []
 _ANDROID_STAMP = None
 _CONTENT_KEYS = []
+# 目录索引整体发布锁。客户端首次下载会并发几十个请求，同时每个 .dat 生成又
+# 会改变目录 mtime；若一边 clear 原字典、一边 os.scandir，其他线程会看到
+# “空洞”，把明明存在的裸音频报成 missing。扫描完成后只做一次引用替换，读
+# 者永不看见半成品；生成后的补登记也在本锁内完成。
+_ANDROID_INDEX_LOCK = threading.RLock()
 
 # 音频 .dat 索引：resname -> (fileName, sizeOriginal, fileHash, dat_sha1,
 # dat_size)，由 tools/regen_audio_dat.py 写入 server/audio_index.py（随
@@ -1494,7 +1546,7 @@ def load_content_keys():
 
 
 def refresh_android_index():
-    global _ANDROID_STAMP
+    global _ANDROID_STAMP, _ANDROID_FILES, _ANDROID_KEYS
     try:
         st = os.stat(ANDROID_DIR)
         stamp = (st.st_mtime_ns, st.st_size)
@@ -1502,23 +1554,35 @@ def refresh_android_index():
         stamp = None
     if stamp == _ANDROID_STAMP:
         return
-    _ANDROID_FILES.clear()
-    del _ANDROID_KEYS[:]
-    if os.path.isdir(ANDROID_DIR):
-        with os.scandir(ANDROID_DIR) as it:
-            for entry in it:
-                if not entry.is_file():
-                    continue
-                name = entry.name
-                _ANDROID_FILES[name] = entry.path
-                # .dat 是服务端按需生成的派生包（大小通常与任何 .ab 都不同），
-                # 只参与精确名查找，不进内容名兜底表：否则 .ab 请求的
-                # endswith 兜底可能误命中 <resname>.dat。
-                if name.endswith(".dat") or name.endswith(".part"):
-                    continue
-                key = _norm_key(name[:-3] if name.endswith(".ab") else name)
-                _ANDROID_KEYS.append((key, name))
-    _ANDROID_STAMP = stamp
+    with _ANDROID_INDEX_LOCK:
+        # 等锁期间可能已有别的线程完成同版本扫描；进来的线程不得重建。
+        try:
+            st = os.stat(ANDROID_DIR)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp == _ANDROID_STAMP:
+            return
+        files = {}
+        keys = []
+        if os.path.isdir(ANDROID_DIR):
+            with os.scandir(ANDROID_DIR) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    name = entry.name
+                    files[name] = entry.path
+                    # .dat 是服务端按需生成的派生包（大小通常与任何 .ab 都不同），
+                    # 只参与精确名查找，不进内容名兜底表：否则 .ab 请求的
+                    # endswith 兜底可能误命中 <resname>.dat。
+                    if name.endswith(".dat") or name.endswith(".part"):
+                        continue
+                    key = _norm_key(name[:-3] if name.endswith(".ab") else name)
+                    keys.append((key, name))
+        # 原子发布完整快照；旧读者持有的旧 dict 仍保持完整可读。
+        _ANDROID_FILES = files
+        _ANDROID_KEYS = keys
+        _ANDROID_STAMP = stamp
 
 
 def lookup_android(name):
@@ -1901,6 +1965,9 @@ class Handler(BaseHTTPRequestHandler):
         _seg = path.split("/", 2)
         if len(_seg) >= 2 and _seg[1].startswith("molt"):
             path = "/" + (_seg[2] if len(_seg) > 2 else "")
+        # 在读取和打印请求正文之前校验管理接口，避免超限请求进入通用读入流程。
+        if path == "/admin" or path.startswith("/admin/"):
+            return self.serve_admin(method, path)
         qs = urllib.parse.parse_qs(parsed.query)
         body = self._read_body() if method == "POST" else b""
         form = urllib.parse.parse_qs(body.decode("utf-8", "replace")) if body else {}
@@ -1910,10 +1977,6 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             logline("   body: %s" % urllib.parse.unquote_plus(
                 body[:8192].decode("utf-8", "replace")))
-
-        # 商城管理页：只接受回环客户端（见 Handler.serve_admin）。
-        if path == "/admin" or path.startswith("/admin/"):
-            return self.serve_admin(method, path, body)
 
         # newserverList 的查询参数实际走 POST body（实测），query 形式也保留兼容
         a_vals = (qs.get("a") or []) + (form.get("a") or [])
@@ -2038,13 +2101,139 @@ class Handler(BaseHTTPRequestHandler):
                           "application/json; charset=utf-8",
                           {"Cache-Control": "no-store"})
 
-    def serve_admin(self, method, path, body):
+    def serve_admin(self, method, path):
         """管理接口：/admin 说明页 + /admin/api/*（全部仅回环）。"""
         if not self._admin_loopback_only():
             logline("   -> 403 admin denied from %s" % (self.client_address,))
             return self._admin_json(403, {"ok": False,
                                           "error": "admin 只允许本机回环访问"})
+        limit = _ADMIN_JSON_LIMITS.get(path.rstrip("/"))
+        if method == "POST" and limit is not None:
+            if self.headers.get("X-GF-Admin") != "1":
+                return self._admin_json(403, {"ok": False, "error": "缺少管理请求头"})
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                return self._admin_json(415, {"ok": False, "error": "需要 application/json"})
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                size = 0
+            if size <= 0 or self.headers.get("Transfer-Encoding"):
+                return self._admin_json(400, {"ok": False, "error": "无效请求长度"})
+            if size > limit:
+                return self._admin_json(413, {"ok": False, "error": "请求体过大"})
+            body = self.rfile.read(size)
+            if len(body) != size:
+                return self._admin_json(400, {"ok": False, "error": "请求体不完整"})
+            try:
+                req = _admin_json_body(body)
+            except AdminError as exc:
+                return self._admin_json(400, {"ok": False, "error": str(exc)})
+        else:
+            body = self._read_body() if method == "POST" else b""
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if path in ("/admin/rate", "/admin/rate/", "/admin/api/outfit-rate"):
+            from handlers_impl import social as procurement
+            if path == "/admin/api/outfit-rate":
+                if method == "GET":
+                    return self._admin_json(200, {"ok": True, "percent": procurement.outfit_rate_bp()/100})
+                if (method != "POST" or self.headers.get("X-GF-Rate") != "1"
+                    or self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json"
+                    or len(body) > 128):
+                    return self._admin_json(400, {"ok": False})
+                try:
+                    bp = procurement.save_outfit_rate(json.loads(body)["percent"])
+                except (ValueError, TypeError, KeyError):
+                    return self._admin_json(400, {"ok": False})
+                except OSError:
+                    return self._admin_json(500, {"ok": False})
+                return self._admin_json(200, {"ok": True, "percent": bp/100})
+            if method != "GET":
+                return self._admin_json(405, {"ok": False})
+            html = OUTFIT_RATE_HTML.replace("@RATE@", "%g" % (procurement.outfit_rate_bp()/100))
+            return self._send(200, html, "text/html; charset=utf-8",
+                              {"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                               "Referrer-Policy": "no-referrer"})
+        if path in ("/admin/api/login-bg", "/admin/api/login-bg/"):
+            import login_bg
+            if method == "GET":
+                return self._admin_json(200, {
+                    "ok": True,
+                    "selected": login_bg.selected_item(),
+                    "items": login_bg.catalog(),
+                })
+            if method != "POST":
+                return self._admin_json(405, {"ok": False})
+            try:
+                chosen = login_bg.set_selected(req.get("id", login_bg.DEFAULT_ID))
+                refresh_cdn_index()
+            except (ValueError, TypeError, KeyError) as exc:
+                return self._admin_json(400, {"ok": False, "error": str(exc)})
+            except OSError as exc:
+                return self._admin_json(500, {"ok": False, "error": str(exc)})
+            return self._admin_json(200, {"ok": True, "selected": chosen})
+        if path in ("/admin/api/events", "/admin/api/events/"):
+            import event_control
+            if method == "GET":
+                return self._admin_json(200, {
+                    "ok": True,
+                    "state": event_control.load_state(),
+                    "overrides": event_control.active_override_count(),
+                    "data_version": data_version(),
+                })
+            if method != "POST":
+                return self._admin_json(405, {"ok": False})
+            try:
+                if req.get("reset"):
+                    res = event_control.reset_all(rebuild=True)
+                else:
+                    res = event_control.save_state(
+                        req.get("state", req), rebuild=True,
+                        force=bool(req.get("force")))
+            except (ValueError, TypeError, KeyError) as exc:
+                return self._admin_json(400, {"ok": False, "error": str(exc)})
+            except OSError as exc:
+                return self._admin_json(500, {"ok": False, "error": str(exc)})
+            return self._admin_json(200, {"ok": True, **res})
+        if path in ("/admin/api/events/grant-token", "/admin/api/events/grant-token/"):
+            import event_control
+            if method != "POST":
+                return self._admin_json(405, {"ok": False})
+            try:
+                res = event_control.grant_shop_currency(req["item_id"], req.get("num"))
+            except (ValueError, TypeError, KeyError) as exc:
+                return self._admin_json(400, {"ok": False, "error": str(exc)})
+            except OSError as exc:
+                return self._admin_json(500, {"ok": False, "error": str(exc)})
+            return self._admin_json(200, {"ok": True, **res})
+        if path in ("/admin/api/events/win-stage", "/admin/api/events/win-stage/"):
+            if method != "POST":
+                return self._admin_json(405, {"ok": False})
+            try:
+                from handlers_impl import battle_settle as bs
+                from handlers_impl.common import _item_num
+                _BATTLE = bs._BATTLE
+                mid = int(req.get("mission_id") or _BATTLE.get("mission_id")
+                          or _BATTLE.get("deploy_mission_id") or 0)
+                if mid <= 0:
+                    return self._admin_json(400, {"ok": False, "error": "当前未进入关卡且未传 mission_id"})
+                ctx = {"turn": max(1, int(_BATTLE.get("turn") or 1)), "reason": "admin_win", "win_type_ids": [1]}
+                payload = bs._settle_mission_win(mid, ctx, endpoint="admin/win-stage")
+                import event_control
+                mrow = bs._mission_row(mid)
+                camp = bs._mi_int(mrow, "campaign", 0) if mrow else 0
+                drops = event_control.stage_clear_tokens(camp)
+                d_now = state.load()
+                bals = {str(iid): _item_num(d_now, iid) for iid, _ in drops}
+                return self._admin_json(200, {
+                    "ok": True, "mission_id": mid, "campaign": camp,
+                    "drops": drops, "balances": bals,
+                    "rank": payload.get("rank"),
+                })
+            except (TypeError, ValueError) as exc:
+                return self._admin_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                logline("!! admin win-stage error\n" + traceback.format_exc())
+                return self._admin_json(500, {"ok": False, "error": str(exc)})
         if path in ("/admin", "/admin/"):
             if method != "GET":
                 return self._admin_json(405, {"ok": False,
@@ -2630,7 +2819,8 @@ class Handler(BaseHTTPRequestHandler):
                 return True, self._send(500, "audio dat failed\n",
                                         "text/plain")
             target = os.path.join(ANDROID_DIR, name)
-            _ANDROID_FILES[name] = target
+            with _ANDROID_INDEX_LOCK:
+                _ANDROID_FILES[name] = target
         logline("   -> 200 audio dat %s (generated %dB from bare %s)"
                 % (name[-70:], dat_size, resname[-40:]))
         return self._serve_local_file(target, dat_size, "audio dat %s"
@@ -2940,6 +3130,14 @@ class Handler(BaseHTTPRequestHandler):
             sm = handlers.settle_simulation_missions_now()
             if sm:
                 logline("   -> 登录结算：模拟作战播种/归一 %d 项" % sm)
+            # 四基础资源每 3 分钟自然恢复（低于软上限时按 last_recover_time 补算）
+            br = handlers.settle_base_resources_now()
+            if any(br):
+                logline("   -> 登录结算：四基础资源恢复 +%d/+%d/+%d/+%d" % br)
+            # 主线/紧急/夜战已通关关卡自愈，补齐下一关和缺漏的首通赠枪邮件。
+            mu = handlers.settle_mission_unlocks_now()
+            if mu:
+                logline("   -> 登录结算：主线解锁/首通邮件补齐 %d 项" % mu)
             # 人形编队预设槽键：旧代码按请求原键 gun1..gun5 落库，客户端
             # 重登后只认数字键 "1".."5"（预设显示为空）→ 一次性归一。
             gp = handlers.settle_gun_presets_now()
@@ -2985,6 +3183,13 @@ class Handler(BaseHTTPRequestHandler):
             if text is None:
                 logline("   !! content/player/l1.json 缺失，回 error:0")
                 return self._send(200, "error:0|L1 数据缺失。\n", "text/plain")
+            try:
+                import event_control
+                text = event_control.patch_l1_for_response(text, now=state.now())
+                from handlers_impl.sangvis import prepare_wish_login
+                text = prepare_wish_login(text, state.now())
+            except Exception:
+                logline("   !! event_control overlay failed\n" + traceback.format_exc()[-500:])
             body_out = "#" + gfcrypto.encode_json_text(text, sign)
             logline("   -> index 响应 L1 JSON %d 字节（信封 %d 字节）"
                     % (len(text), len(body_out)))
@@ -3040,6 +3245,18 @@ class Handler(BaseHTTPRequestHandler):
                 logline("   -> 200 gw %s [skip-pv] mode=%s" % (key, mode))
             else:
                 resp = handlers.dispatch(key, uid, req_obj)
+                if key == "Gun/wishGunDevelop" and isinstance(resp, dict) and "_wish_error" in resp:
+                    reason = resp["_wish_error"]
+                    message = {"limit": "该目标已获得，请重新选择定向目标。", "capacity": "人形仓库空间不足。",
+                               "busy": "制造栏位已占用。", "funds": "制造资源或契约不足。",
+                               "event or selection": "请重新选择有效的定向目标。"}.get(reason, "无法制造，请检查活动与栏位。")
+                    logline("Gun/wishGunDevelop rejected: " + reason)
+                    return self._send(200, "error:1|" + message + "\n", "text/plain")
+            if isinstance(resp, dict) and "__raw_text__" in resp:
+                raw_out = str(resp["__raw_text__"])
+                logline("   -> 200 gw %s [raw] req=%r resp=%r"
+                        % (key, plain[:160].decode("utf-8", "replace"), raw_out))
+                return self._send(200, raw_out, "text/plain")
             unhandled = resp is None and not skip_pv
             if unhandled:
                 # 诊断用：未注册端点把自身名字回给客户端，弹窗/日志即可定位。
@@ -3101,6 +3318,32 @@ class Handler(BaseHTTPRequestHandler):
                     payload.update(extra)
             except (OSError, ValueError):
                 pass
+            # 动态联动：把当前「采购设置」选中的自选主题官方横幅置顶到轮播首位（去重）
+            try:
+                import procurement_themes as _pt
+                sel = _pt.selected(os.path.join(BASE, "data", "outfit_rate.json"))
+                tid = sel[0] if sel else 0
+                if tid:
+                    pic = _pt.banner(tid)
+                    if pic and os.path.isfile(os.path.join(CDN_DIR, pic)):
+                        cur = list(payload.get("banner") or [])
+                        cur = [b for b in cur if isinstance(b, dict) and b.get("pic") != pic]
+                        cur.insert(0, {
+                            "id": 9100 + int(tid),
+                            "pic": pic,
+                            "type": 2,
+                            "order": 0,
+                            "delay": 5,
+                            "start_time": 1700000000,
+                            "end_time": 2000000000,
+                            "extra": "",
+                            "iftimelimit": False,
+                        })
+                        for idx_b, b in enumerate(cur):
+                            b["order"] = idx_b
+                        payload["banner"] = cur
+            except Exception as _e:
+                logline("   banner theme hook err: %s" % _e)
             logline("   -> 200 %s (banner=%d spot=%d)"
                     % ((form.get("a") or [""])[0],
                        len(payload.get("banner") or []),
@@ -3226,6 +3469,12 @@ def main():
     print("gfserver https https://%s:%d (self-signed, bind %s:%d)"
           % (PUBLIC_HOST, PORT_HTTPS, BIND_HOST, PORT_HTTPS), flush=True)
     print("logs ->", LOG_DIR, flush=True)
+    if sys.platform.startswith("linux") or hasattr(sys, "getandroidapilevel"):
+        try:
+            import local_ui
+            local_ui.install()
+        except Exception:
+            logline("native settings unavailable " + traceback.format_exc()[-600:])
 
     try:
         while True:

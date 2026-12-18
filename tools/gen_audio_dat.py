@@ -6,11 +6,11 @@ unpack layer requires a zip (bare CRI data raises
 SharpZipLib "Cannot find central directory"), so each .dat is a two-entry zip:
 
     <fileName>          real content (SHA-1 == manifest fileHash)
-    <fileName>.bytes    all-zero, length == manifest sizeOriginal
+    <fileName>.bytes    the same real content (SHA-1 == manifest fileHash)
 
-The zero .bytes entry exists so the login re-check
-(tools/_con_dis.txt:325-399, Directory.GetFiles(dir,"*.bytes") +
-FileInfo.Length == record length) sees a length-consistent placeholder.
+Android CommonAudioController opens the .bytes name for playback.  A former
+zero-filled placeholder passed size/login checks but played silence
+(2026-12-19 device logcat); both entries must carry the real CRI bytes.
 
 Both <resname> (raw copy) and <resname>.dat are served from android3060;
 serve_android_file/lookup_android matches exact basenames only
@@ -107,18 +107,17 @@ def build_one(row, dry_run=False):
 
     # 2. two-entry zip
     tmp = dat + ".part"
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
-        z.write(src, arcname=fn)
-        zi = zipfile.ZipInfo(fn + ".bytes", date_time=(1980, 1, 1, 0, 0, 0))
-        zi.compress_type = zipfile.ZIP_DEFLATED
-        zi.external_attr = 0o644 << 16
-        with z.open(zi, "w") as w:
-            left = size_orig
-            chunk = b"\0" * (1 << 20)
-            while left > 0:
-                n = min(left, len(chunk))
-                w.write(chunk[:n])
-                left -= n
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+        for arcname in (fn, fn + ".bytes"):
+            zi = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_STORED
+            zi.external_attr = 0o644 << 16
+            with z.open(zi, "w") as w, open(src, "rb") as r:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    w.write(chunk)
     os.replace(tmp, dat)
     return ("ok", fn, os.path.getsize(dat))
 

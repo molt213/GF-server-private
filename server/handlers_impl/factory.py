@@ -6,6 +6,7 @@ import random
 
 import state
 
+from .common import _advance_gun_exp, _gun_max_hp, _adjust_gun_hp, _gun_growth_cap
 from .common import l1, stc, handler, _cache, _lock, _arg_int, _game_config_str, _gun_row_by_id, _stc_rows, _stc_zip_rows, _item_num, _ensure_plain_ack, _package, _prize_package, _grant_package, _game_config_int, _quest_tick, _env_int, _fi_int, _stc_objs, _gun_collect_add, _new_gun_row
 
 # ---------------------------------------------------------------- 建造/开发（写）
@@ -496,6 +497,8 @@ def gun_develop_multi(uid, req):
     heavy = int(req.get("build_heavy") or 0)
 
     def apply(d):
+        if min(per.values()) <= 0:
+            return {"why": "invalid-costs", "ids": []}
         max_slot = 0
         try:
             max_slot = int(state.ui(d).get("max_build_slot") or 0)
@@ -524,9 +527,8 @@ def gun_develop_multi(uid, req):
         pending = d.setdefault("_build_pending", {})
         now = state.now()
         for s in slots:
-            gid = roll_gun(total["mp"], total["ammo"], total["mre"],
-                           total["part"], input_level=lv, build_heavy=heavy,
-                           costs=total)
+            gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
+                           input_level=lv, build_heavy=heavy, costs=dict(per))
             ids.append(gid)
             pending[str(s)] = str(gid)
             acts[:] = [a for a in acts if str((a or {}).get("build_slot")
@@ -3086,7 +3088,9 @@ def gun_combine(uid, req):
                     _equip_unbind(d, eq, row.get("id"))
                     row["equip%d" % i] = "0"
             rows.remove(row)
+        previous_hp = _gun_max_hp(gun)
         gun["number"] = str(cur + 1)
+        _adjust_gun_hp(gun, previous_hp)
         return "ok star=%s cost=%d dupes=%d" % (star, need, len(valid))
 
     res = state.mutate(apply, "Gun/combineGun gun=%s combine=%s"
@@ -3158,15 +3162,22 @@ def gun_eat_gun(uid, req):
                 return {"why": "no-resource:%s need=%d have=%d"
                                % (k, need, _wallet_num(d, k)),
                         "stats": _gun_feed_stats(gun)}
+        # 升级可能切换到 100 级后的成长参数。四项上限都算出来后才写回和扣料。
+        preview = dict(gun)
+        added = _advance_gun_exp(preview, sum(_gun_exp_value(r) for r in food_rows))
         out = {}
         for key in GUN_FEED_KEYS:
             try:
                 cur = int(gun.get(key) or 0)
             except (TypeError, ValueError):
                 cur = 0
-            new = cur + gains.get(key, 0)
-            gun[key] = str(new)
+            ceiling = _gun_growth_cap(preview, key)
+            if ceiling is None:
+                return {"why": "invalid-growth:%s" % key, "stats": _gun_feed_stats(gun)}
+            new = max(cur, min(ceiling, cur + gains.get(key, 0)))
+            preview[key] = str(new)
             out[key] = new
+        gun.update(preview)
         rows = d.setdefault("gun_with_user_info", [])
         for row in food_rows:
             for i in range(1, 5):
@@ -3180,17 +3191,6 @@ def gun_eat_gun(uid, req):
         if capsule_num > 0:
             state.add_item(d, 9, -capsule_num)
         # 强化经验：被吃人形累计 exp 折算 → gun_exp/gun_level（按 120 级封顶）
-        add_exp = sum(_gun_exp_value(r) for r in food_rows)
-        try:
-            old_exp = int(gun.get("gun_exp") or 0)
-        except (TypeError, ValueError):
-            old_exp = 0
-        caps = _game_config_floats("max_gun_exp")
-        cap = int(caps[-1]) if caps else GUN_EAT_MAX_EXP
-        new_exp = min(old_exp + add_exp, max(0, cap)) if add_exp > 0 else old_exp
-        if add_exp > 0:
-            gun["gun_exp"] = str(new_exp)
-            gun["gun_level"] = str(_gun_level_by_exp(new_exp))
         # 任务进度：`eat` = 喂食/人形强化（bingo 的 eat_gun「进行 N 次人形
         # 强化」/ carnival_goto_page_info 的 eat → Factory-2 强化页）；
         # `upgrade_value` 是 5188 identity 9 的 type（mission_type=3 强化组，
@@ -3205,7 +3205,7 @@ def gun_eat_gun(uid, req):
             # identity=9「进行3次强化或开发」（type=upgrade_value, count=3）。
             _quest_tick(d, "eat")
             _quest_tick(d, "upgrade_value")
-        return {"why": "", "stats": out, "add_exp": new_exp - old_exp,
+        return {"why": "", "stats": out, "add_exp": added,
                 "gun_level": gun["gun_level"], "cost": cost,
                 "capsule": capsule_num}
 
@@ -3361,10 +3361,12 @@ def gun_mindupdate(uid, req):
                 return "no-item"
         for iid, num in sorted(cost.items()):
             _mindupdate_take(d, iid, num)
+        previous_hp = _gun_max_hp(gun)
         gun["if_modification"] = str(nxt)
         idx = _game_config_int("gun_mindupdate_indexs", MINDUPDATE_IDX)
         if base and idx > 0:
             gun["gun_id"] = str(idx + base)
+            _adjust_gun_hp(gun, previous_hp)
         # MOD3 专属装备：5038（obtain_ids 列 51 含 "3" 且 fit_guns 列 36 命中该枪
         # 或它的 MOD id，见 _exclusive_equip_id）。表缺失 → 0 → 不发。
         equip_row = None
@@ -3432,8 +3434,20 @@ def dorm_gift_to_gun(uid, req):
         gun = _gun_row_by_id(d, gun_key)
         if gun is None:
             return None
+        report_xp = 0
+        if item_id == 200001:
+            from .common import _stc_zip_rows
+            row = next((r for r in _stc_zip_rows("5087") if int(r[0]) == item_id), None)
+            if not row or not int(row[13]):
+                return None
+            report_xp = int(row[13]) * num
+            preview = dict(gun)
+            if not _advance_gun_exp(preview, report_xp):
+                return None
         if not _gift_consume(d, item_id, num):
             return None
+        if report_xp:
+            _advance_gun_exp(gun, report_xp)
         if add:
             _favor_add(gun, add)
         if skin:

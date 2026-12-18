@@ -5,7 +5,13 @@
 SharpZipLib "Cannot find central directory"）。每个 .dat 固定两个条目：
 
     <fileName>          裸音频原始字节（摘要 == 清单 fileHash）
-    <fileName>.bytes    全零占位，长度 == 清单 sizeOriginal
+    <fileName>.bytes    同一份裸音频原始字节（摘要 == 清单 fileHash）
+
+Android 客户端的 CommonAudioController 实际按 `<fileName>.bytes` 打开音频，
+登录复核也按 *.bytes 的长度检查缓存。2026-12-19 实机排查确认：此前把
+`.bytes` 写成全零占位会让下载校验通过、AudioTrack 也启动，但播放的是零数据，
+表现为全部静音。因此两个条目都必须携带真实 CRI 字节；两者均用 STORED、
+固定 ZIP 元数据，产物仍只由裸文件、fileName、sizeOriginal 唯一决定。
 
 客户端会对下载到的 .dat **文件本身** 算摘要并比对清单 fileHashs[]
 （命中任一即可，tools/_cfee_dis.txt ResCenter::CompareFileExEx），所以同
@@ -17,11 +23,9 @@ SharpZipLib "Cannot find central directory"）。每个 .dat 固定两个条目�
 游戏客户端固定为 SHA-1，不是本项目的安全边界，不能换成 SHA-256（换了
 客户端会判定「文件校验失败」）。本模块只在生成清单/校验一致性时读它。
 
-因此这里不使用 zlib 压缩真实内容：
-  * 真实条目用 ZIP_STORED（不经过任何压缩器），字节只由裸文件内容决定；
-  * 全零 .bytes 条目用本模块手写的 DEFLATE 流（固定 Huffman 码、
-    BFINAL=1、对 distance=1 的 length-258 反复匹配），任何 inflater 都能
-    解，且输出只由长度决定，不依赖 zlib 版本。
+因此这里不使用 zlib 压缩真实内容：两个音频条目都用 ZIP_STORED，不经过
+任何压缩器，字节只由裸文件内容决定。下方的确定性零流工具仅为旧格式兼容
+保留，不参与音频 .dat 的生成。
 host 上 CPython 的 zlib 与设备 Chaquopy 自带的 zlib 是不同构建，deflate
 输出不保证一致；把压缩器从等式里去掉才能保证两端产物相同。清单
 fileHashs[0]/sizeCompress 由 tools/regen_audio_dat.py 按实际字节回写。
@@ -274,9 +278,6 @@ def generate(bare_dir, bare_name, file_name, size_original, out_dir, out_name):
 
     name_b = file_name.encode("utf-8")
     zero_name_b = file_name.encode("utf-8") + b".bytes"
-    # 全零条目先在内存里生成（约 sizeOriginal 的 0.6%），确定 csize/crc。
-    zero_stream = deflate_zeros(size_original)
-    zero_crc = crc32_zeros(size_original)
 
     # 临时名必须唯一：同一条 .dat 被并发请求时，固定 <name>.part 会让多个
     # 写者争用同一文件，os.replace 抛 PermissionError（Windows 上尤其明显）。
@@ -312,20 +313,32 @@ def generate(bare_dir, bare_name, file_name, size_original, out_dir, out_name):
             dst.write(struct.pack("<L", crc))
             dst.seek(data_end)
 
-            # ---- entry 2: 全零占位（自写 DEFLATE）
+            # ---- entry 2: Android 实际读取的 .bytes 也必须是真实音频。
+            # 旧配方在这里写全零 DEFLATE；清单和下载校验都能通过，但客户端
+            # CRI 读到零数据会完全静音（2026-12-19 实机日志证实）。
             off2 = dst.tell()
-            dst.write(_local_header(ZIP_DEFLATED, zero_crc, len(zero_stream),
+            dst.write(_local_header(ZIP_STORED, crc, bare_size,
                                     size_original, zero_name_b))
             dst.write(zero_name_b)
-            dst.write(zero_stream)
+            written = 0
+            with bare_file.open("rb") as src2:
+                while True:
+                    chunk = src2.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    written += len(chunk)
+            if written != bare_size:
+                raise ValueError("short read on %s: %d != %d"
+                                 % (bare_name, written, bare_size))
 
             cd_offset = dst.tell()
             # 中央目录条目：头 + 文件名（_central_entry 只写固定 46 字节头）
             dst.write(_central_entry(ZIP_STORED, crc, bare_size, bare_size,
                                      name_b, off1))
             dst.write(name_b)
-            dst.write(_central_entry(ZIP_DEFLATED, zero_crc, len(zero_stream),
-                                     size_original, zero_name_b, off2))
+            dst.write(_central_entry(ZIP_STORED, crc, bare_size, bare_size,
+                                     zero_name_b, off2))
             dst.write(zero_name_b)
             cd_size = dst.tell() - cd_offset
             dst.write(_end_of_central(cd_size, cd_offset, 2))
