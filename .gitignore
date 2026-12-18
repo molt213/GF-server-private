@@ -28,8 +28,14 @@ tools/*.json
 
 # —— 服务端运行数据：证书私钥、玩家存档、资源 CDN ——
 server/certs/
-server/content/
-server/data/
+server/content/*
+server/data/*
+# 活动 / 采购主题 / 登录背景只读目录与首页轮播配置（轻量静态配置，不含玩家存档）
+!server/content/banner.json
+!server/data/events_catalog.json
+!server/data/login_backgrounds.json
+!server/data/procurement_banners.json
+!server/data/procurement_themes.json
 server/logs/
 server/samples/
 server/saves/
