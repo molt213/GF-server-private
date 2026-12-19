@@ -27,3 +27,15 @@ v0.2.0 的已发布 APK 不可在发布端被就地改写：它内嵌的是旧�
 - 在 MuMu/真机从旧 v0.2.0 覆盖安装到 v0.2.1，验证旧存档、旧11GB卷复用、`.dat` stale重建与首次占用4.58GB。
 - **真实听感已由用户确认**：2026-12-19 用户在自己手机上实测并反馈“真实我这里测试是有声音的，问题不大”。`user_audible_confirmation` 更新为 `confirmed`（范围：用户实机基本听感，不是986条逐一听感）。画面/其他玩法仍按各自验收清单确认，技术验证不代替用户实际体验。
 - 合并 PR #2 后由维护者关闭旧 PR #1；资源正式 Release 使用修正后的 r2 canonical 包重新发布，不沿用旧 r1。
+
+## 四、测试者如何取得第七资源包
+
+作者正式发布前，测试者可从提交者的 fork 预发布手动下载修正后的 r2：
+
+- 直链：`https://github.com/sanhuaz/GF-server-private/releases/download/res-190307-pr/res-android3060-extra-190307-r2.tar`
+- 预发布页：`https://github.com/sanhuaz/GF-server-private/releases/tag/res-190307-pr`
+- 大小406,968,320字节；SHA-256 `2b7ec1cf67a8d248d7a599b98e1e7e20f416ea23a6bba15167aa037276edb5e1`。
+- 使用前提：已有官方基础卷`res-v1`及由合并后的PR#2正式构建的v0.2.1服务端；当前官方v0.2.0不认识190307，不能只补资源。下载r2后解压覆盖到`gfserver/`根目录（包内从`data/`起），保留存档，客户端APK仍用`gf_cn_506_local.apk`。
+- 包的说明：`outputs/GF-190307-extra-resource-pack-r2/README-r2.md`。旧的r1（301MB）及更早`res-android3060-part-ag`旧清单组合已废弃。
+
+正式面向普通用户时，应由维护者发布官方v0.2.1并把r2/重建后的正式资源纳入官方Release与App资源拉取流程；fork预发布直链只用于本轮测试，不能当成长期正式下载入口。
