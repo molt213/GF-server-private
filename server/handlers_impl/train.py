@@ -6,6 +6,7 @@ import random
 import fixcost
 import state
 
+from .common import _advance_gun_exp, _gun_max_hp
 from .common import l1, stc, handler, _cache, _lock, _stc_objs, _stc_rows, _arg_int, _gun_row_by_id, _req_int, _fi_int, _ensure_plain_ack, _quest_tick, _game_config_int, STC_DIR, _gun_collect_add, _impulse_due, _new_gun_row, settle_impulse
 from .common import (_game_config_str, _item_num, _mi_int)
 from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
@@ -765,7 +766,7 @@ def gun_fix_guns(uid, req):
             total_part += cost[1]
             if if_quick:
                 g["fix_end_time"] = str(now)
-                g["life"] = str(FIX_LIFE_FULL)
+                g["life"] = str(_gun_max_hp(g))
             else:
                 dur = fixcost.fix_duration(gid, lvl, life, num)
                 if dur is None:
@@ -812,7 +813,7 @@ def _complete_fix(l1, slot, pay):
 
     def finish(g):
         g["fix_end_time"] = str(now)
-        g["life"] = str(FIX_LIFE_FULL)
+        g["life"] = str(_gun_max_hp(g))
 
     rows = _fix_rows(l1)
     hit = None
@@ -2648,12 +2649,12 @@ def equip_develop_multi(uid, req):
     重型批量的任务进度不加、快速契约 qi 永远按 1 扣（客户端按
     special_equip_quickinput 扣）。
 
-    从 build_slot 起连续占 N 个空槽；越界/占用整单拒绝。装备与妖精**共用
+    优先从 build_slot 起连续选槽，空槽不足时按可用槽数制造。装备与妖精**共用
     同一批制造栏位**（同 max_equip_build_slot 空间）：占用集合并上妖精侧
     `_fairy_build_pending` + `develop_fairy_act_info` 行，防两边互相把
     同一槽写重（act 行 schema 同单件 Equip/develop：dict 键=slot）。
-    四资源按 costs×N 扣（先 _wallet_payable 校验，余额不足/负数整单拒绝，
-    不扣成负数）、装备制造契约 item 2 扣 N；逐槽写 develop_equip_act_info
+    四资源按 costs×实造数扣（先 _wallet_payable 校验，余额不足整单拒绝，
+    不扣成负数）、装备制造契约 item 2 按实造数扣；逐槽写 develop_equip_act_info
     与 _equip_build_pending（act 行存**每件**成本，与单件口径一致）。
 
     批量数来源链（r47）：实抓请求只有 {"mp":10,"build_multi":2,...}
@@ -2677,7 +2678,7 @@ def equip_develop_multi(uid, req):
       get_Count 循环（0x27dc4e8 int 下标 / 0x27dc810），元素
       Contains('equip_with_user') 时把该键值喂给 Equip::.ctor(行, 1, 0)
       直接入包（键集=78521 定案 23 键，_new_equip_row 对齐）。故快速分支
-      服务端立即落行、清 pending/act、扣 item 3×N（持有点到为止），响应回
+      服务端立即落行、清 pending/act、扣 item 3×实造数，响应回
       **数组** [{"equip_with_user": <新行>}]；元素缺该键时 Contains 为假
       直接跳过（0x27dc504/0x27dc604）→ 失败兜底给空 dict {}（元素本身为
       null 会命中 0x27dc4f0→0x27dc5d4 的 null 检查抛异常，绝不能回 null）。
@@ -2728,11 +2729,8 @@ def equip_develop_multi(uid, req):
                              card_slots=True)
         if slots is None:
             return {"why": "slot-range", "ids": [], "slots": [], "qrows": []}
-        # 空槽不足 num 时按实有空槽数制造（partial=True）：客户端 94922 在
-        # 两个分支汇合处**无条件**按 build_multi 本地扣四资源，整单拒绝
-        # 只会让玩家白扣。响应仍按 num 填满（多余项 equip_id=0），客户端
-        # 的 equip_ids 循环不会越界（上界是请求数）。所有扣费/埋点/契约都
-        # 按 made 算，不按名义 num。
+        # 客户端 94922 按 build_multi 本地扣费且按请求数读回包。
+        # 缺槽时尽量出货并补齐回包，服务端扣费、契约和任务只算实造件数。
         made = len(slots)
         total = {k: v * made for k, v in per.items()}
         ok, why = _wallet_payable(d, total)
@@ -3365,16 +3363,10 @@ def _automission_settle(d, mid, number, team_ids):
     # 参战枪/妖精经验（基数 = 5039.experience；官方逐级公式未找到）
     per_gun = _mi_int(row, "experience") * batches
     for g in _automission_team_guns(d, team_ids):
-        try:
-            old = int(g.get("gun_exp") or 0)
-        except (TypeError, ValueError):
-            old = 0
-        new = old + per_gun
-        g["gun_exp"] = str(new)
-        g["gun_level"] = str(_gun_level_by_exp(new))
+        credited = _advance_gun_exp(g, per_gun)
         out["add_gun_exp"].append({
             "gun_with_user_id": int(g.get("id") or 0),
-            "gun_exp": int(per_gun),
+            "gun_exp": credited,
             "gun_life": int(g.get("life") or 0),
         })
     for f in _automission_team_fairies(d, team_ids):
@@ -3544,14 +3536,15 @@ def settle_fixes(l1):
     now = state.now()
     n = 0
     done = set()
+    active_repairs = {str(r.get("gun_with_user_id")) for r in _fix_rows(l1)}
     for g in l1.get("gun_with_user_info") or []:
         try:
             end = int(g.get("fix_end_time") or 0)
             life = int(g.get("life") or 0)
         except (TypeError, ValueError):
             continue
-        if end and end <= now and life < FIX_LIFE_FULL:
-            g["life"] = str(FIX_LIFE_FULL)
+        if end and end <= now and str(g.get("id")) in active_repairs:
+            g["life"] = str(_gun_max_hp(g))
             done.add(str(g.get("id")))
             n += 1
     if done:
@@ -3562,13 +3555,14 @@ def settle_fixes(l1):
 
 def _fixes_due(l1):
     now = state.now()
+    active_repairs = {str(r.get("gun_with_user_id")) for r in _fix_rows(l1)}
     for g in l1.get("gun_with_user_info") or []:
         try:
             end = int(g.get("fix_end_time") or 0)
             life = int(g.get("life") or 0)
         except (TypeError, ValueError):
             continue
-        if end and end <= now and life < FIX_LIFE_FULL:
+        if end and end <= now and str(g.get("id")) in active_repairs:
             return True
     return False
 

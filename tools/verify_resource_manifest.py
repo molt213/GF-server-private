@@ -5,11 +5,11 @@
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190302：回环 resUrl / 空 resHttpsUrl / 条目数 / 5 条目字段与 resname；
+  * 清单 190307：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
   * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 5 个精确资源包 + 4 个客户端 resname 别名文件（本地与 APK 内 sha256/size）；
-  * make_assets / Payload.java CODE_EXTRA 精确一致（11 项）与过滤/脱敏规则；
+  * make_assets / Payload.java CODE_EXTRA 精确一致（22 项）与过滤/脱敏规则；
   * 干净 APK：certs 白名单 + launcher GF_CERT/GF_KEY 契约、mail.json 模板、
     全条目敏感串扫描、source assets 与 APK 内嵌资产同源、server-code 代码新鲜度。
 """
@@ -64,7 +64,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import trim_manifest as TM  # noqa: E402
 
-EXPECTED_VISON = "190302"
+EXPECTED_VISON = "190307"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
@@ -74,26 +74,32 @@ EXPECTED_AUDIO_ROWS = 986
 EXPECTED_ENTRIES = {
     "asset_particlesother": {
         "hashString": "1709853a05f7ba67748d33211dcf3fd3",
-        "fileHash": "D3-64-3B-F4-28-9B-81-23-22-FF-D7-E8-16-8F-FB-89-D4-6C-B2-7B",
-        "sizeCompress": 90322256,
+        "fileHash": "71-88-41-9E-BD-B0-32-89-DC-B0-B6-DC-30-84-01-10-83-FC-49-7D",
+        "sizeCompress": 90325103,
         "resname": "xG7RvJaXDJwoSNSPxTRlI1niSup30SJTsCCnVXKJxmo0AzkbVUxPAAVopjJ1Swassetparticlesother",
     },
     "asset_shader": {
         "hashString": "f9cdb7d85d80eb73511a5463fc4a047e",
-        "fileHash": "80-7F-1B-73-A8-B5-F0-3F-AF-8F-05-0F-BA-21-1A-45-B9-52-80-FF",
-        "sizeCompress": 255743,
+        "fileHash": "C4-4D-F5-F6-FE-F2-DA-C6-37-D1-6F-D8-30-03-50-6D-74-3D-EE-05",
+        "sizeCompress": 268074,
         "resname": "DAprl1hjnOZg5GkP4B0VZNleIjc5Ur3fhTqSe8NFYWpx25Yfc3MeC3ozKKQDnassetshader",
+    },
+    "asset_textes": {
+        "hashString": "20db563a706326505d5ef56d5d3c0005",
+        "fileHash": "6C-D2-E9-B8-A0-8C-31-09-31-78-56-BC-7F-AD-F6-E7-1A-7F-78-5D",
+        "sizeCompress": 1436303,
+        "resname": "n3DwTHXKA1NFuHRR2XRwoTanMewuNYk8DwMNHx8QnQXdjKYrbu3CgZBrCG8auassettextes",
     },
     "resource_avglanguage": {
         "hashString": "c0040daac9716d977ae787990ca5eec7",
-        "fileHash": "95-82-53-52-F7-EF-77-06-D6-ED-CE-41-40-38-13-C4-2B-EF-30-AE",
-        "sizeCompress": 904705,
+        "fileHash": "1B-BA-6A-52-4B-CD-6B-52-79-A6-13-41-B3-5D-F4-B4-77-3D-F9-16",
+        "sizeCompress": 904736,
         "resname": "vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage",
     },
     "asset_textlpatch": {
         "hashString": "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
-        "fileHash": "11-BF-55-51-AE-BB-04-FB-D9-A5-73-F4-1F-5F-6E-95-B3-A7-71-88",
-        "sizeCompress": 1451808,
+        "fileHash": "76-83-2C-8F-B2-0D-7D-F0-80-25-CF-09-98-F9-21-D0-D3-4C-B2-08",
+        "sizeCompress": 1241206,
         "resname": "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
     },
     "asset_texttable": {
@@ -101,6 +107,18 @@ EXPECTED_ENTRIES = {
         "fileHash": "6D-2E-88-8C-0B-22-11-2E-E1-85-53-62-D3-22-2C-E1-EF-E9-B1-5B",
         "sizeCompress": 3020437,
         "resname": "G7iqZDXwSgeXBnYLU7pbqZtNoOVx31ka9mAr4vJ1V3K0iGSLviKpPwNyJbVRyassettexttable",
+    },
+    "resource_spine": {
+        "hashString": "b0b3b4781bb5b20607a11ce6b7732d2e",
+        "fileHash": "97-B9-66-B7-35-1B-13-E9-53-98-2B-CB-53-90-24-58-BF-1D-2F-49",
+        "sizeCompress": 951668,
+        "resname": "IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine",
+    },
+    "character_commander": {
+        "hashString": "f573ca5d002ab86cc7907d991d4f3a8c",
+        "fileHash": "7B-4D-8E-52-88-47-B9-D9-E5-DA-D7-C9-1E-B4-F8-D7-32-A2-AD-13",
+        "sizeCompress": 5933310,
+        "resname": "MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander",
     },
 }
 EXACT_FILES = {
@@ -117,7 +135,9 @@ EXACT_RELS = {
 RESNAME_RELS = {
     name: "data/cdn/android3060/" + fn for name, fn in RESNAME_FILES.items()
 }
-# 包含 4 个与精确文件名不同的 resname 别名（textlpatch 两者同名）。
+# 精确名遵循 hashString + assetBundleName + ".ab"（含 asset_/resource_ 下划线）；
+# resname 是客户端请求名（通常无下划线）。textlpatch 两者同名。
+# 8 个受审 bundle 共 15 个唯一 AB 文件；texttable 未改但仍须两处都为基线字节。
 BUNDLE_RELS = {
     name: sorted(set([EXACT_RELS[name], RESNAME_RELS[name]]))
     for name in EXPECTED_ENTRIES
@@ -127,6 +147,13 @@ ALIAS_RELS = sorted(
     - set(EXACT_RELS.values()))
 CODE_EXTRA_EXPECTED = (
     {"data/cdn/ResConfigLocal", "data/daily_enabled.json"}
+    | {
+        "content/banner.json",
+        "data/events_catalog.json",
+        "data/login_backgrounds.json",
+        "data/procurement_banners.json",
+        "data/procurement_themes.json",
+    }
     | set(EXACT_RELS.values()) | set(ALIAS_RELS)
 )
 
@@ -153,6 +180,8 @@ BANNED_SERVER_ZIP_PATHS = {
     "data/career_claim_ledger.json",
     "data/daily_quest_state.json",
     "data/friend_state.json",
+    "data/quest_claim_ledger.json",
+    "data/outfit_rate.json",
     "content/player/l1.json.bak",
     "content/player/_l1_test.json",
     "content/player/l1.changes.log",
@@ -445,36 +474,16 @@ def _check_one_audio_row(r, problems):
                 problems.append("%s: .dat 条目 %r 非预期的 2 条"
                                 % (fn, z.namelist()))
                 return
-            real = z.getinfo(fn)
-            zero = z.getinfo(fn + ".bytes")
-            if real.file_size != r["sizeOriginal"]:
-                problems.append("%s: zip real size %d != sizeOriginal %d"
-                                % (fn, real.file_size, r["sizeOriginal"]))
-            with z.open(fn) as f:
-                got = _stream_protocol_digest(f)
-            if got != r["fileHash"]:
-                problems.append("%s: zip real sha1 %s != fileHash %s"
-                                % (fn, got, r["fileHash"]))
-            if zero.file_size != r["sizeOriginal"]:
-                problems.append("%s: zip zero size %d != sizeOriginal %d"
-                                % (fn, zero.file_size, r["sizeOriginal"]))
-            with z.open(fn + ".bytes") as f:
-                left = r["sizeOriginal"]
-                bad_zero = False
-                while left > 0:
-                    chunk = f.read(min(left, 1 << 20))
-                    if not chunk:
-                        break
-                    if chunk.count(0) != len(chunk):
-                        bad_zero = True
-                        break
-                    left -= len(chunk)
-                if bad_zero:
-                    problems.append("%s: .bytes 非全零" % fn)
-                elif left != 0:
-                    problems.append("%s: .bytes 短于 sizeOriginal" % fn)
-                elif f.read(1) != b"":
-                    problems.append("%s: .bytes 超长" % fn)
+            for entry in (fn, fn + ".bytes"):
+                info = z.getinfo(entry)
+                if info.file_size != r["sizeOriginal"]:
+                    problems.append("%s: zip %s size %d != sizeOriginal %d"
+                                    % (fn, entry, info.file_size, r["sizeOriginal"]))
+                with z.open(entry) as f:
+                    got = _stream_protocol_digest(f)
+                if got != r["fileHash"]:
+                    problems.append("%s: zip %s sha1 %s != fileHash %s"
+                                    % (fn, entry, got, r["fileHash"]))
     except zipfile.BadZipFile as exc:
         problems.append("%s: .dat 非合法 zip（%s）" % (fn, exc))
         return
@@ -499,8 +508,8 @@ def check_manifest_audio_rows_dat():
         _check_one_audio_row(r, problems)
     if problems:
         raise AssertionError("；".join(problems[:10]))
-    return ("986 行：.dat size/sha1==清单、zip 2 条目 real 摘要匹配、"
-            "零占位长度正确、裸文件 size/sha1 匹配")
+    return ("986 行：.dat size/sha1==清单、zip 两个条目均为真实音频且摘要匹配、"
+            "裸文件 size/sha1 匹配")
 
 
 def check_audio_index_matches_manifest():
@@ -859,7 +868,8 @@ def check_make_assets_code_extra():
             "make_assets.CODE_EXTRA 与期望不一致：缺 %s；多 %s"
             % (sorted(CODE_EXTRA_EXPECTED - actual),
                sorted(actual - CODE_EXTRA_EXPECTED)))
-    return "精确等于 11 项（7 数据/5 精确包 + 4 resname 别名）"
+    return "精确等于 %d 项（清单/开关/5 个只读JSON + %d 个精确与resname资源包文件）" % (
+        len(actual), len(actual) - 7)
 
 
 def check_make_assets_filters():
@@ -884,7 +894,7 @@ def check_make_assets_filters():
             problems.append("want(%s) 应 True" % rel)
     if problems:
         raise AssertionError("；".join(problems))
-    return "5 精确包+4 别名被 server.zip 拒绝、code 包放行；私密/CA 私钥证书全部拒绝"
+    return "所有 canonical 精确包/resname 别名被 server.zip 拒绝、code 包放行；私密/CA 私钥证书全部拒绝"
 
 
 def check_make_assets_clean_rules():
@@ -1182,12 +1192,12 @@ def check_code_zip_bundles():
                 if size != meta["sizeCompress"]:
                     raise AssertionError("%s 在 zip 中 size 期望 %d，实际 %d"
                                          % (rel, meta["sizeCompress"], size))
-        # 精确名文件与 resname 别名文件必须同内容（新清单哈希一致）。
+        # 精确名文件与 resname 别名文件必须同内容（2026-12-19 新清单哈希一致）。
         for name in EXPECTED_ENTRIES:
             a, b = EXACT_RELS[name], RESNAME_RELS[name]
             if zip_sha256(z, a) != zip_sha256(z, b):
                 raise AssertionError("%s 精确名与 resname 别名内容不一致" % name)
-    return "5 精确名 + 4 resname 别名共 %d 项齐全，sha256/size 与清单一致" % len(seen)
+    return "%d 个 canonical 精确名/resname 文件齐全，sha256/size 与清单一致" % len(seen)
 
 
 def check_code_zip_allowed_entries():
@@ -1204,8 +1214,8 @@ def check_code_zip_allowed_entries():
             problems.append("缺少 CODE_EXTRA 条目：%s" % missing)
         if problems:
             raise AssertionError("；".join(problems))
-    return "仅 *.py 与 11 个 CODE_EXTRA 条目（共 %d 条，py %d 条）" \
-        % (len(names), len(py))
+    return "仅 *.py 与 %d 个 CODE_EXTRA 条目（共 %d 条，py %d 条）" \
+        % (len(CODE_EXTRA_EXPECTED), len(names), len(py))
 
 
 def check_code_zip_py_freshness():
@@ -1404,7 +1414,7 @@ def check_code_extra_index_asset():
             if sha != real_sha:
                 raise AssertionError("%s 索引 sha256 期望 %s，实际 %s"
                                      % (rel, real_sha, sha))
-    return "11 项 size/sha256 与 server-code.zip 实际字节一致"
+    return "%d 项 size/sha256 与 server-code.zip 实际字节一致" % len(entries)
 
 
 def check_apk_code_extra_index():
@@ -1588,7 +1598,7 @@ def check_build_clean_apk_contract():
 
 
 CHECKS = [
-    ("清单 resVison==190302", check_manifest_vison),
+    ("清单 resVison==190307", check_manifest_vison),
     ("清单 resUrl 为本地回环", check_manifest_url),
     ("清单 resHttpsUrl 为空", check_manifest_https_url),
     ("清单 Base/Add 条目数 3175/3146", check_manifest_lists_len),
@@ -1606,17 +1616,26 @@ CHECKS = [
     ("清单条目 resource_avglanguage", check_manifest_entry("resource_avglanguage")),
     ("清单条目 asset_textlpatch", check_manifest_entry("asset_textlpatch")),
     ("清单条目 asset_texttable", check_manifest_entry("asset_texttable")),
+    ("清单条目 asset_textes", check_manifest_entry("asset_textes")),
+    ("清单条目 resource_spine", check_manifest_entry("resource_spine")),
+    ("清单条目 character_commander", check_manifest_entry("character_commander")),
     ("清单无官方 CDN 域名", check_manifest_no_official_domain),
     ("精确资源包 asset_particlesother", check_bundle_file("asset_particlesother", "exact")),
     ("精确资源包 asset_shader", check_bundle_file("asset_shader", "exact")),
     ("精确资源包 resource_avglanguage", check_bundle_file("resource_avglanguage", "exact")),
     ("精确资源包 asset_textlpatch", check_bundle_file("asset_textlpatch", "exact")),
     ("精确资源包 asset_texttable", check_bundle_file("asset_texttable", "exact")),
+    ("精确资源包 asset_textes", check_bundle_file("asset_textes", "exact")),
+    ("精确资源包 resource_spine", check_bundle_file("resource_spine", "exact")),
+    ("精确资源包 character_commander", check_bundle_file("character_commander", "exact")),
     ("resname别名资源包 asset_particlesother", check_bundle_file("asset_particlesother", "resname")),
     ("resname别名资源包 asset_shader", check_bundle_file("asset_shader", "resname")),
     ("resname别名资源包 resource_avglanguage", check_bundle_file("resource_avglanguage", "resname")),
     ("resname别名资源包 asset_textlpatch", check_bundle_file("asset_textlpatch", "resname")),
     ("resname别名资源包 asset_texttable", check_bundle_file("asset_texttable", "resname")),
+    ("resname别名资源包 asset_textes", check_bundle_file("asset_textes", "resname")),
+    ("resname别名资源包 resource_spine", check_bundle_file("resource_spine", "resname")),
+    ("resname别名资源包 character_commander", check_bundle_file("character_commander", "resname")),
     ("make_assets.CODE_EXTRA 精确内容", check_make_assets_code_extra),
     ("make_assets want/code_want/私密过滤", check_make_assets_filters),
     ("make_assets 脱敏/mail 模板规则", check_make_assets_clean_rules),

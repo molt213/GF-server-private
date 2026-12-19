@@ -428,14 +428,32 @@ def mall_static_tables(uid, req):
             return json.load(f)
     mall_list = {}
     i = 0
+    ev_shop_rows = []
+    ev_shop_ids = set()
+    try:
+        import event_control
+        ev_shop_rows = event_control.active_shop_rows()
+        ev_shop_ids = {str(r.get("id")) for r in ev_shop_rows}
+    except Exception:
+        ev_shop_rows = []
+        ev_shop_ids = set()
     for row in stc("mall_info"):
         if str(row.get("type")) == "9":
+            continue
+        if str(row.get("id")) in ev_shop_ids:
             continue
         r = _gem_convert(dict(row))
         mc_type = _MONTHCARD_TYPE_BY_ID.get(str(r.get("id")))
         if mc_type:
             r["month_card_type"] = mc_type
         r["end_time"] = -1
+        r["rest_num"] = -1
+        mall_list[str(i)] = r
+        i += 1
+    ev_end_ts = state.now() + 30 * 86400
+    for row in ev_shop_rows:
+        r = dict(row)
+        r["end_time"] = ev_end_ts
         r["rest_num"] = -1
         mall_list[str(i)] = r
         i += 1
@@ -569,12 +587,47 @@ def mall_gem_to_giftbag(uid, req):
         num = 1
     num = max(1, num)
     good = None
-    for row in stc("mall_info"):
-        if str(row.get("id")) == mid:
-            good = _gem_convert(dict(row))
-            break
+    is_event_token_good = False
+    try:
+        import event_control
+        ev_good = event_control.active_shop_row_by_id(mid)
+        if ev_good is not None:
+            good = ev_good
+            is_event_token_good = True
+    except Exception:
+        pass
+    if good is None:
+        for row in stc("mall_info"):
+            if str(row.get("id")) == mid:
+                good = _gem_convert(dict(row))
+                break
     if good is None:
         return {"status": 0}
+
+    ip = str(good.get("itemprice") or "").strip()
+    if is_event_token_good and str(good.get("pay_type")) == "1" and "-" in ip:
+        c_head, c_tail = ip.split("-", 1)
+        try:
+            cost_item_id = int(c_head)
+            cost_total = int(c_tail) * num
+        except ValueError:
+            return {"status": 0}
+
+        def apply_token(d):
+            if cost_total > 0 and _item_num(d, cost_item_id) < cost_total:
+                return None
+            if cost_total > 0:
+                state.add_item(d, cost_item_id, -cost_total)
+            return _grant_good(d, good, num)
+
+        got = state.mutate(apply_token, "Mall/gemToGiftbag token id=%s num=%d item=%d-%d"
+                           % (mid, num, cost_item_id, cost_total))
+        if got is None:
+            return {"status": 0}
+        state.log_note("Mall/gemToGiftbag token id=%s -> %s"
+                       % (mid, json.dumps(got, ensure_ascii=False)))
+        return {"status": 1}
+
     price = int(good.get("gemprice") or 0) * num
 
     def apply(d):
@@ -633,12 +686,47 @@ def mall_gem_to_item(uid, req):
         num = 1
     num = max(1, num)
     good = None
-    for row in stc("mall_info"):
-        if str(row.get("id")) == mid:
-            good = _gem_convert(dict(row))
-            break
+    is_event_token_good = False
+    try:
+        import event_control
+        ev_good = event_control.active_shop_row_by_id(mid)
+        if ev_good is not None:
+            good = ev_good
+            is_event_token_good = True
+    except Exception:
+        pass
+    if good is None:
+        for row in stc("mall_info"):
+            if str(row.get("id")) == mid:
+                good = _gem_convert(dict(row))
+                break
     if good is None:
         return {"status": 0}
+
+    ip = str(good.get("itemprice") or "").strip()
+    if is_event_token_good and str(good.get("pay_type")) == "1" and "-" in ip:
+        c_head, c_tail = ip.split("-", 1)
+        try:
+            cost_item_id = int(c_head)
+            cost_total = int(c_tail) * num
+        except ValueError:
+            return {"status": 0}
+
+        def apply_token(d):
+            if cost_total > 0 and _item_num(d, cost_item_id) < cost_total:
+                return None
+            if cost_total > 0:
+                state.add_item(d, cost_item_id, -cost_total)
+            return _grant_good(d, good, num)
+
+        got = state.mutate(apply_token, "Mall/gemToGiftbag token id=%s num=%d item=%d-%d"
+                           % (mid, num, cost_item_id, cost_total))
+        if got is None:
+            return {"status": 0}
+        state.log_note("Mall/gemToGiftbag token id=%s -> %s"
+                       % (mid, json.dumps(got, ensure_ascii=False)))
+        return {"status": 1}
+
     price = int(good.get("gemprice") or 0) * num
     # 协议点数增量 = item_ids 里 10606 的数量 × num（35/36 号 = 5×num）。
     bp_add = sum(cnt for iid, cnt in _item_chunks(good.get("item_ids"))
@@ -3396,13 +3484,22 @@ def _bp_test_now():
 
 
 def _bp_current_id(now=None):
-    """当前前线协议期号（只依赖表 5187 配置，不写死任何期号）。
+    """当前前线协议期号（只依赖表 5187 配置，不写死任何期号；支持 event_control 覆盖）。
 
     口径：start/end 均为本地时间——取覆盖 now 的行；落在空档取最近已开始
     的期；全都未开始取第一期（start 最小）。配置空 / 期号缺 → None，
     调用方保持旧行为（按请求里的 battlepass_id 找行）。配置最后一期
     结束后一直返回最后一期（滚动到新配置为止）。
     """
+    try:
+        import event_control
+        ov = event_control.battlepass_override()
+        if ov == "off":
+            return None
+        if isinstance(ov, int):
+            return str(ov)
+    except Exception:
+        pass
     if now is None:
         now = _bp_test_now()
     rows = []
@@ -3456,7 +3553,7 @@ def _bp_ensure_row(d, bp_id, now=None):
         "user_id": str(state.ui(d).get("id") or ""),
         "battlepass_id": str(bp_id),
         "free_bonus": "",
-        "paid_bonus": "0",
+        "paid_bonus": "",
         "extra_bonus": "0",
         "is_expired": "0",
         "start_time": str(_bp_epoch(cfg.get("start")) or 0),
@@ -3685,6 +3782,8 @@ def battlepass_get_bonus(uid, req):
             row = _bp_ensure_row(d, bp)   # 换期后当期行缺失 → 自动建行
             if row is None or param not in tmap:
                 return None
+            if btype == 2 and str(row.get("extra_bonus")) != "1":
+                return []              # 未购买付费轨，不允许领取付费档
             claimed = {int(x) for x in str(row.get(field) or "").split(",")
                        if x.strip().isdigit()}
             got = []

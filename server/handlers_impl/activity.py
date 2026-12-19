@@ -45,7 +45,16 @@ RETURNBACK_PV_MODE_FILE = os.path.join(BASE, "content",
 
 
 def _returnback_enabled():
-    """GF_RETURNBACK=0 → 旧行为（清零标记）；默认开启回归活动。"""
+    """GF_RETURNBACK=0 → 旧行为（清零标记）；默认开启回归活动。支持 event_control 覆盖。"""
+    try:
+        import event_control
+        ov = event_control.returnback_override()
+        if ov == "off":
+            return False
+        if ov == "on":
+            return True
+    except Exception:
+        pass
     return str(os.environ.get("GF_RETURNBACK", "1")).strip() != "0"
 
 
@@ -60,8 +69,17 @@ def returnback_auto_enabled():
     却显示有回归活动」）。
 
     现在默认只**维持**存档自带的活动（event=1），不再主动点亮；
-    要测回归活动流程时设 `GF_RETURNBACK_AUTO=1`。
+    要测回归活动流程时设 `GF_RETURNBACK_AUTO=1` 或在活动控制面板开启。
     """
+    try:
+        import event_control
+        ov = event_control.returnback_override()
+        if ov == "on":
+            return True
+        if ov == "off":
+            return False
+    except Exception:
+        pass
     return str(os.environ.get("GF_RETURNBACK_AUTO", "0")).strip() == "1"
 
 
@@ -2767,27 +2785,31 @@ def commander_change_emoji(uid, req):
 
 @handler("Commander/changeDressed")
 def commander_change_dressed(uid, req):
-    """保存指挥官装扮。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    ⚠ 契约未实证，实机验证后再定形（本批 confidence=low）：
-      · 路由：tools/_simrecon_requrls_map.out:371
-        `static+0xba0 'Commander/changeDressed'`；
-      · 类 RequestSaveCommanderDressed（meta 95556-95558），clsfields.py
-        --exact 字段 `F: dressed`；SuccessHandleData ⇒ 明文 ack 已定案；
-      · **请求键名未取证**：Request 方法体（meta 95557 va=0x282f7ec）在 .so
-        里是密文 —— lit_slot.py --scan 95557 / dis_one.py 95557 只打出方法名
-        无指令，dis_mem.py 的窗口（so_tail_mem.bin，MEM_BASE=0x37f8000，
-        160KB）不含该 VA。按 ask 要求留空，不编键名。
-    请求键：无（契约 requiredKeys=[]，本实现不解析任何键）。
-    响应键：无。
-    落账：**不落库**。落库点是 L1 commander_with_user_info.dressed（本档实测
-    '1112:,2920:1,1131:,3640:2,1151:,0'，逗号分隔 'uniformId:colorId'），但
-    拿不到请求键名就无法判断客户端发的是整串还是别的形状 —— 写错键等于用
-    脏数据覆盖玩家装扮。等实机抓包定键名后再补落库。
-    """
+    """实机 dressed_info 包含五个装备槽及尾标。只保存已拥有的服装。"""
     _ensure_plain_ack("Commander/changeDressed")
-    state.log_note("Commander/changeDressed 收到请求（键名未取证，本实现只回 ack）"
-                   " req=%r" % (str(req)[:200],))
+    value=req.get("dressed_info")
+    if not isinstance(value,str) or len(value)>128:
+        return []
+    parts=value.split(",")
+    if len(parts)!=6 or not parts[-1].isdecimal():
+        return []
+    slots={str(r[0]):int(r[5]) for r in _stc_zip_rows("5083")}
+    def apply(d):
+        for slot,part in enumerate(parts[:5],1):
+            if part in ("","0","0:",":"):
+                continue
+            key,sep,color=part.partition(":")
+            if slots.get(key)!=slot or not sep:
+                return False
+            owned=_commander_uniform_row(d,key)
+            if not owned:
+                return False
+            if color and color not in {str(c) for c in owned.get("color_get") or []}:
+                return False
+        _commander_info_row(d)["dressed"]=value
+        return True
+    if not state.mutate(apply,"Commander/changeDressed"):
+        state.log_note("Commander/changeDressed rejected: "+repr(value))
     return []
 
 

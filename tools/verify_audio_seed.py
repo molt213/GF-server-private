@@ -5,8 +5,9 @@ Checks, in order:
      them has fileInABC == 0 (only those rows enter the client download queue,
      tools/_ddfb_dis.txt:284-309);
   2. for every row, <cdn>/android3060/<resname>.dat is a zip with exactly two
-     entries [<fileName>, <fileName>.bytes], zero entry all-zero with
-     length == sizeOriginal;
+     entries [<fileName>, <fileName>.bytes]; both are real raw audio payloads
+     with length == sizeOriginal (the 190307 recipe replaced the client's
+     historical zero-filled `.bytes` placeholder);
   3. the real entry's size/SHA-1 match the row's fileHash (unpacked-content
      digest), and the bare <resname> file matches fileHash too;
   4. R2 (2026-11-17 实机定案): fileHashs[0] == SHA-1 of the .dat FILE ITSELF
@@ -47,18 +48,6 @@ def sha1_dashed_bytes(path):
             h.update(chunk)
     d = h.hexdigest().upper()
     return "-".join(d[i:i + 2] for i in range(0, 40, 2))
-
-
-def all_zero(stream, length):
-    left = length
-    while left > 0:
-        chunk = stream.read(min(left, 1 << 20))
-        if not chunk:
-            return False
-        if chunk.count(0) != len(chunk):
-            return False
-        left -= len(chunk)
-    return stream.read(1) == b""
 
 
 def check_row(row, cdn_dir, errs):
@@ -112,7 +101,7 @@ def check_row(row, cdn_dir, errs):
                             % (tag, names))
                 return
             info_real = z.getinfo(fn)
-            info_zero = z.getinfo(fn + ".bytes")
+            info_bytes = z.getinfo(fn + ".bytes")
             if info_real.file_size != size_orig:
                 errs.append("%s: zip real entry size %d != sizeOriginal %d"
                             % (tag, info_real.file_size, size_orig))
@@ -129,12 +118,22 @@ def check_row(row, cdn_dir, errs):
             if n != size_orig:
                 errs.append("%s: zip real entry read %d bytes != %d"
                             % (tag, n, size_orig))
-            if info_zero.file_size != size_orig:
-                errs.append("%s: zero entry size %d != sizeOriginal %d"
-                            % (tag, info_zero.file_size, size_orig))
+            if info_bytes.file_size != size_orig:
+                errs.append("%s: .bytes entry size %d != sizeOriginal %d"
+                            % (tag, info_bytes.file_size, size_orig))
             with z.open(fn + ".bytes") as f:
-                if not all_zero(f, size_orig):
-                    errs.append("%s: .bytes entry is not all-zero / short" % tag)
+                h = hashlib.sha1()
+                n = 0
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+                    n += len(chunk)
+            got = "-".join(h.hexdigest().upper()[i:i + 2] for i in range(0, 40, 2))
+            if got != want_hash:
+                errs.append("%s: .bytes entry sha1 %s != manifest fileHash %s"
+                            % (tag, got, want_hash))
+            if n != size_orig:
+                errs.append("%s: .bytes entry read %d bytes != %d"
+                            % (tag, n, size_orig))
     except zipfile.BadZipFile as e:
         errs.append("%s: .dat is not a valid zip (%s)" % (tag, e))
 
@@ -180,8 +179,8 @@ def main():
         log("%d failure(s) over %d row(s)" % (len(errs), len(rows)))
         return 1
     log("OK: %d row(s) verified (bytes rows=%d, fileInABC=0, fileHashs[0]==zip "
-        "sha1, sizeCompress==zip bytes, zip 2-entry, zero .bytes "
-        "len==sizeOriginal, real sha1/size match)" % (len(rows), len(rows)))
+        "sha1, sizeCompress==zip bytes, zip 2-entry, both entries are raw audio "
+        "with sha1/size == manifest fileHash/sizeOriginal)" % (len(rows), len(rows)))
     return 0
 
 

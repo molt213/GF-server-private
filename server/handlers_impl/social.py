@@ -6,6 +6,7 @@ import sys
 import threading
 
 import state
+import procurement_themes as procurement
 
 from .common import (BASE, _arg_int, _bj_day_start, _game_config_int,
                      _game_config_str, _item_num, _lock, _quest_tick,
@@ -253,15 +254,33 @@ def _ensure_furniture(d):
     return True
 
 
+def _bc_missing(d, now):
+    bc = d.get("dorm_build_coin")
+    if not isinstance(bc, dict):
+        bc = {}
+    for i in range(1, _dorm_room_count(d) + 1):
+        key = str(i)
+        row = bc.get(key)
+        if not isinstance(row, dict) or not 0 < _arg_int(row.get("ts"), 0) <= now:
+            yield key
+
+
+def _bc_needs_init(d):
+    return any(_bc_missing(d, state.now()))
+
+
 def _ensure_bc(d):
-    """补电池容器计时块（老档第一次跑新版时用；间数随 user_info.maxdorm 走）。"""
-    bc = d.setdefault("dorm_build_coin", {})
-    added = False
-    for room in range(1, _dorm_room_count(d) + 1):
-        if str(room) not in bc:
-            bc[str(room)] = {"accrued": 0, "ts": state.now()}
-            added = True
-    return added
+    now = state.now()
+    missing = list(_bc_missing(d, now))
+    if not isinstance(d.get("dorm_build_coin"), dict):
+        d["dorm_build_coin"] = {}
+    bc = d["dorm_build_coin"]
+    for key in missing:
+        row = bc.get(key)
+        if not isinstance(row, dict):
+            row = bc[key] = {"accrued": 0}
+        row["ts"] = now
+    return bool(missing)
 
 
 def _bc_hours(t0, t1):
@@ -326,9 +345,9 @@ def _bc_collectible(d, room):
     已持有 9999 满仓时，容器里再有电池也**收不走**——旧红点只看
     `_bc_amount>0`，满仓时永远亮着假红点（2026-10-24 本片区实证）。
     collectible = max(0, min(容器余量, 9999 - 持有数))。
-    驱动 build_coin_flag（dormInfo/Index/home 都回这个**整数**本身）与
-    current_build_coin；Dorm/get_build_coin 的 paid 口径（容器余量保留）
-    不变。
+    红点和实际领取按可领数，容器显示独立的已充数量。
+
+
     """
     have = _item_num(d, 506)
     return max(0, min(_bc_amount(d, room), BUILD_COIN_MAX - have))
@@ -666,12 +685,14 @@ def dorm_info(uid, req):
     """
     if not l1().get("furniture_with_user_info"):
         state.mutate(_ensure_furniture, "Friend/dormInfo 初始化家具")
-    elif not l1().get("dorm_build_coin"):
-        state.mutate(_ensure_bc, "Friend/dormInfo 初始化电池容器")
+
+
     elif _room_decoration_missing(l1()):
         # 普通房缺墙/地板行 → 一次性迁移（幂等；只在缺行时写盘，不进热路径）
         state.mutate(_ensure_room_decoration,
                      "Friend/dormInfo 补普通房墙/地板行")
+    if _bc_needs_init(l1()):
+        state.mutate(_ensure_bc, "Friend/dormInfo 修复缺失或无效计时")
     want = req.get("furniture_data")
     want = want if isinstance(want, bool) else str(want).lower() == "true"
     d = l1()
@@ -700,8 +721,8 @@ def dorm_info(uid, req):
         "in_mydorm_list": [],
         "my_visit_list": [],
         "build_coin_flag": collectible,
-        # current_build_coin 与 flag 同口径（满仓时顶部数字与红点一致）。
-        "current_build_coin": str(collectible),
+        "current_build_coin": str(_bc_amount(d, room)),
+
         "establish_build_result": _establish_build_result(d),
         "reset_build_coin_data": [],
         "notice": {"is_view_notice": "1", "notice": ""},
@@ -842,6 +863,7 @@ def dorm_get_build_coin(uid, req):
         return _friend_battery_collect(uid, visit_uid, req)
 
     def apply(d):
+        _ensure_bc(d)
         d[DORM_CUR_ROOM_KEY] = str(room)
         got = _bc_amount(d, room)
         have = _item_num(d, 506)
@@ -1338,6 +1360,10 @@ def _gasha_pools():
         p = dict(p)
         p["id"] = pid
         prizes.append(p)
+    selected = current_theme()
+    if selected[0]:
+        return procurement.add_pool(selected, pools, prizes, _furniture_rows(), _skin_rows(),
+                                    GASHA_BANNER, GASHA_EXCHANGE_COST, SKIN_EXCHANGE_COST)
     return pools, prizes
 
 
@@ -1389,7 +1415,7 @@ def dorm_gasha(uid, req):
     """宿舍采购数据。键：activity_list / reward_list / gasha_exchange_list /
     gasha_id / exchange_tickets（GashaponController.RequestGashaDataHandle）。
 
-    池 = 家具套装年份（2016..最新）；池内奖品 = 该年套装的全部家具 + 皮肤。
+    主题池可选，开启时置顶。年份池及黑卡行的原有奖品编号保留。
 
     gasha_exchange_list 不是奖品表，是**每个池子的兑换券计数**：
     反汇编里它被逐行读 `gasha_id` / `exchange_tickets` 两个键，然后
@@ -1412,6 +1438,43 @@ def dorm_gasha(uid, req):
             "exchange_tickets": tickets}
 
 
+_OUTFIT_RATE_PATH = os.path.join(BASE, "data", "outfit_rate.json")
+_OUTFIT_RATE_LOCK = threading.Lock()
+
+
+def outfit_rate_bp():
+    # Integer basis points: 200 = 2%. Read once per purchase.
+    try:
+        with open(_OUTFIT_RATE_PATH, encoding="utf-8") as f:
+            value = json.load(f)["basis_points"]
+        if type(value) is int and 0 <= value <= 10000:
+            return value
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return 200
+
+
+def current_theme():
+    return procurement.selected(_OUTFIT_RATE_PATH)
+
+
+def save_outfit_rate(percent, selection=None):
+    import re
+    if not isinstance(percent, str) or not re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,2})?", percent):
+        raise ValueError("percent")
+    whole, _, frac = percent.partition(".")
+    bp = int(whole)*100 + int(frac.ljust(2, "0"))
+    if bp > 10000:
+        raise ValueError("percent")
+    with _OUTFIT_RATE_LOCK:
+        selection = current_theme() if selection is None else procurement.validate(*selection)
+        tmp = _OUTFIT_RATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"basis_points": bp, "theme": selection}, f)
+        os.replace(tmp, _OUTFIT_RATE_PATH)
+    return bp
+
+
 @handler("Dorm/gasha_draw")
 def dorm_gasha_draw(uid, req):
     """采购抽奖。请求：gasha_id / draw_type(1|10)。
@@ -1422,6 +1485,8 @@ def dorm_gasha_draw(uid, req):
     响应键（RequestDrawRewardHandle 反汇编 + 实机定案）：
       furniture[] = 本次全部奖品行（家具与皮肤各占一行）：
         id               = **奖品 id**（Dorm/gasha reward_list 行的 id）——
+
+
                            客户端拿它查 GashaPrize 表，GetReward 0x3499ab8
                            按 item_type 分派（1=家具 / 2=皮肤）；给家具 id
                            会查空，排序时 NRE
@@ -1433,6 +1498,7 @@ def dorm_gasha_draw(uid, req):
       皮肤行（item_type=2）同样占 furniture[] 一行，演出由这一行驱动
       （GetReward/CheckSkinShow 扫描奖品行），但不写 furniture_with_user_info；
       未拥有写 skin_with_user_info，已拥有进分解补偿并给 gift_with_user_info +1。
+
       exchange_tickets = 本次共得兑换券
       cosmetic = **item id 数组**：RequestDrawRewardHandle 0x3498fac 逐项调
       GameData::AddItem(id, 1)；皮肤 id 不是 item（item 表没有 11701..11705），
@@ -1468,20 +1534,20 @@ def dorm_gasha_draw(uid, req):
     draw = int(req.get("draw_type") or req.get("drawType") or 1)
     draw = 10 if draw >= 10 else 1
     pools, prizes = _gasha_pools()
-    # 抽奖候选 = 家具 + 该池「年份自身」的皮肤：
-    #   · 家具保持原口径：pool==本池 且 item_type==1（含最新池的低星补充）。
-    #   · 皮肤只取 _gasha_pools() 按该年份套装原生生成的 item_type==2 行
-    #     （_POOL_NATIVE_SKINS）；绝不把只为限时兑换额外挂到最新池的
-    #     _extra_gasha_skins() 那批历史皮肤算进候选。
-    #   · 黑卡行 pool="1"，不属于任何年份池。
-    native_skins = _POOL_NATIVE_SKINS.get(pool, set())
-    cand = [p for p in prizes
-            if int(p["pool"]) == pool
-            and (int(p["item_type"]) == 1
-                 or (int(p["item_type"]) == 2
-                     and int(p["item_id"]) in native_skins))]
-    if not cand:
-        cand = [p for p in prizes if int(p["item_type"]) == 1] or prizes
+    # Only the advertised pools. Never fall back to the black card shop.
+    if not any(int(p["id"]) == pool for p in pools):
+        return {"furniture": [], "cosmetic": [], "cosmetic_item": [],
+                "decompose": [], "decompose_list": [], "gift_id": 0,
+                "num": 0, "exchange_tickets": 0,
+                "purchase_coin": _item_num(l1(), ITEM_FURNITURE_COIN)}
+    cand = [p for p in prizes if int(p["pool"]) == pool and int(p["item_type"]) == 1]
+    outfits = [p for p in prizes if int(p["pool"]) == pool and int(p["item_type"]) == 2]
+    # 年份池只抽原生装扮，额外兑换条目不参与抽取。
+    if pool in _POOL_NATIVE_SKINS:
+        outfits = [p for p in outfits if int(p["item_id"]) in _POOL_NATIVE_SKINS[pool]]
+    rate_bp = outfit_rate_bp()
+
+
     cost = GASHA_PRICE_10 if draw == 10 else GASHA_PRICE_1
     # 十连 = 10 抽 + 赠送 1 抽，共 11 份（单抽 1 份）。
     n = draw + (1 if draw == 10 else 0)
@@ -1489,11 +1555,12 @@ def dorm_gasha_draw(uid, req):
     import random
 
     displayable = _extra_gasha_skins()
+    skin_weights = [_gasha_prize_weight(p, displayable) for p in outfits]
     weights = [_gasha_prize_weight(p, displayable) for p in cand]
     stats = {"new_fur": 0, "new_skin": 0, "dup_skin": 0}
 
     def apply(d):
-        if _item_num(d, ITEM_FURNITURE_COIN) < cost:
+        if not (cand or outfits) or _item_num(d, ITEM_FURNITURE_COIN) < cost:
             return None
         state.add_item(d, ITEM_FURNITURE_COIN, -cost)
         rows = d.setdefault("furniture_with_user_info", [])
@@ -1505,10 +1572,16 @@ def dorm_gasha_draw(uid, req):
         # 复用同一个号，而客户端本地家具表里那个号还在 → 又撞「重复id」。
         next_id = max([int(r.get("id") or 0) for r in rows]
                       + [int(d.get("furniture_id_seq") or 0)]) + 1
+
+
         got_fur, deecompose = [], []
         dup_order, dup_counts = [], {}
         for _ in range(n):
-            p = random.choices(cand, weights=weights, k=1)[0]
+            if outfits and (not cand or random.randrange(10000) < rate_bp):
+                p = random.choices(outfits, weights=skin_weights, k=1)[0]
+            else:
+                p = random.choices(cand, weights=weights, k=1)[0]
+
             if int(p["item_type"]) == 2:
                 # 皮肤行：客户端把 furniture[] 当全部奖品列表，按奖品 id 查
                 # GashaPrize，item_type==2 → CheckSkinShow 皮肤演出 +
@@ -1592,16 +1665,19 @@ def dorm_gasha_draw(uid, req):
         return {"furniture": [], "cosmetic": [], "cosmetic_item": [],
                 "decompose": [], "decompose_list": [], "gift_id": 0,
                 "num": 0, "exchange_tickets": 0}
+
+
     state.log_note("Dorm/gasha_draw pool=%s 抽 %d 得 %d 新家具 / %d 新皮肤"
                    " / %d 重复皮肤，兑换券 +%d"
                    % (pool, n, stats["new_fur"], stats["new_skin"],
                       stats["dup_skin"], res["exchange_tickets"]))
+
     return res
 
 
 @handler("Dorm/gasha_exchange")
 def dorm_gasha_exchange(uid, req):
-    """兑换券兑换：用兑换券换池子里的家具或皮肤（皮肤只能这么拿）。
+    """兑换券兑换：用兑换券换池子里的家具或皮肤（直接解锁皮肤）。
 
     响应键（RequestExchangeRewardHandle 反汇编）：dorm_with_user_id /
     exchange_tickets / exchange_skin —— 换到皮肤时 exchange_skin = 皮肤 id。
@@ -1610,7 +1686,9 @@ def dorm_gasha_exchange(uid, req):
     """
     pools, prizes = _gasha_pools()
     want = str(req.get("prize_id") or req.get("item_id") or req.get("id") or "")
-    gid = str(req.get("gasha_id") or "")
+    gid = str(req.get("gasha_id") or req.get("gashaId") or "")
+    valid_ids = {str(p["id"]) for p in pools}
+    prizes = [p for p in prizes if str(p["pool"]) in valid_ids]
 
     def apply(d):
         prize = None
@@ -1618,7 +1696,7 @@ def dorm_gasha_exchange(uid, req):
             if str(p["id"]) == want and (not gid or str(p["pool"]) == gid):
                 prize = p
                 break
-        if prize is None and want.isdigit():
+        if prize is None and want.isdigit() and int(want) < 3000000:
             for p in prizes:
                 if str(p["item_id"]) == want and (not gid or str(p["pool"]) == gid):
                     prize = p
@@ -1668,6 +1746,7 @@ def _ensure_blackcard(d):
     cur = _item_num(d, ITEM_BLACKCARD_PIECE)
     if cur < BLACKCARD_STOCK_MIN:
         state.add_item(d, ITEM_BLACKCARD_PIECE, BLACKCARD_STOCK_MIN - cur)
+    _sync_blackcard_mirror(d)
     d["blackcard_granted"] = 1
     return True
 
@@ -2773,7 +2852,7 @@ def _friend_visit_payload(d, fuid, req):
         "notice": {"notice": "", "is_view_notice": True},
         "dorm_type": _fi_int(req.get("dorm_type"), 1) or 1,
         "build_coin_flag": build_coin_flag,
-        "current_build_coin": build_coin_flag,
+        "current_build_coin": _bc_amount(d, room) if self_visit else build_coin_flag,
         "max_dorm": max_dorm,
         "adjutant_list": _friend_adjutant_rows(fr),
         "gun_with_user_list": gun_rows,
@@ -4184,11 +4263,22 @@ def dorm_black_exchange(uid, req):
     if prize is None:
         return {"dorm_with_user_id": 0}
 
-    need = int(prize.get("blackcard_exchange_cost") or 1) * BLACKCARD_PIECE_PER_CARD
+    need = int(prize.get("blackcard_exchange_cost") or 1)
+    spent = [0, 0]
+
+    def pay(d):
+        pieces, cards = spent
+        if pieces:
+            state.add_item(d, ITEM_BLACKCARD_PIECE, -pieces)
+        if cards:
+            state.add_item(d, ITEM_SKIN_EXCHANGE, -cards)
     acted = [""]      # apply 内记录实际动作，供 mutate 后写准确的日志
 
     def apply(d):
-        if _item_num(d, ITEM_BLACKCARD_PIECE) < need:
+        # Use complete groups of ten first. Never break a whole card to make change.
+        groups = min(need, max(0, _item_num(d, ITEM_BLACKCARD_PIECE)) // BLACKCARD_PIECE_PER_CARD)
+        spent[:] = [groups * BLACKCARD_PIECE_PER_CARD, need - groups]
+        if _item_num(d, ITEM_SKIN_EXCHANGE) < spent[1]:
             return None
         # 响应口径（二进制复核 2026-10-31）：RequestExchangeBlackCard
         # ::SuccessJsonHandleData(0x2b15164) 只读一个键 dorm_with_user_id
@@ -4210,7 +4300,7 @@ def dorm_black_exchange(uid, req):
                 # 是 {"id":<prize.id>}，0x2b14fcc），这里幂等返回 0、不扣片。
                 acted[0] = "repeat-skin"
                 return 0
-            state.add_item(d, ITEM_BLACKCARD_PIECE, -need)
+            pay(d)
             # 同一 mutate 内同步 user_info.blackCardPieces 镜像：客户端黑卡页读
             # UserInfo.get_blackCardPieces()（INDEX_SKIN_CONTRACT §6.4），不同步
             # 会让顶栏仍显示兑换前的碎片数（2026-10-29 实机 item54=150 而镜像
@@ -4219,7 +4309,7 @@ def dorm_black_exchange(uid, req):
             skins[sid] = {"skin_id": sid, "user_id": str(uid), "is_read": "0"}
             acted[0] = "skin"
             return 0
-        state.add_item(d, ITEM_BLACKCARD_PIECE, -need)
+        pay(d)
         _sync_blackcard_mirror(d)
         rows = d.setdefault("furniture_with_user_info", [])
         next_id = max([int(r.get("id") or 0) for r in rows]
@@ -4238,9 +4328,9 @@ def dorm_black_exchange(uid, req):
         state.log_note("Dorm/black_exchange 皮肤 %s 已拥有，重复兑换不扣片（幂等）"
                        % prize["item_id"])
     elif acted[0]:
-        state.log_note("Dorm/black_exchange 黑卡换%s prize=%s item=%s 扣 %d 片"
+        state.log_note("Dorm/black_exchange 黑卡换%s prize=%s item=%s 扣 %d 片及 %d 张"
                        % ("皮肤" if acted[0] == "skin" else "家具",
-                          want, prize["item_id"], need))
+                          want, prize["item_id"], spent[0], spent[1]))
     return {"dorm_with_user_id": res}
 
 

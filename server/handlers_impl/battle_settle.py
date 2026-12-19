@@ -9,6 +9,7 @@ import time
 import daily_data
 import state
 
+from .common import _advance_gun_exp, _item_num, _stc_rows
 from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
 from .common import _ensure_plain_ack, _arg_int, _package, _grant_package, mails_content, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR
 from .battle import _battle_settle_log, _note_pending_surround
@@ -1787,9 +1788,7 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
                     add = int(by_id.get(str(g.get("id")),
                                          exp.get("gun_exp") or 0))
                     old = _mi_int(g, "gun_exp", 0)
-                    new = old + add
-                    g["gun_exp"] = str(new)
-                    g["gun_level"] = str(_gun_level_by_exp(new))
+                    add = _advance_gun_exp(g, add)
                     hit["gun"][str(g.get("id"))] = add
         if fid:
             rows = d.get("fairy_with_user_info") or {}
@@ -2079,6 +2078,222 @@ def _mission_reward_mail_row(prize_id, uid, now, mails, pkg):
     }
 
 
+_MAIN_STORY_INDEX = None
+
+
+def _main_story_index():
+    """5016 主线/紧急/夜战索引：(campaign, if_emergency, sub) -> mission_id。"""
+    global _MAIN_STORY_INDEX
+    if _MAIN_STORY_INDEX is not None:
+        return _MAIN_STORY_INDEX
+    idx = {}
+    try:
+        t = stc("5016")
+        cols = t.get("columns") or []
+        if not cols:
+            meta = stc("_table_meta")
+            cols = (meta.get("5016") or {}).get("columns") or []
+        i_id = cols.index("id")
+        i_c = cols.index("campaign")
+        i_s = cols.index("sub")
+        i_e = cols.index("if_emergency")
+        i_d = cols.index("duplicate_type")
+        for r in t.get("rows") or []:
+            c, s, e, dup = int(r[i_c]), int(r[i_s]), int(r[i_e]), int(r[i_d])
+            if c >= 0 and dup == 0 and e in (0, 1, 3):
+                idx[(c, e, s)] = int(r[i_id])
+    except Exception:
+        idx = {}
+    _MAIN_STORY_INDEX = idx
+    return idx
+
+
+def _story_progress(mrow):
+    """通关和登录补偿共用后续关卡与章节推进规则。"""
+    if not mrow:
+        return [], 0
+    camp = _mi_int(mrow, "campaign")
+    sub = _mi_int(mrow, "sub", 0)
+    emerg = _mi_int(mrow, "if_emergency")
+    dup = _mi_int(mrow, "duplicate_type", 0)
+    if camp < 0 or dup != 0 or emerg not in (0, 1, 3):
+        return [], 0
+    idx = _main_story_index()
+    targets = []
+    if emerg == 0:
+        # 普通：解锁同章下一节；无下一节则解锁下一章第一节；第 1 节/章末同时解锁本章紧急 1 节
+        nxt = idx.get((camp, 0, sub + 1))
+        if nxt:
+            targets.append(nxt)
+        else:
+            nxt_c = idx.get((camp + 1, 0, 1))
+            if nxt_c:
+                targets.append(nxt_c)
+        if sub == 1 or not nxt:
+            em1 = idx.get((camp, 1, 1))
+            if em1:
+                targets.append(em1)
+        if camp == 4 and not nxt and (0, 0, 1) in idx:
+            targets.append(idx[(0, 0, 1)])
+    elif emerg == 1:
+        # 紧急：解锁下一节紧急；第 4 节紧急解锁本章夜战第 1 节（4-4E 也解锁 0-1）
+        nxt = idx.get((camp, 1, sub + 1))
+        if nxt:
+            targets.append(nxt)
+        else:
+            n1 = idx.get((camp, 3, 1))
+            if n1:
+                targets.append(n1)
+            if camp == 4 and (0, 0, 1) in idx:
+                targets.append(idx[(0, 0, 1)])
+    elif emerg == 3:
+        nxt = idx.get((camp, 3, sub + 1))
+        if nxt:
+            targets.append(nxt)
+
+    advance = emerg == 0 and not idx.get((camp, 0, sub + 1)) and idx.get((camp + 1, 0, 1))
+    return targets, camp + int(bool(advance))
+
+
+def _unlock_next_missions(d, mid):
+    targets, new_camp = _story_progress(_mission_row(mid))
+    if not targets and not new_camp:
+        return []
+    mlist = d.setdefault("mission_with_user_info", [])
+    have = {str(r.get("mission_id")) for r in mlist if isinstance(r, dict)}
+    added = []
+    for tmid in targets:
+        if str(tmid) not in have:
+            _mission_user_row(d, tmid)
+            have.add(str(tmid))
+            added.append(tmid)
+    # 推进 user_record.mission_campaign
+    rec = d.setdefault("user_record", {})
+    try:
+        cur_camp = int(rec.get("mission_campaign") or 0)
+    except (TypeError, ValueError):
+        cur_camp = 0
+    if new_camp > cur_camp:
+        rec["mission_campaign"] = str(new_camp)
+    if added:
+        state.log_note("Mission/unlock mid=%s -> %s" % (mid, added))
+    return added
+
+
+def _main_quest_rewards():
+    """用主线索引解析有赠枪奖励的首通任务，忽略其他任务及空奖励。"""
+    idx = _main_story_index()
+    rewards = {}
+    for hit in _stc_rows("main_quest_info"):
+        key = str(hit.get("type") or "")
+        match = re.fullmatch(r"medal1-([013])-(\d+)-(\d+)", key)
+        gun = str(hit.get("gun_id") or "").strip().split("-", 1)[0]
+        if not match or not gun.isdigit() or int(gun) <= 0:
+            continue
+        emerg, camp, sub = map(int, match.groups())
+        mid = idx.get((camp, emerg, sub))
+        if mid is not None:
+            rewards[mid] = (str(hit.get("identity") or key), gun, hit)
+    return rewards
+
+
+def _grant_main_quest_mail(d, mid, now, reward=None):
+    """主线首通赠枪邮件。正常首通不受已有图鉴影响。"""
+    reward = reward or _main_quest_rewards().get(int(mid))
+    if not reward:
+        return False
+    ident, gun_head, hit = reward
+    mailed = d.setdefault("main_quest_mailed", {})
+    if mailed.get(ident):
+        return False
+    mails = mails_content()
+    if _cache.get("mails") is None:
+        return False
+    uid = str(state.ui(d).get("id") or "")
+    nid = 1
+    for m in mails:
+        try:
+            nid = max(nid, int(m.get("id") or 0) + 1)
+        except (TypeError, ValueError):
+            pass
+
+    if any(str(m.get("remark")) == "local_main_" + ident and str(m.get("user_id")) == uid for m in mails):
+        mailed[ident] = 1
+        return False
+    mail_row = {
+        "id": str(nid), "user_id": uid, "type": DAILY_MAIL_TYPE, "sub_id": "0",
+        "user_exp": str(int(hit.get("user_exp") or 0)),
+        "mp": str(int(hit.get("mp") or 0)),
+        "ammo": str(int(hit.get("ammo") or 0)),
+        "mre": str(int(hit.get("mre") or 0)),
+        "part": str(int(hit.get("part") or 0)),
+        "core": str(int(hit.get("core") or 0)),
+        "gem": str(int(hit.get("gem") or 0)),
+        "gem_pay": "0",
+        "gun_id": gun_head,
+        "sangvis": "", "fairy_ids": "",
+        "item_ids": str(hit.get("item_ids") or ""),
+        "equip_ids": str(hit.get("equip_ids") or ""),
+        "furniture": "", "gift": "", "coins": "", "skin": "",
+        "commander_uniform": "", "vehicle_component": "", "bp_pay": "0", "chip": "",
+        "title": str(hit.get("title") or "主线通关奖励"),
+        "content": str(hit.get("content") or "通关奖励已发送至邮箱，请查收。"),
+        "code": "", "start_time": str(int(now)),
+        "end_time": str(int(now) + 30 * 86400),
+        "if_read": "0", "if_received": "0", "remark": "local_main_" + ident, "if_locked": 0,
+    }
+    mails.append(mail_row)
+    _save_mails()
+    mailed[ident] = 1
+    state.log_note("Mission/win 主线首通邮件 mid=%s quest=%s gun=%s"
+                   % (mid, ident, gun_head))
+    return True
+
+
+def settle_mission_unlocks_now():
+    """按当前存档的通关、发奖和收集记录补关补信，无缺项时不写盘。"""
+    from .factory import _gun_collect_ids
+    if not _main_story_index():
+        return 0
+    missions = _mission_index()
+    rewards = _main_quest_rewards()
+
+    def pending(d):
+        rows = d.get("mission_with_user_info") or []
+        have = {_mi_int(r, "mission_id") for r in rows if isinstance(r, dict)}
+        mailed = d.get("main_quest_mailed") or {}
+        # 老存档可能已领取并删除过邮件。只在登录补偿时跳过已收集或持有的人形。
+        _, owned = _gun_collect_ids(d)
+        owned.update(str(g.get("gun_id")) for g in d.get("gun_with_user_info") or []
+                     if isinstance(g, dict))
+        for row in rows:
+            if not isinstance(row, dict) or _mi_int(row, "win_counter") <= 0:
+                continue
+            mid = _mi_int(row, "mission_id")
+            targets, _ = _story_progress(missions.get(str(mid)))
+            unlock = any(t not in have for t in targets)
+            reward = rewards.get(mid)
+            if reward and (mailed.get(reward[0]) or reward[1] in owned):
+                reward = None
+            if unlock or reward:
+                yield mid, unlock, reward
+
+    if not any(pending(l1())):
+        return 0
+
+    def apply(d):
+        total = 0
+        # 在锁内重新读取当前进度，避免把预检时的关卡写进另一个存档。
+        for mid, unlock, reward in list(pending(d)):
+            if unlock:
+                total += len(_unlock_next_missions(d, mid))
+            if reward and _grant_main_quest_mail(d, mid, state.now(), reward):
+                total += 1
+        return total
+
+    return state.mutate(apply, "登录自愈：补解锁主线下一关及首通邮件")
+
+
 def _grant_mission_rewards(d, mid, now):
     """活动关首胜奖励：给 mid 与同组低 tier 成员各发一封奖励邮件。
 
@@ -2278,9 +2493,7 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                     add = int(_raw_add or 0)
                 except (TypeError, ValueError):
                     add = 0
-                new = old + add
-                g["gun_exp"] = str(new)
-                g["gun_level"] = str(_gun_level_by_exp(new))
+                add = _advance_gun_exp(g, add)
                 gun_rows.append({
                     "gun_id": int(g.get("id") or 0),
                     "exp": add,
@@ -2305,6 +2518,26 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         first_win = _mi_int(row, "win_counter") == 0
         row["counter"] = str(_mi_int(row, "counter") + 1)
         row["win_counter"] = str(_mi_int(row, "win_counter") + 1)
+        # 通关解锁主线/紧急/夜战下一关 + 首次通关发送主线奖励邮件（如 1-1 送司登 MK-2）。
+        try:
+            _unlock_next_missions(d, mid)
+            if first_win:
+                _grant_main_quest_mail(d, mid, state.now())
+        except Exception:
+            pass
+        # 活动关卡通关掉落对应活动代币/勋章（仅对 event_control 开启的活动生效）。
+        try:
+            import event_control
+            mrow = _mission_row(mid)
+            camp_id = _mi_int(mrow, "campaign", 0) if mrow else 0
+            ev_drops = event_control.stage_clear_tokens(camp_id)
+            if ev_drops:
+                for _iid, _qty in ev_drops:
+                    state.add_item(d, _iid, _qty)
+                state.log_note("Mission/win 活动代币掉落 mid=%s camp=%s -> %s"
+                               % (mid, camp_id, json.dumps(ev_drops)))
+        except Exception:
+            pass
         # 任务进度：胜利键。
         #   · mission = 5188 identity=4「通过任意关卡2次」（type=mission,
         #     count=2，官方文案「通过任意关卡」；自律作战不经过本函数）。
@@ -3331,24 +3564,49 @@ def mission_gun_ally_battle_skill_switch(uid, req):
 
 @handler("Mission/intelligencePoint")
 def mission_intelligence_point(uid, req):
-    """情报点（突破作战情报）。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+    """按 5016 的 open_mission_items 扣费。同一战役的映射关卡共用一次解锁。"""
+    invalid = {"__raw_text__": "error:1|该关卡无法使用情报点解锁。\n"}
+    mid = next((str(req[k]).strip() for k in ("mission_id", "id", "mission", "missionId")
+                if req.get(k) is not None), "")
+    try:
+        missions = _mission_index()
+    except (OSError, TypeError, ValueError):
+        return invalid
+    row = missions.get(mid)
+    camp = _mi_int(row, "campaign")
+    if camp not in (-31, -32, -33):
+        return invalid
+    costs = {}
+    for token in str(row.get("open_mission_items") or "").split(","):
+        pair = token.split(":")
+        if len(pair) != 2:
+            return invalid
+        iid, qty = (_arg_int(v.strip()) for v in pair)
+        if not iid or not qty or min(iid, qty) <= 0:
+            return invalid
+        costs[iid] = costs.get(iid, 0) + qty
 
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:201 `static+0x650
-        slot=0x79d4798 'Mission/intelligencePoint'`；0x650/8 = 202 =
-        RequestUrls 字段 idx202，其 metadata 字段名是 'UnclockMission'
-        （与 URL 串不同名，属客户端命名不一致，不臆测语义）；
-      · 类归属：全 Request* 类型表遍历无 Intelligence 命中（仅 UI 类
-        BreakoutIntelligenceItem / BreakoutIntelligenceBoxController）
-        ⇒ 信封未实证；
-      · 请求键：无证据。
-    请求键：无实证。
-    响应键：无实证 ⇒ 回空对象 `{}`。
-    落账：不动盘（情报点解锁/领取的资源口径无数据源）。
-    """
-    state.log_note("Mission/intelligencePoint 请求（契约未实证，回空对象）"
-                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
-    return {}
+    group = _mi_int(row, "mapped_mission_id")
+    mids = [mid]
+    if group > 0:
+        mids = [key for key, r in missions.items()
+                if _mi_int(r, "campaign") == camp and _mi_int(r, "mapped_mission_id") == group]
+
+    def apply(d):
+        have = {str(r.get("mission_id")) for r in d.get("mission_with_user_info") or []
+                if isinstance(r, dict)}
+        missing = [key for key in mids if key not in have]
+        # 重试或修复旧档的同组缺行时不二次扣费。首次解锁先校验全部道具。
+        if len(missing) == len(mids):
+            if any(_item_num(d, iid) < qty for iid, qty in costs.items()):
+                return {"__raw_text__": "error:1|情报点不足。\n"}
+            for iid, qty in costs.items():
+                state.add_item(d, iid, -qty)
+        for key in missing:
+            _mission_user_row(d, key)
+        return {}
+
+    return state.mutate(apply, "Mission/intelligencePoint mid=%s" % mid)
 
 
 @handler("Mission/missionGroupReset")
