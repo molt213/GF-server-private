@@ -22,4 +22,4 @@
 
 ## 仍需作者完整工程
 
-本交接工作树不含完整 Android Gradle 工程/正式签名，无法在此生成作者正式 APK 或跑完整公开 Release 三件套门禁。新版 APK 必须重新构建并重建两份内嵌 zip，不能沿用旧APK。实机听到声音之前 `user_audible_confirmation` 保持 pending。
+本交接工作树不含完整 Android Gradle 工程/正式签名，无法在此生成作者正式 APK 或跑完整公开 Release 三件套门禁。新版 APK 必须重新构建并重建两份内嵌 zip，不能沿用旧APK。2026-12-19 用户在自己手机上实测确认有声音，`user_audible_confirmation=confirmed`（基本可听性，不是986条逐一验收）。
