@@ -841,7 +841,8 @@ def _admin_apply_slot(name):
                 items.append(("content/player/mail.json", mail_file))
             with state._lock:
                 prior_uid = str(account_uid())
-                if prior_uid in ("1000001", "1000002") and prior_uid != str(new_uid):
+                # 自动备份适用于任意正式账号，不再对默认号/历史测试号设白名单。
+                if prior_uid and prior_uid != str(new_uid):
                     autoslot = _admin_slot_path("Auto_" + prior_uid)
                     _, payload, _ = _admin_export_zip()
                     with zipfile.ZipFile(io.BytesIO(payload)) as snap:

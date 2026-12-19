@@ -3135,6 +3135,47 @@ def t_base_resource_recovery_caps():
     eq(u["mp"], "98399"); eq(u["ammo"], "98400"); eq(u["mre"], "109"); eq(u["part"], "98400")
 
 
+def t_admin_slot_backup_any_account():
+    """切档前自动备份适用于任意账号，不再只备份默认号/历史测试号。"""
+    import io
+    import json
+    import os
+    import tempfile
+    import zipfile
+    import gfserver
+    old_uid = "2876543"                 # 既不是1000001也不是1000002
+    new_uid = "3901457"
+    with tempfile.TemporaryDirectory() as td:
+        saves = os.path.join(td, "saves")
+        os.makedirs(saves)
+        with zipfile.ZipFile(os.path.join(saves, "target.gfsave.zip"), "w") as z:
+            z.writestr("content/player/l1.json",
+                       json.dumps({"user_info": {"id": new_uid, "name": "B"}}))
+        old_buf = io.BytesIO()
+        with zipfile.ZipFile(old_buf, "w") as z:
+            z.writestr("content/player/l1.json",
+                       json.dumps({"user_info": {"id": old_uid, "name": "A"}}))
+        old_payload = old_buf.getvalue()
+        swapped = []
+        with patch.object(gfserver, "_ADMIN_SLOT_ROOT", saves), \
+                patch.object(gfserver, "BASE", td), \
+                patch.object(gfserver, "account_uid", return_value=old_uid), \
+                patch.object(gfserver, "_admin_export_zip",
+                             return_value=("old.gfsave.zip", old_payload, ["content/player/l1.json"])), \
+                patch.object(gfserver, "_admin_swap_save",
+                             side_effect=lambda items: swapped.append(items) or {"backup_stamp": "test"}), \
+                patch.object(gfserver, "logline"):
+            result = gfserver._admin_apply_slot("target")
+        auto = os.path.join(saves, "Auto_" + old_uid + ".gfsave.zip")
+        if not os.path.isfile(auto):
+            raise AssertionError("非默认UID切档前没有写入 Auto_%s 备份" % old_uid)
+        with zipfile.ZipFile(auto) as z:
+            eq(json.loads(z.read("content/player/l1.json"))["user_info"]["id"],
+               old_uid, "自动备份应保存切档前的账号")
+        eq(len(swapped), 1, "备份后应只切档一次")
+        eq(result["uid"], new_uid, "切档结果应返回新账号")
+
+
 # ------------------------------------------------------------------ 主流程
 
 CHECKS = [
@@ -3162,6 +3203,7 @@ CHECKS = [
     ("定向建造本地样本附加值和保底", t_wish_local_rates),
     ("音频 .dat 的 .bytes 条目携带真实音频", t_audio_dat_bytes_real_payload),
     ("四项资源自然恢复上限与客户端条一致", t_base_resource_recovery_caps),
+    ("任意账号切档前自动备份", t_admin_slot_backup_any_account),
     ("领取全部带 equip_id/build_slot", t_finish_all_equip_carries_slot_fields),
     ("领取全部发两个元素", t_finish_all_equip_sends_two_elements),
     ("build_heavy 是布尔", t_build_heavy_is_boolean),

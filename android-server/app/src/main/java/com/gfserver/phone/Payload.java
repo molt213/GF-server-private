@@ -69,27 +69,38 @@ final class Payload {
      * 放进代码包，才能靠 sha256 版本判定把新清单送到已装机。
      * daily_enabled.json 是灰域数据层开关（2026-11-27 新增）：旧 APK 解压的树里
      * 没有它，覆盖安装时随 code 包补上，避免旧设备升级后灰域被禁用。
-     * 2026-12-16 资源更新修复：清单 190301 的 5 个最新资源包按清单「精确文件名」
-     * 随 code 包下发到设备 android3060，设备本地服务端即可按精确名返回 200，
-     * 客户端只需再补下其余约 90 MB 即可完成资源更新（否则会卡加载/报 501）。
-     * 另带 4 个清单 resname 别名文件（xG7/DAprl/vgbq/G7iq）：客户端按 resname+".ab"
-     * 请求，存量 res-v1 设备上的旧名字节会被 lookup_android 精确命中，必须用新版
-     * 字节覆盖，否则新清单 SHA1 校验失败会反复重下。
+     * 2026-12-19 资源更新修复（清单 190307）：对本次变化的 7 个 bundle，同时
+     * 下发 exact（hashString+assetBundleName+".ab"）与 resname+".ab" 两种
+     * canonical 文件名，全部写入新版字节，覆盖存量 res-v1 的旧文件。textlpatch
+     * 的 exact 与 resname 同名；不再写旧版 LEGACY_TEXTLPATCH_REL（会被本类清理）。
+     * texttable 字节未变，但保留其 exact+resname 两项。5 份只读目录 JSON 也随
+     * code 包更新，覆盖升级无需重装 APK。共 22 项（7 数据文件 + 15 个 AB）。
      * 必须与 android-server/tools/make_assets.py 的 CODE_EXTRA 逐项一致。
      */
     private static final java.util.Set<String> CODE_EXTRA =
             new java.util.HashSet<>(java.util.Arrays.asList(
                     "data/cdn/ResConfigLocal",
                     "data/daily_enabled.json",
+                    "content/banner.json",
+                    "data/events_catalog.json",
+                    "data/login_backgrounds.json",
+                    "data/procurement_banners.json",
+                    "data/procurement_themes.json",
                     "data/cdn/android3060/1709853a05f7ba67748d33211dcf3fd3asset_particlesother.ab",
                     "data/cdn/android3060/f9cdb7d85d80eb73511a5463fc4a047easset_shader.ab",
-                    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+                    "data/cdn/android3060/20db563a706326505d5ef56d5d3c0005asset_textes.ab",
                     "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
                     "data/cdn/android3060/7e2f43c11be5882912e64c4708df74aeasset_texttable.ab",
+                    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+                    "data/cdn/android3060/b0b3b4781bb5b20607a11ce6b7732d2eresource_spine.ab",
+                    "data/cdn/android3060/f573ca5d002ab86cc7907d991d4f3a8ccharacter_commander.ab",
                     "data/cdn/android3060/xG7RvJaXDJwoSNSPxTRlI1niSup30SJTsCCnVXKJxmo0AzkbVUxPAAVopjJ1Swassetparticlesother.ab",
                     "data/cdn/android3060/DAprl1hjnOZg5GkP4B0VZNleIjc5Ur3fhTqSe8NFYWpx25Yfc3MeC3ozKKQDnassetshader.ab",
+                    "data/cdn/android3060/n3DwTHXKA1NFuHRR2XRwoTanMewuNYk8DwMNHx8QnQXdjKYrbu3CgZBrCG8auassettextes.ab",
                     "data/cdn/android3060/vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage.ab",
-                    "data/cdn/android3060/G7iqZDXwSgeXBnYLU7pbqZtNoOVx31ka9mAr4vJ1V3K0iGSLviKpPwNyJbVRyassettexttable.ab"));
+                    "data/cdn/android3060/G7iqZDXwSgeXBnYLU7pbqZtNoOVx31ka9mAr4vJ1V3K0iGSLviKpPwNyJbVRyassettexttable.ab",
+                    "data/cdn/android3060/IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine.ab",
+                    "data/cdn/android3060/MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander.ab"));
 
     private Payload() {
     }

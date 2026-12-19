@@ -16,7 +16,8 @@
 
 代码与数据分离：server.zip 里含 content/player 等玩家数据，重解会覆盖存档；
 server-code.zip 只有 server/ 下的 *.py，另加 CODE_EXTRA 白名单（热更清单、
-灰域开关、5 个最新资源包及其客户端 resname 别名），只用于覆盖设备上已有的
+灰域开关、5 个只读目录JSON、8 个受审资源包的 exact+resname canonical 文件），
+只用于覆盖设备上已有的
 服务端代码/数据。资源包目录 android3060 不进 server.zip，由 CODE_EXTRA 精确放行。
 """
 import hashlib
@@ -32,7 +33,7 @@ _ANDROID_SERVER_DIR = os.path.dirname(_TOOLS_DIR)
 ASSETS = os.path.join(_ANDROID_SERVER_DIR, "app", "src", "main", "assets")
 OUT = os.path.join(ASSETS, "server.zip")
 CODE_OUT = os.path.join(ASSETS, "server-code.zip")
-# 设备端 Payload.ensureCode 每次启动用它校验/修复 CODE_EXTRA 11 项。
+# 设备端 Payload.ensureCode 每次启动用它校验/修复 CODE_EXTRA 22 项。
 INDEX_NAME = "code-extra-index.json"
 ASSETS_ROOT = os.path.realpath(ASSETS)
 INDEX_OUT = os.path.join(ASSETS_ROOT, INDEX_NAME)
@@ -74,6 +75,8 @@ PRIVATE_DATA_PATHS = {
     "data/career_claim_ledger.json",
     "data/daily_quest_state.json",
     "data/friend_state.json",
+    "data/quest_claim_ledger.json",
+    "data/outfit_rate.json",
 }
 # 全新安装时 mail.json 缺失会让 mails_content() 无缓存、邮件奖励永久跳过，
 # 且 explore.settle_daily_mail_now() 直接 return 0 永不创建；固定下发空白模板。
@@ -135,28 +138,39 @@ def want(rel):
 # 放进代码包，才能靠 ensureCode 的 sha256 版本判定把新清单送到已装机的设备。
 # daily_enabled.json 是 2026-11-27 新增的灰域数据层开关：旧 APK 解压的树里没有它，
 # 覆盖安装时若不随 code 包补上，旧设备升级后灰域功能会被禁用。
-# 2026-12-16 资源更新修复：
-#   * 清单 190301 比旧设备本地 res-v1 多 5 个最新资源包（约 96 MB，哈希/大小与
-#     清单一致）。按清单「精确文件名」hashString+assetBundleName+".ab" 随代码包
-#     下发，覆盖安装时 Payload.ensureCode 自动搬到设备 android3060。
-#   * 存量 res-v1 设备上已有旧 resname 文件（xG7/DAprl/vgbq，旧字节）；客户端按
-#     清单 resname+".ab" 请求时，lookup_android 精确名会优先返回旧文件并导致新
-#     清单 SHA1 校验失败。因此把清单 resname 对应的 4 个别名名（含 texttable 的
-#     G7iq...）也用新版字节随代码包下发，ensureCode 原子覆盖设备旧文件。
+# 2026-12-19 清单 190307 资源更新修复：
+#   * 覆盖升级必须在设备端同时更新 exact（hashString+assetBundleName+".ab"）
+#     与 resname+".ab" 所有 canonical 名，避免 lookup_android 命中 res-v1 旧字节。
+#   * 本版更新 7 个 bundle：particles/shader/textes/textlpatch/avglanguage/
+#     resource_spine/character_commander。textlpatch 的 exact 与 resname 同名
+#     （b8...asset_textlpatch.ab），不再写 v0.2.0 会清理的 00a0... 旧名。
+#   * texttable 本版字节未变，但保留 exact + resname 两项，保证自愈覆盖后仍完整。
+#   * 5 份只读目录 JSON 也随 code 包更新，旧设备不重装 APK 也能拿到新目录。
 CODE_EXTRA = {
     "data/cdn/ResConfigLocal",
     "data/daily_enabled.json",
-    # 5 个精确文件名（hashString+assetBundleName+".ab"）
+    "content/banner.json",
+    "data/events_catalog.json",
+    "data/login_backgrounds.json",
+    "data/procurement_banners.json",
+    "data/procurement_themes.json",
+    # 8 个 bundle 的 canonical 精确名（hashString+assetBundleName+".ab"）
     "data/cdn/android3060/1709853a05f7ba67748d33211dcf3fd3asset_particlesother.ab",
     "data/cdn/android3060/f9cdb7d85d80eb73511a5463fc4a047easset_shader.ab",
-    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+    "data/cdn/android3060/20db563a706326505d5ef56d5d3c0005asset_textes.ab",
     "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
     "data/cdn/android3060/7e2f43c11be5882912e64c4708df74aeasset_texttable.ab",
-    # 客户端按清单 resname+".ab" 请求的别名（覆盖存量 res-v1 旧字节）
+    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+    "data/cdn/android3060/b0b3b4781bb5b20607a11ce6b7732d2eresource_spine.ab",
+    "data/cdn/android3060/f573ca5d002ab86cc7907d991d4f3a8ccharacter_commander.ab",
+    # 客户端按清单 resname+".ab" 请求的别名（全部为 190307 新字节；textlpatch 与上方同一个文件）
     "data/cdn/android3060/xG7RvJaXDJwoSNSPxTRlI1niSup30SJTsCCnVXKJxmo0AzkbVUxPAAVopjJ1Swassetparticlesother.ab",
     "data/cdn/android3060/DAprl1hjnOZg5GkP4B0VZNleIjc5Ur3fhTqSe8NFYWpx25Yfc3MeC3ozKKQDnassetshader.ab",
+    "data/cdn/android3060/n3DwTHXKA1NFuHRR2XRwoTanMewuNYk8DwMNHx8QnQXdjKYrbu3CgZBrCG8auassettextes.ab",
     "data/cdn/android3060/vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage.ab",
     "data/cdn/android3060/G7iqZDXwSgeXBnYLU7pbqZtNoOVx31ka9mAr4vJ1V3K0iGSLviKpPwNyJbVRyassettexttable.ab",
+    "data/cdn/android3060/IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine.ab",
+    "data/cdn/android3060/MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander.ab",
 }
 
 
@@ -279,7 +293,7 @@ def build_zip(accept, out, label, generated=None):
 def build_code_extra_index():
     """从已写好的 server-code.zip 回读 CODE_EXTRA 实际字节，生成校验索引。
 
-    索引必须覆盖全部 11 项；缺任何一项直接抛异常，让 make_assets 非 0 退出。
+    索引必须覆盖全部 22 项；缺任何一项直接抛异常，让 make_assets 非 0 退出。
     输出格式固定 {"entries":{"<相对路径>":{"size":整数,"sha256":"64位小写hex"},...}}，
     键按字典序、UTF-8、LF 结尾；重复运行幂等重写同一份字节。
     """

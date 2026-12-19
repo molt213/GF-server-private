@@ -9,10 +9,11 @@ fileInABC=2 —— 客户端只把 fileInABC==0 的行放进下载队列，986 �
   1. 以 tools/audio_seed_rows.json（986 行的 fileName/resname/fileHash/
      sizeOriginal/官方 fileHashs 尾部）为准，恢复逐行结构；
   2. 用 server/audio_dat.py 的确定性配方，从 server/data/cdn/android3060
-     的裸音频文件重新生成 <resname>.dat（866 条旧配方 zip 也会被覆盖）；
+     的裸音频文件重新生成 <resname>.dat（190307 起两个 ZIP_STORED 条目
+     都是真实音频，旧零占位配方会被覆盖）；
   3. 回写清单：bytes 列表 = 986 行，fileInABC=0，fileHash 保持裸内容摘要，
      fileHashs = [新 .dat 自身摘要] + 官方值，sizeCompress = 新 .dat 字节数，
-     resVison 升到 190302；
+     resVison 升到 190307；
   4. 生成 server/audio_index.py（986 条 resname -> 元数据），供设备服务端
      判断 .dat 是否过期/校验。
 
@@ -50,7 +51,7 @@ SEED_ROWS = TOOLS / "audio_seed_rows.json"
 AUDIO_INDEX = SERVER / "audio_index.py"
 PRE_BACKUP = CDN / "ResConfigLocal.pre_audio302.bak"
 
-TARGET_VISON = "190302"
+TARGET_VISON = "190307"
 EXPECTED_ROWS = 986
 
 

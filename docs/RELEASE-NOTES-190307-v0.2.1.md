@@ -1,0 +1,29 @@
+# 190307 复审收尾与 v0.2.1 发布说明（草案）
+
+日期：2026-12-19。状态：源码/资源候选已修正，等待作者合并、正式密钥构建与实机听感确认。
+
+## 一、为什么必须单独发 v0.2.1
+
+v0.2.0 的已发布 APK 不可在发布端被就地改写：它内嵌的是旧服务端代码、190302 清单和旧的 `.dat` 零占位配方。合并源码 PR 不会自动改变已经发布/安装的 APK，因此需要作者用完整 Android 工程重新构建同包名、同签名、但更高版本号的安装包（建议 `versionName=0.2.1`、`versionCode=3`），才能从 v0.2.0 **原位覆盖升级**并保留存档/资源。
+
+- 客户端 APK 不需要换版/换签名；继续用正式 v0.2.0 Release 的 `gf_cn_506_local.apk`（v3.0600_506）。
+- 本次新清单是 **190307**；它不再仅靠热替换几个 Python 文件生效。新版服务端必须同时带新配方、新 `audio_index.py` 和与190307一致的嵌入白名单。
+- 新的 `.dat` 中两个 ZIP_STORED 条目都是真实音频。986 个 `.dat` 合计 **4,582,458,464 字节**（约为此前零占位配方的两倍）；清单的 `fileHashs[0]` / `sizeCompress` 已改变，旧缓存会被判 stale 并重新生成/下载。全新安装需给音频 `.dat` 留出约4.58GB，原有11GB基础卷仍复用；发布说明应明确首次升级会重新生成缓存。
+- 本地测试签名候选只用于验证，不能冒充作者正式包，也不能覆盖已签名的 v0.2.0。作者正式构建前应把 `versionName/versionCode` 与 `tools/verify_self_update.py` 等版本闸门同步。
+
+## 二、第二轮复审修正（相对 042bae34）
+
+1. `tools/verify_resource_manifest.py` 更新到190307：4个字节变动的条目更新 `fileHash/sizeCompress`，新增 `asset_textes`、`resource_spine`、`character_commander` 三个受审 bundle；白名单门禁同步到22项。
+2. `tools/verify_audio_seed.py` 不再检查 `.bytes` 全零；两份 ZIP 条目均检查长度、SHA-1 等于清单 `fileHash`。
+3. `tools/regen_audio_dat.py` 的 `TARGET_VISON` 与注释改为190307。
+4. 额外资源覆盖包 r2：7个更新 bundle 铺到 exact（`hashString+assetBundleName+".ab"`）与 `resname+".ab"` 所有 canonical 文件名，共13个新AB（textlpatch两者同名）。textlpatch写正确的 `b8cda06…asset_textlpatch.ab`，不再写会被旧客户端清理的 `00a0cd67…assettextlpatch.ab`。`asset_textes`、`character_commander`、`resource_spine` 的新文件均随 r2 覆盖包；正式卷按同样名字收全。
+5. `make_assets.CODE_EXTRA` 和 `Payload.java` 同步为22项：7个数据文件（清单、daily开关、5份只读JSON）+ 15个 AB canonical 文件（8个 bundle，textlpatch同名去重）。因此旧设备覆盖升级能收到新目录JSON与全部新AB。
+6. `make_assets.PRIVATE_DATA_PATHS` 新增 `data/quest_claim_ledger.json`、`data/outfit_rate.json`，干净构建不随包。
+7. 管理台切档自动备份对任意账号生效，不再限定 `1000001/1000002`；增加隔离回归断言。
+
+## 三、发布前验收仍需
+
+- 作者完整工程重新生成干净 APK、两份嵌入资产与 `code-extra-index.json`，用正式密钥签名并跑全部发布门禁。
+- 在 MuMu/真机从旧 v0.2.0 覆盖安装到 v0.2.1，验证旧存档、旧11GB卷复用、`.dat` stale重建与首次占用4.58GB。
+- **真实听感/画面/玩法仍需用户确认**；技术验证和新配方检查通过不等于听感签收。上游 `user_audible_confirmation` 在用户明确确认前保持 `pending`。
+- 合并 PR #2 后由维护者关闭旧 PR #1；资源正式 Release 使用修正后的 r2 canonical 包重新发布，不沿用旧 r1。
