@@ -16,8 +16,8 @@
 
 代码与数据分离：server.zip 里含 content/player 等玩家数据，重解会覆盖存档；
 server-code.zip 只有 server/ 下的 *.py，另加 CODE_EXTRA 白名单（热更清单、
-灰域开关、5 个只读目录JSON、8 个受审资源包的 exact+resname canonical 文件），
-只用于覆盖设备上已有的
+灰域开关、5 个只读目录JSON、8 个受审资源包的 15 个 exact+resname canonical 文件，
+以及 certs/server.crt + certs/server.key 两份证书；共 24 项），只用于覆盖设备上已有的
 服务端代码/数据。资源包目录 android3060 不进 server.zip，由 CODE_EXTRA 精确放行。
 """
 import hashlib
@@ -33,7 +33,7 @@ _ANDROID_SERVER_DIR = os.path.dirname(_TOOLS_DIR)
 ASSETS = os.path.join(_ANDROID_SERVER_DIR, "app", "src", "main", "assets")
 OUT = os.path.join(ASSETS, "server.zip")
 CODE_OUT = os.path.join(ASSETS, "server-code.zip")
-# 设备端 Payload.ensureCode 每次启动用它校验/修复 CODE_EXTRA 22 项。
+# 设备端 Payload.ensureCode 每次启动用它校验/修复 CODE_EXTRA 24 项。
 INDEX_NAME = "code-extra-index.json"
 ASSETS_ROOT = os.path.realpath(ASSETS)
 INDEX_OUT = os.path.join(ASSETS_ROOT, INDEX_NAME)
@@ -146,6 +146,10 @@ def want(rel):
 #     （b8...asset_textlpatch.ab），不再写 v0.2.0 会清理的 00a0... 旧名。
 #   * texttable 本版字节未变，但保留 exact + resname 两项，保证自愈覆盖后仍完整。
 #   * 5 份只读目录 JSON 也随 code 包更新，旧设备不重装 APK 也能拿到新目录。
+# 2026-12-19 覆盖安装自愈：把 certs/server.crt 与 certs/server.key 纳入 CODE_EXTRA。
+# 旧版 Payload.ensureCode 只搬 *.py 与当时的 CODE_EXTRA，覆盖安装后设备上仍是
+# 旧 server.crt（或缺失），客户端信任链对不上，表现为「无法获取服务器列表」。
+# 证书是 PEM 文本但字节敏感，clean_bytes 对 certs/ 不做脱敏替换（见 _needs_clean）。
 CODE_EXTRA = {
     "data/cdn/ResConfigLocal",
     "data/daily_enabled.json",
@@ -154,6 +158,8 @@ CODE_EXTRA = {
     "data/login_backgrounds.json",
     "data/procurement_banners.json",
     "data/procurement_themes.json",
+    "certs/server.crt",
+    "certs/server.key",
     # 8 个 bundle 的 canonical 精确名（hashString+assetBundleName+".ab"）
     "data/cdn/android3060/1709853a05f7ba67748d33211dcf3fd3asset_particlesother.ab",
     "data/cdn/android3060/f9cdb7d85d80eb73511a5463fc4a047easset_shader.ab",
@@ -272,7 +278,18 @@ def build_zip(accept, out, label, generated=None):
                     z.writestr(rel_norm, data)
                     raw += len(data)
                 else:
-                    z.write(full, rel_norm)
+                    # 少数源文件 mtime 早于 1980（如 data/cdn/ResConfigLocal 被
+                    # 归档/同步工具置成 1970），zipfile.write 会因
+                    # 「ZIP does not support timestamps before 1980」直接失败。
+                    # 内容不变，仅改成 1980-01-01 这个 zip 可表示的时间戳写入。
+                    try:
+                        z.write(full, rel_norm)
+                    except ValueError:
+                        with open(full, "rb") as fh:
+                            raw_bytes = fh.read()
+                        info = zipfile.ZipInfo(rel_norm, date_time=(1980, 1, 1, 0, 0, 0))
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        z.writestr(info, raw_bytes)
                     raw += os.path.getsize(full)
                 n += 1
                 written.add(rel_norm)
@@ -293,7 +310,7 @@ def build_zip(accept, out, label, generated=None):
 def build_code_extra_index():
     """从已写好的 server-code.zip 回读 CODE_EXTRA 实际字节，生成校验索引。
 
-    索引必须覆盖全部 22 项；缺任何一项直接抛异常，让 make_assets 非 0 退出。
+    索引必须覆盖全部 24 项；缺任何一项直接抛异常，让 make_assets 非 0 退出。
     输出格式固定 {"entries":{"<相对路径>":{"size":整数,"sha256":"64位小写hex"},...}}，
     键按字典序、UTF-8、LF 结尾；重复运行幂等重写同一份字节。
     """

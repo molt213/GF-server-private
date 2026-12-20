@@ -42,8 +42,9 @@ import java.util.zip.ZipInputStream;
  * 代码与数据分离：server.zip 里带着 content/player 等玩家数据，重解会覆盖存档，
  * 所以既不能每次启动都重解，也让老设备在升级 APK 后拿不到新 .py。APK 另外内置
  * server-code.zip：ensureCode() 按 sha256 判断版本，不同才解到同级临时目录，
- * 再只把 *.py 与 CODE_EXTRA 白名单文件逐个搬进 dir（含 5 个最新资源包，
- * 用于设备 android3060 按清单精确名供应）。玩家数据一个字节都不会被碰。
+ * 再只把 *.py 与 CODE_EXTRA 白名单文件逐个搬进 dir（含 15 个 canonical 资源包
+ * 与两份证书，用于设备 android3060 按清单精确名供应、覆盖安装自愈 TLS 证书）。
+ * 玩家数据一个字节都不会被碰。
  * 2026-12-17 自愈修复：资源卷 res-v1 解压可能把 CODE_EXTRA 覆盖回旧字节，
  * ensureCode() 每次启动都会（与版本是否变化无关）按 code-extra-index.json 校验
  * 并从 server-code.zip 原子修复不一致项，同时清理旧卷残留的旧名文件。
@@ -74,7 +75,13 @@ final class Payload {
      * canonical 文件名，全部写入新版字节，覆盖存量 res-v1 的旧文件。textlpatch
      * 的 exact 与 resname 同名；不再写旧版 LEGACY_TEXTLPATCH_REL（会被本类清理）。
      * texttable 字节未变，但保留其 exact+resname 两项。5 份只读目录 JSON 也随
-     * code 包更新，覆盖升级无需重装 APK。共 22 项（7 数据文件 + 15 个 AB）。
+     * code 包更新，覆盖升级无需重装 APK。
+     * 2026-12-19 覆盖安装自愈（12-18 遗留）：旧版 ensureCode 只搬 *.py 与当时的
+     * CODE_EXTRA，覆盖安装后设备上仍是旧 server.crt（或缺失），launcher 的 TLS
+     * 证书与客户端信任锚对不上，客户端表现为「无法获取服务器列表」。因此把
+     * certs/server.crt + certs/server.key 纳入白名单，由 repairExtrasIfNeeded
+     * 在每次启动按索引校验并原子修复（Files.move 子目录自动创建，既有逻辑生效）。
+     * 共 24 项（7 个数据文件 + 15 个 AB + 2 份证书）。
      * 必须与 android-server/tools/make_assets.py 的 CODE_EXTRA 逐项一致。
      */
     private static final java.util.Set<String> CODE_EXTRA =
@@ -86,6 +93,8 @@ final class Payload {
                     "data/login_backgrounds.json",
                     "data/procurement_banners.json",
                     "data/procurement_themes.json",
+                    "certs/server.crt",
+                    "certs/server.key",
                     "data/cdn/android3060/1709853a05f7ba67748d33211dcf3fd3asset_particlesother.ab",
                     "data/cdn/android3060/f9cdb7d85d80eb73511a5463fc4a047easset_shader.ab",
                     "data/cdn/android3060/20db563a706326505d5ef56d5d3c0005asset_textes.ab",
@@ -177,7 +186,7 @@ final class Payload {
      * 解压旧资源卷 res-v1 后会把 3 个同名 CODE_EXTRA 覆盖回旧字节并带回旧名
      * 00a0cd...assettextlpatch.ab，若不校验就会永久卡在客户端反复重下。现在无论
      * sha 是否变化，最后都会执行 repairExtrasIfNeeded()：按 APK 内
-     * code-extra-index.json 校验 11 项 CODE_EXTRA，不一致/缺失就从 server-code.zip
+     * code-extra-index.json 校验 24 项 CODE_EXTRA，不一致/缺失就从 server-code.zip
      * 原子重写，并清理旧名残留。
      * 失败清理临时目录并抛 IOException；现有文件最多被覆盖一部分，不会出现
      * 半截文件（Files.move 是同一卷内的原子 rename，不是边读边写目标文件）。
@@ -239,7 +248,7 @@ final class Payload {
             }
             deleteTree(tmp);
         }
-        // 无论 sha 是否变化，结束时设备上的 11 项 CODE_EXTRA 都必须与代码包一致，
+        // 无论 sha 是否变化，结束时设备上的 24 项 CODE_EXTRA 都必须与代码包一致，
         // 旧资源卷残留的旧名文件也必须清理干净。
         repairExtrasIfNeeded(ctx, dir);
     }
@@ -345,10 +354,12 @@ final class Payload {
     }
 
     /**
-     * 2026-12-17 自愈修复：校验设备上 11 项 CODE_EXTRA 与 APK 内代码包字节一致，
+     * 2026-12-17 自愈修复：校验设备上 24 项 CODE_EXTRA 与 APK 内代码包字节一致，
      * 不一致/缺失的条目从 server-code.zip 解到 &lt;dir&gt;.code.tmp 后原子搬回，
      * 并清理旧资源卷残留的旧名文件。返回修复摘要，失败项记 AppLog.e 后继续其余项。
      * 索引读取失败时回退为全量重写 CODE_EXTRA（并对照代码包字节重校），不静默跳过。
+     * 2026-12-19：CODE_EXTRA 扩到 24 项（新增 certs/server.crt、certs/server.key），
+     * 覆盖安装后旧证书会被这里按索引替换回代码包字节。
      */
     static String repairExtrasIfNeeded(Context ctx, File dir) throws IOException {
         if (!dir.exists() && !dir.mkdirs()) {

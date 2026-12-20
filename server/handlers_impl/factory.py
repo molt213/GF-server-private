@@ -3401,8 +3401,27 @@ def gun_mindupdate(uid, req):
 
 @handler("Dorm/giftToGun")
 def dorm_gift_to_gun(uid, req):
-    """送礼好感（17:27 实抓 {item_id, gun_with_user_id, num, new}）。
-    favor += 5087 favor 列 × num，封顶后仍扣道具。
+    """送礼好感/经验（17:27 实抓 {item_id, gun_with_user_id, num, new}）。
+    favor += 5087 favor 列 × num，封顶后仍扣道具；
+    经验礼物（5087 该行 exp 列 > 0，共 24 行：200001 作战报告书=3000、
+    200002~200023 与 400001 突击成长存储碟=3000/10000）再加
+    exp 列 × num，按等级上限封顶。
+
+    客户端契约（RequestGiveGiftToGun::SuccessJsonHandleData, VA 0x2e96a18）：
+      · 客户端先**无条件**本地扣礼物（Gift::GetGift(-num)），不看响应；
+      · 之后只有当响应**同时**含顶层 "gun_with_user_id" 与 "gun_exp" 时，
+        才按 gun_with_user_id（JsonData.get_Long）定位人形、把 gun_exp
+        （JsonData.get_Int）交给 Gun::set_experience，再比较 get_level()
+        是否变化来决定 set_levelUp(1)。缺任一键直接返回 → 经验条/等级不刷新
+        （存档已入账，重登才看得到）。
+      · Gun::set_experience（VA 0x2c28e44）是**绝对总经验赋值**
+        （min(参数, 等级上限累计经验) 后 set_level），所以本端点下发的
+        gun_exp 必须是**入账后的累计总经验**；发本次增量会让有经验的人形
+        经验条显示回退。
+      · 因此：本次礼物 exp>0 且确实入账时，响应顶层补
+        "gun_with_user_id"=人形实例 id 与 "gun_exp"=入账后总经验，两值都取
+        state.mutate 成功之后 reload 存档里同一把枪的最新行；exp==0 的普通
+        /皮肤礼物响应保持原样（不加这两键）。
 
     G-S5 加固（2026-10-12 复核）：
       · 参数解析包 try/except，脏参数（item_id='abc'、num='1.5'）回 {"status": 0}
@@ -3424,30 +3443,29 @@ def dorm_gift_to_gun(uid, req):
     if num < 1:
         return {"status": 0}
     gun_key = str(req.get("gun_with_user_id") or "")
-    favor = _gift_favor(item_id)
-    if favor is None:
+    # 5087 该行一次读出 (favor, exp)。经验礼物的判据是 **exp 列 > 0**
+    # （24 行：200001 作战报告书、200002~200023、400001 突击成长存储碟），
+    # 不再按单一礼物 id 写死判定。
+    vals = _gift_row_vals(item_id)
+    if vals is None:
         return {"status": 0}
+    favor, gift_exp = vals
     add = favor * num
+    gift_xp = gift_exp * num
     skin = _gift_skin(item_id)
 
     def apply(d):
         gun = _gun_row_by_id(d, gun_key)
         if gun is None:
             return None
-        report_xp = 0
-        if item_id == 200001:
-            from .common import _stc_zip_rows
-            row = next((r for r in _stc_zip_rows("5087") if int(r[0]) == item_id), None)
-            if not row or not int(row[13]):
-                return None
-            report_xp = int(row[13]) * num
+        if gift_xp > 0:
+            # 副本先试算：已满级/到经验上限（_advance_gun_exp 回 0）时不扣不加。
             preview = dict(gun)
-            if not _advance_gun_exp(preview, report_xp):
+            if not _advance_gun_exp(preview, gift_xp):
                 return None
         if not _gift_consume(d, item_id, num):
             return None
-        if report_xp:
-            _advance_gun_exp(gun, report_xp)
+        credited = _advance_gun_exp(gun, gift_xp) if gift_xp > 0 else 0
         if add:
             _favor_add(gun, add)
         if skin:
@@ -3465,17 +3483,29 @@ def dorm_gift_to_gun(uid, req):
         # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
         # 走到这里是「库存已扣 + 好感已加」的成功分支；num 是个数，任务按次记。
         _quest_tick(d, "gift")
-        return gun
+        return gun, credited
 
     out = state.mutate(apply, "Dorm/giftToGun gun=%s item=%d num=%d add=%d"
                        % (gun_key, item_id, num, add))
     if out is None:
         return {"status": 0}
+    _gun, credited = out
     d = state.load()
-    return {"gun_with_user_info": d.get("gun_with_user_info", []),
+    resp = {"gun_with_user_info": d.get("gun_with_user_info", []),
             "gift_with_user_info": d.get("gift_with_user_info", []),
             "item_with_user_info": d.get("item_with_user_info", []),
             "user_info": state.ui(d)}
+    if gift_xp > 0 and credited:
+        # 客户端契约：顶层两键（缺任一键就不刷新经验/等级）。gun_exp 必须是
+        # 入账后的**累计总经验**（Gun::set_experience 是绝对赋值），所以从
+        # mutate 之后 reload 的存档里取同一把枪的最新行。
+        # 用字典字面量整块带上两键（发布门禁按字典字面量检查响应键；语义不变：
+        # 只有本次 exp>0 且确实入账、且能找到该枪行时才加）。
+        row = _gun_row_by_id(d, gun_key)
+        if row is not None:
+            resp.update({"gun_with_user_id": int(row.get("id")),
+                         "gun_exp": int(row.get("gun_exp") or 0)})
+    return resp
 
 
 @handler("Dorm/skinToGun")

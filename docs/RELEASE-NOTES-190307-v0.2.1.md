@@ -1,6 +1,6 @@
-# 190307 复审收尾与 v0.2.1 发布说明（草案）
+# 190307 复审收尾与 v0.2.1 发布说明
 
-日期：2026-12-19。状态：源码/资源候选已修正；用户已在真机确认有声音，等待作者合并及正式密钥构建。
+日期：2026-12-19。状态：PR #2 已合并进 `main`（merge commit 67307ad5）；源码/资源候选已修正，v0.2.1（versionCode 3）构建中（本轮产物为未签名测试候选，等待作者用正式密钥签名发布）。用户已在真机确认有声音。
 
 ## 一、为什么必须单独发 v0.2.1
 
@@ -13,13 +13,17 @@ v0.2.0 的已发布 APK 不可在发布端被就地改写：它内嵌的是旧�
 
 ## 二、第二轮复审修正（相对 042bae34）
 
-1. `tools/verify_resource_manifest.py` 更新到190307：4个字节变动的条目更新 `fileHash/sizeCompress`，新增 `asset_textes`、`resource_spine`、`character_commander` 三个受审 bundle；白名单门禁同步到22项。
+1. `tools/verify_resource_manifest.py` 更新到190307：4个字节变动的条目更新 `fileHash/sizeCompress`，新增 `asset_textes`、`resource_spine`、`character_commander` 三个受审 bundle；白名单门禁同步到24项（2026-12-19 并入 `certs/server.crt`、`certs/server.key` 用于覆盖安装自愈）。
 2. `tools/verify_audio_seed.py` 不再检查 `.bytes` 全零；两份 ZIP 条目均检查长度、SHA-1 等于清单 `fileHash`。
 3. `tools/regen_audio_dat.py` 的 `TARGET_VISON` 与注释改为190307。
 4. 额外资源覆盖包 r2：7个更新 bundle 铺到 exact（`hashString+assetBundleName+".ab"`）与 `resname+".ab"` 所有 canonical 文件名，共13个新AB（textlpatch两者同名）。textlpatch写正确的 `b8cda06…asset_textlpatch.ab`，不再写会被旧客户端清理的 `00a0cd67…assettextlpatch.ab`。`asset_textes`、`character_commander`、`resource_spine` 的新文件均随 r2 覆盖包；正式卷按同样名字收全。
-5. `make_assets.CODE_EXTRA` 和 `Payload.java` 同步为22项：7个数据文件（清单、daily开关、5份只读JSON）+ 15个 AB canonical 文件（8个 bundle，textlpatch同名去重）。因此旧设备覆盖升级能收到新目录JSON与全部新AB。
+5. `make_assets.CODE_EXTRA` 和 `Payload.java` 同步为24项：7个数据文件（清单、daily开关、5份只读JSON）+ 15个 AB canonical 文件（8个 bundle，textlpatch同名去重）+ 2份证书（`certs/server.crt`、`certs/server.key`，覆盖安装自愈）。因此旧设备覆盖升级能收到新目录JSON、全部新AB与新证书。
 6. `make_assets.PRIVATE_DATA_PATHS` 新增 `data/quest_claim_ledger.json`、`data/outfit_rate.json`，干净构建不随包。
 7. 管理台切档自动备份对任意账号生效，不再限定 `1000001/1000002`；增加隔离回归断言。
+
+## 二·附：本版 App 新增（不属于上述复审修正）
+
+- 新增：首次打开服务端时申请电池优化豁免（系统弹窗，请点允许；已豁免则不再弹）。
 
 ## 三、发布前验收仍需
 
@@ -39,3 +43,5 @@ v0.2.0 的已发布 APK 不可在发布端被就地改写：它内嵌的是旧�
 - 包的说明：`outputs/GF-190307-extra-resource-pack-r2/README-r2.md`。旧的r1（301MB）及更早`res-android3060-part-ag`旧清单组合已废弃。
 
 正式面向普通用户时，应由维护者发布官方v0.2.1并把r2/重建后的正式资源纳入官方Release与App资源拉取流程；fork预发布直链只用于本轮测试，不能当成长期正式下载入口。
+
+正式发布后，增量包通过 `res-v1` 资产 `res-android3060-extra-190307.tar` 与管理台「从 GitHub 拉资源」获取，不打进安装包（缺少时管理台会提示并引导拉取）。

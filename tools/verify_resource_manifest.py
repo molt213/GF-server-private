@@ -8,24 +8,32 @@
   * 清单 190307：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
   * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
-  * 5 个精确资源包 + 4 个客户端 resname 别名文件（本地与 APK 内 sha256/size）；
-  * make_assets / Payload.java CODE_EXTRA 精确一致（22 项）与过滤/脱敏规则；
+  * 8 个受审 bundle 的 15 个 exact/resname AB 文件 + 2 个证书（本地与 APK 内 sha256/size）；
+  * make_assets / Payload.java CODE_EXTRA 精确一致（24 项）与过滤/脱敏规则；
   * 干净 APK：certs 白名单 + launcher GF_CERT/GF_KEY 契约、mail.json 模板、
-    全条目敏感串扫描、source assets 与 APK 内嵌资产同源、server-code 代码新鲜度。
+    全条目敏感串扫描、source assets 与 APK 内嵌资产同源、server-code 代码新鲜度；
+  * 新增资源包只外置下载、不进 APK（不许出现 data/theme_icons/、loginbg_*.jpg，
+    banner_*.jpg 只允许 PR #2 合并前宿主就有的历史文件）。
 """
 import binascii
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import io
 import json
 import os
 import re
+import socket
 import ssl
+import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import urllib.error
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -154,6 +162,9 @@ CODE_EXTRA_EXPECTED = (
         "data/procurement_banners.json",
         "data/procurement_themes.json",
     }
+    # 2026-12-19 覆盖安装自愈：旧设备上的 server.crt 不随 *.py 更新，
+    # 覆盖安装后客户端会「无法获取服务器列表」，两份 leaf 证书必须进 CODE_EXTRA。
+    | {"certs/server.crt", "certs/server.key"}
     | set(EXACT_RELS.values()) | set(ALIAS_RELS)
 )
 
@@ -868,8 +879,8 @@ def check_make_assets_code_extra():
             "make_assets.CODE_EXTRA 与期望不一致：缺 %s；多 %s"
             % (sorted(CODE_EXTRA_EXPECTED - actual),
                sorted(actual - CODE_EXTRA_EXPECTED)))
-    return "精确等于 %d 项（清单/开关/5 个只读JSON + %d 个精确与resname资源包文件）" % (
-        len(actual), len(actual) - 7)
+    return "精确等于 %d 项（清单/开关/5 个只读JSON + 2 个证书 + %d 个精确与resname资源包文件）" % (
+        len(actual), len(actual) - 9)
 
 
 def check_make_assets_filters():
@@ -888,13 +899,20 @@ def check_make_assets_filters():
         if ma.want(rel):
             problems.append("want(%s) 应 False（私密/违规证书）" % rel)
     for rel in ("content/player/l1.json", "content/player/products.json",
-                "content/player/mail.json", "certs/server.crt",
-                "certs/server.key"):
+                "content/player/mail.json"):
         if not ma.want(rel):
             problems.append("want(%s) 应 True" % rel)
+    # 2026-12-19 覆盖安装自愈：两份 leaf 证书也必须进代码包（否则旧设备
+    # 覆盖安装后仍是旧 server.crt，客户端「无法获取服务器列表」）。
+    for rel in ("certs/server.crt", "certs/server.key"):
+        if not ma.want(rel):
+            problems.append("want(%s) 应 True（证书覆盖安装自愈）" % rel)
+        if not ma.code_want(rel):
+            problems.append("code_want(%s) 应 True（证书覆盖安装自愈）" % rel)
     if problems:
         raise AssertionError("；".join(problems))
-    return "所有 canonical 精确包/resname 别名被 server.zip 拒绝、code 包放行；私密/CA 私钥证书全部拒绝"
+    return ("所有 canonical 精确包/resname 别名被 server.zip 拒绝、code 包放行；"
+            "server.crt/server.key 进代码包；私密/CA 私钥证书全部拒绝")
 
 
 def check_make_assets_clean_rules():
@@ -1547,6 +1565,11 @@ def check_apk_freshness():
                 ANDROID_MANIFEST, BUILD_GRADLE,
                 ROOT / "tools" / "gen_latest_json.py",
                 ROOT / "tools" / "verify_self_update.py"]
+    # 2026-12-20 复核（G）：python 源目录下全部 *.py 与 java 源目录下全部 *.java
+    # （含 fetch_resources.py / AutoUpdate.java / MainActivity.java / PyRuntime.java）
+    # 都纳入源码集合，改了任何一份不重建 APK 都会失败。
+    required += sorted(PY_DIR.glob("*.py"))
+    required += sorted(JAVA_DIR.glob("*.java"))
     newest_path = None
     newest = -1
     for path in required:
@@ -1568,7 +1591,22 @@ def check_apk_freshness():
         raise AssertionError(
             "APK 早于最新源码 mtime，疑似改了源码未重建：APK=%d < %s=%d"
             % (apk_mtime, newest_path, newest))
-    return "APK mtime 不早于最新源码（%s）" % newest_path.name
+    # 除 mtime 外还逐字节比 APK Python 载荷与当前源码（mtime 被保留/回拨也能抓到）
+    py_sources = sorted(PY_DIR.glob("*.py"))
+    with zipfile.ZipFile(APK) as outer:
+        data = outer.read("assets/chaquopy/app.imy")
+    with zipfile.ZipFile(io.BytesIO(data)) as inner:
+        for src in py_sources:
+            try:
+                got = inner.read(src.name)
+            except KeyError:
+                raise AssertionError("APK Python 载荷缺少 %s" % src.name)
+            if got != src.read_bytes():
+                raise AssertionError(
+                    "APK Python 载荷 %s 与源文件字节不一致（改了源码未重建 APK）"
+                    % src.name)
+    return "APK mtime 不早于最新源码（%s）；app.imy 内 %d 个 .py 与源码字节一致" % (
+        newest_path.name, len(py_sources))
 
 
 def check_apk_copy_consistent():
@@ -1594,7 +1632,695 @@ def check_build_clean_apk_contract():
         raise AssertionError("build_clean_apk.py 未复制产物到 .tmp/relfix/app-debug.apk")
     if ".tmp" not in src or "relfix" not in src:
         raise AssertionError("build_clean_apk.py 未指向 .tmp/relfix")
-    return "先 make_assets 再 clean assembleDebug，并复制到 .tmp/relfix/app-debug.apk"
+    if ".mimosa" not in src:
+        raise AssertionError("build_clean_apk.py 未在构建前清理 python 源目录的 .mimosa")
+    return ("先 make_assets 再 clean assembleDebug，并复制到 .tmp/relfix/app-debug.apk；"
+            "构建前清理 __pycache__ 与 .mimosa")
+
+
+# ---------------------------------------------------------------- 增量包不进 APK
+# 用户硬规则（2026-12-19）：新增资源包一律外置下载，不得打进服务端 APK。
+# 这三项检查每次构建都会跑，防止有人把 190307 增量图片铺回打包源或加放行规则。
+
+# PR #2 合并前宿主 server/data/cdn 就有的历史 banner（不是增量包带来的）。
+# 注意：任务说明里写的是 4 个，但实测宿主第一层现有 11 个历史 banner；
+# 其中 4 个同时也在增量包里。判据取「宿主既有白名单」，既满足增量包 4 个，
+# 也不把 2026-10 就存在的另外 7 个误判为泄漏。
+HOST_LEGACY_BANNERS = frozenset((
+    "banner_Halloween2016_re1.jpg",
+    "banner_Halloween2017_re1.jpg",
+    "banner_Halloween2018_re1.jpg",
+    "banner_Halloween2019_re1.jpg",
+    "banner_Halloween2020_re1.jpg",
+    "banner_Halloween2021_re.jpg",
+    "banner_HalloweenV2022_re.jpg",
+    "banner_HalloweenV2023_re.jpg",
+    "banner_LetterV2025_re.jpg",
+    "banner_LostWorldV2024_re.jpg",
+    "banner_WitchV2024_re.jpg",
+))
+
+# 增量包会带来的 banner 总数（诊断白名单覆盖面时用；不参与断言）。
+_EXTRA_PACK_BANNER_TOTAL = 84
+
+
+def _cdn_first_layer(name):
+    """data/cdn/ 第一层条目返回文件名，否则 None（子目录/其他前缀不算）。"""
+    prefix = "data/cdn/"
+    if not name.startswith(prefix):
+        return None
+    rest = name[len(prefix):]
+    if "/" in rest:
+        return None
+    return rest
+
+
+def check_apk_no_extra_pack_media():
+    problems = []
+    for asset, allow_banners in (("assets/server.zip", True),
+                                 ("assets/server-code.zip", False)):
+        with _open_asset_zip(asset) as z:
+            names = z.namelist()
+        themes = [n for n in names if n.startswith("data/theme_icons/")]
+        if themes:
+            problems.append("%s 含 data/theme_icons/：%s" % (asset, themes[:3]))
+        loginbg = []
+        banners = []
+        for n in names:
+            leaf = _cdn_first_layer(n)
+            if leaf is None:
+                continue
+            low = leaf.lower()
+            if low.startswith("loginbg") and low.endswith(".jpg"):
+                loginbg.append(leaf)
+            elif leaf.startswith("banner_") and low.endswith(".jpg"):
+                banners.append(leaf)
+        if loginbg:
+            problems.append("%s 含 data/cdn/loginbg_*.jpg：%s"
+                            % (asset, loginbg[:3]))
+        if not allow_banners and banners:
+            problems.append("%s 不应含 banner_*.jpg：%s" % (asset, banners[:3]))
+        extra_banners = sorted(set(banners) - HOST_LEGACY_BANNERS)
+        if extra_banners:
+            problems.append("%s 含增量包 banner（非宿主历史文件）：%s"
+                            % (asset, extra_banners[:3]))
+    theme_dir = SERVER / "data" / "theme_icons"
+    if theme_dir.exists():
+        problems.append("宿主 %s 存在（增量图片被铺进打包源）" % theme_dir)
+    if problems:
+        raise AssertionError("；".join(problems))
+    return ("server.zip/server-code.zip 无 data/theme_icons/、无 loginbg_*.jpg，"
+            "banner_*.jpg 只含 %d 个宿主历史文件" % len(HOST_LEGACY_BANNERS))
+
+
+def check_make_assets_no_extra_pack_rules():
+    problems = []
+    for label, path in (("make_assets.py", MAKE_ASSETS),
+                        ("Payload.java", PAYLOAD_JAVA)):
+        text = path.read_text(encoding="utf-8")
+        for needle in ("theme_icons", "loginbg", "banner_"):
+            if needle in text:
+                problems.append("%s 出现 %r（疑似加了放行增量图片的规则）"
+                                % (label, needle))
+    ma = load_make_assets()
+    if len(ma.CODE_EXTRA) != 24:
+        problems.append("CODE_EXTRA 应为 24 项，实际 %d 项" % len(ma.CODE_EXTRA))
+    if problems:
+        raise AssertionError("；".join(problems))
+    return ("make_assets/Payload 无 theme_icons/loginbg/banner_ 放行规则；"
+            "CODE_EXTRA 仍 24 项")
+
+
+def _load_fetch_resources_android():
+    path = PY_DIR / "fetch_resources.py"
+    spec = importlib.util.spec_from_file_location(
+        "gf_fetch_resources_verify", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_fetch_resources_tools():
+    path = TOOLS / "fetch_resources.py"
+    spec = importlib.util.spec_from_file_location(
+        "gf_fetch_resources_verify_tools", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _python_func_body(src, name):
+    """按缩进截取顶层函数体（只用于判定调用顺序，不做完整解析）。"""
+    lines = src.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line.startswith("def %s(" % name):
+            start = i
+            break
+    if start is None:
+        raise AssertionError("源码里找不到 def %s" % name)
+    body = []
+    for line in lines[start + 1:]:
+        if line.strip() and not line.startswith((" ", "\t")):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def check_fetch_base_installed_guard():
+    """第三轮新增：基础卷「已装」判定不能把解压到一半的设备误判成已装。"""
+    fr = _load_fetch_resources_android()
+    tools_fr = _load_fetch_resources_tools()
+    problems = []
+    for label, mod in (("android", fr), ("tools", tools_fr)):
+        for fn in ("base_ok_mark", "base_volume_id", "pending_base_parts",
+                   "base_installed"):
+            if not hasattr(mod, fn):
+                problems.append("%s 版 fetch_resources 缺少 %s" % (label, fn))
+    if problems:
+        raise AssertionError("；".join(problems))
+    params = list(inspect.signature(fr.run).parameters)
+
+    # run() 参数顺序：前 7 个位置参数，最后一个是 log
+    want = ["base_url", "dest", "allow_local", "keep_parts", "prefix",
+            "proxy", "force_base", "log"]
+    if params[:7] != want[:7] or params[-1] != "log":
+        raise AssertionError("run 参数顺序不对：%r" % (params,))
+    params_tools = list(inspect.signature(tools_fr.run).parameters)
+    if params_tools[:7] != want[:7] or params_tools[-1] != "log":
+        raise AssertionError("tools 版 run 参数顺序不对：%r" % (params_tools,))
+
+    # 完成标记只在基础卷解压成功之后写，且用 os.replace 原子生效
+    src = (PY_DIR / "fetch_resources.py").read_text(encoding="utf-8")
+    run_body = _python_func_body(src, "run")
+    ext = run_body.find("_extract_volumes(base_parts")
+    write = run_body.find("write_base_ok(")
+    if ext < 0 or write < 0 or write < ext:
+        raise AssertionError("run() 的 write_base_ok 不在 _extract_volumes(基础卷) 之后")
+    wb = _python_func_body(src, "write_base_ok")
+    if "os.replace(" not in wb or ".tmp" not in wb:
+        raise AssertionError("write_base_ok 未先写 .tmp 再 os.replace")
+
+    discard = lambda *a, **k: None  # noqa: E731
+    names = ["res-android3060-part-aa", "res-android3060-part-ab"]
+    sums = {names[0]: "a" * 64, names[1]: "b" * 64}
+    mark_id = fr.base_volume_id(names, sums)
+    if mark_id != "%s  %s\n%s  %s\n" % (sums[names[0]], names[0],
+                                        sums[names[1]], names[1]):
+        raise AssertionError("base_volume_id 格式不符：%r" % mark_id)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        dest = root / "data" / "cdn" / "android3060"
+        work = root / "data" / "cdn" / "android3060.dl"
+        dest.mkdir(parents=True)
+        work.mkdir(parents=True)
+        mark = fr.base_ok_mark(dest)
+        if mark != (root / "data" / "cdn" / "android3060.base-ok"):
+            raise AssertionError("base_ok_mark 路径不对：%s" % mark)
+
+        # (g) 空目录、无标记
+        if fr.base_installed(dest, work, names, sums, False, discard) != (False, "absent"):
+            raise AssertionError("空目录应 (False, absent)")
+
+        # (c) 无标记、.ab 够数
+        for i in range(fr.INSTALLED_AB_MIN):
+            (dest / ("%05d.ab" % i)).write_bytes(b"")
+        if fr.base_installed(dest, work, names, sums, False, discard) != (True, "count"):
+            raise AssertionError("无标记但 .ab 够数应 (True, count)")
+
+        # (d) 同上但缓存里有残留基础分卷
+        part = work / "res-android3060-part-aa.part"
+        part.write_bytes(b"")
+        if fr.base_installed(dest, work, names, sums, False, discard) != (False, "pending"):
+            raise AssertionError("缓存残留基础分卷应 (False, pending)")
+        part.unlink()
+
+        # (b) 完成标记一致
+        mark.write_text(mark_id, encoding="utf-8")
+        if fr.base_installed(dest, work, names, sums, False, discard) != (True, "mark"):
+            raise AssertionError("标记一致应 (True, mark)")
+
+        # (f) 强制重下
+        if fr.base_installed(dest, work, names, sums, True, discard) != (False, "force"):
+            raise AssertionError("force_base 应 (False, force)")
+
+        # (e) 标记是另一组卷
+        mark.write_text(fr.base_volume_id(["res-android3060-part-aa"], sums),
+                        encoding="utf-8")
+        if fr.base_installed(dest, work, names, sums, False, discard) != (False, "stale"):
+            raise AssertionError("标记卷集不一致应 (False, stale)")
+    return ("base_installed 覆盖 mark/count/pending/stale/force/absent 六种判据；"
+            "run 参数 7 位置 + log；完成标记在基础卷解压后用 os.replace 写入")
+
+
+def check_fetch_extra_member_whitelist():
+    fr = _load_fetch_resources_android()
+    tools_fr = _load_fetch_resources_tools()
+    if not hasattr(fr, "extra_member_allowed"):
+        raise AssertionError("fetch_resources 缺少 extra_member_allowed")
+    must_true = ["data/theme_icons/02_0.png", "data/cdn/banner_3znq_s.jpg",
+                 "data/cdn/loginbg_2016_cube.jpg", "data/procurement_themes.json",
+                 "data", "data/cdn"]
+    must_false = ["data/friends.json", "data/daily_quest_state.json",
+                  "gfserver.py", "data/cdn/x.py",
+                  "data/cdn/android3060/evil.pyc", "certs/server.key",
+                  "content/player/l1.json",
+                  # 复核补充：经 safe_under 归一化后会变成脚本的绕过写法与路径穿越
+                  "data/cdn/evil.py/.", "data/cdn/evil.py/",
+                  "data/cdn/../data/friends.json", "/data/cdn/x.png",
+                  "data/theme_icons/../../evil.py"]
+    bad = []
+    for label, mod in (("android", fr), ("tools", tools_fr)):
+        if not hasattr(mod, "extra_member_allowed"):
+            bad.append("%s 版缺 extra_member_allowed" % label)
+            continue
+        for n in must_true:
+            if not mod.extra_member_allowed(n):
+                bad.append("%s: %s 应允许" % (label, n))
+        for n in must_false:
+            if mod.extra_member_allowed(n):
+                bad.append("%s: %s 应拒绝" % (label, n))
+    if bad:
+        raise AssertionError("；".join(bad))
+
+    packs = getattr(fr, "EXTRA_PACKS", ())
+    if not any(str(p.get("prefix", "")).endswith("190307") for p in packs):
+        raise AssertionError("EXTRA_PACKS 缺少以 190307 结尾的一项")
+    if not hasattr(fr, "extra_pack_missing"):
+        raise AssertionError("fetch_resources 缺少 extra_pack_missing")
+
+    if len(packs) != 1:
+        raise AssertionError("EXTRA_PACKS 预期 1 项，实际 %d" % len(packs))
+    pack = packs[0]
+    if pack["need"] != (("data/theme_icons", ".png", 291),
+                        ("data/cdn", "loginbg_", ".jpg", 28),
+                        ("data/cdn", "banner_", ".jpg", 84)):
+        raise AssertionError("EXTRA_PACKS.need 与门禁期望不一致：%r" % (pack["need"],))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        empty = fr.extra_pack_missing(root)
+        if not empty or "增量资源包" not in empty[0]:
+            raise AssertionError("空目录 extra_pack_missing 应返回非空描述：%r" % empty)
+        (root / "data" / "theme_icons").mkdir(parents=True)
+        (root / "data" / "cdn").mkdir(parents=True)
+        for i in range(291):
+            (root / "data" / "theme_icons" / ("t%03d.png" % i)).write_bytes(b"")
+        for i in range(28):
+            (root / "data" / "cdn" / ("loginbg_%02d.jpg" % i)).write_bytes(b"")
+        for i in range(84):
+            (root / "data" / "cdn" / ("banner_%02d.jpg" % i)).write_bytes(b"")
+        full = fr.extra_pack_missing(root)
+        if full != []:
+            raise AssertionError("铺满 need 后 extra_pack_missing 应为空：%r" % full)
+    return ("extra_member_allowed 两版均 6 允许/12 拒绝（含 ./ 与 .. 路径穿越）；"
+            "EXTRA_PACKS 含 190307；extra_pack_missing 空目录非空、铺满后为空")
+
+
+def _has_cjk(text):
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def check_fetch_error_messages_clean():
+    """复核 A：用户可见错误必须是中文、不得含原始 SSL/网络串；访问白名单不放宽。"""
+    fr = _load_fetch_resources_android()
+    tools_fr = _load_fetch_resources_tools()
+    cases = [
+        urllib.error.URLError(ssl.SSLError(
+            1, "[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1006)")),
+        urllib.error.URLError(ssl.SSLError(
+            1, "[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert protocol version")),
+        urllib.error.URLError(ssl.SSLError(
+            1, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation "
+               "of protocol (_ssl.c:1006)")),
+        urllib.error.URLError(ssl.SSLCertVerificationError(
+            1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")),
+        urllib.error.URLError(socket.timeout("timed out")),
+        urllib.error.URLError(ConnectionResetError(
+            "Remote end closed connection without response")),
+        ConnectionRefusedError(111, "Connection refused"),
+    ]
+    forbidden = ("SSL:", "_ssl.c", "WRONG_VERSION", "TLSV1_ALERT", "EOF occurred",
+                 "CERTIFICATE_VERIFY", "certificate", "Remote end closed",
+                 "timed out", "Connection refused", "urlopen error", "原始错误")
+    for label, mod in (("android", fr), ("tools", tools_fr)):
+        for exc in cases:
+            out = mod.explain_fetch_error(exc, "拉取资源")
+            if not _has_cjk(out):
+                raise AssertionError("%s explain_fetch_error 返回非中文：%s" % (label, out))
+            for bad in forbidden:
+                if bad in out:
+                    raise AssertionError("%s explain_fetch_error 泄漏原始串 %r：%s"
+                                         % (label, bad, out))
+        logs = []
+        mod.explain_fetch_error(cases[0], "拉取资源", log=logs.append)
+        if not logs or "_ssl.c" not in logs[0]:
+            raise AssertionError("%s explain_fetch_error 未把原始异常写日志" % label)
+        # allow_local 只放行 127.0.0.1 / localhost / ::1，不得放行 10.0.2.2
+        try:
+            mod.validate_url("http://10.0.2.2:8080/x", True, False)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("%s validate_url 用 allow_local 放行了 10.0.2.2" % label)
+        if mod.validate_url("http://127.0.0.1:8080/x", True, False) \
+                != "http://127.0.0.1:8080/x":
+            raise AssertionError("%s validate_url allow_local 未放行 127.0.0.1" % label)
+        # 非法代理的 ValueError 必须包装成 FetchError（CLI 只 catch FetchError），
+        # 且非数字/越界端口的英文 ValueError（Port could not be cast / out of range）
+        # 不得出现在用户文案里
+        for bad_proxy, raw_tokens in (
+                ("socks5://127.0.0.1:1080", ()),
+                ("http://127.0.0.1:abc", ("Port could not", "invalid literal", "Port out of range")),
+                ("http://127.0.0.1:99999", ("Port could not", "Port out of range", "65535 的整数"))):
+            with tempfile.TemporaryDirectory() as td:
+                try:
+                    mod.run("http://127.0.0.1:9/x", Path(td) / "data/cdn/android3060",
+                            True, False, "res-android3060-part-",
+                            bad_proxy, False, lambda *a, **k: None)
+                except mod.FetchError as exc:
+                    msg = str(exc)
+                    if not msg.startswith("拉取失败：") or not _has_cjk(msg):
+                        raise AssertionError("%s 非法代理错误文案不对：%s" % (label, msg))
+                    for tok in raw_tokens[:2]:
+                        if tok in msg:
+                            raise AssertionError("%s 非法代理文案泄漏 %r：%s" % (label, tok, msg))
+                except Exception as exc:  # noqa: BLE001
+                    raise AssertionError("%s 非法代理抛出非 FetchError：%r"
+                                         % (label, exc))
+                else:
+                    raise AssertionError("%s 非法代理未被拒：%s" % (label, bad_proxy))
+        # 畸形 URL：urlparse 抛的英文 ValueError 必须转中文，不把 Invalid IPv6 URL 透出
+        try:
+            mod.validate_url("http://[bad/x", True, False)
+        except ValueError as exc:
+            if not _has_cjk(str(exc)) or "Invalid IPv6" in str(exc):
+                raise AssertionError("%s validate_url 畸形 URL 文案不对：%s"
+                                     % (label, exc))
+        else:
+            raise AssertionError("%s validate_url 放行了畸形 URL" % label)
+        logs = []
+        out = mod.explain_fetch_error(ValueError("Invalid IPv6 URL"), "拉取资源",
+                                      log=logs.append)
+        if not _has_cjk(out) or "Invalid IPv6" in out:
+            raise AssertionError("%s explain_fetch_error 透传英文 ValueError：%s"
+                                 % (label, out))
+        if not logs or "Invalid IPv6" not in logs[0]:
+            raise AssertionError("%s explain_fetch_error 未把英文 ValueError 写日志" % label)
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                mod.run("http://[bad/x", Path(td) / "data/cdn/android3060",
+                        True, False, "res-android3060-part-", "", False,
+                        lambda *a, **k: None)
+            except mod.FetchError as exc:
+                if not _has_cjk(str(exc)) or "Invalid IPv6" in str(exc):
+                    raise AssertionError("%s run 畸形 URL 文案不对：%s" % (label, exc))
+            else:
+                raise AssertionError("%s run 未拒绝畸形 URL" % label)
+        # 标准库英文 ValueError（如 Content-Length 非数字）不得拼进下载失败文案
+        orig_probe, orig_dl = mod.probe_size, mod.download_part
+        logs = []
+        try:
+            mod.probe_size = lambda *a, **k: 0
+
+            def _boom(*a, **k):
+                raise ValueError("invalid literal for int() with base 10: 'abc'")
+
+            mod.download_part = _boom
+            try:
+                mod._download_volumes(
+                    ["res-android3060-part-aa"],
+                    {"res-android3060-part-aa": "a" * 64},
+                    "http://127.0.0.1:9/x",
+                    Path(tempfile.gettempdir()) / "gf_fetch_dummy_work",
+                    True, None, logs.append)
+            except mod.FetchError as exc:
+                msg = str(exc)
+                if not _has_cjk(msg) or "invalid literal" in msg:
+                    raise AssertionError("%s _download_volumes 透传英文 ValueError：%s"
+                                         % (label, msg))
+                if not logs or "invalid literal" not in logs[0]:
+                    raise AssertionError("%s _download_volumes 未把英文 ValueError 写日志"
+                                         % label)
+            else:
+                raise AssertionError("%s _download_volumes 未抛 FetchError" % label)
+        finally:
+            mod.probe_size, mod.download_part = orig_probe, orig_dl
+        # write_base_ok 的 OSError 原文只写日志，用户只见中文
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / "data" / "cdn" / "android3060"
+            dest.mkdir(parents=True)
+            (root / "data" / "cdn" / "android3060.base-ok").mkdir()
+            logs = []
+            try:
+                mod.write_base_ok(dest, ["res-android3060-part-aa"],
+                                  {"res-android3060-part-aa": "a" * 64},
+                                  log=logs.append)
+            except mod.FetchError as exc:
+                msg = str(exc)
+                for tok in ("Errno", "WinError", "Permission", "PermissionError"):
+                    if tok in msg:
+                        raise AssertionError("%s write_base_ok 泄漏原始 OSError %r：%s"
+                                             % (label, tok, msg))
+                if not _has_cjk(msg):
+                    raise AssertionError("%s write_base_ok 文案非中文：%s" % (label, msg))
+                if not logs:
+                    raise AssertionError("%s write_base_ok 未把原始 OSError 写日志" % label)
+            else:
+                raise AssertionError("%s write_base_ok 在标记路径不可写时未抛 FetchError" % label)
+
+    admin = ADMIN_ACTIVITY_JAVA.read_text(encoding="utf-8")
+    if "firstCjkIndex" not in admin or "containsCjk" not in admin:
+        raise AssertionError("AdminActivity.friendlyFetchMessage 未保留中文错误文案")
+    if 'return "拉取失败：" + text;' in admin:
+        raise AssertionError("AdminActivity.friendlyFetchMessage 仍直接拼接原始文本")
+    if "192.168.1.2:7890" in admin:
+        raise AssertionError("AdminActivity 仍写死代理端口示例 192.168.1.2:7890")
+    # CLI --proxy 提示不得写死具体代理端口（主机侧 CLI 也是用户可见文案）
+    for label, path in (("tools", TOOLS / "fetch_resources.py"),
+                        ("android", PY_DIR / "fetch_resources.py")):
+        src = path.read_text(encoding="utf-8")
+        for bad in ("7890", "12000"):
+            if bad in src:
+                raise AssertionError("%s fetch_resources 源码仍写死代理端口 %s"
+                                     % (label, bad))
+        help_out = subprocess.run(
+            [sys.executable, "-X", "utf8", "-I", str(path), "--help"],
+            capture_output=True, text=True, encoding="utf-8").stdout
+        if "7890" in help_out or "12000" in help_out:
+            raise AssertionError("%s fetch_resources --help 仍写死代理端口" % label)
+        if "电脑上代理软件的 HTTP 端口" not in help_out:
+            raise AssertionError("%s fetch_resources --help 未说明端口来源" % label)
+    if "填本地地址时会放行私有/环回网段" in admin:
+        raise AssertionError("AdminActivity 资源弹窗仍宣称放行私有/环回网段")
+    if "仅 http://127.0.0.1 / localhost / ::1 在本机自测时放行" not in admin:
+        raise AssertionError("AdminActivity 资源弹窗未说明 allow_local 仅放行本机三元组")
+
+    # Chaquopy 启动竞态：只有 PyRuntime 能直接调用 Python.start，5 处调用统一走它
+    py_rt = JAVA_DIR / "PyRuntime.java"
+    if not py_rt.is_file():
+        raise AssertionError("缺少 PyRuntime.java（Python.start 竞态防护）")
+    rt_code = strip_java_comments(py_rt.read_text(encoding="utf-8"))
+    if "static synchronized void ensurePythonStarted(Context" not in rt_code:
+        raise AssertionError("PyRuntime 缺少 synchronized 的 ensurePythonStarted(Context)")
+    if "IllegalStateException" not in rt_code or rt_code.count("Python.start(") != 1:
+        raise AssertionError("PyRuntime 未在锁内重查并捕获 IllegalStateException")
+    for jf in sorted(JAVA_DIR.glob("*.java")):
+        if jf.name == "PyRuntime.java":
+            continue
+        text = strip_java_comments(jf.read_text(encoding="utf-8"))
+        if "Python.start(" in text:
+            raise AssertionError("发现绕过 PyRuntime 的 Python.start 调用：%s" % jf.name)
+    call_sites = 0
+    for jf in (JAVA_DIR / "AdminActivity.java", JAVA_DIR / "ServerService.java",
+               JAVA_DIR / "AutoUpdate.java"):
+        call_sites += strip_java_comments(
+            jf.read_text(encoding="utf-8")).count("PyRuntime.ensurePythonStarted(")
+    if call_sites < 5:
+        raise AssertionError("PyRuntime.ensurePythonStarted 调用点不足 5 处：%d" % call_sites)
+
+    # self_update._http_reason：同样只能给中文，不得含原始串
+    saved_path = list(sys.path)
+    try:
+        sys.path.insert(0, str(PY_DIR))
+        sys.modules.pop("fetch_resources", None)
+        spec = importlib.util.spec_from_file_location(
+            "gf_self_update_verify", str(PY_DIR / "self_update.py"))
+        su = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(su)
+    finally:
+        sys.path[:] = saved_path
+        mod = sys.modules.get("fetch_resources")
+        if mod is not None and str(getattr(mod, "__file__", "")).startswith(str(PY_DIR)):
+            sys.modules.pop("fetch_resources", None)
+    for exc in (cases[0], cases[1], cases[2], cases[3], cases[4], cases[5], cases[6]):
+        out = su._http_reason(exc)
+        if not _has_cjk(out):
+            raise AssertionError("_http_reason 返回非中文：%s" % out)
+        for bad in forbidden:
+            if bad in out:
+                raise AssertionError("_http_reason 泄漏原始串 %r：%s" % (bad, out))
+    raw_val = su._http_reason(ValueError("Invalid IPv6 URL"))
+    if not _has_cjk(raw_val) or "Invalid IPv6" in raw_val:
+        raise AssertionError("_http_reason 透传英文 ValueError：%s" % raw_val)
+    if su._http_reason(ValueError("更新源为空")) != "更新源为空":
+        raise AssertionError("_http_reason 未透传自写中文 ValueError")
+    return ("explain_fetch_error 两版与 _http_reason 仅返回中文（原始串/英文 ValueError 只进日志）；"
+            "allow_local 仅 127.0.0.1/localhost/::1；畸形 URL 转中文；"
+            "非法代理包装为 FetchError；AdminActivity 保留中文消息并兜底非中文；"
+            "allow_local 弹窗文案一致；Python.start 统一走 PyRuntime（5 处）")
+
+
+def _tiny_tar(members):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data in members:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def check_fetch_extract_and_cleanup():
+    """复核 E-② / E：增量白名单防绕过、路径穿越报 FetchError、.dl 真正清理。"""
+    fr = _load_fetch_resources_android()
+    discard = lambda *a, **k: None  # noqa: E731
+
+    # 1) extract_into：白名单拒绝绕过成员，且非法成员不落地；路径穿越抛 FetchError
+    out = None
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "srv"
+        out.mkdir()
+        for bad_member in ("data/cdn/evil.py/.", "data/cdn/../data/friends.json",
+                           "data/theme_icons/../../evil.py"):
+            tar_bytes = _tiny_tar([("data/theme_icons/ok.png", b"1"),
+                                   (bad_member, b"evil")])
+            try:
+                with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r|") as tf:
+                    fr.extract_into(tf, out, discard, allow=fr.extra_member_allowed)
+            except fr.FetchError:
+                pass
+            else:
+                raise AssertionError("extract_into 未对 %s 抛 FetchError" % bad_member)
+        if (out / "data/cdn/evil.py").exists() or (out / "data/friends.json").exists():
+            raise AssertionError("非法增量成员被落地：%s" % sorted(
+                str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()))
+        tar_bytes = _tiny_tar([("data/../evil.txt", b"x")])
+        try:
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r|") as tf:
+                fr.extract_into(tf, out, discard, allow=None)
+        except fr.FetchError:
+            pass
+        else:
+            raise AssertionError("extract_into 路径穿越（allow=None）未抛 FetchError")
+
+    # 2) 本地 HTTP + 小 tar 跑 run()：增量逐包升序覆盖、.dl 清理、无增量行兼容
+    base_name = "res-android3060-part-aa"
+    old_name = "res-android3060-extra-190307.tar"
+    new_name = "res-android3060-extra-190308.tar"
+    base_tar = _tiny_tar([("a.ab", b"AAA")])
+    old_tar = _tiny_tar([("data/theme_icons/t.png", b"OLD")])
+    new_tar = _tiny_tar([("data/theme_icons/t.png", b"NEW"),
+                         ("data/cdn/x.bin", b"X")])
+    published = {}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            name = self.path.lstrip("/")
+            if name == "SHA256SUMS.txt":
+                body = "".join("%s  %s\n" % (hashlib.sha256(v).hexdigest(), k)
+                               for k, v in published.items()).encode("utf-8")
+                self.send_response(200)
+            elif name in published:
+                body = published[name]
+                self.send_response(200)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    try:
+        published.clear()
+        published[base_name] = base_tar
+        published[old_name] = old_tar
+        published[new_name] = new_tar
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / "data" / "cdn" / "android3060"
+            work = root / "data" / "cdn" / "android3060.dl"
+            fr.run(base, dest, True, False, "res-android3060-part-", "", False, discard)
+            if work.exists():
+                raise AssertionError("run 成功后 .dl 目录仍残留：%r"
+                                     % sorted(p.name for p in work.rglob("*")))
+            if (root / "data/theme_icons/t.png").read_bytes() != b"NEW":
+                raise AssertionError("多个增量包未逐个升序解压（后解未覆盖先解）")
+            if not (root / "data/cdn/x.bin").is_file():
+                raise AssertionError("第二个增量包的独有文件未落地")
+            if not fr.base_ok_mark(dest).is_file():
+                raise AssertionError("run 成功后未写完成标记")
+
+            # 铺满 EXTRA_PACKS 判据，让下一次 run 走「增量包已就位」早退分支
+            ti = root / "data" / "theme_icons"
+            ti.mkdir(parents=True, exist_ok=True)
+            cdn = root / "data" / "cdn"
+            for i in range(291):
+                (ti / ("t%03d.png" % i)).write_bytes(b"")
+            for i in range(28):
+                (cdn / ("loginbg_%02d.jpg" % i)).write_bytes(b"")
+            for i in range(84):
+                (cdn / ("banner_%02d.jpg" % i)).write_bytes(b"")
+
+            # 早退分支（增量已就位）也要清掉缓存里残留的分卷/.part
+            work.mkdir()
+            (work / old_name).write_bytes(b"stale-extra-volume")
+            (work / (new_name + ".part")).write_bytes(b"stale-extra-part")
+            res = fr.run(base, dest, True, False, "res-android3060-part-", "", False, discard)
+            if res != "完成：基础资源与增量资源包均已就位，无需下载":
+                raise AssertionError("增量已就位早退返回值不对：%s" % res)
+            if work.exists():
+                raise AssertionError("增量已就位早退分支未清理 .dl 残留分卷/.part：%r"
+                                     % sorted(p.name for p in work.rglob("*")))
+
+            # 增量包的 .part 残留不得触发基础卷 pending
+            work.mkdir()
+            (work / (new_name + ".part")).write_bytes(b"junk")
+            if fr.pending_base_parts(work) != []:
+                raise AssertionError("增量 .part 被 pending_base_parts 当成基础卷残留")
+            sums = {base_name: hashlib.sha256(base_tar).hexdigest()}
+            if fr.base_installed(dest, work, [base_name], sums, False, discard) \
+                    != (True, "mark"):
+                raise AssertionError("缓存里有增量 .part 时基础卷应仍判定已装")
+            (work / (new_name + ".part")).unlink()
+            work.rmdir()
+
+            # 源上没有增量行（旧 SHA256SUMS 只有基础卷）→ 完成，而不是报错；
+            # 早退分支同样要清掉残留的增量分卷
+            published.clear()
+            published[base_name] = base_tar
+            work.mkdir()
+            (work / old_name).write_bytes(b"stale-extra-volume")
+            res = fr.run(base, dest, True, False, "res-android3060-part-", "", False, discard)
+            if res != "完成：基础资源已就位，源上没有增量资源包":
+                raise AssertionError("源无增量行返回值不对：%s" % res)
+            if work.exists():
+                raise AssertionError("源无增量行早退分支未清理 .dl 残留分卷/.part")
+
+            # 前缀混排（--prefix res-android3060-）：增量包不得被当基础卷解到 dest，
+            # 也不得因随后删除分卷而报 FileNotFoundError
+            published.clear()
+            published[base_name] = base_tar
+            published[old_name] = old_tar
+            published[new_name] = new_tar
+            with tempfile.TemporaryDirectory() as td2:
+                root2 = Path(td2)
+                dest2 = root2 / "data" / "cdn" / "android3060"
+                work2 = root2 / "data" / "cdn" / "android3060.dl"
+                res = fr.run(base, dest2, True, False, "res-android3060-", "", False, discard)
+                if (dest2 / "data" / "theme_icons" / "t.png").exists():
+                    raise AssertionError("前缀混排时增量包被当成基础卷解到 dest")
+                if not (root2 / "data" / "theme_icons" / "t.png").is_file():
+                    raise AssertionError("前缀混排时增量包未解到服务端根目录")
+                if not (root2 / "data" / "cdn" / "x.bin").is_file():
+                    raise AssertionError("前缀混排时第二个增量包未落地")
+                if work2.exists():
+                    raise AssertionError("前缀混排 run 成功后 .dl 仍残留")
+    finally:
+        srv.shutdown()
+    return ("增量白名单拒绝 ./ 与 .. 绕过、路径穿越抛 FetchError 且不落地；"
+            "多增量包逐个升序覆盖；增量 .part 不触发 pending；"
+            "早退分支清掉残留分卷/.part；--prefix 前缀混排不把增量包当基础卷；"
+            ".dl 目录（含 progress）清理干净；源无增量行返回完成不报错")
 
 
 CHECKS = [
@@ -1665,6 +2391,12 @@ CHECKS = [
     ("APK 新鲜度（不早于最新源码）", check_apk_freshness),
     ("APK 与 .tmp/relfix 产物一致", check_apk_copy_consistent),
     ("build_clean_apk.py 构建链路契约", check_build_clean_apk_contract),
+    ("APK 无增量包媒体（外置下载）", check_apk_no_extra_pack_media),
+    ("make_assets/Payload 无增量图放行规则", check_make_assets_no_extra_pack_rules),
+    ("fetch_resources 增量包白名单与判据", check_fetch_extra_member_whitelist),
+    ("fetch_resources 基础卷已装判定防护", check_fetch_base_installed_guard),
+    ("fetch_resources 错误文案中文化/allow_local 白名单", check_fetch_error_messages_clean),
+    ("fetch_resources 增量白名单防绕过与 .dl 清理", check_fetch_extract_and_cleanup),
 ]
 
 

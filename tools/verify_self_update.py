@@ -4,7 +4,7 @@
     python -X utf8 -I tools/verify_self_update.py
 
 覆盖：
-  * build.gradle versionCode==2 / versionName=="0.2.0"；
+  * build.gradle versionCode==3 / versionName=="0.2.1"；
   * AndroidManifest：REQUEST_INSTALL_PACKAGES、UpdateApkProvider（applicationId
     占位符 authorities / exported=false / grantUriPermissions=true）；
   * UpdateApkProvider / SelfUpdate 的安装契约（只读 provider、签名比对、
@@ -22,8 +22,11 @@ import hashlib
 import importlib.util
 import json
 import re
+import socket
+import ssl
 import sys
 import tempfile
+import urllib.error
 from pathlib import Path
 
 # 导入 self_update.py 会生成 __pycache__，而 Chaquopy 会把整个 python 目录打进 APK；
@@ -59,11 +62,11 @@ def _read(path):
 
 def check_gradle_version():
     text = _read(GRADLE)
-    if not re.search(r"\bversionCode\s+2\b", text):
-        raise AssertionError("build.gradle versionCode 不是 2")
-    if not re.search(r'\bversionName\s+"0\.2\.0"', text):
-        raise AssertionError('build.gradle versionName 不是 "0.2.0"')
-    return "versionCode 2 / versionName 0.2.0"
+    if not re.search(r"\bversionCode\s+3\b", text):
+        raise AssertionError("build.gradle versionCode 不是 3")
+    if not re.search(r'\bversionName\s+"0\.2\.1"', text):
+        raise AssertionError('build.gradle versionName 不是 "0.2.1"')
+    return "versionCode 3 / versionName 0.2.1"
 
 
 def check_manifest():
@@ -381,6 +384,90 @@ def check_parse_latest():
         len(bad_cases) + 6)
 
 
+def check_dns_and_malformed_url_errors():
+    """A 复核：DNS 解析失败与畸形 URL 只给纯中文原因，原始英文/URL 串只写日志。"""
+    mod = load_self_update()
+
+    def has_cjk(text):
+        return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+    raw_tokens = ("nonexistent-host-xyz", "getaddrinfo", "Errno", "Invalid IPv6",
+                  "[bad", "原始错误")
+    # validate_public_url 的 DNS 失败 → 纯中文 ValueError
+    try:
+        mod.validate_public_url("https://nonexistent-host-xyz.invalid/upd")
+    except ValueError as exc:
+        msg = str(exc)
+        if not has_cjk(msg) or "无法解析" not in msg:
+            raise AssertionError("DNS 失败未给出中文原因：%s" % msg)
+        for bad in raw_tokens:
+            if bad in msg:
+                raise AssertionError("DNS 失败文案泄漏原始串 %r：%s" % (bad, msg))
+    else:
+        raise AssertionError("validate_public_url 未拒绝无法解析的主机")
+    # check() JSON 语义
+    result = json.loads(mod.check("https://nonexistent-host-xyz.invalid/upd", "", 3, ""))
+    err = result.get("error", "")
+    if result.get("ok") or "无法解析" not in err:
+        raise AssertionError("check() DNS 失败未返回中文 JSON：%r" % result)
+    for bad in raw_tokens:
+        if bad in err:
+            raise AssertionError("check() DNS 失败泄漏原始串 %r：%s" % (bad, err))
+    # 畸形 URL（urlparse 抛英文 ValueError）
+    for bad_url in ("http://[bad/upd", "http://[bad/x"):
+        try:
+            mod.normalize_base(bad_url)
+        except ValueError as exc:
+            msg = str(exc)
+            if not has_cjk(msg):
+                raise AssertionError("畸形 URL 未给出中文原因：%s" % msg)
+            for bad in ("Invalid IPv6", "[bad"):
+                if bad in msg:
+                    raise AssertionError("畸形 URL 文案泄漏原始串 %r：%s" % (bad, msg))
+        else:
+            raise AssertionError("normalize_base 未拒绝畸形 URL：%s" % bad_url)
+        result = json.loads(mod.check(bad_url, "", 3, ""))
+        err = result.get("error", "")
+        if result.get("ok") or not has_cjk(err) or "Invalid IPv6" in err:
+            raise AssertionError("check() 畸形 URL 文案泄漏或错误：%r" % result)
+    # _http_reason 的 ValueError 分支：含中文自写消息才透传
+    if "Invalid IPv6" in mod._http_reason(ValueError("Invalid IPv6 URL")):
+        raise AssertionError("_http_reason 透传未翻译的英文 ValueError")
+    if mod._http_reason(ValueError("更新源为空")) != "更新源为空":
+        raise AssertionError("_http_reason 未透传自写中文 ValueError")
+    # 非法代理端口（parsed.port 抛英文 ValueError）：normalize_base/check/download
+    # 必须只返回中文，不得出现 Port could not / Port out of range / invalid literal
+    raw_port_tokens = ("Port could not", "Port out of range", "invalid literal",
+                       "Invalid IPv6")
+    for bad_proxy in ("http://127.0.0.1:abc", "http://127.0.0.1:99999"):
+        try:
+            mod.normalize_base("https://github.com/a/b", bad_proxy)
+        except ValueError as exc:
+            msg = str(exc)
+            if not has_cjk(msg):
+                raise AssertionError("非法代理端口未给中文原因：%s" % msg)
+            for bad in raw_port_tokens:
+                if bad in msg:
+                    raise AssertionError("非法代理端口文案泄漏 %r：%s" % (bad, msg))
+        else:
+            raise AssertionError("normalize_base 未拒绝非法代理端口：%s" % bad_proxy)
+        result = json.loads(mod.check("https://github.com/a/b", "", 3, bad_proxy))
+        err = result.get("error", "")
+        if result.get("ok") or not has_cjk(err) or any(b in err for b in raw_port_tokens):
+            raise AssertionError("check() 非法代理端口文案泄漏或错误：%r" % result)
+        with tempfile.TemporaryDirectory() as td:
+            dres = json.loads(mod.download("https://github.com/a/b", td, 100,
+                                           "0" * 64, bad_proxy))
+            derr = dres.get("error", "")
+            if dres.get("ok") or not derr.startswith("下载更新包失败：") or not has_cjk(derr):
+                raise AssertionError("download() 非法代理端口未返回中文错误：%r" % dres)
+            for bad in raw_port_tokens:
+                if bad in derr:
+                    raise AssertionError("download() 非法代理端口文案泄漏 %r：%s"
+                                         % (bad, derr))
+    return "DNS 失败/畸形 URL/非法代理端口均只返回纯中文错误；原始串只写日志"
+
+
 def check_normalize_base():
     mod = load_self_update()
     ok_cases = [
@@ -631,14 +718,17 @@ def check_check_json_offline():
             if calls:
                 raise AssertionError("内网源被拒前仍发起了请求：%r" % base)
 
-        # 网络异常 → 中文错误 JSON
+        # 网络异常 → 中文错误 JSON（原始英文串只写日志，不得拼进给用户的原因）
         def boom(url, proxy_norm=None, headers=None):
             raise OSError("connection refused")
 
         mod.open_public_url = boom
         result = json.loads(mod.check("https://example.com/upd", "", 1, ""))
-        if result.get("ok") or "connection refused" not in result.get("error", ""):
-            raise AssertionError("网络异常未返回 ok=false：%r" % result)
+        err = result.get("error", "")
+        if result.get("ok") or "连接被拒绝" not in err:
+            raise AssertionError("网络异常未返回中文原因：%r" % result)
+        if "connection refused" in err:
+            raise AssertionError("网络异常错误文案泄漏原始英文串：%r" % result)
 
         # 超大 latest.json → 失败（必须真正走到 open_public_url 的响应体，
         # 不能沿用上面 boom 的连接失败来「顺带」通过）
@@ -842,6 +932,38 @@ def check_download_contract():
 
 # ------------------------------------------------------------------ 发布元数据
 
+def check_http_reason_user_friendly():
+    """_http_reason 只返回纯中文原因；原始 SSL/网络串不得出现在返回文案里。"""
+    mod = load_self_update()
+    cases = [
+        urllib.error.URLError(ssl.SSLError(
+            1, "[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1006)")),
+        urllib.error.URLError(ssl.SSLError(
+            1, "[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert protocol version")),
+        urllib.error.URLError(ssl.SSLError(
+            1, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation "
+               "of protocol (_ssl.c:1006)")),
+        urllib.error.URLError(ssl.SSLCertVerificationError(
+            1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")),
+        urllib.error.URLError(socket.timeout("timed out")),
+        urllib.error.URLError(ConnectionResetError(
+            "Remote end closed connection without response")),
+        ConnectionRefusedError(111, "Connection refused"),
+    ]
+    forbidden = ("SSL:", "_ssl.c", "WRONG_VERSION", "TLSV1_ALERT", "EOF occurred",
+                 "CERTIFICATE_VERIFY", "certificate", "Remote end closed",
+                 "timed out", "Connection refused", "urlopen error", "原始错误",
+                 "Traceback")
+    for exc in cases:
+        out = mod._http_reason(exc)
+        if not any("\u4e00" <= ch <= "\u9fff" for ch in out):
+            raise AssertionError("_http_reason 返回非中文：%s" % out)
+        for bad in forbidden:
+            if bad in out:
+                raise AssertionError("_http_reason 泄漏原始串 %r：%s" % (bad, out))
+    return "_http_reason 对 SSL/证书/超时/拒绝/断连均只返回中文，原始串只进日志"
+
+
 def check_gen_latest_json():
     if not APK.is_file():
         raise AssertionError("APK 不存在，无法验证 gen_latest_json：%s" % APK)
@@ -851,8 +973,8 @@ def check_gen_latest_json():
         raise AssertionError("gen_latest_json 未提供 build_manifest")
     manifest = gen.build_manifest(APK)
     version_code, version_name = gen.read_version()
-    if version_code != 2 or version_name != "0.2.0":
-        raise AssertionError("gen_latest_json 读到的版本不是 2 / 0.2.0")
+    if version_code != 3 or version_name != "0.2.1":
+        raise AssertionError("gen_latest_json 读到的版本不是 3 / 0.2.1")
     expected_sha = hashlib.sha256(APK.read_bytes()).hexdigest()
     if manifest["sha256"] != expected_sha:
         raise AssertionError("清单 sha256 与 APK 不一致")
@@ -860,7 +982,7 @@ def check_gen_latest_json():
         raise AssertionError("清单 size 与 APK 不一致")
     if manifest["apk"] != "app-debug.apk":
         raise AssertionError("清单 apk 字段不是 app-debug.apk")
-    if manifest["versionCode"] != 2 or manifest["versionName"] != "0.2.0":
+    if manifest["versionCode"] != 3 or manifest["versionName"] != "0.2.1":
         raise AssertionError("清单版本字段错误")
     if not manifest["notes"].strip():
         raise AssertionError("默认 notes 为空")
@@ -900,7 +1022,7 @@ def check_gen_latest_json():
 
 
 def check_apk_payload_clean():
-    """APK 的 Python 载荷含 self_update.py，且没有 __pycache__/.pyc 混进去。"""
+    """APK 的 Python 载荷只允许 *.py 与正常目录，不得夹带 .pyc/.mimosa 等元数据。"""
     if not APK.is_file():
         raise AssertionError("APK 不存在：%s" % APK)
     import io
@@ -909,6 +1031,7 @@ def check_apk_payload_clean():
         data = outer.read("assets/chaquopy/app.imy")
     with zipfile.ZipFile(io.BytesIO(data)) as inner:
         names = inner.namelist()
+        contents = {n: inner.read(n) for n in names if n.endswith(".py")}
     if "self_update.py" not in names:
         raise AssertionError("APK 内没有 self_update.py")
     if "fetch_resources.py" not in names:
@@ -916,7 +1039,47 @@ def check_apk_payload_clean():
     dirty = [n for n in names if n.endswith(".pyc") or "__pycache__" in n]
     if dirty:
         raise AssertionError("APK 内混入字节码：%s" % dirty)
-    return "载荷含 self_update/fetch_resources，无 .pyc/__pycache__"
+    bad_entries = []
+    for n in names:
+        if n.endswith("/"):
+            if n.startswith(".") or ".mimosa" in n or "__pycache__" in n:
+                bad_entries.append(n)
+            continue
+        if n.startswith(".") or "/" in n or not n.endswith(".py"):
+            bad_entries.append(n)
+    if bad_entries:
+        raise AssertionError(
+            "APK Python 载荷含非 *.py 条目（工作区元数据/.mimosa 等）：%s" % bad_entries)
+    for src in sorted(PY_DIR.glob("*.py")):
+        got = contents.get(src.name)
+        if got is None:
+            raise AssertionError("APK 内缺少 %s" % src.name)
+        if got != src.read_bytes():
+            raise AssertionError(
+                "APK Python 载荷 %s 与源文件字节不一致（改了源码未重建 APK）" % src.name)
+    return ("载荷仅含 %d 个 .py 且与源码逐字节一致；无 .pyc/__pycache__/.mimosa 等条目"
+            % len(contents))
+
+
+def check_autoupdate_cache_source_bound():
+    """B：自动检查缓存必须绑定归一化后的更新源；换源时清理旧缓存。"""
+    a = _read(JAVA_DIR / "AutoUpdate.java")
+    b = _read(ADMIN_JAVA)
+    for tok in ('KEY_BASE = "base"', "putString(KEY_BASE", "getString(KEY_BASE",
+                "SelfUpdate.updateBase(ctx)", "static String normBase(",
+                "public static void clearCache(Context ctx)"):
+        if tok not in a:
+            raise AssertionError("AutoUpdate 未把缓存绑定更新源：缺少 %s" % tok)
+    if not re.search(r"cachedResult\s*\([^)]*\)\s*\{.*?savedBase\.equals\(currentBase\)",
+                     a, re.S):
+        raise AssertionError("AutoUpdate.cachedResult 未校验缓存 base 与当前更新源一致")
+    m = re.search(r"private void showUpdateSourceDialog\(\)\s*\{", b)
+    if not m:
+        raise AssertionError("AdminActivity 缺少 showUpdateSourceDialog")
+    tail = b[m.end():m.end() + 4500]
+    if "AutoUpdate.clearCache(this)" not in tail:
+        raise AssertionError("AdminActivity 保存新更新源时未清理 gf_update_auto 缓存")
+    return "AutoUpdate 缓存绑定归一化 base；换源保存时 clearCache 清理旧来源结果"
 
 
 def check_apk_freshness():
@@ -925,6 +1088,11 @@ def check_apk_freshness():
     apk_mtime = APK.stat().st_mtime_ns
     required = [PROVIDER_JAVA, SELF_UPDATE_JAVA, SELF_UPDATE_PY, ADMIN_JAVA,
                 MANIFEST, GRADLE, GEN_LATEST, VERIFY_SELF]
+    # 2026-12-20 复核（G）：全部 python 源与 java 源（含 fetch_resources.py、
+    # AutoUpdate.java、MainActivity.java、PyRuntime.java、ServerService.java）
+    # 都纳入新鲜度集合，改任何一份不重建 APK 都会被抓到。
+    required += sorted(PY_DIR.glob("*.py"))
+    required += sorted(JAVA_DIR.glob("*.java"))
     newest_path, newest = None, -1
     for path in required:
         if not path.is_file():
@@ -936,12 +1104,12 @@ def check_apk_freshness():
         raise AssertionError(
             "APK 早于最新源码 mtime，疑似改了源码未重建：APK=%d < %s=%d"
             % (apk_mtime, newest_path.name, newest))
-    return "APK 不早于本轮改动的 %d 个源码（最新 %s）" % (
+    return "APK 不早于本轮改动的 %d 个源码（最新 %s，含全部 .py/.java）" % (
         len(required), newest_path.name)
 
 
 CHECKS = [
-    ("build.gradle 版本 0.2.0 / versionCode 2", check_gradle_version),
+    ("build.gradle 版本 0.2.1 / versionCode 3", check_gradle_version),
     ("AndroidManifest 安装权限与 provider", check_manifest),
     ("UpdateApkProvider 只读契约", check_provider_contract),
     ("SelfUpdate 校验与安装契约", check_selfupdate_contract),
@@ -949,15 +1117,18 @@ CHECKS = [
     ("self_update.py 纯标准库并复用 fetch_resources", check_module_purity),
     ("parse_latest 合法/非法", check_parse_latest),
     ("normalize_base URL 安全（含代理下内网域名）", check_normalize_base),
+    ("DNS 失败/畸形 URL/非法代理端口纯中文错误", check_dns_and_malformed_url_errors),
     ("重定向逐跳公网校验", check_redirect_guard),
     ("decide_update same/older/ok", check_decide_update),
     ("sha256/size 校验辅助", check_file_helpers),
     ("进度 JSON 字段与原子写", check_progress_json),
     ("check() 离线 JSON 语义", check_check_json_offline),
+    ("_http_reason 用户可读中文", check_http_reason_user_friendly),
     ("download 实跑（续传/坏包/截断/上限/内网源）", check_download_execution),
     ("download 续传/重试/重下契约", check_download_contract),
     ("gen_latest_json 生成与可重复", check_gen_latest_json),
-    ("APK Python 载荷含更新器且无字节码", check_apk_payload_clean),
+    ("AutoUpdate 缓存绑定更新源并随换源清理", check_autoupdate_cache_source_bound),
+    ("APK Python 载荷仅 .py 且与源码逐字节一致", check_apk_payload_clean),
     ("APK 新鲜度（不早于更新器源码）", check_apk_freshness),
 ]
 

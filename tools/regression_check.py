@@ -186,6 +186,139 @@ def t_gift_hook_on_gift():
                 "%s 没记 gift —— 每日「赠送礼物」推不动" % fn.__name__)
 
 
+def _gift_memory_state(data, now=1797306059):
+    """送礼断言用的假 state：mutate/load 只作用在内存 data，绝不落盘真实存档。
+
+    ui/add_item/add_skin 都是内存实现；表读取仍走真实 5087 / gun_exp_info。
+    """
+    class _FakeState:
+        def __init__(self):
+            self.mutates = []
+
+        def now(self):
+            return now
+
+        def mutate(self, fn, note=""):
+            self.mutates.append(note)
+            return fn(data)
+
+        def load(self):
+            return data
+
+        def ui(self, d):
+            return d.setdefault("user_info", {})
+
+        def add_item(self, d, item_id, num):
+            items = d.setdefault("item_with_user_info", [])
+            for it in items:
+                if str(it.get("item_id")) == str(item_id):
+                    it["number"] = str(int(it.get("number") or 0) + int(num))
+                    return it
+            it = {"id": str(9000000 + len(items)), "item_id": str(item_id),
+                  "number": str(num), "last_recover_time": "0"}
+            items.append(it)
+            return it
+
+        def add_skin(self, d, skin_id):
+            pass
+
+        def log_note(self, note):
+            pass
+    return _FakeState()
+
+
+def _gift_player(gun, gifts):
+    return {"user_info": {"id": "42", "favor": "0"},
+            "gun_with_user_info": [gun],
+            "gift_with_user_info": [{"item_id": str(i), "number": str(n)}
+                                    for i, n in gifts.items()],
+            "item_with_user_info": []}
+
+
+def t_gift_exp_gift_response():
+    """作战报告书等人形经验礼物赠送后，响应必须带顶层 gun_with_user_id 与
+    gun_exp（= 入账后累计总经验），否则客户端经验条/等级不刷新。
+
+    RequestGiveGiftToGun::SuccessJsonHandleData（VA 0x2e96a18）在无条件本地扣
+    礼物后，只有响应同时含这两个键才 Gun::set_experience；而
+    Gun::set_experience（0x2c28e44）是绝对总经验赋值，发本次增量会让已有
+    经验的人形经验条回退。经验礼物判据 = 5087 exp 列 > 0（24 行）。"""
+    import copy
+    from handlers_impl import battle_settle as bs, common, factory
+
+    def call(data, item_id, gun_key):
+        fake = _gift_memory_state(data)
+        with patch.object(factory, "state", fake), \
+                patch.object(common, "state", fake):
+            return handlers.dorm_gift_to_gun(
+                "42", {"item_id": item_id, "gun_with_user_id": gun_key,
+                       "num": 1, "new": 1}), fake
+
+    # (a) Lv1 新枪 + 作战报告书 200001(exp=3000)
+    gun = {"id": "777", "gun_id": "1", "gun_exp": "0", "gun_level": "1",
+           "favor": "0", "favor_toplimit": "1000000", "life": "100",
+           "number": "1", "if_modification": "0"}
+    d = _gift_player(gun, {200001: 2})
+    resp, fake = call(d, 200001, 777)
+    eq(fake.mutates and len(fake.mutates), 1, "应走一次 mutate")
+    eq(resp.get("gun_with_user_id"), 777, "顶层 gun_with_user_id 必须是 int 实例 id")
+    eq(resp.get("gun_exp"), 3000, "顶层 gun_exp")
+    eq(d["gun_with_user_info"][0]["gun_exp"], "3000", "存档 gun_exp")
+    eq(d["gun_with_user_info"][0]["gun_level"],
+       str(bs._gun_level_by_exp(3000)), "存档 gun_level 按经验表上升")
+    if int(d["gun_with_user_info"][0]["gun_level"]) <= 1:
+        raise AssertionError("3000 经验应至少升到 2 级")
+    eq(d["gift_with_user_info"][0]["number"], "1", "200001 库存 -1")
+
+    # (b) 已有 50000 经验的人形 + 200002(exp=10000) → 60000 总经验
+    lv50k = bs._gun_level_by_exp(50000)
+    gun = {"id": "888", "gun_id": "1", "gun_exp": "50000",
+           "gun_level": str(lv50k), "favor": "0", "favor_toplimit": "1000000",
+           "life": "100", "number": "1", "if_modification": "0"}
+    d = _gift_player(gun, {200002: 1})
+    resp, _ = call(d, 200002, 888)
+    eq(resp.get("gun_exp"), 60000, "gun_exp 必须是累计总经验而非本次增量")
+    eq(d["gun_with_user_info"][0]["gun_exp"], "60000", "存档累计经验")
+
+    # (c) 普通好感礼物 100003(favor=10000, exp=0)：加好感，不加顶层两键
+    gun = {"id": "999", "gun_id": "1", "gun_exp": "0", "gun_level": "1",
+           "favor": "0", "favor_toplimit": "1000000", "life": "100",
+           "number": "1", "if_modification": "0"}
+    d = _gift_player(gun, {100003: 1})
+    resp, _ = call(d, 100003, 999)
+    eq(d["gun_with_user_info"][0]["favor"], "10000", "好感按 5087 favor 列增加")
+    if "gun_with_user_id" in resp or "gun_exp" in resp:
+        raise AssertionError("exp=0 的普通礼物不应补顶层 gun_with_user_id/gun_exp")
+    eq(d["gun_with_user_info"][0]["gun_exp"], "0", "普通礼物不动经验")
+
+    # (d) 库存不足 / 人形不存在：{"status": 0} 且存档零改动
+    gun = {"id": "777", "gun_id": "1", "gun_exp": "0", "gun_level": "1",
+           "favor": "0", "favor_toplimit": "1000000", "life": "100",
+           "number": "1", "if_modification": "0"}
+    d = _gift_player(gun, {200001: 0})
+    before = copy.deepcopy(d)
+    resp, _ = call(d, 200001, 777)
+    eq(resp, {"status": 0}, "库存不足")
+    eq(d, before, "库存不足不得改存档")
+    d = _gift_player(dict(gun), {200001: 3})
+    before = copy.deepcopy(d)
+    resp, _ = call(d, 200001, 123456)
+    eq(resp, {"status": 0}, "人形不存在")
+    eq(d, before, "人形不存在不得改存档")
+
+    # (e) 源码级：不再写死 200001，响应字典有两个顶层键
+    src = inspect.getsource(handlers.dorm_gift_to_gun)
+    code = "\n".join(ln for ln in src.splitlines()
+                     if not ln.lstrip().startswith("#"))
+    if re.search(r"item_id\s*==\s*200001", code):
+        raise AssertionError("dorm_gift_to_gun 仍写死 item_id == 200001")
+    for key in ('"gun_with_user_id"', '"gun_exp"'):
+        if key not in src:
+            raise AssertionError("响应缺顶层键 %s" % key)
+    if "_gift_row_vals" not in src:
+        raise AssertionError("经验礼物判定应复用 _gift_row_vals（5087 exp 列）")
+
+
 def t_like_hook_only_on_like_true():
     """点赞类每日任务（5188 identity=16, type=like「点赞5个其他玩家的宿舍」）
     只随**宿舍点赞** Friend/praise 的成功发奖分支记，不随图鉴 Gun/like 记。
@@ -3186,6 +3319,7 @@ CHECKS = [
     ("通关记 mission", t_mission_hook_on_win),
     ("拆解记 recycle", t_recycle_hook_on_retire),
     ("送礼记 gift", t_gift_hook_on_gift),
+    ("经验礼物送礼回顶层 gun_exp 总经验", t_gift_exp_gift_response),
     ("点赞任务只随宿舍点赞成功记", t_like_hook_only_on_like_true),
     ("start_time=0 视为制造完成", t_develop_start_time_zero_is_finished),
     ("领取全部包 equip_with_user", t_equip_finish_all_wraps_equip_with_user),
