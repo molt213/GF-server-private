@@ -48,6 +48,7 @@ import java.util.zip.ZipInputStream;
  * 2026-12-17 自愈修复：资源卷 res-v1 解压可能把 CODE_EXTRA 覆盖回旧字节，
  * ensureCode() 每次启动都会（与版本是否变化无关）按 code-extra-index.json 校验
  * 并从 server-code.zip 原子修复不一致项，同时清理旧卷残留的旧名文件。
+ * 只有手动放置 .keep-local-resources 才能保留两项非空本地热补丁。
  */
 final class Payload {
 
@@ -124,6 +125,18 @@ final class Payload {
             "d47e6892a65fe99ffdca977ea9bef867c1f07dc39501fec001f608209752233d",
             "92d891aef9c0c6d41b8a95e7462ebf2e2726687e99601416ef8c98aea8b973fd"
     };
+
+    private static final String KEEP_LOCAL_MARK = ".keep-local-resources";
+
+    // 仅保留本机热补丁对应的两项。证书、Python、其他 CODE_EXTRA 始终按 APK 更新。
+    private static boolean keepLocal(File dir, String rel) {
+        if (!rel.equals("data/cdn/ResConfigLocal") &&
+                !rel.equals("data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab")) {
+            return false;
+        }
+        File file = new File(dir, rel);
+        return new File(dir, KEEP_LOCAL_MARK).isFile() && file.isFile() && file.length() > 0;
+    }
 
     private Payload() {
     }
@@ -234,7 +247,7 @@ final class Payload {
             throw new IOException("建不了目录 " + dir);
         }
         AppLog.i("解包到 " + dir + "（首次启动，或上次解包未完成）");
-        unzip(raw, dir);
+        unzip(raw, dir, true);
         if (!okMark(dir).createNewFile()) {
             throw new IOException("写不了解包完成标记 " + okMark(dir));
         }
@@ -258,8 +271,8 @@ final class Payload {
      * 解压旧资源卷 res-v1 后会把 3 个同名 CODE_EXTRA 覆盖回旧字节并带回旧名
      * 00a0cd...assettextlpatch.ab，若不校验就会永久卡在客户端反复重下。现在无论
      * sha 是否变化，最后都会执行 repairExtrasIfNeeded()：按 APK 内
-     * code-extra-index.json 校验 24 项 CODE_EXTRA，不一致/缺失就从 server-code.zip
-     * 原子重写，并清理旧名残留。
+     * code-extra-index.json 校验 CODE_EXTRA，未显式保留且不一致/缺失的条目从
+     * server-code.zip 原子重写，并清理旧名残留。
      * 失败清理临时目录并抛 IOException；现有文件最多被覆盖一部分，不会出现
      * 半截文件（Files.move 是同一卷内的原子 rename，不是边读边写目标文件）。
      */
@@ -320,7 +333,7 @@ final class Payload {
             }
             deleteTree(tmp);
         }
-        // 无论 sha 是否变化，结束时设备上的 24 项 CODE_EXTRA 都必须与代码包一致，
+        // 除显式保留的两项本地资源外，设备上的 CODE_EXTRA 必须与代码包一致，
         // 旧资源卷残留的旧名文件也必须清理干净。
         repairExtrasIfNeeded(ctx, dir);
     }
@@ -426,10 +439,10 @@ final class Payload {
     }
 
     /**
-     * 2026-12-17 自愈修复：校验设备上 24 项 CODE_EXTRA 与 APK 内代码包字节一致，
-     * 不一致/缺失的条目从 server-code.zip 解到 &lt;dir&gt;.code.tmp 后原子搬回，
+     * 2026-12-17 自愈修复：校验设备 CODE_EXTRA 与 APK 代码包字节一致，
+     * 不一致/缺失且未显式保留的条目从 server-code.zip 解到 &lt;dir&gt;.code.tmp 后原子搬回，
      * 并清理旧资源卷残留的旧名文件。返回修复摘要，失败项记 AppLog.e 后继续其余项。
-     * 索引读取失败时回退为全量重写 CODE_EXTRA（并对照代码包字节重校），不静默跳过。
+     * 索引读取失败时仍重写未保留的 CODE_EXTRA（并对照代码包字节重校），不静默跳过。
      * 2026-12-19：CODE_EXTRA 扩到 24 项（新增 certs/server.crt、certs/server.key），
      * 覆盖安装后旧证书会被这里按索引替换回代码包字节。
      */
@@ -461,6 +474,20 @@ final class Payload {
             }
         } else {
             bad.addAll(new TreeSet<>(CODE_EXTRA));
+        }
+
+        // 索引读取失败时也只排除本地补丁，证书仍需修复并复验。
+        for (Iterator<String> it = bad.iterator(); it.hasNext();) {
+            String rel = it.next();
+            if (keepLocal(dir, rel)) {
+                AppLog.i("保留本地热补丁：" + rel);
+                it.remove();
+            }
+        }
+        if (bad.isEmpty()) {
+            String msg = "已保留本地热补丁，其他项与代码包一致";
+            AppLog.i(msg);
+            return msg;
         }
 
         File parent = dir.getParentFile();
@@ -553,6 +580,9 @@ final class Payload {
             if (!f.getName().endsWith(".py") && !CODE_EXTRA.contains(relNorm)) {
                 continue;
             }
+            if (keepLocal(dir, relNorm)) {
+                continue;
+            }
             File out = new File(dir, rel);
             File outParent = out.getParentFile();
             if (outParent != null && !outParent.exists() && !outParent.mkdirs()) {
@@ -637,13 +667,16 @@ final class Payload {
         f.delete();
     }
 
+    /** 标记及同名目录树不能由任何解包入口落地。 */
+    private static boolean isKeepLocalMarkerPath(String rel) {
+        return rel.equals(KEEP_LOCAL_MARK) || rel.startsWith(KEEP_LOCAL_MARK + "/");
+    }
+
     /**
-     * 把 zip 流解到 dir，返回解出的文件数。assets 解包与存档导入共用。
-     * 调用方负责关闭 in（这里只在 try-with-resources 里包一层 ZipInputStream）。
-     * 每个条目都会做 canonicalPath 越界检查：导入包是不可信输入，
-     * 条目名带 ../ 或绝对路径时必须在解压阶段就拦下，不能落盘后才管。
+     * 把 zip 流解到 dir，返回解出的文件数。每个条目都做 canonicalPath 越界检查；
+     * 只有全量 APK 载荷直解到正式目录时才保留本地热补丁。
      */
-    static int unzip(InputStream in, File dir) throws IOException {
+    private static int unzip(InputStream in, File dir, boolean preserveLocalResources) throws IOException {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IOException("建不了目录 " + dir);
         }
@@ -655,12 +688,21 @@ final class Payload {
             byte[] buf = new byte[64 * 1024];
             while ((e = zin.getNextEntry()) != null) {
                 File out = new File(dir, e.getName());
-                if (!out.getCanonicalPath().startsWith(base)) {
+                String path = out.getCanonicalPath();
+                if (!path.startsWith(base)) {
                     throw new IOException("zip 条目越界，拒绝解出：" + e.getName());
+                }
+                String rel = path.substring(base.length()).replace(File.separatorChar, '/');
+                String entryName = e.getName();
+                if (isKeepLocalMarkerPath(entryName) || isKeepLocalMarkerPath(rel)) {
+                    continue;
                 }
                 if (e.isDirectory()) {
                     //noinspection ResultOfMethodCallIgnored
                     out.mkdirs();
+                    continue;
+                }
+                if (preserveLocalResources && keepLocal(dir, rel)) {
                     continue;
                 }
                 File parent = out.getParentFile();
@@ -683,5 +725,10 @@ final class Payload {
         }
         AppLog.i("解包完成：" + files + " 个文件，" + (bytes >> 20) + " MB");
         return files;
+    }
+
+    /** 代码包暂存和存档导入不启用本地资源保留。 */
+    static int unzip(InputStream in, File dir) throws IOException {
+        return unzip(in, dir, false);
     }
 }

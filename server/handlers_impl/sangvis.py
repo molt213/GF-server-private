@@ -2056,21 +2056,61 @@ def gun_set_collect(uid, req):
 
 
 
+_WISH_CODES = ("wishGunDevelop", "wishGunDevelopReturn", "wishGunDevelopReturnSP")
+
+
+def _wish_events(d):
+    """以活动行自己的合法 ID 为准；容器键不是协议活动 ID。"""
+    events = d.get("event_info")
+    rows = events.values() if isinstance(events, dict) else events if isinstance(events, list) else ()
+    for event in rows:
+        if isinstance(event, dict) and event.get("code") in _WISH_CODES:
+            eid = str(event.get("id") or "")
+            if _wish_int(eid) > 0:
+                yield eid, event
+
+
+def _wish_active(d, event, now):
+    """登录、选枪、构筑使用同一活动窗口和账号回归状态。"""
+    start = _fi_int(event.get("start_time", 0), None)
+    end = _fi_int(event.get("end_time"), None)
+    if start is None or end is None or not 0 <= start <= now <= end:
+        return False
+    if event["code"] != "wishGunDevelop":
+        from .activity import _returnback_enabled, _returnback_event
+        # 回归排期很长，不能覆盖账号明确关闭或已过期的回归状态。
+        info = d.get("returnback_event_info")
+        if not _returnback_enabled():
+            return False
+        if info is not None:
+            if not isinstance(info, dict) or _returnback_event(info) != 1:
+                return False
+            if not _fi_int(info.get("rt_start_time")) <= now <= _fi_int(info.get("rt_end_time"), now):
+                return False
+    return True
+
+
+def _wish_gun_rows():
+    return {str(row[0]): row for row in _stc_rows("5005")
+            if isinstance(row, (list, tuple)) and len(row) > 9
+            and _wish_int(row[0]) > 0 and _wish_int(row[9]) > 0}
+
+
 def _wish_rates(d,row,cfg,misses):
-    """本地近似概率模型，单位为万分之一，官方公式尚未确认。
+    """APPROX：万分制，缺 iop_weights.json 时用本地权重兜底，官方逐枪权重未知。
 
     1200 权重档按历史样本拟合，连续未命中 6/22/28 次对应附加值
     49/182/232，其他档位按活动权重同比例估算。
     """
     from . import index
     event,cost,pity,limit=cfg
-    target=str(row.get("wish_gun") or "")
-    target_int=_wish_int(target,0)
-    if target_int<=0:
+    target = str(row.get("wish_gun") or "")
+    target_int = _wish_int(target)
+    if target_int <= 0:
         return 0
-    known=0
-    rows=d.get("wish_gun_with_user_info")
-    for r in reversed(rows if isinstance(rows,list) else []):
+    known = 0
+    rows = d.get("wish_gun_with_user_info")
+    for r in reversed(rows if isinstance(rows, list) else []):
         if not isinstance(r, dict) or r is row:
             continue
         if str(r.get("wish_gun")) != target:
@@ -2078,9 +2118,9 @@ def _wish_rates(d,row,cfg,misses):
         # A persisted probability from another event cannot describe this pool.
         if str(r.get("event_id") or "") != str(row.get("event_id") or ""):
             continue
-        prob=_wish_int(r.get("wish_gun_probability"),0)
-        if prob>0:
-            known=prob
+        prob = _wish_int(r.get("wish_gun_probability"))
+        if 0 < prob <= 10000:
+            known = prob
             break
     if not known:
         known=max(1,round(10000*index.roll_gun(
@@ -2108,17 +2148,9 @@ def _wish_rates(d,row,cfg,misses):
     return known+int(row["wish_gun_probability_add"])
 
 
-def _wish_active(event, now):
-    # 非有限开始时间不能当作 0 提前开放活动，登录和扣费使用同一窗口。
-    start = _fi_int(event.get('start_time', 0), None)
-    end = _fi_int(event.get('end_time'), None)
-    return start is not None and end is not None and start <= now <= end
-
-
 def prepare_wish_login(text,now):
     """Expose active personal events before the client builds its factory cache."""
     d=json.loads(text)
-    events=d.get("event_info") or {}
     rows=d.get("wish_gun_with_user_info")
     changed=False
     if rows is None:
@@ -2140,19 +2172,8 @@ def prepare_wish_login(text,now):
         if "user_info" in d:
             state.log_note("prepare_wish_login: user_info=%s 坏档按空处理"
                            % type(raw_ui).__name__)
-    if isinstance(events, dict):
-        event_iter = events.values()
-    elif isinstance(events, list):
-        event_iter = events
-    else:
-        event_iter = []
-    for event in event_iter:
-        if not isinstance(event,dict) or event.get("code")!="wishGunDevelop":
-            continue
-        eid=str(event.get("id") or "")
-        if not eid:
-            continue
-        if not _wish_active(event, now):
+    for eid, event in _wish_events(d):
+        if not _wish_active(d, event, now):
             continue
         matches = [r for r in rows if str(r.get('event_id')) == eid]
         if not matches:
@@ -2175,7 +2196,7 @@ def prepare_wish_login(text,now):
                 # 奖池合法但配置缺少保底参数时保留玩家选择，不把配置缺失当成无效目标。
                 pool = _wish_cond_params(event).get('gun_pool', '').split(',')
                 if (_wish_int(target, 0) <= 0 or target not in {x.strip() for x in pool}
-                        or not any(r and str(r[0]) == target for r in _stc_rows('5005'))):
+                        or target not in _wish_gun_rows()):
                     saved['wish_gun'] = '0'
                 saved.update(wish_gun_probability='0', wish_gun_probability_add='0')
         changed=True
@@ -2205,35 +2226,33 @@ def _wish_develop_type(event):
 
 def _wish_config(d, eid, target, now=None):
     from .common import _stc_zip_rows
-    events = d.get("event_info") or {}
-    if isinstance(events, dict):
-        event = events.get(eid)
-    elif isinstance(events, list):
-        event = next((r for r in events if isinstance(r, dict)
-                      and str(r.get("id")) == eid), None)
-    else:
+    from .shop import _formula_5068_gun_ids
+    now = state.now() if now is None else now
+    event = next((r for event_id, r in _wish_events(d)
+                  if event_id == eid and _wish_active(d, r, now)), None)
+    if event is None:
         return
-    if not isinstance(event, dict) or event.get("code") != "wishGunDevelop":
-        return
-    if now is None:
-        now = state.now()
-    if not _wish_active(event, now):
-        return
-    cond = str(event.get("condition") or "")
-    # condition 逐段 "key:value"：键与值都 strip（带空格的坏/旧配置也能解析）。
     cfg = _wish_cond_params(event)
-    pool = [x.strip() for x in str(cfg.get("gun_pool") or "").split(",")]
-    if target not in pool or _wish_int(target, 0) <= 0:
+    pool = [x.strip() for x in cfg.get("gun_pool", "").split(",")]
+    limits = cfg.get("wish_griffin_num", "").split(",")
+    weights = cfg.get("rank_weight_add_num", "").split(",")
+    develop_type = cfg.get("develop_type")
+    if (target not in pool or develop_type not in ("1", "2")
+            or len(pool) != len(limits) or len(pool) != len(weights)
+            or any(_wish_int(x) <= 0 for x in pool + limits)
+            or any(_wish_int(x, -1) < 0 for x in weights)):
         return
-    gun = next((r for r in _stc_rows("5005") if str(r[0]) == target), None)
-    if not gun:
+    gun = _wish_gun_rows().get(target)
+    if gun is None:
         return
-    develop_type = str(cfg.get("develop_type") or "0").strip() or "0"
-    gun_type = str(gun[9]) if len(gun) > 9 else ""
-    formula = next((r for r in _stc_zip_rows("5068")
-                    if str(r.get("develop_type")) == develop_type
-                    and str(r.get("type")) == gun_type), None)
-    limits = str(cfg.get("wish_griffin_num") or "").split(",")
+    gun_type = str(gun[9])
+    formulas = [r for r in _stc_zip_rows("5068") if isinstance(r, dict)
+                and str(r.get("develop_type")) == develop_type
+                and str(r.get("type")) == gun_type]
+    formula = next((r for r in formulas if _wish_int(target) in _formula_5068_gun_ids(r)), None)
+    if formula is None:
+        # 旧配置无预览列时保留同枪种配方；有预览但未列出目标时不猜。
+        formula = next((r for r in formulas if not r.get("preview")), None)
     pos = pool.index(target)
     limit = _wish_int(limits[pos], 0) if pos < len(limits) else 0
     if not formula or limit <= 0:
@@ -2311,6 +2330,23 @@ def _develop_rows_writable(d):
     return rows
 
 
+def _wish_game_config_int(key, default):
+    return _game_config_int(key, default, reject_bool=True)
+
+
+def _wish_quick_input():
+    """只在快建读取券配置；畸形或非有限输入安全回落到默认 10。"""
+    return max(1, _wish_game_config_int("special_develop_quickInput", 10))
+
+
+def _wish_remaining(wins, target, limit):
+    """活动总额度跨目标共享。开启唯一限制时，每把枪只能占一个名额。"""
+    remaining = limit - sum(wins.values())
+    if _wish_game_config_int("wish_gun_unique", 1) == 1:
+        remaining = min(remaining, 1 - wins.get(target, 0))
+    return max(0, remaining)
+
+
 def _wish_counts(raw):
     raw = "" if raw is None else str(raw)
     out = {}
@@ -2363,18 +2399,19 @@ def _gun_rows_count(d):
     return 0
 
 
+class _WishReject(Exception):
+    """退出 state.mutate，丢弃本次加载的临时数据，跳过保存和变更日志。"""
+
+
 @handler("Gun/setWishGun")
 def gun_set_wish_gun(uid, req):
-    zero = {"wish_gun_probability": 0, "wish_gun_probability_add": 0}
     if not isinstance(req, dict):
-        state.log_note("Gun/setWishGun 非对象请求，不落库 req=%r"
-                       % (str(req)[:200],))
-        return dict(zero)
+        return {"_wish_error": "event or selection"}
     eid, target = (str(req.get(k) or "") for k in ("event_id","gun_id"))
     def select(d):
         cfg = _wish_config(d, eid, target)
         if not cfg:
-            return zero
+            raise _WishReject("event or selection")
         event, _, _, limit = cfg
         # 先把 dict/null 等坏容器归一为 list（保留 dict 内既有 dict 行），
         # 再按 event_id 找行，避免同 event_id 行被重复追加。
@@ -2388,64 +2425,35 @@ def gun_set_wish_gun(uid, req):
                        wish_gun_probability="0",wish_gun_probability_add="0",
                        wish_gun_count="",wish_gun_num="")
             _wish_rows_writable(d).append(row)
-        if _wish_counts(row.get("wish_gun_num")).get(target,0) >= limit:
-            return zero
+        if not _wish_remaining(_wish_counts(row.get("wish_gun_num")), target, limit):
+            raise _WishReject("limit")
         row["wish_gun"] = target
-        _wish_rates(d,row,cfg,_wish_counts(row.get("wish_gun_count")).get(target,0))
+        _wish_rates(d, row, cfg, _wish_counts(row.get("wish_gun_count")).get(target, 0))
         return row
 
-    # 只读预检（2026-12-23 复核）：无效目标/无效事件（以及已达上限）不再进入
-    # state.mutate → 不重写 l1.json、也不追加通用 "Gun/setWishGun event=..." note；
-    # 仅留一条具体原因日志，响应仍回固定两键 0。只有在需要把坏容器归一为 list
-    # 时才放行 mutate（归一本身是有效修复，见 _wish_rows_writable）。
-    d0 = state.load()
-    cfg0 = _wish_config(d0, eid, target)
-    if not cfg0:
-        state.log_note("Gun/setWishGun 无效目标/事件 event_id=%s gun_id=%s，不落库"
-                       % (eid, target))
-        return dict(zero)
-    _ev0, _cost0, _pity0, limit0 = cfg0
-    row0 = _wish_row(d0, eid)
-    if (row0 is not None
-            and _wish_counts(row0.get("wish_gun_num")).get(target, 0) >= limit0
-            and isinstance(d0.get("wish_gun_with_user_info"), list)):
-        state.log_note("Gun/setWishGun 已达保底上限 event_id=%s gun_id=%s，不落库"
-                       % (eid, target))
-        return dict(zero)
-
-    row = state.mutate(select, "Gun/setWishGun event="+eid)
-    if not isinstance(row, dict):
-        return dict(zero)
-    return {k:_wish_int(row.get(k),0) for k in ("wish_gun_probability","wish_gun_probability_add")}
+    try:
+        row = state.mutate(select, "Gun/setWishGun event=" + eid)
+    except _WishReject as exc:
+        return {"_wish_error": str(exc)}
+    return {k: _wish_int(row.get(k)) for k in ("wish_gun_probability", "wish_gun_probability_add")}
 
 
 @handler("Gun/wishGunDevelop")
 def gun_wish_gun_develop(uid, req):
     from . import index, factory, common
+
+    def reject(reason):
+        return {"_wish_error": reason, "develop_result": None, "wish_gun_with_user": None}
+
     if not isinstance(req, dict):
-        state.log_note("Gun/wishGunDevelop 非对象请求，安全拒绝 req=%r"
-                       % (str(req)[:200],))
-        return {"_wish_error": "request"}
+        return reject("request")
     eid = str(req.get("event_id") or "")
     slots = req.get("build_slots")
-    quick = str(req.get("if_quick",0)) == "1"
-    def reject(reason):
-        state.log_note("Gun/wishGunDevelop refused: "+reason)
-        return {"_wish_error":reason}
-    if (not isinstance(slots,list) or not slots or any(type(s) is not int or s<1 for s in slots)
-            or len(set(slots))!=len(slots) or str(req.get("if_quick",0)) not in ("0","1")):
+    quick = str(req.get("if_quick", 0)) == "1"
+    if (not isinstance(slots, list) or not slots or any(type(s) is not int or s < 1 for s in slots)
+            or len(set(slots)) != len(slots) or str(req.get("if_quick", 0)) not in ("0", "1")):
         return reject("slots")
-    # 只读预检（2026-12-23 复核）：事件/已选目标无效（_wish_config 为空）时
-    # 不进 state.mutate —— 不重写 l1.json、不追加通用 "Gun/wishGunDevelop
-    # event=..." note，只留一条具体拒绝日志，响应仍回 {"_wish_error": ...}。
-    # 需要在 build 内归一坏容器的拒绝分支（busy/funds/limit/config/pool）
-    # 与成功路径不受影响（仍走 mutate，归一留痕照旧）。
-    _d0 = state.load()
-    _row0 = _wish_row(_d0, eid)
-    _target0 = str((_row0 or {}).get("wish_gun") or "")
-    if not _wish_config(_d0, eid, _target0):
-        return reject("event or selection")
-
+    tier_notes = []
     def build(d):
         # 先把 dict/null/标量坏容器归一为 list（保留 dict 内既有 row 并留痕），
         # 再按 event_id 读行；否则整条成功路径对 dict 容器仍返回对象、后续
@@ -2455,43 +2463,39 @@ def gun_wish_gun_develop(uid, req):
         target = str((row or {}).get("wish_gun") or "")
         cfg = _wish_config(d,eid,target)
         if not cfg:
-            return reject("event or selection")
-        event, cost, pity, limit = cfg
+            raise _WishReject("event or selection")
+        event, cost, _, limit = cfg
         develop_type = _wish_develop_type(event)
+        counts, wins = (_wish_counts(row.get(k)) for k in ("wish_gun_count", "wish_gun_num"))
+        remaining = _wish_remaining(wins, target, limit)
+        if not remaining:
+            raise _WishReject("limit")
         n = len(slots)
-        qi = max(1, int(_game_config_int("special_develop_quickInput", 10)))
-        quick_cost = n * qi if quick else 0
+        quick_cost = n * _wish_quick_input() if quick else 0
         u = state.ui(d)
-        # busy 必须按归一后的 list 口径计算（dict 坏容器保留既有行并留痕，
-        # 标量归一为 []）；否则 dict 里既有 build_slot 会被漏判 busy，quick
-        # 路径还会原样保留坏容器导致双产物（2026-12-22 复核）。
+        # busy 必须按归一后的 list 口径计算，不能漏掉坏 dict 里的已占用槽。
         from .shop import _gun_busy_slots
         _develop_rows_writable(d)
         busy = _gun_busy_slots(d)
         max_slot = _fi_int(u.get("max_build_slot"), 0)
         if max_slot <= 0:
-            # 坏档缺 max_build_slot：安全拒绝而不是 KeyError/500（复核 5）。
-            return reject("config")
-        if max(slots)>max_slot or any(str(s) in busy for s in slots):
-            return reject("busy")
+            raise _WishReject("config")
+        if max(slots) > max_slot or any(str(s) in busy for s in slots):
+            raise _WishReject("busy")
         max_gun = _fi_int(u.get("maxgun"), 0)
         if quick and max_gun <= 0:
-            return reject("config")
-        if quick and _gun_rows_count(d)+n>max_gun:
-            return reject("capacity")
-        total = {k:v*n for k,v in cost.items()}
-        if (not factory._wallet_payable(d,total)[0] or _item_num(d,1)<n
-                or (quick and _item_num(d,3)<quick_cost)):
-            return reject("funds")
-        counts, wins = (_wish_counts(row.get(k)) for k in ("wish_gun_count","wish_gun_num"))
-        if wins.get(target,0)>=limit:
-            return reject("limit")
+            raise _WishReject("config")
+        if quick and _gun_rows_count(d) + n > max_gun:
+            raise _WishReject("capacity")
+        total = {k: v * n for k, v in cost.items()}
+        if (not factory._wallet_payable(d, total)[0] or _item_num(d, 1) < n
+                or (quick and _item_num(d, 3) < quick_cost)):
+            raise _WishReject("funds")
         result = []
         import random
         for slot in slots:
-            eligible = wins.get(target,0)<limit
             hit=False
-            if eligible:
+            if remaining:
                 rate=_wish_rates(d,row,cfg,counts.get(target,0))
                 hit=random.randrange(10000)<rate
                 counts[target]=counts.get(target,0)+1
@@ -2500,19 +2504,20 @@ def gun_wish_gun_develop(uid, req):
             else:
                 # 目标已独立抽取，普通池不能再次命中同一目标。
                 for _ in range(64):
-                    gid=index.roll_gun(**cost, costs=cost.copy(),
-                                       build_heavy=int(develop_type == "2"))
+                    gid = index.roll_gun(**cost, costs=cost.copy(),
+                                         build_heavy=int(develop_type == "2"), tier_notes=tier_notes)
                     if int(gid)!=int(target):
                         break
                 else:
-                    return reject("pool")
+                    raise _WishReject("pool")
             if hit:
+                remaining -= 1
                 wins[target] = wins.get(target,0)+1
                 counts[target] = 0
             result.append(dict(slot=slot,gun_id=int(gid),wish_gun=int(target) if hit else 0,
                                gun_with_user_id=0))
         if any(not r["gun_id"] for r in result):
-            return reject("pool")
+            raise _WishReject("pool")
         state.add_wallet(d,**{k:-v for k,v in total.items()})
         state.add_item(d,1,-n)
         if quick:
@@ -2540,15 +2545,18 @@ def gun_wish_gun_develop(uid, req):
             row[key] = ",".join(f"{k}:{v}" for k,v in values.items())
         _quest_tick(d,"develop_gun","develop_all",n=n)
         _wish_rates(d,row,cfg,counts.get(target,0))
-        info = {}
-        for k in ("wish_gun", "wish_gun_probability",
-                  "wish_gun_probability_add", "wish_gun_count",
-                  "wish_gun_num"):
-            v = row.get(k)
-            info[k] = "" if v is None else str(v)
-        # 快速制造必须绕过客户端的活动对象回写，概率进度由登录和选定目标同步。
-        return {"develop_result":result,"wish_gun_with_user":None if quick else info}
-    return state.mutate(build,"Gun/wishGunDevelop event="+eid)
+        # 506 按 event_id 查找活动；快建与普通构筑都回写已提交的活动进度。
+        info = {k: str(row.get(k) if row.get(k) is not None else "")
+                for k in ("event_id", "wish_gun", "wish_gun_probability",
+                          "wish_gun_probability_add", "wish_gun_count", "wish_gun_num")}
+        return {"develop_result": result, "wish_gun_with_user": info}
+    try:
+        reply = state.mutate(build, "Gun/wishGunDevelop event=" + eid)
+    except _WishReject as exc:
+        return reject(str(exc))
+    for note in tier_notes:
+        state.log_note(note)
+    return reply
 
 
 

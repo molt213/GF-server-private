@@ -268,10 +268,26 @@ def battlepass_points(d, merge=False):
     return total, due
 
 
-def add_item(d, item_id, num):
-    """道具增减；num>0 时没有则新建。坏行（非 dict）/非 list 容器安全跳过；
-    已有行 number 为非数字坏值时按 0 处理并留痕（不再 ValueError → 500）。
-    新建行 id 由 _next_item_row_id 分配，保证不与既有 id（含 9000xxx）冲突。"""
+def sync_battlepass_pt_item(d):
+    """把协议兼容镜像与道具真源对齐，缺道具也缺镜像时不凭空加键。"""
+    total, _ = battlepass_points(d, merge=True)
+    pt = d.get("battlepass_pt_item")
+    if not isinstance(pt, dict):
+        if total <= 0:
+            return total
+        pt = d["battlepass_pt_item"] = {}
+    if "10606" in pt or total > 0:
+        if str(pt.get("10606")) != str(total):
+            pt["10606"] = str(total)
+    return total
+
+
+def add_item(d, item_id, num, *, source="item_ids"):
+    """道具增减；缺行仅在增量为正时创建。坏行跳过，坏数量归零并留痕。
+
+    新行 id 不与已占用的 id 冲突。协议积分奖在调用方同一事务中先建立当期
+    基数，再增库存并同步兼容镜像；coins 列不触发积分奖的换期初始化。
+    """
     items = d.get("item_with_user_info")
     if items is None:
         items = d["item_with_user_info"] = []
@@ -282,10 +298,17 @@ def add_item(d, item_id, num):
             items = []
         d["item_with_user_info"] = items
     iid = str(item_id)
-    if _normalize_item_id(item_id) == BP_PT_ITEM:
-        iid = BP_PT_ITEM
-        battlepass_points(d, merge=True)
+    is_bp = _normalize_item_id(item_id) == BP_PT_ITEM
     delta = _int_or_zero(num)
+    if is_bp:
+        iid = BP_PT_ITEM
+        if delta > 0 and source == "item_ids":
+            from handlers_impl import shop
+            # 同协议视图使用 GF_BP_NOW；快照不能包含即将发放的积分。
+            period = shop._bp_current_id()
+            if period is not None:
+                shop._bp_ensure_row(d, period, current=period)
+        battlepass_points(d, merge=True)
     for it in items:
         if not isinstance(it, dict):
             continue
@@ -297,13 +320,16 @@ def add_item(d, item_id, num):
                 log_note("item_id=%s number=%r 非数字，按 0 处理"
                          % (iid, raw))
             it["number"] = str(cur + delta)
-            return it
-    if delta > 0:
+            break
+    else:
+        if delta <= 0:
+            return None
         it = {"id": _next_item_row_id(d, items), "item_id": iid,
               "number": str(delta), "last_recover_time": "0"}
         items.append(it)
-        return it
-    return None
+    if is_bp:
+        sync_battlepass_pt_item(d)
+    return it
 
 
 def rows_list(d, key):

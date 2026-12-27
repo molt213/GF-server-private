@@ -594,7 +594,8 @@ def auto_select_proxy(proxy="", test_url="", allow_local=False, log=print,
 
 def safe_name(name):
     """校验纯文件名（SHA256SUMS 里的一行）。"""
-    if not name or name in (".", "..") or "/" in name or "\\" in name:
+    if (not name or name in (".", "..") or "/" in name or "\\" in name
+            or _keep_marker_part(name)):
         raise ValueError("非法文件名：%r" % name)
     return name
 
@@ -858,17 +859,47 @@ def extra_member_allowed(name):
     return False
 
 
-def extract_into(tar, dest_root, log, allow=None):
+_KEEP_LOCAL_MARK = ".keep-local-resources"
+
+
+def _keep_marker_part(part):
+    # Windows 会折叠尾部点/空格，并把冒号解释成 NTFS 数据流。
+    return part.split(":", 1)[0].rstrip(" .").casefold() == _KEEP_LOCAL_MARK
+
+
+def _nonempty_file(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _local_resources_to_keep(root):
+    if not (root / _KEEP_LOCAL_MARK).is_file():
+        return frozenset()
+    return frozenset(path for path in (
+        root / "data/cdn/ResConfigLocal",
+        root / "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
+    ) if _nonempty_file(path))
+
+
+def extract_into(tar, dest_root, log, allow=None, protected=None):
     """逐个成员校验后手写落地；跳过链接与设备节点。
 
     allow 为 None 时保持原有行为（基础卷）；传入谓词时逐个成员先过白名单，
     不允许的成员直接抛 FetchError 停止解压（不静默跳过远端归档里的可疑条目）。
     路径穿越/非法成员名同样抛 FetchError（不让原始 ValueError 漏给用户）。
     """
-    dest_abs = Path(dest_root).resolve()
+    dest_input = Path(dest_root)
+    dest_abs = dest_input.resolve()
+    if any(_keep_marker_part(p) for p in (*dest_input.parts, *dest_abs.parts)):
+        raise FetchError('资源目标不能是本地资源保留标记或其子目录')
+    if protected is None:
+        root = dest_abs if allow is not None else server_root_of(dest_abs)
+        protected = _local_resources_to_keep(root)
     count = 0
     total = 0
     for member in tar:
+        # 基础卷没有根白名单；两类归档均不得落地手动标记或同名子树。
+        if any(_keep_marker_part(p) for p in member.name.replace("\\", "/").split("/")):
+            raise FetchError("归档不得包含本地资源保留标记：%s" % member.name)
         if allow is not None and not allow(member.name):
             label = getattr(tar, "name", "") or ""
             head = ("增量包 %s 含不允许的文件" % label) if label else "增量包含不允许的文件"
@@ -881,6 +912,11 @@ def extract_into(tar, dest_root, log, allow=None):
         except ValueError as exc:
             raise FetchError("归档成员路径非法：%s（%s）"
                              % (member.name, exc)) from exc
+        if any(_keep_marker_part(p) for p in target.relative_to(dest_abs).parts):
+            raise FetchError("归档成员指向本地资源保留标记：%s" % member.name)
+        if target in protected and _nonempty_file(target):
+            log("保留本地热补丁：" + target.name)
+            continue
         if member.isdir():
             target.mkdir(parents=True, exist_ok=True)
             continue
@@ -1059,6 +1095,8 @@ def _download_volumes(names, sums, base, work, allow_local, proxy_url, log, tag=
             expect = sums[name]
             part_path = safe_under(work, name)
             tmp_path = safe_under(work, name + ".part")
+            if any(_keep_marker_part(p) for p in (*part_path.parts, *tmp_path.parts)):
+                raise ValueError('分卷目标指向本地资源保留标记')
 
             if part_path.is_file() and sha256_file(part_path) == expect:
                 log("  %s 已存在且校验通过，跳过" % label)
@@ -1093,12 +1131,12 @@ def _download_volumes(names, sums, base, work, allow_local, proxy_url, log, tag=
     return local_parts
 
 
-def _extract_volumes(parts, dest_root, log, allow=None):
+def _extract_volumes(parts, dest_root, log, allow=None, protected=None):
     """把分卷按序拼成只读流，流式解压到 dest_root。返回 (文件数, 字节数)。"""
     report_progress("extract", "解压中", 0, 0)
     reader = ConcatReader(str(p) for p in parts)
     with tarfile.open(fileobj=io.BufferedReader(reader), mode="r|") as tf:
-        return extract_into(tf, dest_root, log, allow=allow)
+        return extract_into(tf, dest_root, log, allow=allow, protected=protected)
 
 
 def server_root_of(dest_path):
@@ -1231,9 +1269,14 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         raise FetchError(explain_fetch_error(exc, "拉取资源", log=log)) from exc
     auto_note = ("（已自动检测到 HTTP 代理 %s）" % proxy_url
                  if proxy_mode == "auto" and proxy_url else "")
-    dest_path = Path(str(dest)).resolve()
+    dest_input = Path(str(dest))
+    dest_path = dest_input.resolve()
+    if any(_keep_marker_part(p) for p in (*dest_input.parts, *dest_path.parts)):
+        raise FetchError('资源目标不能是本地资源保留标记或其子目录')
     dest_path.mkdir(parents=True, exist_ok=True)
-    work = (dest_path.parent / (dest_path.name + ".dl")).resolve()
+    work = (dest_path.parent / (dest_path.name + '.dl')).resolve()
+    if any(_keep_marker_part(p) for p in work.parts):
+        raise FetchError('分卷缓存不能指向本地资源保留标记')
     work.mkdir(parents=True, exist_ok=True)
     _PROGRESS_PATH[0] = work / PROGRESS_NAME
     report_progress("sums", "取 SHA256SUMS.txt")
@@ -1308,9 +1351,11 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
     total = 0
 
     log("[3/4] 流式解压")
+    # 同一次拉取只保留解包前已有的非空文件；前一卷刚写入的文件仍可被后续增量更新。
+    protected = _local_resources_to_keep(server_root)
     if base_parts:
         log("      基础卷 -> %s" % dest_path)
-        base_count, base_total = _extract_volumes(base_parts, dest_path, log)
+        base_count, base_total = _extract_volumes(base_parts, dest_path, log, protected=protected)
         log("      基础卷落地 %d 个文件，%.3f GB"
             % (base_count, base_total / 1073741824.0))
         # 基础卷全部解压成功之后才写完成标记（失败/中断不留标记，下次继续）。
@@ -1343,7 +1388,7 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         extra_total = 0
         for one in extra_parts:
             c, b = _extract_volumes([one], server_root, log,
-                                    allow=extra_member_allowed)
+                                    allow=extra_member_allowed, protected=protected)
             log("      %s 落地 %d 个文件，%.3f GB"
                 % (Path(one).name, c, b / 1073741824.0))
             extra_count += c

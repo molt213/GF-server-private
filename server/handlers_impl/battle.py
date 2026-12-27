@@ -462,11 +462,11 @@ def _route_reachable(routes, start, target):
     return False
 
 
-def _route_next_hop(routes, start, targets, blocked=()):
+def _route_next_hop(routes, start, targets, blocked=(), *, max_steps=None):
     """沿 route 邻接 BFS 到最近 target，返回从 start 出发的**第一跳**；无路回 0。
 
     blocked 里的点不作为中转/终点（例如当前敌占点）。targets 为空或
-    start 不在图里返回 0。
+    start 不在图里返回 0。max_steps 限制到目标的总边数，默认不限。
     """
     try:
         start = int(start)
@@ -486,9 +486,11 @@ def _route_next_hop(routes, start, targets, blocked=()):
     if not goals:
         return 0
     parent = {start: 0}
-    queue = [start]
+    queue = [(start, 0)]
     while queue:
-        cur = queue.pop(0)
+        cur, depth = queue.pop(0)
+        if max_steps is not None and depth >= max_steps:
+            break
         for nxt in sorted(routes.get(cur) or []):
             if nxt in parent or nxt in blocked:
                 continue
@@ -498,7 +500,7 @@ def _route_next_hop(routes, start, targets, blocked=()):
                 while parent[hop] not in (0, start):
                     hop = parent[hop]
                 return hop if parent[hop] == start else 0
-            queue.append(nxt)
+            queue.append((nxt, depth + 1))
     return 0
 
 
@@ -1485,11 +1487,10 @@ def _enemy_ai_route_points(ai_content):
     return out
 
 
-def _enemy_route_successor(ai_content, current):
-    """101/201：current 在路线中**首次出现**的下一个点位；无合法下一项回 0。
+def _enemy_route_successor(ai_content, current, previous=None):
+    """101/201：按进入当前点的边区分路线中的重复点；无合法下一项回 0。
 
-    口径（规格 A2.2 + 审读员指出的闭环边界）：
-      · 闭环路线首尾同点（如 "...8969,8965"）按首次出现取下一跳；
+      · 无来路时按首次出现取下一跳，走完闭环后从首项继续；
       · current 不在路线 / 已是路线末项 / 下一项等于自身 → 0（原地不动）。
     """
     try:
@@ -1501,6 +1502,12 @@ def _enemy_route_successor(ai_content, current):
         idx = pts.index(cur)
     except ValueError:
         return 0
+    if previous and pts.count(cur) > 1:
+        # A,B,A,C,A：从 B 回到 A 后应去 C，从 C 回到 A 才重启闭环。
+        for i in range(1, len(pts)):
+            if pts[i - 1] == previous and pts[i] == cur:
+                idx = 0 if i == len(pts) - 1 and pts[0] == cur else i
+                break
     if idx + 1 >= len(pts):
         return 0
     nxt = pts[idx + 1]
@@ -1986,7 +1993,48 @@ def _ensure_enemy_spot_row(rows, mid, sid):
     return row
 
 
-def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
+def _guard_home(mid, inst, instances):
+    """新局按实例记出生点；旧局只有初始点、模板和实例身份都对上才回填。"""
+    iid, spot, team = inst["iid"], inst["spot"], inst["team"]
+    homes = _BATTLE.get("guard_home")
+    if "guard_home" in _BATTLE:
+        home = _fi_int(homes.get(str(iid))) if isinstance(homes, dict) else 0
+        return home if home > 0 else spot
+    if (iid <= 0 or _fi_int(inst["row"].get("enemy_instance_id")) != iid
+            or _map_spot_enemy_team(mid, iid) != team
+            or sum(x["iid"] == iid for x in instances) != 1):
+        return spot
+    dead = {_fi_int(x) for x in _BATTLE.get("ach_killed_enemy_iids") or []}
+    if iid in dead:
+        return spot
+    # 同模板可能另有守卫阵亡；击杀实例记录不全时才按模板保守退回。
+    if any(_fi_int(x) == team for x in _BATTLE.get("killed_enemy_teams") or []):
+        if not dead or len(dead) != _fi_int(_BATTLE.get("enemy_kills")):
+            return spot
+    return iid
+
+
+def _guard_next_hop(adj, spot, home, radius, friendly_spots, other_enemy):
+    """以出生点圈定警戒区，按当前位置和可通行路径选择一步。"""
+    if radius <= 0 or spot in friendly_spots or home not in adj:
+        return 0
+    if radius == 99:
+        goals = friendly_spots & adj.keys()
+    else:
+        area = _enemy_bfs_dist(adj, home)
+        goals = {sid for sid in friendly_spots if sid in area and area[sid] <= radius}
+    if not goals:
+        return _route_next_hop(adj, spot, {home}, blocked=other_enemy)
+    dist = _enemy_bfs_dist(adj, spot, blocked=other_enemy)
+    reachable = goals & dist.keys()
+    if not reachable:
+        # 区内还有我方目标，但其它敌队堵路：原地等待，不切换为归位。
+        return 0
+    nearest = min(reachable, key=lambda sid: (dist[sid], sid))
+    return _route_next_hop(adj, spot, {nearest}, blocked=other_enemy)
+
+
+def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
     """Mission/startEnemyTurn：每个存活敌方实例至多走一格（返回 enemy_move）。
 
     口径（2026-12-19/21 用户定案，最高优先级）：
@@ -2021,10 +2069,10 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
         waypoint，同时把由当前路线进度推导的下一路线 waypoint（不可用时
         最近路线点）写入待追账本，碰撞判负（清己方字段、保留敌行）后能走回
         路线继续巡逻（2026-12-21 复核修复）。
-      · 102/202 警戒：ai_content 第一个数字段 = 范围（仅 rng==99 为全图，
-        >99 按普通半径处理）；BFS 距离在范围内且可达的最近我方梯队点 →
-        走第一跳（并列取最小 spot_id，确定性）；范围内无我方 / 解析失败
-        原地。
+      · 102/202 警戒：ai_content 第一个数字段 = 出生点警戒半径（仅 99 为
+        全图）；从当前位置向区内最近可达我方梯队走第一跳（并列取最小
+        spot_id，相邻须接战）；区内无我方则向出生点走一步，堵路或解析
+        失败原地等待。
       · 103 扩张：向最近的非敌占（belong 归一 != 2）点位走第一跳（含我方
         梯队点；不含 other_enemy）；多个等距目标由 `_route_next_hop` 的
         邻接升序 BFS 确定性取一跳（不随机）；无路原地。
@@ -2036,8 +2084,8 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
         无路 → 原地，否则走第一跳（一格）。
       · 其它（0/1/99/999/104/203/未知）不动。
       · 只改行上敌方字段（`_clear_enemy_fields` 清源行；目标行写入 team/
-        iid/hp/ai 原值，保留目标行 team_id 等己方字段与 belong）；moves
-        7 键齐全；记录 `_BATTLE["enemy_turn_moves"]`、日志 enemy_move、落盘。
+        iid/hp/ai 原值，保留目标行 team_id 等己方字段与 belong）；保留
+        enemy_move 响应键集、from/to 账本和日志；由回合入口统一落盘快照。
     """
     try:
         mid = int(mid or 0)
@@ -2052,6 +2100,7 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
         _BATTLE["enemy_turn_moves"] = {}
         _BATTLE[_ENEMY_PATROL_GOALS_KEY] = {}
         _BATTLE[_ENEMY_PATROL_PROGRESS_KEY] = {}
+        _BATTLE["guard_home"] = {}
         return []
     rows = _BATTLE.get("spot_act_info") or []
     spot_rows = {}
@@ -2130,6 +2179,8 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
     initial_spots = {}
     for inst in instances:
         initial_spots[str(inst["iid"])] = int(inst["spot"])
+    # 只沿用仍在战场的守卫，不把移动清源、夜战投影或出兵提示当成生死事件。
+    guard_home = {}
     moves = []
     for inst in instances:
         iid = int(inst["iid"])
@@ -2287,26 +2338,10 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
                         entry["index"] = int(gi)
                     entry.pop("goal_index", None)
         elif eai in (102, 202):
-            rng = _enemy_ai_range(epara)
-            if rng > 0:
-                dist = _enemy_bfs_dist(adj, spot, blocked=other_enemy)
-                best = None
-                for n in sorted(friendly_spots):
-                    if n == spot or n not in valid_ids or n in other_enemy:
-                        continue
-                    d = dist.get(n)
-                    if d is None:
-                        continue
-                    if rng != 99 and d > rng:
-                        continue
-                    if best is None or (d, n) < best:
-                        best = (d, n)
-                if best is not None:
-                    hop = _route_next_hop(adj, spot, {best[1]},
-                                          blocked=other_enemy)
-                    if (hop and hop != spot and hop in valid_ids
-                            and hop not in other_enemy):
-                        target = int(hop)
+            home = _guard_home(mid, inst, instances)
+            guard_home[str(iid)] = home
+            target = _guard_next_hop(adj, spot, home, _enemy_ai_range(epara),
+                                     friendly_spots, other_enemy)
         elif eai == 103:
             goals = set()
             for sid_m in valid_ids:
@@ -2388,13 +2423,15 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
             "to": int(inst["spot"]),
         }
     _BATTLE["enemy_turn_moves"] = move_map
+    _BATTLE["guard_home"] = guard_home
     if moves:
         print("[battle] enemy move mid=%s moves=%s"
               % (mid, [(m["enemy_instance_id"], m["from_spot_id"],
                         m["to_spot_id"]) for m in moves]), flush=True)
         _battle_settle_log("enemy_move", mid, endpoint,
                            [m["to_spot_id"] for m in moves], "move")
-        _persist_battle()
+        if persist:
+            _persist_battle()
     return moves
 
 
