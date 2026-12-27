@@ -21,11 +21,13 @@ import time
 import zipfile
 from functools import lru_cache
 
+import state as _player_state
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
 CDN_DIR = os.path.join(DATA_DIR, "cdn")
 CATALOG_FILE = os.path.join(DATA_DIR, "events_catalog.json")
-STATE_FILE = os.path.join(DATA_DIR, "events_state.json")
+STATE_FILE = _player_state._runtime_path(os.path.join(DATA_DIR, "events_state.json"))
 MALL_FULL_FILE = os.path.join(DATA_DIR, "stc", "mall_info_full.json")
 STC_ZIP = os.path.join(CDN_DIR, "stc_package.zip")
 STC_ORIG_ZIP = os.path.join(CDN_DIR, "stc_package.orig.zip")

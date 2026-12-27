@@ -5,18 +5,24 @@
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190307：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
+  * 清单 190324：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
   * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 8 个受审 bundle 的 15 个 exact/resname AB 文件 + 2 个证书（本地与 APK 内 sha256/size）；
   * make_assets / Payload.java CODE_EXTRA 精确一致（24 项）与过滤/脱敏规则；
   * 干净 APK：certs 白名单 + launcher GF_CERT/GF_KEY 契约、mail.json 模板、
     全条目敏感串扫描、source assets 与 APK 内嵌资产同源、server-code 代码新鲜度；
+  * 递归私钥块扫描：整个 APK 顶层条目 + 所有内嵌 zip 容器（server.zip /
+    server-code.zip / app.imy 及其嵌套 zip）逐成员扫描 PEM 私钥标记，
+    唯一允许路径是 server.zip / server-code.zip 直接携带的 certs/server.key
+    （本地服务端运行必需的本地叶子密钥）；
   * 新增资源包只外置下载、不进 APK（不许出现 data/theme_icons/、loginbg_*.jpg，
     banner_*.jpg 只允许 PR #2 合并前宿主就有的历史文件）。
 """
 import binascii
 import hashlib
+from contextlib import contextmanager
+from shutil import copyfileobj
 import importlib
 import importlib.util
 import inspect
@@ -33,6 +39,7 @@ import tempfile
 import threading
 import urllib.error
 import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -71,8 +78,10 @@ LEGACY_TEXTLPATCH_NAME = "00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import trim_manifest as TM  # noqa: E402
+from repo_test_temp import repo_test_temp  # noqa: E402
+from test_isolation import active_scope, isolated_test  # noqa: E402
 
-EXPECTED_VISON = "190307"
+EXPECTED_VISON = "190324"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
@@ -106,8 +115,8 @@ EXPECTED_ENTRIES = {
     },
     "asset_textlpatch": {
         "hashString": "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
-        "fileHash": "76-83-2C-8F-B2-0D-7D-F0-80-25-CF-09-98-F9-21-D0-D3-4C-B2-08",
-        "sizeCompress": 1241206,
+        "fileHash": "DB-28-99-F7-30-4E-81-1C-C5-1D-85-E4-36-36-F2-E7-F3-D4-EE-D9",
+        "sizeCompress": 1283433,
         "resname": "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
     },
     "asset_texttable": {
@@ -290,15 +299,16 @@ def zip_sha256(zf, name):
     return h.hexdigest()
 
 
+@contextmanager
 def _open_asset_zip(asset_name):
-    return zipfile.ZipFile(io.BytesIO(apk_asset(asset_name)))
-
-
-def _source_asset(asset_name):
-    path = ASSETS_DIR / asset_name
-    if not path.is_file():
-        raise AssertionError("source assets 不存在：%s" % path)
-    return path.read_bytes()
+    # 内嵌包需要随机访问；分块落临时文件，不把两个大包一起常驻内存。
+    (ROOT / '.tmp').mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=ROOT / '.tmp') as tmp:
+        with zipfile.ZipFile(APK) as outer, outer.open(asset_name) as src:
+            copyfileobj(src, tmp, 1 << 20)
+        tmp.seek(0)
+        with zipfile.ZipFile(tmp) as inner:
+            yield inner
 
 
 def _find_zip_entry_banned(zf, needles=BANNED_BYTES):
@@ -317,6 +327,187 @@ def _find_zip_entry_banned(zf, needles=BANNED_BYTES):
                         return (name, s)
                 tail = buf[-overlap:] if overlap else b""
     return None
+
+
+def check_audio_cleanup_bundle(*, section_output=None):
+    import patch_active_lua as patch
+    bundle = patch.ACTIVE_BUNDLE
+    _, sc, lists = load_manifest()
+    _, row = patch.find_manifest_entry(lists)
+    digest = sha1_dashed(bundle)
+    size = bundle.stat().st_size
+    if (sc['resVison'] != EXPECTED_VISON or row['fileHash'] != digest
+            or row['fileHashs'] != [digest] or row['crc'] != 0
+            or row['sizeOriginal'] != size or row['sizeCompress'] != size):
+        raise AssertionError('活跃 Lua bundle 与清单不一致')
+    env = patch.UnityPy.load(str(bundle))
+    pid = patch.find_container_map(env)['assets/resources/dabao/luapatch/3060/commonaudiocontroller.lua.txt']
+    assets = [o for o in env.objects if o.type.name == 'TextAsset']
+    if len(assets) != 620:
+        raise AssertionError('TextAsset 数量异常')
+    asset = next(o for o in assets if o.path_id == pid).read()
+    text = patch.plain_from_raw(bytes(patch.read_text_raw(asset))).decode('utf-8')
+    _, cleanup = text.split('-- >>> gf audio stale cleanup begin')
+    for token in ('gf_audio_stale_cleanup_v022', '@UTF', 'CRID', 'io.open(', "if pos == 0 and (block == '@UTF' or block == 'CRID') then return false end",
+                  'pcall(os.remove, path)', 'block ~= zeros', 'assert(#block == n)',
+                  'not called or not deleted', 'failed == 0', '/Android/New/',
+                  "dir .. name .. '.bytes'", 'Battle.acb', 'P90.acb', 'Agent_buhuo.usm'):
+        if token not in cleanup:
+            raise AssertionError('音频迁移缺少 ' + token)
+    names = re.search(r'local names = \[=\[\n(.*?)\n\]=\]', cleanup, re.S)[1].splitlines()
+    seed = json.loads((TOOLS / 'audio_seed_rows.json').read_text('utf-8'))
+    if (len(seed) != 986 or len(names) != 986 or len(set(names)) != 986
+            or set(names) != {r['fileName'] for r in seed}
+            or not all(re.fullmatch(r'[\w &()-]+\.(acb|usm)', n) for n in names)):
+        raise AssertionError('音频迁移静态名单不符')
+    template = (TOOLS / '_lua_new/commonaudio_pcall.lua').read_text('utf-8')
+    section = template.split('-- >>> gf audio stale cleanup begin')[1]
+    expected = section.replace('__GF_AUDIO_SEED_NAMES__', '\n'.join(r['fileName'] for r in seed))
+    if cleanup.rstrip() != expected.rstrip():
+        raise AssertionError('活跃清理逻辑与展开后的 Lua 模板不一致')
+    for token in ('readOK, value, readErr, readCode', 'readErr == nil and readCode == nil',
+                  'done:close()', 'out:close() and wrote and value', 'assert(os.rename(tmp, marker))'):
+        if token not in cleanup:
+            raise AssertionError('音频完成标记缺少检查: ' + token)
+    patchlist = patch.find_container_map(env)['assets/resources/dabao/luapatch/patchlist.lua.txt']
+    pl = next(o for o in assets if o.path_id == patchlist).read()
+    mounted = patch.plain_from_raw(bytes(patch.read_text_raw(pl))).decode('utf-8')
+    table = re.search(r'(?m)^patch3060\s*=\s*\{([^}]*)\}', mounted)
+    if not table or not re.search(r'(?m)^\s*"3060/CommonAudioController"\s*,', table[1]):
+        raise AssertionError('patch3060 未挂载 CommonAudioController')
+    # 可将已校验片段单独输出给 tools/test_audio_cleanup.lua 的 stdin。
+    if section_output is not None:
+        section_output.write(cleanup.split('-- <<< gf audio stale cleanup end')[0])
+    return '620 TextAssets, 986 unique names, mounted cleanup matches source'
+
+
+def check_audio_cleanup_model():
+    from unittest.mock import patch
+
+    def scan(path):
+        try:
+            try:
+                stream = path.open('rb')
+            except FileNotFoundError:
+                return 'missing'
+            with stream:
+                length = stream.seek(0, 2)
+                stream.seek(0)
+                pos = 0
+                while pos < length:
+                    n = min(length - pos, 65536 if pos else 4)
+                    data = stream.read(n)
+                    if len(data) != n:
+                        return 'retry'
+                    if pos == 0 and data in (b'@UTF', b'CRID'):
+                        return 'valid'
+                    if any(data):
+                        return 'retry'
+                    pos += n
+                if stream.read(1) or stream.seek(0, 2) != length:
+                    return 'retry'
+            path.unlink()
+            return 'removed'
+        except OSError:
+            return 'retry'
+
+    (ROOT / '.tmp').mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as td:
+        target = Path(td) / 'Battle.acb.bytes'
+        bare = Path(td) / 'Battle.acb'
+        bare.write_bytes(b'\0')
+        for data, expected in [(b'', 'removed'), (bytes(70000), 'removed'),
+                               (b'@UTFxx', 'valid'), (b'CRIDxx', 'valid'),
+                               (b'?', 'retry'), (bytes(70000) + b'x', 'retry')]:
+            target.write_bytes(data)
+            if (scan(target) != expected or target.exists() != (expected != 'removed')
+                    or (target.exists() and target.read_bytes() != data)):
+                raise AssertionError('清理模型误判: ' + expected)
+        target.write_bytes(bytes(8))
+        for method in ('open', 'unlink'):
+            with patch.object(Path, method, side_effect=PermissionError):
+                if scan(target) != 'retry':
+                    raise AssertionError(method + ' 失败未重试')
+        with patch.object(Path, 'open') as opened:
+            stream = opened.return_value
+            stream.seek.return_value = 8
+            for error in (OSError, None):
+                stream.read.side_effect = error
+                stream.read.return_value = b'\0'
+                if scan(target) != 'retry':
+                    raise AssertionError('读取异常或短读未重试')
+        if target.read_bytes() != bytes(8) or bare.read_bytes() != b'\0':
+            raise AssertionError('清理模型误删')
+
+        marker = Path(td) / 'cleanup.done'
+        tmp = Path(td) / 'cleanup.done.tmp'
+        other = Path(td) / 'P90.acb.bytes'
+
+        def migrate():
+            try:
+                try:
+                    done = marker.open('rb')
+                except FileNotFoundError:
+                    done = None
+                if done is not None:
+                    with done:
+                        value = done.read(4)
+                    if value == b'done':
+                        return 'cached'
+                results = [scan(path) for path in (target, other)]
+                if 'retry' in results:
+                    return 'retry'
+                with tmp.open('wb') as out:
+                    if out.write(b'done') != 4:
+                        return 'retry'
+                tmp.replace(marker)
+                return 'done'
+            except OSError:
+                return 'retry'
+
+        for magic in (b'@UTF', b'CRID'):
+            for offset in (4, 65540):
+                data = bytes(offset) + magic
+                other.write_bytes(data)
+                if (migrate() != 'retry' or other.read_bytes() != data
+                        or marker.exists() or tmp.exists()):
+                    raise AssertionError(f'非首块魔数误判为文件头: {magic!r} @{offset}')
+        target.write_bytes(bytes(8))
+        other.write_bytes(b'?')
+        if migrate() != 'retry' or target.exists() or marker.exists() or other.read_bytes() != b'?':
+            raise AssertionError('部分失败不能发布完成标记')
+        other.write_bytes(b'')
+        marker.write_bytes(b'')
+        real_open = Path.open
+        from unittest.mock import MagicMock
+        for failure in ('read', 'read_close', 'write', 'write_close', 'rename'):
+            stream = MagicMock()
+            stream.__enter__.return_value = stream
+            stream.__exit__.return_value = False
+            stream.read.return_value = b'done'
+            stream.write.return_value = 4
+            if failure.endswith('_close'):
+                stream.__exit__.side_effect = OSError
+            elif failure != 'rename':
+                getattr(stream, failure).side_effect = OSError
+            def failing_open(path, mode):
+                if (failure.startswith('read') and path == marker or
+                        failure.startswith('write') and path == tmp):
+                    return stream
+                return real_open(path, mode)
+            other.write_bytes(b'')
+            with patch.object(Path, 'open', failing_open), patch.object(Path, 'replace', side_effect=OSError) as publish:
+                if migrate() != 'retry' or publish.call_count != int(failure == 'rename'):
+                    raise AssertionError('标记失败误发布: ' + failure)
+            if marker.read_bytes() != b'' or other.exists() != failure.startswith('read'):
+                raise AssertionError('标记失败后的文件状态错误: ' + failure)
+        other.write_bytes(b'')
+        if migrate() != 'done' or marker.read_bytes() != b'done' or other.exists() or tmp.exists():
+            raise AssertionError('整轮重试未成功')
+        other.write_bytes(b'')
+        if migrate() != 'cached' or not other.exists():
+            raise AssertionError('已有标记未跳过扫描')
+        return 'scan, partial retry, marker I/O, atomic publish, cached'
 
 
 def check_manifest_vison():
@@ -646,6 +837,8 @@ def check_gfserver_audio_dat_path():
     # 流式输出：不得把整份 .dat f.read() 后整块写出。
     if "def _serve_local_file" not in src:
         raise AssertionError("缺少流式下发 _serve_local_file")
+    if "self._serve_local_file(full, size," not in body:
+        raise AssertionError("serve_android_file 热更包未走支持 Range 的流式下发")
     if "data = f.read()" in helper:
         raise AssertionError("_serve_audio_dat 仍整份读取 .dat")
     return ("serve_android_file .dat 先分支 → 每名锁内 校验/别名回退/生成/替换 → "
@@ -658,26 +851,34 @@ _GFSERVER_MOD = None
 def load_gfserver_module():
     """按路径导入 server/gfserver.py（不启动服务，仅取 Handler 真实代码）。"""
     global _GFSERVER_MOD
+    active_scope()  # importing gfserver transitively runs battle startup
     if _GFSERVER_MOD is None:
-        if str(SERVER) not in sys.path:
-            sys.path.insert(0, str(SERVER))
         _GFSERVER_MOD = importlib.import_module("gfserver")
     return _GFSERVER_MOD
 
 
 class _StubHandler:
-    """最小 Handler 替身：只提供 _send/_serve_local_file 需要的槽位。"""
+    """最小 Handler 替身：只提供 _send/_serve_local_file 需要的槽位。
+
+    2026-12-21：Handler 引入 Keep-Alive 后，_send/_serve_local_file 会读
+    self.headers.get(...) 并调用 _keep_alive_now/_send_connection_headers。
+    真实 BaseHTTPRequestHandler.headers 是请求头映射；替身用空 dict 模拟
+    请求头，发送出去的响应头另记在 sent_headers。
+    """
 
     def __init__(self):
         self.wfile = io.BytesIO()
         self.code = None
-        self.headers = []
+        self.headers = {}
+        self.sent_headers = []
+        self.request_version = "HTTP/1.1"
+        self.close_connection = False
 
     def send_response(self, code):
         self.code = code
 
     def send_header(self, k, v):
-        self.headers.append((k, v))
+        self.sent_headers.append((k, v))
 
     def endheaders(self):
         pass
@@ -690,6 +891,9 @@ def _install_stub_methods(stub):
     mod = load_gfserver_module()
     h = mod.Handler
     stub._send = h._send.__get__(stub, type(stub))
+    stub._keep_alive_now = h._keep_alive_now.__get__(stub, type(stub))
+    stub._send_connection_headers = h._send_connection_headers.__get__(
+        stub, type(stub))
     stub._serve_local_file = h._serve_local_file.__get__(stub, type(stub))
     stub._serve_audio_dat = h._serve_audio_dat.__get__(stub, type(stub))
     stub._serve_android_file = h.serve_android_file.__get__(stub, type(stub))
@@ -969,6 +1173,314 @@ def check_apk_exists():
     return "%s (%d B)" % (APK.name, APK.stat().st_size)
 
 
+# ---------------------------------------------------------------- 递归私钥扫描
+# 2026-12-20 用户定案：整个 APK 递归扫描私钥块（含 app.imy 与内嵌 zip）。
+# 唯一允许出现私钥标记的成员是 server.zip / server-code.zip 直接携带的
+# certs/server.key（本地服务端运行必需的本地叶子密钥，见 CLEAN_CERTS）；
+# 其余任何路径（含 app.imy 内 *.py / launcher.py 与嵌套 zip）命中即 FAIL。
+PRIVATE_KEY_MARKERS = (
+    b"-----BEGIN PRIVATE KEY-----",
+    b"-----BEGIN RSA PRIVATE KEY-----",
+    b"-----BEGIN EC PRIVATE KEY-----",
+    b"-----BEGIN DSA PRIVATE KEY-----",
+    b"-----BEGIN OPENSSH PRIVATE KEY-----",
+    b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    b"-----BEGIN PGP PRIVATE KEY BLOCK-----",
+)
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+# APK 顶层条目名 -> 报告用简称；只有这两处直接成员里允许 certs/server.key。
+_PRIVATE_KEY_ALLOWED_CONTAINERS = {
+    "assets/server.zip": "server.zip",
+    "assets/server-code.zip": "server-code.zip",
+}
+_PRIVATE_KEY_ALLOWED_MEMBER = "certs/server.key"
+_NESTED_ZIP_MAX_BYTES = 64 * 1024 * 1024
+_NESTED_ZIP_MAX_DEPTH = 4
+
+
+def _looks_like_zip_name(name):
+    return name.lower().endswith((".zip", ".imy"))
+
+
+def _has_zip_magic(head):
+    return any(head.startswith(magic) for magic in _ZIP_MAGICS)
+
+
+def _private_key_marker_in_stream(fp, head=b"", chunk_size=1 << 20):
+    """流式扫描输入字节中的 PEM 私钥标记；跨 chunk 用 max_len-1 尾串拼接。"""
+    overlap = max(len(m) for m in PRIVATE_KEY_MARKERS) - 1
+    tail = b""
+    pending = head
+    while True:
+        chunk = fp.read(chunk_size)
+        if not chunk and not pending:
+            return None
+        buf = tail + pending + chunk
+        pending = b""
+        # 所有标记都含 "PRIVATE KEY"；先做一次快速预检，命中再逐个确认。
+        if b"PRIVATE KEY" in buf:
+            for marker in PRIVATE_KEY_MARKERS:
+                if marker in buf:
+                    return marker
+        if not chunk:
+            return None
+        tail = buf[-overlap:]
+
+
+def _stream_to_temp(fp, head, temp_dir):
+    """把已打开流（含已读 head）写入临时文件；失败时自行清理。"""
+    fd, path = tempfile.mkstemp(prefix="gf_privscan_", suffix=".zip",
+                                dir=temp_dir)
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            if head:
+                dst.write(head)
+            while True:
+                chunk = fp.read(1 << 20)
+                if not chunk:
+                    break
+                dst.write(chunk)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def check_apk_no_private_keys():
+    """整个 APK 顶层 + 内嵌 zip 容器递归扫描 PEM 私钥标记。
+
+    运行内存受控：server.zip/server-code.zip（各约 170MB 未压缩）逐条流式拷贝到
+    tempfile 临时目录再 zipfile 打开，每次只用一份临时文件，并在 finally /
+    TemporaryDirectory 退出时删除。损坏/伪装 zip 退回按普通字节扫标记。
+    2026-12-21 复核：识别为 zip 但嵌套深度达到上限（第 5 层）或未压缩大小
+    超过 64MB 上限的成员不再静默按压缩字节流扫描，而是 fail-closed 直接
+    FAIL 并报告「存在未检查容器」（避免 deflate 压缩成员里的私钥标记不可见）。
+    """
+    if not APK.is_file():
+        raise AssertionError(
+            "APK 不存在，请先构建：python -X utf8 -I tools/build_clean_apk.py"
+            "（期望 %s）" % APK)
+    counter = {"files": 0, "containers": 0}
+    allowed_hits = []
+
+    def record_hit(label, marker, allowed):
+        marker_name = marker.decode("ascii")
+        if allowed:
+            item = (label, marker_name)
+            if item not in allowed_hits:
+                allowed_hits.append(item)
+            return
+        raise AssertionError(
+            "APK 内发现私钥标记：路径 %s（标记 %s）；只允许 server.zip / "
+            "server-code.zip 的 certs/server.key" % (label, marker_name))
+
+    def walk_zip(zf, container_label, depth, allow_certs_key, temp_dir):
+        for info in zf.infolist():
+            name = info.filename
+            if info.is_dir() or name.endswith("/"):
+                continue
+            member_label = container_label + "!" + name
+            allow_member = (allow_certs_key and depth == 0
+                            and name == _PRIVATE_KEY_ALLOWED_MEMBER)
+            with zf.open(info) as fp:
+                head = fp.read(4)
+                is_zip = (_looks_like_zip_name(name) or _has_zip_magic(head))
+                if is_zip:
+                    # 2026-12-21 复核：识别为 zip 却因深度/大小上限无法解包时
+                    # 必须 fail-closed（不得对压缩字节流静默扫描后 PASS）。
+                    if depth >= _NESTED_ZIP_MAX_DEPTH:
+                        raise AssertionError(
+                            "APK 内嵌 zip 容器 %s 嵌套深度达到上限"
+                            "（depth=%d，上限 %d）：存在未检查容器，拒绝静默"
+                            "降级为压缩字节扫描"
+                            % (member_label, depth, _NESTED_ZIP_MAX_DEPTH))
+                    if info.file_size > _NESTED_ZIP_MAX_BYTES:
+                        raise AssertionError(
+                            "APK 内嵌 zip 容器 %s 未压缩大小 %d B 超过上限"
+                            "（%d B）：存在未检查容器，拒绝静默降级为压缩"
+                            "字节扫描"
+                            % (member_label, info.file_size,
+                               _NESTED_ZIP_MAX_BYTES))
+                if not is_zip:
+                    marker = _private_key_marker_in_stream(fp, head)
+                    counter["files"] += 1
+                    if marker:
+                        record_hit(member_label, marker, allow_member)
+                    continue
+                # 嵌套 zip 成员：流式落临时文件后再尝试打开，不整块读入内存。
+                tmp_path = _stream_to_temp(fp, head, temp_dir)
+            try:
+                try:
+                    inner = zipfile.ZipFile(tmp_path)
+                except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
+                    # 损坏/伪装 zip 按普通字节扫标记。
+                    with open(tmp_path, "rb") as raw:
+                        marker = _private_key_marker_in_stream(raw)
+                    counter["files"] += 1
+                    if marker:
+                        record_hit(member_label, marker, allow_member)
+                else:
+                    with inner:
+                        counter["containers"] += 1
+                        walk_zip(inner, member_label, depth + 1, False,
+                                 temp_dir)
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    with tempfile.TemporaryDirectory(prefix="gf_privscan_") as temp_dir:
+        with zipfile.ZipFile(APK) as outer:
+            for info in outer.infolist():
+                name = info.filename
+                if info.is_dir() or name.endswith("/"):
+                    continue
+                known_container = name in _PRIVATE_KEY_ALLOWED_CONTAINERS
+                label = _PRIVATE_KEY_ALLOWED_CONTAINERS.get(name, name)
+                with outer.open(info) as fp:
+                    head = fp.read(4)
+                    is_zip = (_looks_like_zip_name(name)
+                              or _has_zip_magic(head))
+                    if not is_zip:
+                        marker = _private_key_marker_in_stream(fp, head)
+                        counter["files"] += 1
+                        if marker:
+                            raise AssertionError(
+                                "APK 顶层条目 %s 含私钥标记 %s；只允许 "
+                                "server.zip / server-code.zip 的 certs/server.key"
+                                % (name, marker.decode("ascii")))
+                        continue
+                    tmp_path = _stream_to_temp(fp, head, temp_dir)
+                try:
+                    try:
+                        inner = zipfile.ZipFile(tmp_path)
+                    except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
+                        with open(tmp_path, "rb") as raw:
+                            marker = _private_key_marker_in_stream(raw)
+                        counter["files"] += 1
+                        if marker:
+                            raise AssertionError(
+                                "APK 顶层条目 %s（损坏/伪装 zip，按普通字节）"
+                                "含私钥标记 %s；只允许 server.zip / "
+                                "server-code.zip 的 certs/server.key"
+                                % (name, marker.decode("ascii")))
+                    else:
+                        with inner:
+                            counter["containers"] += 1
+                            walk_zip(inner, label, 0, known_container,
+                                     temp_dir)
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+    hits_text = ", ".join("%s(%s)" % (path, marker)
+                          for path, marker in allowed_hits) or "无"
+    return ("递归扫描 %d 个内嵌/顶层文件（另 %d 个 zip 容器）；"
+            "私钥标记仅命中 %s" % (counter["files"], counter["containers"],
+                                   hits_text))
+
+
+def check_private_key_scan_container_limits_fail_closed():
+    """合成 APK 回归：嵌套 zip 深度/大小超过上限必须 fail-closed。
+
+    2026-12-21 复核：旧实现对深度>=4 或未压缩大小>64MB 的嵌套 zip 成员
+    静默退回压缩字节流扫描（deflate 里的 PEM 不可见 → PASS 且不提示未检查
+    容器）。这里在仓库 .tmp 内构造 3 个合成 APK 验证：
+      · 深嵌套 server.zip!top.zip!layer0.zip!layer1.zip!layer2.zip!
+        layer3.zip!evil.py → FAIL 且报「未检查容器/嵌套深度」；
+      · server.zip!big_inner.zip（未压缩 >64MB，内含 deflate 压缩的
+        evil.py 私钥）→ FAIL 且报「未检查容器/超过上限」；
+      · 正常小嵌套 server.zip!inner.zip!evil.py → 递归命中私钥 FAIL。
+    """
+    payload = (b"-----BEGIN PRIVATE KEY-----\n"
+               b"MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7\n"
+               b"-----END PRIVATE KEY-----\n")
+
+    def safe_path(td, name):
+        if (not name or os.path.basename(name) != name
+                or name in (".", "..") or "/" in name or "\\" in name):
+            raise AssertionError("非法临时文件名：%r" % (name,))
+        root = Path(td).resolve()
+        full = (root / name).resolve()
+        if root != full.parent:
+            raise AssertionError("临时文件越界：%r" % (name,))
+        return full
+
+    def zip_bytes(members):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in members:
+                z.writestr(name, data)
+        return buf.getvalue()
+
+    def expect_fail(apk_path, tokens, label):
+        global APK
+        saved = APK
+        APK = apk_path
+        try:
+            try:
+                detail = check_apk_no_private_keys()
+            except AssertionError as exc:
+                msg = str(exc)
+                for token in tokens:
+                    if token not in msg:
+                        raise AssertionError(
+                            "%s 失败信息缺少 %r：%s" % (label, token, msg))
+                return msg
+            raise AssertionError(
+                "%s 应 fail-closed 但返回 PASS：%s" % (label, detail))
+        finally:
+            APK = saved
+
+    with tempfile.TemporaryDirectory(prefix="gf_privscan_limits_") as td:
+        # 1) 深嵌套：第 5 层嵌套 zip 成员（depth=4）必须 FAIL。
+        blob = zip_bytes([("evil.py", payload)])           # layer3.zip
+        for member_name in ("layer3.zip", "layer2.zip", "layer1.zip",
+                            "layer0.zip", "top.zip"):
+            blob = zip_bytes([(member_name, blob)])
+        # blob 现为 server.zip（内含 top.zip!layer0.zip!...!layer3.zip!evil.py）
+        deep_apk = safe_path(td, "deep.apk")
+        deep_apk.write_bytes(zip_bytes([("assets/server.zip", blob)]))
+        deep_msg = expect_fail(
+            deep_apk, ("未检查容器", "嵌套深度", "layer3.zip"),
+            "深嵌套合成 APK")
+        # 2) 未压缩 >64MB 的嵌套 zip 必须 FAIL（先写到临时文件，不整块入内存）。
+        big_inner = safe_path(td, "big_inner.zip")
+        chunk = b"\x00" * (1 << 20)
+        with zipfile.ZipFile(big_inner, "w") as z:
+            z.writestr("evil.py", payload,
+                       compress_type=zipfile.ZIP_DEFLATED)
+            with z.open("padding.bin", "w") as pad:
+                for _ in range(65):      # 65 MiB padding → >64 MiB
+                    pad.write(chunk)
+        big_server = safe_path(td, "big_server.zip")
+        with zipfile.ZipFile(big_server, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(big_inner, "big_inner.zip")
+        big_apk = safe_path(td, "big.apk")
+        with zipfile.ZipFile(big_apk, "w") as z:
+            z.write(big_server, "assets/server.zip")
+        big_msg = expect_fail(
+            big_apk, ("未检查容器", "超过上限", "big_inner.zip"),
+            ">64MB 嵌套 zip 合成 APK")
+        # 3) 正常小嵌套 zip 内 evil.py：递归必须命中私钥标记。
+        inner = zip_bytes([("evil.py", payload)])
+        small_blob = zip_bytes([("inner.zip", inner)])
+        small_apk = safe_path(td, "small.apk")
+        small_apk.write_bytes(zip_bytes([("assets/server.zip", small_blob)]))
+        small_msg = expect_fail(
+            small_apk, ("发现私钥标记", "server.zip!inner.zip!evil.py"),
+            "小嵌套 evil.py 合成 APK")
+    return ("深嵌套 FAIL（%s）；>64MB FAIL（%s）；小嵌套命中 FAIL（%s）"
+            % (deep_msg.split("：")[0], big_msg.split("：")[0],
+               small_msg.split("：")[0]))
+
+
 def check_apk_no_audio_dat():
     """APK 内不得含 986 个 .dat（音频按需由设备端生成，不随包膨胀）。"""
     with zipfile.ZipFile(APK) as z:
@@ -1007,12 +1519,17 @@ def check_apk_audio_code_present():
 def check_source_assets_same_as_apk():
     problems = []
     for asset in ("server.zip", "server-code.zip"):
-        src = _source_asset(asset)
-        embedded = apk_asset("assets/" + asset)
-        if src != embedded:
-            problems.append(
-                "%s source sha256=%s != APK sha256=%s"
-                % (asset, sha256_bytes(src)[:16], sha256_bytes(embedded)[:16]))
+        path = ASSETS_DIR / asset
+        name = 'assets/' + asset
+        with zipfile.ZipFile(APK) as z, path.open('rb') as src, z.open(name) as embedded:
+            while True:
+                block = src.read(1 << 20)
+                if block != embedded.read(1 << 20):
+                    problems.append('%s source sha256=%s != APK sha256=%s'
+                                    % (asset, sha256_file(path)[:16], zip_sha256(z, name)[:16]))
+                    break
+                if not block:
+                    break
     if problems:
         raise AssertionError("；".join(problems))
     return "assets/server.zip 与 server-code.zip 和 APK 内嵌字节逐字节一致"
@@ -2324,7 +2841,9 @@ def check_fetch_extract_and_cleanup():
 
 
 CHECKS = [
-    ("清单 resVison==190307", check_manifest_vison),
+    ("清单 resVison==190324", check_manifest_vison),
+    ("音频升级 Lua 白名单及清单", check_audio_cleanup_bundle),
+    ("音频升级清理模型", check_audio_cleanup_model),
     ("清单 resUrl 为本地回环", check_manifest_url),
     ("清单 resHttpsUrl 为空", check_manifest_https_url),
     ("清单 Base/Add 条目数 3175/3146", check_manifest_lists_len),
@@ -2334,9 +2853,9 @@ CHECKS = [
     ("audio_dat 确定性（样本与本地字节一致）", check_audio_dat_deterministic),
     ("audio_dat 模块契约 + 种子 986 行", check_audio_dat_module_contract),
     ("gfserver .dat 按需生成代码路径", check_gfserver_audio_dat_path),
-    ("音频 .dat 并发请求全部成功", check_audio_dat_concurrent_requests),
-    ("音频 .dat 去重别名回退", check_audio_dat_dedup_alias_fallback),
-    ("音频 .dat 索引缺失 404 不喂旧字节", check_audio_dat_missing_index_404),
+    ("音频 .dat 并发请求全部成功", lambda: _isolated_audio_check(check_audio_dat_concurrent_requests)),
+    ("音频 .dat 去重别名回退", lambda: _isolated_audio_check(check_audio_dat_dedup_alias_fallback)),
+    ("音频 .dat 索引缺失 404 不喂旧字节", lambda: _isolated_audio_check(check_audio_dat_missing_index_404)),
     ("清单条目 asset_particlesother", check_manifest_entry("asset_particlesother")),
     ("清单条目 asset_shader", check_manifest_entry("asset_shader")),
     ("清单条目 resource_avglanguage", check_manifest_entry("resource_avglanguage")),
@@ -2367,6 +2886,9 @@ CHECKS = [
     ("make_assets 脱敏/mail 模板规则", check_make_assets_clean_rules),
     ("Payload.java CODE_EXTRA 与 make_assets 一致", check_payload_code_extra_matches),
     ("APK 存在", check_apk_exists),
+    ("APK 递归私钥扫描（仅允许 certs/server.key）", check_apk_no_private_keys),
+    ("APK 私钥扫描嵌套容器上限 fail-closed（合成回归）",
+     check_private_key_scan_container_limits_fail_closed),
     ("APK 内无 .dat/.part（音频不进包）", check_apk_no_audio_dat),
     ("APK 含 audio_dat/audio_index 模块", check_apk_audio_code_present),
     ("source assets 与 APK 内嵌资产同源", check_source_assets_same_as_apk),
@@ -2401,6 +2923,38 @@ CHECKS = [
 
 
 def main():
+    if sys.argv[1:] == ['--isolation-smoke']:
+        # This synthetic verifier deliberately never enters official packaging
+        # or source/asset reproduction checks (which read their real inputs).
+        detail = _isolated_audio_check(check_isolated_server_import)
+        print(detail)
+        return 0
+    if sys.argv[1:]:
+        raise SystemExit('usage: verify_resource_manifest.py [--isolation-smoke]')
+    with repo_test_temp(ROOT):
+        return _run_checks()
+
+
+def check_isolated_server_import():
+    scope = active_scope()
+    server = load_gfserver_module()
+    if Path(server.L1_FILE) != scope.l1 or len(server.handlers.HANDLERS) < 518:
+        raise AssertionError('resource verifier did not bind synthetic L1 before full route import')
+    if not server.load_l1_text():
+        raise AssertionError('resource verifier could not read isolated L1')
+    return 'RESOURCE_ISOLATION_OK'
+
+
+def _isolated_audio_check(fn):
+    global _GFSERVER_MOD
+    try:
+        with isolated_test(ROOT):
+            return fn()
+    finally:
+        _GFSERVER_MOD = None
+
+
+def _run_checks():
     passed = 0
     failed = 0
     for name, fn in CHECKS:

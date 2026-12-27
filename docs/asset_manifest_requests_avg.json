@@ -1,0 +1,389 @@
+{
+ "schema_version": 1,
+ "agent": "AVG标题员",
+ "generated_at": "2026-10-28",
+ "scope": [
+  "avgpicprefabs_gunfi / avgpicprefabs_gungo 的 Sprite 依赖 hasCodes",
+  "resource_icon_ops 的 Pics/Title/missionselect_* 别名",
+  "OPS 左背景 202410/202412/202507 预加载",
+  "assetactivity 缺失兜底（Lua 热修）"
+ ],
+ "manifest": {
+  "path": "server/data/cdn/ResConfigLocal",
+  "observed_clientVison": 3060,
+  "observed_resVison": "190218",
+  "requested_res_vison": "190219",
+  "note": "本代理未改 ResConfigLocal；请清单代理按本文件应用。resVison 至少 +1；若与其他代理的改动合并，取合并后最大值再 +1。"
+ },
+ "bundle_updates": [
+  {
+   "assetBundleName": "resource_icon_ops",
+   "layer": "Base",
+   "file": "124ca3fbfd772c4ab48df4dbbd09805eresourceiconops.ab",
+   "reason": "追加 26 个 Pics/Title 容器别名（13 个 missionselect_* 及其 _base）",
+   "sizeOriginal": 68184460,
+   "sizeCompress": 68184460,
+   "fileHash": "FF-62-78-63-B6-15-63-34-F4-D9-BF-FB-74-E8-6C-38-A5-58-3C-2D",
+   "fileHashs": [
+    "FF-62-78-63-B6-15-63-34-F4-D9-BF-FB-74-E8-6C-38-A5-58-3C-2D"
+   ],
+   "crc": 0,
+   "container_entries_added": 52
+  },
+  {
+   "assetBundleName": "asset_textlpatch",
+   "layer": "Base",
+   "file": "00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab",
+   "reason": "3060/MissionSelectionActivityBar 追加 missionbar-skip Lua 热修（CreateMissionBar pcall 兜底）",
+   "sizeOriginal": 1219293,
+   "sizeCompress": 1219293,
+   "fileHash": "8C-53-73-A1-E2-D1-AE-FF-02-71-F0-84-2E-A0-CD-A0-15-19-A0-54",
+   "fileHashs": [
+    "8C-53-73-A1-E2-D1-AE-FF-02-71-F0-84-2E-A0-CD-A0-15-19-A0-54"
+   ],
+   "crc": 0
+  }
+ ],
+ "asset_row_updates": [
+  {
+   "assetBundleName": "avgpicprefabs_gunfi",
+   "pathKey": "Assets/Resources/DaBao/AVGPicPrefabs/Fixguide.prefab",
+   "hashCode": 581968,
+   "set_hasCodes": [
+    415318,
+    415320,
+    415322,
+    415324,
+    415326,
+    415328
+   ]
+  },
+  {
+   "assetBundleName": "avgpicprefabs_gunfi",
+   "pathKey": "Assets/Resources/DaBao/AVGPicPrefabs/Fixguide2.prefab",
+   "hashCode": 581969,
+   "set_hasCodes": [
+    415318,
+    415320,
+    415322,
+    415324,
+    415326,
+    415328
+   ]
+  },
+  {
+   "assetBundleName": "avgpicprefabs_gungo",
+   "pathKey": "Assets/Resources/DaBao/AVGPicPrefabs/Golyat.prefab",
+   "hashCode": 583703,
+   "set_hasCodes": [
+    447126,
+    447128
+   ]
+  },
+  {
+   "assetBundleName": "resource_activitymap",
+   "pathKey": "Assets/Resources/DaBao/Pics/ActivityMap/202507Activity_Left.prefab",
+   "hashCode": 580097,
+   "set_hasCodes": [
+    583795,
+    583797,
+    583799,
+    583801,
+    583803,
+    583805,
+    583807,
+    583809,
+    583811,
+    583813,
+    583815,
+    583817,
+    583819,
+    583821,
+    583823,
+    583825,
+    583827,
+    583829,
+    583831,
+    583833
+   ]
+  }
+ ],
+ "asset_row_additions": [
+  {
+   "assetBundleName": "resource_icon_ops",
+   "rows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_Sing_RE.png",
+     "resName": "missionselect_Sing_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585578,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_Sing_RE_base.png",
+     "resName": "missionselect_Sing_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585579,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_ContinuumTurbulenceRemake.png",
+     "resName": "missionselect_ContinuumTurbulenceRemake.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585580,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_ContinuumTurbulenceRemake_base.png",
+     "resName": "missionselect_ContinuumTurbulenceRemake_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585581,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_PolarizedLight_RE.png",
+     "resName": "missionselect_PolarizedLight_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585582,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_PolarizedLight_RE_base.png",
+     "resName": "missionselect_PolarizedLight_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585583,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_Reversible_RE.png",
+     "resName": "missionselect_Reversible_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585584,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_Reversible_RE_base.png",
+     "resName": "missionselect_Reversible_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585585,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_Labyrinthine Defense_RE.png",
+     "resName": "missionselect_Labyrinthine Defense_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585586,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_Labyrinthine Defense_RE_base.png",
+     "resName": "missionselect_Labyrinthine Defense_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585587,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_DualRandomness_RE.png",
+     "resName": "missionselect_DualRandomness_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585588,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_DualRandomness_RE_base.png",
+     "resName": "missionselect_DualRandomness_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585589,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_MirrorStage_RE.png",
+     "resName": "missionselect_MirrorStage_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585590,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_MirrorStage_RE_base.png",
+     "resName": "missionselect_MirrorStage_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585591,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_PoincareRecurrenceRemake.png",
+     "resName": "missionselect_PoincareRecurrenceRemake.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585592,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_PoincareRecurrenceRemake_base.png",
+     "resName": "missionselect_PoincareRecurrenceRemake_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585593,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_FixedPoint_RE.png",
+     "resName": "missionselect_FixedPoint_RE.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585594,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_FixedPoint_RE_base.png",
+     "resName": "missionselect_FixedPoint_RE_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585595,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_2022SummerExt.png",
+     "resName": "missionselect_2022SummerExt.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585596,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_2022SummerExt_base.png",
+     "resName": "missionselect_2022SummerExt_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585597,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_SlowshockExt.png",
+     "resName": "missionselect_SlowshockExt.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585598,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_SlowshockExt_base.png",
+     "resName": "missionselect_SlowshockExt_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585599,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_202412activityExt.png",
+     "resName": "missionselect_202412activityExt.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585600,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_202412activityExt_base.png",
+     "resName": "missionselect_202412activityExt_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585601,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_202509rabbit.png",
+     "resName": "missionselect_202509rabbit.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585602,
+     "packing": false,
+     "hasCodes": []
+    },
+    {
+     "pathKey": "Assets/Resources/DaBao/Pics/Title/missionselect_202509rabbit_base.png",
+     "resName": "missionselect_202509rabbit_base.png",
+     "abName": "resource_icon_ops",
+     "prefabName": "",
+     "hashCode": 585603,
+     "packing": false,
+     "hasCodes": []
+    }
+   ]
+  }
+ ],
+ "verified_no_change": [
+  {
+   "item": "active_*logo",
+   "conclusion": "23/23 已存在，无需改资产",
+   "evidence": "5233 第 23-63 行 scene_name 非空的 23 个 logo 全部在 resource_title 的 assets/resources/dabao/pics/title/<name>.png 容器里，且清单 resource_title 有对应 Pics/Title/<name>.png 行（本代理用 UnityPy + trim_manifest 逐项核对，BAD=[]）。"
+  },
+  {
+   "item": "202410Activity_Left.prefab",
+   "conclusion": "hasCodes 已覆盖，无变更",
+   "evidence": "UnityPy 遍历该 prefab 层级得到 18 个 ops_202410 Sprite 引用，全部 18 个 hashCode 都在现有 hasCodes 里（缺失码 []）。"
+  },
+  {
+   "item": "202412Activity_Left.prefab",
+   "conclusion": "hasCodes 已覆盖，无变更",
+   "evidence": "UnityPy 遍历得到 19 个 ops_202412 Sprite 引用，全部 19 个 hashCode 都在现有 hasCodes 里（缺失码 []）。"
+  },
+  {
+   "item": "avgpicprefabs_gunfi/gungo 的 PPtr",
+   "conclusion": "不改 prefab/bundle，只加 hasCodes",
+   "evidence": "两个 prefab 的 Image.m_Sprite 都是 {FileID:0,PathID:0}，不是跨包 PPtr；真正贴图在 character_apc556/character_golyat 的 Sprite 行（415318..415328 / 447126,447128）。"
+  }
+ ],
+ "blocked": [
+  {
+   "item": "assetactivity / MissionBarActivity",
+   "status": "无法从 PC/Android/官方清单取得资源包",
+   "evidence": "PC Res/Pc 无 assetactivity/ MissionBarActivity；Android manifest 6321 条无 assetactivity；requests.log:173035/173265 为 404，crashlog:12935 起为 bundle 缺失/不兼容。",
+   "fallback": "已在 asset_textlpatch 的 luapatch/3060/missionselectionactivitybar.lua.txt 追加 missionbar-skip：hotfix MissionSelectionController.CreateMissionBar，pcall 包裹原方法，缺失时静默跳过；源文件 tools/_lua_new/missionbar_skip.lua。"
+  }
+ ],
+ "deployment_notes": [
+  "应用本文件后重启服务端，并让客户端重新拉 ResConfigLocal（resVison +1）。",
+  "asset_row_updates 只改 hasCodes，不改对应 bundle 文件；只有 bundle_updates 里的两条需要同步 sizeOriginal/sizeCompress/fileHash/fileHashs。",
+  "resource_icon_ops 新 asset 行 hashCode 585578..585603，已在全清单范围内唯一。",
+  "asset_textlpatch 的 PatchList 已有 patch3060/MissionSelectionActivityBar 条目，未改 PatchList。",
+  "本文件不包含实机验收；需在 MuMu 上按 5233 第 23-63 行逐个活动复核。"
+ ]
+}

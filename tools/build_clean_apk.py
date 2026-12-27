@@ -57,9 +57,12 @@ def main():
         raise SystemExit("构建产物不存在：%s" % APK)
     APK_COPY.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(APK, APK_COPY)
+    digest = hashlib.sha256()
+    with APK_COPY.open('rb') as fp:
+        for block in iter(lambda: fp.read(1 << 20), b''):
+            digest.update(block)
     print("APK: %s (%d B) sha256=%s" % (
-        APK_COPY, APK_COPY.stat().st_size,
-        hashlib.sha256(APK_COPY.read_bytes()).hexdigest()), flush=True)
+        APK_COPY, APK_COPY.stat().st_size, digest.hexdigest()), flush=True)
 
     # 3) 强校验（含 APK 与 source assets 同源、证书契约、资源别名等）。
     subprocess.run(

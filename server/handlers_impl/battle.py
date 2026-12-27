@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import random
+import re
 import time
 from pathlib import Path
 
@@ -47,7 +49,7 @@ _BATTLE = {"mission_id": 0, "spot_id": 0, "spot_act_info": [], "belong": None,
            "support_limit": -1, "support_team_ids": [], "support_result": {}}
 # 战斗态落盘：服务端重启（改代码/换清单）不该丢进行中的战斗——重启后按
 # 同一份账本接着算 AP/回合。文件在 server/data/，纯运行时状态，可随时删。
-_BATTLE_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "battle_state.json"
+_BATTLE_STATE_PATH = state._runtime_path(Path(__file__).resolve().parent.parent / "data" / "battle_state.json")
 
 # 夜战「视野」闸门（2026-10-03 逆向结论，见 docs/M5.5_spotaction_breakthrough.md 续三）：
 # 夜战图（specialType==Night）里 DeploymentSpotController::get_Show()(0x2859d04) 在战斗阶段
@@ -530,11 +532,47 @@ def _mission_special_type(mid):
         return 0
 
 
+def _mission_enemy_ai_type(mid):
+    """5016.enemy_ai_type（关卡级默认敌方 AI；0-based 列 14）。
+
+    真源优先 `_mission_index()`（列名 enemy_ai_type，见
+    data/stc/_table_meta.json 5016.columns）；索引缺该列/缺行时按 STC 5016
+    原始行第 14 列兜底。缺省/异常返回 0（调用方按「不动」处理）。
+    全表值域：4/2/1/-1/3；-1 由 `_effective_enemy_ai` 归一为 2=随机
+    （2026-12-21 用户定案：-1 图标同 ai_random，按随机定）。
+    """
+    try:
+        mid = int(mid or 0)
+    except (TypeError, ValueError):
+        return 0
+    if not mid:
+        return 0
+    row = None
+    try:
+        idx = _mission_index()
+        if isinstance(idx, dict):
+            row = idx.get(str(mid))
+    except Exception:  # noqa: BLE001 —— 索引异常只影响默认值，按缺省 0
+        row = None
+    if isinstance(row, dict) and "enemy_ai_type" in row:
+        try:
+            return int(row.get("enemy_ai_type") or 0)
+        except (TypeError, ValueError):
+            return 0
+    for r in _stc_objs("5016"):
+        try:
+            if str(r[0]) == str(mid):
+                return int(r[14] or 0)
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+    return 0
+
+
 def _battle_spot_act():
     return _BATTLE.get("spot_act_info") or []
 
 
-def _battle_belong():
+def _battle_belong(*, write=True):
     """运行时点位归属 {spot_id: belong}（1=我方 / 2=敌方 / 3=中立）。
 
     初值 = STC 5002 的 belong 列，**再用本场 spot_act_info 里「有己方单位」
@@ -553,16 +591,19 @@ def _battle_belong():
         # 部署/增援后 spot_act_info 里带己方单位（梯队/铁血/机甲）的点位
         # 归属必为我方；只覆盖这三个字段，友军(ally_instance_ids) 不算
         # 玩家占领（见 `_move_ally_spot_row` 的 ally_captured_spots 口径）。
-        for row in _BATTLE.get("spot_act_info") or []:
+        rows = _BATTLE.get("spot_act_info")
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict):
+                continue
             try:
                 sid = int(row.get("spot_id") or 0)
-            except (TypeError, ValueError):
+                friendly = any(int(row.get(k) or 0) for k in _BATTLE_PERSON_FIELDS)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            if not sid:
-                continue
-            if any(int(row.get(k) or 0) for k in _BATTLE_PERSON_FIELDS):
+            if sid and friendly:
                 bel[sid] = 1
-        _BATTLE["belong"] = bel
+        if write:
+            _BATTLE["belong"] = bel
     else:
         # 恢复态键类型归一（2026-11-24 第 8 轮）：服务端重启后
         # `_load_battle_state` 从 battle_state.json 恢复，
@@ -590,10 +631,11 @@ def _battle_belong():
                 dirty = True
             fixed[norm_k] = norm_v
         if dirty:
-            _BATTLE["belong"] = fixed
             bel = fixed
-            print("[battle] belong keys normalized to int (%d spots)"
-                  % len(fixed), flush=True)
+            if write:
+                _BATTLE["belong"] = fixed
+                print("[battle] belong keys normalized to int (%d spots)"
+                      % len(fixed), flush=True)
     return bel
 
 
@@ -771,8 +813,11 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         raw_belong = (_battle_belong() or {}).get(frm, 3)
     frm_belong = _spot_row_belong(raw_belong)
     # 出发点空行：与 _fill_missing_spot_rows 的空点位行同构 —— 没有队伍、
-    # 没有敌队，只保留点位自身的信息（人质/随机地格/补给/seed 等），这样
-    # 客户端仍能画/点这一格，而 _spot_has_friendly_units 不会把它当成有队伍。
+    # 只保留点位自身的信息（人质/随机地格/补给/seed 等）与**原本就在该点
+    # 的敌方字段**（敌我同点碰撞行：teamMove 只搬己方字段，敌实例/敌字段
+    # 留在出发点，不能随队伍一起搬到目标点）。这样客户端仍能画/点这一格，
+    # 而 _spot_has_friendly_units 不会把它当成有队伍，_capture_candidates
+    # 也不会把目标点误判为有守军（复核 2026-12-22）。
     left = dict(src)
     # 三类己方单位字段全清零（不只是 person_key）：`_spot_has_friendly_units`
     # 对三个字段逐一判非 0，留一个都会让出发点空行被当成「有队伍」。
@@ -780,16 +825,32 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         left[key] = 0
     left["spot_id"] = frm
     left["belong"] = frm_belong
-    left["enemy_team_id"] = 0
-    left["enemy_instance_id"] = 0
-    left["boss_hp"] = 0
-    left["enemy_hp_percent"] = 0.0
-    left["enemy_ai"] = 0
-    left["enemy_ai_para"] = ""
+    # 敌方字段留在原点（普通队伍行上它们本就是 0/空，形状与旧版一致）。
+    left["enemy_team_id"] = src.get("enemy_team_id") or 0
+    left["enemy_instance_id"] = src.get("enemy_instance_id") or 0
+    left["boss_hp"] = src.get("boss_hp") or 0
+    left["enemy_hp_percent"] = src.get("enemy_hp_percent") or 0.0
+    left["enemy_ai"] = src.get("enemy_ai") or 0
+    left["enemy_ai_para"] = src.get("enemy_ai_para") or ""
+    # 混合行的副血量属于敌方；纯梯队行的副血量才随梯队移动。
+    source_enemy = _spot_has_enemy_units(src)
+    if not source_enemy:
+        left["hp_percent"] = 0.0
     # 队伍随身走的实例列表也清掉，否则同一批 id 会同时挂在出发点和目标点两行，
     # 且 _spot_has_friendly_units 会把空行当「有队伍」。
     left["ally_instance_ids"] = []
     left["squad_instance_ids"] = []
+    # 目标行只并入己方字段：先剥掉 src 上的敌方字段，避免把出发点的敌实例
+    # 跟着搬过去（旧实现 _merge_spot_row_into 的「敌队字段只补空」会复制）。
+    moved = dict(src)
+    moved["enemy_team_id"] = 0
+    moved["enemy_instance_id"] = 0
+    moved["boss_hp"] = 0
+    moved["enemy_hp_percent"] = 0.0
+    moved["enemy_ai"] = 0
+    moved["enemy_ai_para"] = ""
+    if source_enemy:
+        moved["hp_percent"] = 0.0
     dst = None
     for row in rows:
         if row is src or int(row.get("spot_id") or 0) != to:
@@ -804,18 +865,21 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         # 保留目标点原来的归属（3=中立 / 2=敌方），交给 _settle_spot_capture
         # 判「非 1→1」；否则队伍行自带的 belong=1 会把占领变化吞掉。
         prev = _spot_row_belong(dst.get("belong"))
-        src["spot_id"] = to
-        _merge_spot_row_into(dst, src)
+        moved["spot_id"] = to
+        if _spot_has_enemy_units(dst):
+            moved["hp_percent"] = 0.0
+        _merge_spot_row_into(dst, moved)
         dst["belong"] = prev
-        # 出发点不留空位：把 src 原地换成出发点空行（不删行）。
+        # 出发点不留空位：用 left 原地替换 src（不删行）。
         idx = next(i for i, r in enumerate(rows) if r is src)
-        rows.remove(src)
-        rows.insert(idx, left)
+        rows[idx] = left
     else:
         # 目标点原本没有行：用运行时归属表（缺省按中立）作为旧值。
-        src["spot_id"] = to
-        src["belong"] = _spot_row_belong(
+        moved["spot_id"] = to
+        moved["belong"] = _spot_row_belong(
             (_battle_belong() or {}).get(to, 0))
+        idx = next(i for i, r in enumerate(rows) if r is src)
+        rows[idx] = moved
         rows.append(left)
     return True
 
@@ -1207,15 +1271,15 @@ def _settle_surround(mid, endpoint=""):
 
 
 _ENEMY_AI_CACHE = {}
+_ENEMY_IF_STAY_CACHE = {}
 
 
 def _enemy_team_ai(team_id):
     """enemy_team_id → (ai, ai_content)。
 
-    数据源 = STC 5035（StcEnemy_team）。列名映射见
-    tools/gen_mission_battle_tables.py：col10=ai、col11=ai_content（推断，
-    与逆向结果「791701/791702 的 ai=0、ai_content 为空」一致）。
-    缺表/查不到回 (0, "")，与原硬编码行为一致。
+    数据源 = STC 5035（StcEnemy_team）。列口径已实证（字段声明序 + col_types
+    已核对）：col10=ai、col11=ai_content；col5=if_stay（见
+    `_enemy_team_if_stay`）。缺表/查不到回 (0, "")，与原硬编码行为一致。
     """
     tid = str(int(team_id or 0))
     if tid in _ENEMY_AI_CACHE:
@@ -1227,10 +1291,71 @@ def _enemy_team_ai(team_id):
                 ai = int(r[10] or 0)
                 para = str(r[11] or "")
                 break
-        except (IndexError, TypeError, ValueError):
+        except (IndexError, KeyError, TypeError, ValueError):
             continue
     _ENEMY_AI_CACHE[tid] = (ai, para)
     return ai, para
+
+
+def _enemy_team_if_stay(team_id):
+    """5035 列 5 = if_stay（0/1；字段声明序 + col_types 已实证）。
+
+    口径（2026-12-19 定案①）：敌队 ai==0 时，if_stay==1 → 驻守不动
+    （有效 AI=999，见 `_effective_enemy_ai`）；if_stay==0 → 关卡默认 AI。
+    缺表/查不到/坏值返回 0（视为不驻守）。
+    """
+    try:
+        tid = str(int(team_id or 0))
+    except (TypeError, ValueError):
+        return 0
+    if tid in _ENEMY_IF_STAY_CACHE:
+        return _ENEMY_IF_STAY_CACHE[tid]
+    stay = 0
+    for r in _stc_objs("5035"):
+        try:
+            if str(r[0]) == tid:
+                stay = int(r[5] or 0)
+                break
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+    _ENEMY_IF_STAY_CACHE[tid] = stay
+    return stay
+
+
+def _normalize_enemy_ai_code(ai):
+    """有效 AI 码归一：-1（夜战/通用；客户端图标 = ai_random）→ 2=随机。"""
+    try:
+        val = int(ai or 0)
+    except (TypeError, ValueError):
+        return 0
+    if val == -1:
+        return 2
+    return val
+
+
+def _effective_enemy_ai(mid, team_id, row=None):
+    """敌方实例移动决策用的有效 AI → (ai, ai_content)（2026-12-19/21 定案）。
+
+    三级优先（用户 2026-12-19 定案①）：
+      ① 敌队 ai != 0（STC 5035 列 10）→ 用敌队 ai/ai_content（-1 归一为 2）；
+      ② 敌队 ai == 0 且 5035 列 5 if_stay == 1 → (999, "")（驻守不动）；
+      ③ 敌队 ai == 0 且 if_stay == 0 → 5016.enemy_ai_type 关卡默认
+         （-1 归一为 2=随机；其余原样返回）。
+    完全缺省/未知（0/1/99/999/104/203 等）→ 移动分支按不动处理。
+    `row` 仅为兼容旧 `_enemy_ai_for_instance(row, team)` 调用签名保留：行上的
+    enemy_ai/enemy_ai_para 是给客户端显示用的静态 5035 原值，不参与有效 AI
+    判定（2026-12-21 定案：不要把有效 AI 写进行上）。
+    """
+    ai, para = _enemy_team_ai(team_id)
+    try:
+        ai = int(ai or 0)
+    except (TypeError, ValueError):
+        ai = 0
+    if ai != 0:
+        return _normalize_enemy_ai_code(ai), str(para or "")
+    if int(_enemy_team_if_stay(team_id) or 0) == 1:
+        return 999, ""
+    return _normalize_enemy_ai_code(_mission_enemy_ai_type(mid)), ""
 
 
 def _spot_row_belong(value):
@@ -1382,6 +1507,401 @@ def _enemy_route_successor(ai_content, current):
     return nxt if nxt and nxt != cur else 0
 
 
+def _enemy_patrol_next_point(ai_content, current):
+    """101/201 巡逻路线的下一项（闭环循环；开放路线端点折返；无则 0）。
+
+    口径（2026-12-19 定案④）：
+      · 闭环 = 首尾同点 → 去掉末尾重复项成环，按环下一项（当前在环末项
+        时回到环首项）；
+      · 开放路线 → 向前推进；当前在末项时折返到前一项（当前在首项时去
+        下一项）；
+      · 当前不在路线 / 空路线 / 下一项等于自身 → 0（原地不动，不跳到最近项）。
+    注意（2026-12-21 复核）：当前点不在路线但本实例仍有「待追 waypoint」
+    （`_BATTLE["enemy_patrol_goals"]`）时，由 `_enemy_move_turn` 继续沿
+    5002 邻接向该 waypoint 走一格，而不是按本函数返回的 0 永久停住；
+    本函数只负责「从路线项取下一项」，与存续状态解耦。
+    2026-12-21 复核（重复途经点）：`_enemy_move_turn` 已改为按持久化进度
+    账本 `_BATTLE["enemy_patrol_progress"]` 的出现序号推进路线（重复点按
+    下一次出现前进），不再每回合用当前点首次出现反查；本函数保留为
+    无状态兼容入口（首次出现口径），同样不再使用 `.index()`。
+    """
+    try:
+        cur = int(current)
+    except (TypeError, ValueError):
+        return 0
+    pts, ring, closed = _enemy_patrol_route_layout(ai_content)
+    if not ring:
+        return 0
+    idx = _enemy_patrol_spot_index(ring, cur)
+    if idx is None:
+        return 0
+    nxt_idx = _enemy_patrol_next_index(ring, closed, idx)
+    if nxt_idx is None:
+        return 0
+    nxt = ring[nxt_idx]
+    return nxt if nxt and nxt != cur else 0
+
+
+# 101/201 巡逻「待追 waypoint」账本（随 _BATTLE 持久化 / 恢复）。
+_ENEMY_PATROL_GOALS_KEY = "enemy_patrol_goals"
+# 101/201 巡逻路线进度账本（随 _BATTLE 持久化 / 恢复）：
+# {str(enemy_instance_id): {"route": 路线签名, "index": 当前路线出现序号,
+#                           "dir": 开放路线行进方向 ±1（闭环恒 1）,
+#                           "goal_index": 待追 waypoint 出现序号(可选)}}
+_ENEMY_PATROL_PROGRESS_KEY = "enemy_patrol_progress"
+
+
+def _enemy_patrol_route_layout(ai_content):
+    """101/201 路线 → (pts, ring, closed)。
+
+    闭环 = 首尾同点：去掉末尾重复项得到 ring（下标 0..len(ring)-1）；
+    开放路线 ring = pts。进度下标一律指 ring 中的位置（出现序号），
+    同一点位在路线中重复出现时按不同下标区分，避免永远回到首次出现。
+    """
+    pts = _enemy_ai_route_points(ai_content)
+    if len(pts) >= 2 and pts[0] == pts[-1]:
+        return pts, list(pts[:-1]), True
+    return pts, list(pts), False
+
+
+def _enemy_patrol_route_signature(pts):
+    """路线签名（逗号分隔原始解析点序列），用于校验进度账本是否同路线。"""
+    return ",".join(str(int(x)) for x in pts)
+
+
+def _enemy_patrol_spot_index(ring, spot):
+    """spot 在 ring 中首次出现的下标；不在/坏值 → None。"""
+    try:
+        cur = int(spot)
+    except (TypeError, ValueError):
+        return None
+    for idx, sid in enumerate(ring or ()):
+        if int(sid) == cur:
+            return idx
+    return None
+
+
+def _enemy_patrol_next_step(ring, closed, index, direction=1):
+    """按进度下标与方向取下一 waypoint → (下一项下标, 折返后方向)。
+
+    闭环（closed=True）：模环前进，方向恒为 +1（闭环无折返）。
+    开放路线（closed=False，2026-12-21 复核）：沿 direction（+1 向前 /
+    -1 向后）推进，到端点折返——末项且 +1 → 前一项且方向翻为 -1；首项
+    且 -1 → 后一项且方向翻为 +1；长度 1 的开放路线没有其它项 → None。
+    非法方向按 +1；非法下标/空路线 → None。
+    """
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return None
+    n = len(ring or ())
+    if not n or idx < 0 or idx >= n:
+        return None
+    if closed:
+        return (idx + 1) % n, 1
+    if n == 1:
+        return None
+    try:
+        step = -1 if int(direction) < 0 else 1
+    except (TypeError, ValueError):
+        step = 1
+    nxt = idx + step
+    if nxt >= n:
+        step = -1
+        nxt = idx + step
+    elif nxt < 0:
+        step = 1
+        nxt = idx + step
+    if nxt < 0 or nxt >= n:
+        return None
+    return nxt, step
+
+
+def _enemy_patrol_next_index(ring, closed, index, direction=1):
+    """按进度下标取下一 waypoint 下标（兼容入口；方向语义见 next_step）。"""
+    step = _enemy_patrol_next_step(ring, closed, index, direction)
+    return None if step is None else step[0]
+
+
+def _enemy_patrol_take_next_step(ring, closed, entry):
+    """对进度 entry 取路线下一项，并把折返后的方向写回 entry["dir"]。
+
+    开放路线靠持久化方向 dir 沿整条路线往返（不再到达末项后锁在末两项）；
+    entry 为空/下标非法 → None（不改 entry）。闭环写回 +1。
+    """
+    if not isinstance(entry, dict):
+        return None
+    step = _enemy_patrol_next_step(
+        ring, closed, entry.get("index"), entry.get("dir", 1))
+    if step is None:
+        return None
+    nxt_idx, nxt_dir = step
+    entry["dir"] = int(nxt_dir)
+    return int(nxt_idx)
+
+
+def _enemy_patrol_occurrence(ring, spot, after_index=None, closed=False):
+    """spot 在 ring 中的出现下标；有 after_index 时优先其后下一次出现。
+
+    旧状态（只有待追 spot、没有 goal_index）在重复点路线中恢复目标出现
+    序号时使用；找不到回 None。
+    """
+    try:
+        want = int(spot)
+    except (TypeError, ValueError):
+        return None
+    n = len(ring or ())
+    if not n:
+        return None
+    if after_index is not None:
+        try:
+            start = int(after_index)
+        except (TypeError, ValueError):
+            start = -1
+        for step in range(1, n + 1):
+            idx = start + step
+            if closed:
+                idx %= n
+            elif idx >= n:
+                break
+            if int(ring[idx]) == want:
+                return idx
+    for idx, sid in enumerate(ring):
+        if int(sid) == want:
+            return idx
+    return None
+
+
+def _enemy_patrol_goal_map():
+    """待追巡逻 waypoint 账本 {str(enemy_instance_id): spot_id}（原地归一）。
+
+    为什么需要（2026-12-21 复核）：101/201 的 ai_content 路线项之间在 5002
+    邻接表上不一定直接相邻（例如真实 10808 的 64842→64840 要经
+    off-route 中间点）。旧实现每回合只按「当前点是否在路线里」取下一项，
+    走到中间点后下一回合 `_enemy_patrol_next_point` 判「不在路线」返回 0 →
+    敌实例永久停在 off-route 点。这里把最终 waypoint 按 enemy_instance_id
+    记进 `_BATTLE`（随 `_persist_battle`/`_save_battle_state` 落盘），
+    当前点离开路线时继续每回合沿 5002 邻接走一格，到达后清目标再取
+    路线下一项。
+
+    恢复态（battle_state.json）的键必为字符串、旧包可能缺键/坏值：统一
+    归一为正整数 id→正整数 spot_id；非 dict/缺键回空 dict（并写回
+    `_BATTLE`，保证内存态只有一种形态）。
+    """
+    raw = _BATTLE.get(_ENEMY_PATROL_GOALS_KEY)
+    goals = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                iid = int(k)
+                sid = int(v)
+            except (TypeError, ValueError):
+                continue
+            if iid > 0 and sid > 0:
+                goals[str(iid)] = sid
+    _BATTLE[_ENEMY_PATROL_GOALS_KEY] = goals
+    return goals
+
+
+def _enemy_patrol_progress_map():
+    """路线进度账本 {str(iid): {"route": 签名, "index": 下标, "dir": ±1,
+    ["goal_index"]}}。
+
+    恢复态（battle_state.json）键必为字符串、旧包可能缺键/坏值：只保留
+    正整数 id + 非空路线签名 + 非负 index / goal_index，dir 只认 -1，其余
+    （缺失/非 ±1/坏值）一律归一为 +1（旧状态迁移兼容）；非 dict/缺键回空
+    dict（并写回 `_BATTLE`）。
+    """
+    raw = _BATTLE.get(_ENEMY_PATROL_PROGRESS_KEY)
+    out = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                iid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if iid <= 0 or not isinstance(v, dict):
+                continue
+            route = str(v.get("route") or "")
+            try:
+                index = int(v.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if not route or index < 0:
+                continue
+            try:
+                direction = int(v.get("dir"))
+            except (TypeError, ValueError):
+                direction = 1
+            if direction != -1:
+                direction = 1
+            entry = {"route": route, "index": index, "dir": direction}
+            if v.get("goal_index") is not None:
+                try:
+                    gi = int(v.get("goal_index"))
+                except (TypeError, ValueError):
+                    gi = -1
+                if gi >= 0:
+                    entry["goal_index"] = gi
+            out[str(iid)] = entry
+    _BATTLE[_ENEMY_PATROL_PROGRESS_KEY] = out
+    return out
+
+
+def _enemy_patrol_progress_entry(progress, gkey, pts, ring, spot):
+    """取/初始化实例路线进度 entry；签名不匹配/下标越界则按当前点重建。
+
+    当前点在路线中：初始化出现序号为首次出现（只在无进度/旧状态时发生，
+    之后按持久化下标+方向推进，重复点不会退回首次出现）；当前点不在路线
+    且无有效进度：返回 None（不凭空白跳到最近路线点，保持原口径）。
+    恢复态/旧状态缺 dir 或 dir 非 ±1 → 归一为 +1（开放路线默认向前）。
+    """
+    sig = _enemy_patrol_route_signature(pts)
+    entry = progress.get(gkey)
+    if isinstance(entry, dict) and entry.get("route") == sig and ring:
+        try:
+            idx = int(entry.get("index"))
+        except (TypeError, ValueError):
+            idx = -1
+        if 0 <= idx < len(ring):
+            try:
+                direction = int(entry.get("dir"))
+            except (TypeError, ValueError):
+                direction = 1
+            entry["dir"] = -1 if direction == -1 else 1
+            gi = entry.get("goal_index")
+            if gi is not None:
+                try:
+                    gi = int(gi)
+                except (TypeError, ValueError):
+                    gi = -1
+                if 0 <= gi < len(ring):
+                    entry["goal_index"] = gi
+                else:
+                    entry.pop("goal_index", None)
+            else:
+                entry.pop("goal_index", None)
+            return entry
+    progress.pop(gkey, None)
+    idx = _enemy_patrol_spot_index(ring, spot)
+    if idx is None:
+        return None
+    entry = {"route": sig, "index": int(idx), "dir": 1}
+    progress[gkey] = entry
+    return entry
+
+
+def _enemy_ai_range(ai_content):
+    """102/202 警戒范围：ai_content 第一个数字段（整数）；解析失败回 0。
+
+    仅 99 = 全图（调用方按「不限距离」处理；>99 按普通半径）；"2|750000" → 2
+    （`|` 后缀自然被「第一个数字段」忽略）；负数/0/无数字 → 0（按不动处理）。
+    """
+    m = re.search(r"-?\d+", str(ai_content or ""))
+    if not m:
+        return 0
+    try:
+        val = int(m.group(0))
+    except (TypeError, ValueError):
+        return 0
+    return val if val > 0 else 0
+
+
+def _enemy_ai_target_spot(ai_content):
+    """106 锁定引用：ai_content 首个带符号整数 token；无/非正 → 0。
+
+    真实 5035 的 106 配置形如 '<ally_team_id>:<range>'（如 '541400:15' /
+    '6580118:15'）：首段是 5061 ally_team_id，由 `_enemy_ai_lock_goals`
+    按 5002.ally_team_id 映射到本图 ally 点；也兼容直接写 spot_id（'15'）。
+    负 token（如 '-5'）显式拒绝，不跳过取后面的数字（'-5:15' 也回 0）。
+    """
+    m = re.search(r"-?\d+", str(ai_content or ""))
+    if not m:
+        return 0
+    try:
+        val = int(m.group(0))
+    except (TypeError, ValueError):
+        return 0
+    return val if val > 0 else 0
+
+
+def _enemy_ai_target_range(ai_content):
+    """106 第二段可选范围（'<ref>:<range>' 的 range，与 102 范围同形）。
+
+    无第二数字段 / 非正 → 0（不限制距离）。
+    """
+    toks = re.findall(r"-?\d+", str(ai_content or ""))
+    if len(toks) < 2:
+        return 0
+    try:
+        val = int(toks[1])
+    except (TypeError, ValueError):
+        return 0
+    return val if val > 0 else 0
+
+
+def _enemy_ai_lock_goals(mid, ai_content, valid_ids):
+    """106 锁定目标点集合：先按本图 spot_id，否则按 5002 ally_team_id 映射。
+
+    真实 5035.106 的 ai_content 首段（541400 / 6580118）不是 spot_id，
+    而是 5061 的 ally_team_id；map_spots_extra.json（5002.ally_team_id）
+    给出该图对应 ally 点位（11146→77744、11151→77818、11156→77250、
+    11359→68423、11385→68350）。首段若本身是有效 spot_id 则直接作目标。
+    """
+    ref = _enemy_ai_target_spot(ai_content)
+    if not ref:
+        return set()
+    valid = set()
+    for sid in valid_ids or ():
+        try:
+            valid.add(int(sid))
+        except (TypeError, ValueError):
+            continue
+    if ref in valid:
+        return {ref}
+    out = set()
+    for raw_sid, extra in (_map_spot_extras(mid) or {}).items():
+        if not isinstance(extra, dict):
+            continue
+        try:
+            atid = int(extra.get("ally_team_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if atid != ref:
+            continue
+        try:
+            sid = int(raw_sid)
+        except (TypeError, ValueError):
+            continue
+        if sid in valid:
+            out.add(sid)
+    return out
+
+
+def _enemy_bfs_dist(adj, start, blocked=()):
+    """沿无向邻接 adj 做 BFS → {可达点位: 步数}（start 恒在表内=0）。
+
+    blocked 里的点既不作为中转也不作为终点（其它敌实例当前占点）。
+    """
+    try:
+        start = int(start)
+    except (TypeError, ValueError):
+        return {}
+    blocked = {int(x) for x in blocked or ()}
+    dist = {start: 0}
+    if start in blocked:
+        return dist
+    queue = [start]
+    while queue:
+        cur = queue.pop(0)
+        for nxt in sorted(adj.get(cur) or set()):
+            if nxt in dist or nxt in blocked:
+                continue
+            dist[nxt] = dist[cur] + 1
+            queue.append(nxt)
+    return dist
+
+
 def _enemy_undirected_routes(routes, map_ids=None):
     """5002 route → 无向邻接表（只在已知点位集合 map_ids 内建边）。
 
@@ -1467,18 +1987,57 @@ def _ensure_enemy_spot_row(rows, mid, sid):
 
 
 def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
-    """Mission/startEnemyTurn：每个存活敌方实例至多走一步（返回 enemy_move）。
+    """Mission/startEnemyTurn：每个存活敌方实例至多走一格（返回 enemy_move）。
 
-    口径（规格 A2.2）：
-      · 101/201 按 ai_content 路线下一项；不要求与 5002.route 邻接
-        （ ai_content 本身就是路线）；current 不在路线 / 末项 / 下一项越界
-        或已被占 → 原地不动（不跳过、不穿占位）；
-      · 103 沿无向 route 邻接 BFS 到最近的非敌占（belong != 2）、无己方单位、
-        无其它敌方点位，走第一跳；目标/中转都排除被占点（己方或其它敌方），
-        顺序按 enemy_instance_id 升序，已规划的占位实时写入，冲突时确定性地
-        找次近可达目标，找不到则原地不动；
-      · 102/202/0/其它 → 不动。
-      · 只改行上敌方字段（旧行清空、目标行写入，保留 iid），不动 belong。
+    口径（2026-12-19/21 用户定案，最高优先级）：
+      · 有效 AI = `_effective_enemy_ai(mid, team)`：① 敌队 ai!=0 → 5035
+        ai/ai_content；② ai==0 且 if_stay==1 → 999 驻守；③ 否则 5016
+        enemy_ai_type 关卡默认；-1 归一为 2（随机）。行上的 enemy_ai /
+        enemy_ai_para 只是客户端显示用的静态 5035 原值，不参与移动决策；
+        写目标行时仍写 5035 原始值（`_enemy_ai_for_instance`）。
+      · 每实例每回合只走一格（5016.enemy_quickmove 全表 0，本轮不做快速
+        移动）；5002 route 用 `_enemy_undirected_routes` 建无向邻接。
+      · 碰撞（定案③）：任何 AI 的候选/目标/路径都不再避开我方梯队所在点——
+        允许 to_spot_id 落在我方梯队点（客户端同点敌我并存 → CheckBattle
+        自动切战斗）；只禁止走进/穿过其它敌实例当前占点（other_enemy，按
+        iid 升序实时更新）；不得一步两格。
+      · 2/4（-1 已归一为 2）随机：adj[当前] ∩ valid_ids − other_enemy 里
+        `random.choice` 一个（候选排序后选择，确定性可复现）；无候选原地。
+      · 3 进攻：goal = 当前 belong==1 且 type==1 的我方指挥部点位（
+        `_map_spots` + 运行时归属）；沿最短路走第一跳（`_route_next_hop`，
+        blocked=other_enemy）；无路原地。
+      · 101/201 巡逻：adj[当前] 里有我方梯队点 → 优先走向它（多个取最小
+        spot_id，确定性）；否则取 ai_content 路线下一项（闭环循环 / 开放
+        路线沿持久化方向 dir 往返并在首末项折返）；下一项必须 in valid_ids、
+        != 当前、不在 other_enemy，不可跳过；下一项与当前不邻接时沿 5002
+        无向邻接 `_route_next_hop` 向它走第一跳（仍不跳过、不穿
+        other_enemy；无路原地），每回合只走一格。待追的路线 waypoint 按
+        enemy_instance_id 记在 `_BATTLE["enemy_patrol_goals"]`（随落盘
+        持久化）：当前点被走到 off-route 中间点时，后续回合继续沿 5002
+        邻接向该 waypoint 走一格，到达后清目标。路线进度按 enemy_instance_id
+        持久化在 `_BATTLE["enemy_patrol_progress"]`（当前路线出现序号 +
+        行进方向 dir=±1 + 待追 goal_index，重复途经点按下一次出现前进，
+        不再用当前点首次出现反查）。选相邻我方点时若其不是当前待追
+        waypoint，同时把由当前路线进度推导的下一路线 waypoint（不可用时
+        最近路线点）写入待追账本，碰撞判负（清己方字段、保留敌行）后能走回
+        路线继续巡逻（2026-12-21 复核修复）。
+      · 102/202 警戒：ai_content 第一个数字段 = 范围（仅 rng==99 为全图，
+        >99 按普通半径处理）；BFS 距离在范围内且可达的最近我方梯队点 →
+        走第一跳（并列取最小 spot_id，确定性）；范围内无我方 / 解析失败
+        原地。
+      · 103 扩张：向最近的非敌占（belong 归一 != 2）点位走第一跳（含我方
+        梯队点；不含 other_enemy）；多个等距目标由 `_route_next_hop` 的
+        邻接升序 BFS 确定性取一跳（不随机）；无路原地。
+      · 106 锁定：ai_content 形如 '<目标>:<范围>'；真实 5035 为
+        '<ally_team_id>:15'（如 '541400:15' / '6580118:15'）：首段若是
+        valid_ids 里的 spot_id 直接作目标，否则按 5002.ally_team_id 映射到
+        本图 ally 点（map_spots_extra）；第二段正整数为可选最大 BFS 距离
+        （0/缺省不限）；负 token/解析失败/目标不在图/被其它敌占/超范围/
+        无路 → 原地，否则走第一跳（一格）。
+      · 其它（0/1/99/999/104/203/未知）不动。
+      · 只改行上敌方字段（`_clear_enemy_fields` 清源行；目标行写入 team/
+        iid/hp/ai 原值，保留目标行 team_id 等己方字段与 belong）；moves
+        7 键齐全；记录 `_BATTLE["enemy_turn_moves"]`、日志 enemy_move、落盘。
     """
     try:
         mid = int(mid or 0)
@@ -1491,6 +2050,8 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
         return []
     if not runtime:
         _BATTLE["enemy_turn_moves"] = {}
+        _BATTLE[_ENEMY_PATROL_GOALS_KEY] = {}
+        _BATTLE[_ENEMY_PATROL_PROGRESS_KEY] = {}
         return []
     rows = _BATTLE.get("spot_act_info") or []
     spot_rows = {}
@@ -1524,7 +2085,48 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
     valid_ids = set(map_ids) | set(spot_rows.keys())
     adj = _enemy_undirected_routes(raw_routes, valid_ids)
     bel = _battle_belong() or {}
+    # 5002 点位 meta（类型/静态归属）：3 进攻找 type==1 我方指挥部，103 兜底
+    # 归属；缺表/坏行忽略。
+    map_bel = {}
+    hq_goals = set()
+    for rec in _map_spots(mid) or []:
+        try:
+            sid_m = int(rec[0])
+            bel_m = int(rec[1])
+            typ_m = int(rec[2])
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+        map_bel[sid_m] = bel_m
+        if typ_m == 1:
+            hq_goals.add(sid_m)
+    hq_goals = {
+        sid_m for sid_m in hq_goals
+        if _spot_row_belong(bel.get(sid_m, map_bel.get(sid_m, 0))) == 1
+    }
+
+    def _bel_of(sid_m):
+        """点位当前归属归一（运行时表优先，缺则行 belong / 5002 静态列）。"""
+        if sid_m in bel:
+            return _spot_row_belong(bel.get(sid_m))
+        rrow = spot_rows.get(sid_m)
+        if isinstance(rrow, dict) and "belong" in rrow:
+            return _spot_row_belong(rrow.get("belong"))
+        if sid_m in map_bel:
+            return _spot_row_belong(map_bel.get(sid_m))
+        return 3
+
     instances = sorted(runtime, key=lambda x: (int(x["iid"]), int(x["spot"])))
+    # 101/201 待追 waypoint / 路线进度账本：只保留仍存活的敌实例
+    # （被击破/旧局残留清掉）。
+    patrol_goals = _enemy_patrol_goal_map()
+    patrol_progress = _enemy_patrol_progress_map()
+    alive_iids = {str(int(inst["iid"])) for inst in instances}
+    for raw_iid in list(patrol_goals.keys()):
+        if raw_iid not in alive_iids:
+            patrol_goals.pop(raw_iid, None)
+    for raw_iid in list(patrol_progress.keys()):
+        if raw_iid not in alive_iids:
+            patrol_progress.pop(raw_iid, None)
     initial_spots = {}
     for inst in instances:
         initial_spots[str(inst["iid"])] = int(inst["spot"])
@@ -1534,32 +2136,207 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
         spot = int(inst["spot"])
         row = inst["row"]
         team = int(inst["team"])
-        eai, epara = _enemy_ai_for_instance(row, team)
+        # 移动决策用有效 AI（三级优先）；目标行显示值仍用 5035 原始 ai。
+        eai, epara = _effective_enemy_ai(mid, team, row)
+        raw_ai, raw_para = _enemy_ai_for_instance(row, team)
         other_enemy = {int(x["spot"]) for x in instances if x is not inst}
         target = 0
-        if eai in (101, 201):
-            nxt = _enemy_route_successor(epara, spot)
-            if (nxt and nxt != spot and nxt in valid_ids
-                    and nxt not in friendly_spots and nxt not in other_enemy):
-                target = int(nxt)
-        elif eai == 103:
-            goals = set()
-            for sid in valid_ids:
-                if sid == spot:
-                    continue
-                if _spot_row_belong(bel.get(int(sid), 0)) == 2:
-                    continue
-                if sid in friendly_spots or sid in other_enemy:
-                    continue
-                goals.add(int(sid))
+        if eai in (2, 4):
+            cands = sorted(
+                n for n in (adj.get(spot) or set())
+                if n in valid_ids and n != spot and n not in other_enemy)
+            if cands:
+                target = int(random.choice(cands))
+        elif eai == 3:
+            goals = {sid_m for sid_m in hq_goals
+                     if sid_m in valid_ids and sid_m != spot
+                     and sid_m not in other_enemy}
             if goals:
-                blocked = set(friendly_spots) | set(other_enemy)
-                hop = _route_next_hop(adj, spot, goals, blocked=blocked)
+                hop = _route_next_hop(adj, spot, goals, blocked=other_enemy)
                 if (hop and hop != spot and hop in valid_ids
-                        and hop not in friendly_spots
                         and hop not in other_enemy):
                     target = int(hop)
-        if not target or target == spot:
+        elif eai in (101, 201):
+            gkey = str(iid)
+            pts, ring, closed = _enemy_patrol_route_layout(epara)
+            route_sig = _enemy_patrol_route_signature(pts)
+            entry = _enemy_patrol_progress_entry(
+                patrol_progress, gkey, pts, ring, spot)
+            # 待追 waypoint 清理/到达结算：进度下标按出现序号推进（重复点
+            # 按下一次出现前进），不再每回合用当前点首次出现反查。
+            goal = int(patrol_goals.get(gkey, 0) or 0)
+            if goal and (goal == spot or goal not in valid_ids):
+                # 已到达待追 waypoint / 旧状态越界：清目标。到达时把进度
+                # 下标推进到目标出现序号，下回合从新下标取路线下一项。
+                patrol_goals.pop(gkey, None)
+                if goal == spot and entry is not None:
+                    gi = entry.pop("goal_index", None)
+                    if gi is None:
+                        gi = _enemy_patrol_occurrence(
+                            ring, goal, after_index=entry.get("index"),
+                            closed=closed)
+                    if gi is not None:
+                        entry["index"] = int(gi)
+                elif entry is not None:
+                    entry.pop("goal_index", None)
+                goal = 0
+            if entry is not None and not goal:
+                entry.pop("goal_index", None)
+            if entry is not None and goal and "goal_index" not in entry:
+                # 旧状态/恢复态只有待追 spot：补出现序号（优先进度之后的
+                # 下一次出现；重复点在路线上不会退回首次出现）。
+                gi = _enemy_patrol_occurrence(
+                    ring, goal, after_index=entry.get("index"),
+                    closed=closed)
+                if gi is not None:
+                    entry["goal_index"] = int(gi)
+            if entry is None and goal and ring:
+                # 当前点不在路线但已有待追 waypoint（旧状态迁移）：按目标
+                # 出现序号建立进度锚点，到达后能继续取下一项。
+                gi = _enemy_patrol_occurrence(ring, goal, closed=closed)
+                if gi is not None:
+                    entry = {"route": route_sig, "index": int(gi),
+                             "dir": 1, "goal_index": int(gi)}
+                    patrol_progress[gkey] = entry
+            # 周边 1 格警戒：相邻点有我方梯队 → 优先走向它（最小 spot_id）。
+            adj_friendly = sorted(
+                n for n in (adj.get(spot) or set())
+                if n in valid_ids and n != spot and n not in other_enemy
+                and (n in friendly_spots
+                     or _spot_has_friendly_units(spot_rows.get(n) or {})))
+            if adj_friendly:
+                target = int(adj_friendly[0])
+                if not goal:
+                    # 走向路线外/非待追相邻我方点：同时把由当前路线进度
+                    # 推导的下一路线 waypoint 写入待追账本（当前点不在
+                    # 路线/下一项不可用时退回最近路线点）；碰撞判负（清
+                    # 己方字段、保留敌行）后下回合能走回路线继续巡逻。
+                    nxt_idx = _enemy_patrol_take_next_step(
+                        ring, closed, entry)
+                    nxt_spot = (int(ring[nxt_idx])
+                                if nxt_idx is not None else 0)
+                    if (nxt_spot and nxt_spot != spot
+                            and nxt_spot in valid_ids):
+                        goal = nxt_spot
+                        patrol_goals[gkey] = goal
+                        entry["goal_index"] = int(nxt_idx)
+                    else:
+                        dist = _enemy_bfs_dist(adj, spot,
+                                               blocked=other_enemy)
+                        best = None
+                        for ridx, rsid in enumerate(ring):
+                            rsid = int(rsid)
+                            if (rsid == spot or rsid not in valid_ids
+                                    or rsid in other_enemy):
+                                continue
+                            d = dist.get(rsid)
+                            if d is None:
+                                continue
+                            cand = ((d, ridx), ridx, rsid)
+                            if best is None or cand[0] < best[0]:
+                                best = cand
+                        if best is not None:
+                            goal = int(best[2])
+                            patrol_goals[gkey] = goal
+                            if entry is None:
+                                entry = {"route": route_sig,
+                                         "index": int(best[1]), "dir": 1}
+                                patrol_progress[gkey] = entry
+                            entry["goal_index"] = int(best[1])
+            else:
+                if not goal:
+                    nxt_idx = _enemy_patrol_take_next_step(
+                        ring, closed, entry)
+                    nxt_spot = (int(ring[nxt_idx])
+                                if nxt_idx is not None else 0)
+                    if (nxt_spot and nxt_spot != spot
+                            and nxt_spot in valid_ids):
+                        # 路线下一项（可能非邻接）：记为待追 waypoint 并写入
+                        # _BATTLE 账本；越界/无下一项不记录也不跳过。
+                        goal = nxt_spot
+                        patrol_goals[gkey] = goal
+                        if entry is None:
+                            entry = {"route": route_sig,
+                                     "index": int(nxt_idx), "dir": 1}
+                            patrol_progress[gkey] = entry
+                        entry["goal_index"] = int(nxt_idx)
+                if goal and goal not in other_enemy:
+                    if goal in (adj.get(spot) or set()):
+                        # 邻接目标：直接走进去（每回合仍只走一格）。
+                        target = goal
+                    else:
+                        # 非邻接：沿 5002 无向邻接向它走第一跳（不穿
+                        # other_enemy；无路/被挡原地等待，保留待追目标）。
+                        hop = _route_next_hop(adj, spot, {goal},
+                                              blocked=other_enemy)
+                        if (hop and hop != spot and hop in valid_ids
+                                and hop not in other_enemy):
+                            target = int(hop)
+                # goal 被其它敌实例占有：原地等待（不跳过，保留待追目标）。
+            # 走到待追 waypoint = 到达 → 清目标并按出现序号推进进度；
+            # 下回合再从新进度取路线下一项。
+            if target and goal and int(target) == int(goal):
+                patrol_goals.pop(gkey, None)
+                if entry is not None:
+                    gi = entry.get("goal_index")
+                    if gi is None:
+                        gi = _enemy_patrol_occurrence(
+                            ring, goal, after_index=entry.get("index"),
+                            closed=closed)
+                    if gi is not None:
+                        entry["index"] = int(gi)
+                    entry.pop("goal_index", None)
+        elif eai in (102, 202):
+            rng = _enemy_ai_range(epara)
+            if rng > 0:
+                dist = _enemy_bfs_dist(adj, spot, blocked=other_enemy)
+                best = None
+                for n in sorted(friendly_spots):
+                    if n == spot or n not in valid_ids or n in other_enemy:
+                        continue
+                    d = dist.get(n)
+                    if d is None:
+                        continue
+                    if rng != 99 and d > rng:
+                        continue
+                    if best is None or (d, n) < best:
+                        best = (d, n)
+                if best is not None:
+                    hop = _route_next_hop(adj, spot, {best[1]},
+                                          blocked=other_enemy)
+                    if (hop and hop != spot and hop in valid_ids
+                            and hop not in other_enemy):
+                        target = int(hop)
+        elif eai == 103:
+            goals = set()
+            for sid_m in valid_ids:
+                if sid_m == spot or sid_m in other_enemy:
+                    continue
+                if _bel_of(int(sid_m)) == 2:
+                    continue
+                goals.add(int(sid_m))
+            if goals:
+                hop = _route_next_hop(adj, spot, goals, blocked=other_enemy)
+                if (hop and hop != spot and hop in valid_ids
+                        and hop not in other_enemy):
+                    target = int(hop)
+        elif eai == 106:
+            goals = _enemy_ai_lock_goals(mid, epara, valid_ids)
+            goals = {g for g in goals if g != spot and g not in other_enemy}
+            max_dist = _enemy_ai_target_range(epara)
+            if goals and max_dist > 0:
+                dist = _enemy_bfs_dist(adj, spot, blocked=other_enemy)
+                goals = {g for g in goals
+                         if dist.get(g) is not None and dist[g] <= max_dist}
+            if goals:
+                hop = _route_next_hop(adj, spot, goals,
+                                      blocked=other_enemy)
+                if (hop and hop != spot and hop in valid_ids
+                        and hop not in other_enemy):
+                    target = int(hop)
+        # 其它（0/1/99/999/104/203/未知）：不动（target=0）。
+        if (not target or target == spot or target not in valid_ids
+                or target in other_enemy):
             continue
         target_row = spot_rows.get(target)
         if target_row is None:
@@ -1578,8 +2355,8 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
         target_row["enemy_instance_id"] = iid
         target_row["boss_hp"] = boss_hp
         target_row["enemy_hp_percent"] = ehp
-        target_row["enemy_ai"] = int(eai)
-        target_row["enemy_ai_para"] = str(epara)
+        target_row["enemy_ai"] = int(raw_ai)
+        target_row["enemy_ai_para"] = str(raw_para)
         inst["spot"] = target
         # 人质字段随点位（静态表 hostage_info 在目标行上），不复制源点/不改写。
         tf = _spot_hostage_fields(mid, target)
@@ -1621,8 +2398,34 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn"):
     return moves
 
 
+def _spot_has_enemy_units(row):
+    """点位行是否有敌方单位（enemy_team_id 或 enemy_instance_id 非 0）。"""
+    if not isinstance(row, dict):
+        return False
+    for key in ("enemy_team_id", "enemy_instance_id"):
+        try:
+            if int(row.get(key) or 0):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _enemy_capture_settle(mid, endpoint="Mission/endEnemyTurn"):
-    """Mission/endEnemyTurn：所有带守军点位 belong→2，返回本次变化点位。"""
+    """Mission/endEnemyTurn：敌方占领结算（己方 `_settle_spot_capture` 的镜像）。
+
+    2026-12-21 用户定案：「任何敌人走进非敌占点，并且在敌方回合回合结束后，
+    该路径点归属为敌方。这点和己方梯队的行动逻辑是一样的，只是把己方改成了
+    敌方」。口径与 `_capture_candidates` 对称：
+      · 先 `_merge_spot_rows(rows)`（同点行合并后才判）；
+      · 点位有敌方单位（`_spot_has_enemy_units`：enemy_team_id 或
+        enemy_instance_id 非 0）、无己方单位（`_spot_has_friendly_units(row)`
+        为假）、当前 belong 归一后不是 99/100 → belong=2，同步
+        `_battle_belong()`；
+      · changed 只记「非 2→2」的点位（sid 升序）；重复调用幂等；
+      · 敌我同点（碰撞）不占领：有己方单位的点跳过，归属留给后续战斗结算。
+    日志事件 enemy_capture；落盘 `_persist_battle`。
+    """
     try:
         mid = int(mid or 0)
     except (TypeError, ValueError):
@@ -1630,33 +2433,33 @@ def _enemy_capture_settle(mid, endpoint="Mission/endEnemyTurn"):
     if not mid:
         return []
     rows = _BATTLE.get("spot_act_info") or []
+    _merge_spot_rows(rows)
     bel = _battle_belong() or {}
-    enemy_sids = set()
+    candidates = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         try:
             sid = int(row.get("spot_id") or 0)
-            eteam = int(row.get("enemy_team_id") or 0)
         except (TypeError, ValueError):
             continue
-        if sid and eteam:
-            enemy_sids.add(sid)
+        if not sid:
+            continue
+        if not _spot_has_enemy_units(row):
+            continue
+        if _spot_has_friendly_units(row):
+            continue
+        old = _spot_row_belong(bel.get(sid, row.get("belong")))
+        if old in (99, 100):
+            continue
+        candidates.append((sid, old, row))
+    candidates.sort(key=lambda x: x[0])
     changed = []
-    for sid in sorted(enemy_sids):
-        old = _spot_row_belong(bel.get(sid, 0))
+    for sid, old, row in candidates:
+        row["belong"] = 2
+        bel[sid] = 2
         if old != 2:
             changed.append(sid)
-        bel[sid] = 2
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        try:
-            sid = int(row.get("spot_id") or 0)
-        except (TypeError, ValueError):
-            continue
-        if sid in enemy_sids:
-            row["belong"] = 2
     if changed:
         print("[battle] enemy capture settle mid=%s spots=%s"
               % (mid, changed), flush=True)

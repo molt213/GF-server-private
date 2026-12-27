@@ -4,12 +4,16 @@
     python -X utf8 -I tools/verify_self_update.py
 
 覆盖：
-  * build.gradle versionCode==3 / versionName=="0.2.1"；
+  * build.gradle versionCode==4 / versionName=="0.2.2"；
   * AndroidManifest：REQUEST_INSTALL_PACKAGES、UpdateApkProvider（applicationId
     占位符 authorities / exported=false / grantUriPermissions=true）；
   * UpdateApkProvider / SelfUpdate 的安装契约（只读 provider、签名比对、
     GET_SIGNING_CERTIFICATES 兼容、ACTION_VIEW + content://、无 file://）；
   * AdminActivity 第 6 页签与 Python 调用契约；
+  * MainActivity：首次启动免费声明（AlertDialog + SharedPreferences 只弹一次）
+    与「项目主页」按钮（ACTION_VIEW 打开 https://github.com/molt213/GF-server）；
+  * LICENSE 为 PolyForm Noncommercial License 1.0.0、README 标注非商业授权且
+    全篇不含「私服」；
   * self_update.py 离线测试：parse_latest / normalize_base URL 安全 /
     decide_update / 文件校验 / 进度 JSON / check() 的 JSON 语义；
   * gen_latest_json.py 对当前构建产物生成清单（字段、可重复、notes）；
@@ -44,6 +48,9 @@ MANIFEST = APP / "src" / "main" / "AndroidManifest.xml"
 PROVIDER_JAVA = JAVA_DIR / "UpdateApkProvider.java"
 SELF_UPDATE_JAVA = JAVA_DIR / "SelfUpdate.java"
 ADMIN_JAVA = JAVA_DIR / "AdminActivity.java"
+MAIN_JAVA = JAVA_DIR / "MainActivity.java"
+ROOT_LICENSE = ROOT / "LICENSE"
+ROOT_README = ROOT / "README.md"
 FETCH_PY = PY_DIR / "fetch_resources.py"
 SELF_UPDATE_PY = PY_DIR / "self_update.py"
 GEN_LATEST = TOOLS / "gen_latest_json.py"
@@ -62,11 +69,11 @@ def _read(path):
 
 def check_gradle_version():
     text = _read(GRADLE)
-    if not re.search(r"\bversionCode\s+3\b", text):
-        raise AssertionError("build.gradle versionCode 不是 3")
-    if not re.search(r'\bversionName\s+"0\.2\.1"', text):
-        raise AssertionError('build.gradle versionName 不是 "0.2.1"')
-    return "versionCode 3 / versionName 0.2.1"
+    if not re.search(r"\bversionCode\s+4\b", text):
+        raise AssertionError("build.gradle versionCode 不是 4")
+    if not re.search(r'\bversionName\s+"0\.2\.2"', text):
+        raise AssertionError('build.gradle versionName 不是 "0.2.2"')
+    return "versionCode 4 / versionName 0.2.2"
 
 
 def check_manifest():
@@ -225,6 +232,636 @@ def check_admin_contract():
     return "第 6 页签、按钮文案、Python 调用、1s 轮询、长按配置、onDestroy 清理、older 禁下载"
 
 
+FIRST_LAUNCH_NOTICE_TEXT = "本软件完全免费，如果你是付费购买获取的，说明你被骗了！"
+PROJECT_HOME_URL = "https://github.com/molt213/GF-server"
+
+
+def _java_method_body(text, header_pattern):
+    """按花括号配平截取 Java 方法体（跳过字符串/字符/注释）。
+
+    返回 (header_match, body_text_or_None)。2026-12-22 复核：原实现用固定
+    1200/1100 字符窗口截方法体，窗口会越过方法结束把下一方法 openProjectHome
+    内的 Toast `.show()` 算进来，「弹窗显示 .show()」断言可能被下一方法蒙混
+    通过；这里按花括号精确截到方法结束。
+    """
+    m = re.search(header_pattern, text)
+    if not m:
+        return None, None
+    i = m.end()
+    depth = 1
+    j = i
+    n = len(text)
+    while j < n and depth > 0:
+        c = text[j]
+        if c == '"':
+            j += 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            continue
+        if c == "'":
+            j += 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            continue
+        if c == "/" and j + 1 < n and text[j + 1] == "/":
+            k = text.find("\n", j)
+            if k < 0:
+                break
+            j = k + 1
+            continue
+        if c == "/" and j + 1 < n and text[j + 1] == "*":
+            k = text.find("*/", j + 2)
+            if k < 0:
+                break
+            j = k + 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return m, text[i:j]
+        j += 1
+    return m, None
+
+
+def _run_first_launch_behavior(source):
+    """编译并运行 showFirstLaunchNoticeIfNeeded() 真实方法体（假 Android 最小
+    桩），验证构造/展示失败不写标记、成功后才持久化、重启不重复展示。"""
+    import shutil
+    import subprocess
+    m, body = _java_method_body(
+        source, r'void\s+showFirstLaunchNoticeIfNeeded\s*\(\s*\)\s*\{')
+    if not m or body is None:
+        raise AssertionError("首次声明事务测试缺少可截取的 showFirstLaunchNoticeIfNeeded()")
+    _, lifecycle = _java_method_body(source, r'void\s+onCreate\s*\(\s*Bundle\s+savedInstanceState\s*\)\s*\{')
+    _, project = _java_method_body(source, r'void\s+openProjectHome\s*\(\s*\)\s*\{')
+    if lifecycle is None or project is None:
+        raise AssertionError("缺少可执行的 onCreate 或 openProjectHome")
+    javac = shutil.which("javac")
+    java = shutil.which("java")
+    if not javac or not java:
+        raise AssertionError("首次声明事务测试需要 javac/java（当前 PATH 缺失）")
+    tmp_root = ROOT / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="first_launch_behavior_",
+                                dir=str(tmp_root)))
+    try:
+        harness = r'''
+import java.util.*;
+class Bundle { }
+class Build { static class VERSION { static int SDK_INT = 33; } }
+class WindowInsets {
+    static class Type { static int statusBars() { return 1; } }
+    static class Insets { int top; }
+    Insets getInsets(int t) { return new Insets(); }
+    int getSystemWindowInsetTop() { return 0; }
+}
+class android {
+    static class view { static class Window { static final int FEATURE_NO_TITLE = 1; } }
+    static class graphics { static class Typeface { static final Object MONOSPACE = new Object(); } }
+}
+class Ui {
+    static final int BG=0, ACCENT=1, TEXT=2, DIM=3, CARD=4, STROKE=5, ERR=6;
+    static int dp(Object a, int n) { return n; }
+    static Object cutPanel(Object a, int... n) { return new Object(); }
+    static Object round(Object a, int... n) { return new Object(); }
+    static Object dot(Object a, int n) { return new Object(); }
+    static Object titleTypeface() { return new Object(); }
+}
+class Gravity { static final int CENTER_VERTICAL = 1; }
+class View {
+    interface OnClickListener { void onClick(View v); }
+    interface WindowInsetsListener { WindowInsets apply(View v, WindowInsets i); }
+    View(Object a) { }
+    void setBackground(Object o) { }
+    void setBackgroundColor(int n) { }
+    void setPadding(int a, int b, int c, int d) { }
+    void setOnApplyWindowInsetsListener(WindowInsetsListener l) { }
+    Button findButton(String title) { return null; }
+}
+class ViewGroup extends View {
+    ViewGroup(Object a) { super(a); }
+    final List<View> children = new ArrayList<>();
+    static class LayoutParams { static final int MATCH_PARENT = -1, WRAP_CONTENT = -2; }
+    void addView(View v, Object... params) { children.add(v); }
+    Button findButton(String title) {
+        for (View v : children) {
+            Button b = v.findButton(title);
+            if (b != null) return b;
+        }
+        return null;
+    }
+}
+class LinearLayout extends ViewGroup {
+    LinearLayout(Object a) { super(a); }
+    static final int VERTICAL = 1, HORIZONTAL = 2;
+    static class LayoutParams extends ViewGroup.LayoutParams {
+        int topMargin, rightMargin, bottomMargin, leftMargin;
+        LayoutParams(int w, int h, float... weight) { }
+    }
+    void setOrientation(int i) { }
+    void setGravity(int i) { }
+}
+class TextView extends View {
+    TextView(Object a) { super(a); }
+    void setText(String s) { }
+    void setTextSize(int n) { }
+    void setTypeface(Object o) { }
+    void setTextColor(int n) { }
+    void setLetterSpacing(float f) { }
+    void setLineSpacing(int n, float f) { }
+    void setMovementMethod(Object o) { }
+}
+class Button extends TextView {
+    final String title;
+    final OnClickListener listener;
+    Button(Object a, String t, OnClickListener l) { super(a); title = t; listener = l; }
+    Button findButton(String name) { return title.equals(name) ? this : null; }
+    void performClick() { listener.onClick(this); }
+}
+class ScrollingMovementMethod { }
+class ScrollView extends ViewGroup { ScrollView(Object a) { super(a); } }
+class AutoUpdate { static void checkOnLaunch(Object a) { } }
+class ServerService { static final String ACTION_STOP = "stop"; }
+class AdminActivity { }
+class Uri {
+    final String text;
+    private Uri(String s) { text = s; }
+    static Uri parse(String s) { return new Uri(s); }
+}
+class Intent {
+    static final String ACTION_VIEW = "android.intent.action.VIEW";
+    static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
+    String action;
+    Uri uri;
+    int flags;
+    Intent() { }
+    Intent(String a, Uri u) { action = a; uri = u; }
+    Intent(Object a, Class<?> cls) { }
+    void addFlags(int n) { flags |= n; }
+    void setAction(String a) { action = a; }
+}
+class ActivityNotFoundException extends RuntimeException { }
+class Toast {
+    static final int LENGTH_LONG = 1;
+    static String shown;
+    final String message;
+    Toast(String s) { message = s; }
+    static Toast makeText(Object a, String msg, int duration) { return new Toast(msg); }
+    void show() { shown = message; }
+}
+class Activity {
+    static final int MODE_PRIVATE = 0;
+    View view;
+    Intent launched;
+    boolean noBrowser;
+    void onCreate(Bundle state) { }
+    void setContentView(View v) { view = v; }
+    void requestWindowFeature(int n) { }
+    Window getWindow() { return new Window(); }
+    static class Window { void setStatusBarColor(int n) { } }
+    void requestPermissions(String[] ps, int request) { }
+    void startService(Intent i) { }
+    void startActivity(Intent i) {
+        if (noBrowser) throw new ActivityNotFoundException();
+        launched = i;
+    }
+}
+class SharedPreferences {
+    final Map<String, Boolean> values = new HashMap<String, Boolean>();
+    int putCalls, applyCalls;
+    boolean getBoolean(String key, boolean def) {
+        Boolean v = values.get(key);
+        return v == null ? def : v.booleanValue();
+    }
+    Editor edit() {
+        return new Editor(this);
+    }
+    static class Editor {
+        final SharedPreferences owner;
+        Editor(SharedPreferences o) { owner = o; }
+        Editor putBoolean(String key, boolean value) {
+            owner.values.put(key, Boolean.valueOf(value)); owner.putCalls++; return this;
+        }
+        void apply() { owner.applyCalls++; }
+    }
+}
+class AlertDialog {
+    static class Builder {
+        static boolean failAtConstruct, failAtShow;
+        static int constructed, shown;
+        Builder(Object activity) {
+            if (failAtConstruct) throw new RuntimeException("construct failed");
+            constructed++;
+        }
+        Builder setTitle(String s) { return this; }
+        Builder setMessage(String s) { return this; }
+        Builder setPositiveButton(String s, Object l) { return this; }
+        AlertDialog show() {
+            if (failAtShow) throw new RuntimeException("show failed");
+            shown++;
+            return new AlertDialog();
+        }
+    }
+}
+class AppLog {
+    static int errors;
+    static void e(String msg) { errors++; }
+    static void clear() { }
+}
+class MainActivity extends Activity {
+    static final int REQ_NOTIFICATIONS = 1;
+    View statusDot;
+    TextView status, logView;
+    final SharedPreferences store;
+    MainActivity(SharedPreferences s) { store = s; }
+    void requestIgnoreBatteryOptimizations() { }
+    void maybeHintExtraPack() { }
+    void startServerService() { }
+    void enterGame() { }
+    void pickSave() { }
+    Button makeButton(String title, boolean primary, View.OnClickListener listener) {
+        return new Button(this, title, listener);
+    }
+    SharedPreferences getSharedPreferences(String name, int mode) {
+        if (!"gf_res".equals(name) || mode != MODE_PRIVATE)
+            throw new RuntimeException("bad prefs name/mode");
+        return store;
+    }
+    private void showFirstLaunchNoticeIfNeeded() { ''' + body + r''' }
+    protected void onCreate(Bundle savedInstanceState) { ''' + lifecycle + r''' }
+    private void openProjectHome() { ''' + project + r''' }
+    void launch() { onCreate(new Bundle()); }
+}
+public class FirstLaunchCheck {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+    public static void main(String[] args) {
+        SharedPreferences store = new SharedPreferences();
+        AlertDialog.Builder.failAtConstruct = true;
+        new MainActivity(store).launch();
+        check(!store.getBoolean("first_launch_notice_shown", false),
+              "构造失败后不应写入 first_launch_notice_shown");
+        check(store.applyCalls == 0 && store.putCalls == 0,
+              "构造失败后不应持久化");
+        check(AlertDialog.Builder.shown == 0 && AlertDialog.Builder.constructed == 0,
+              "构造失败未完成展示");
+        check(AppLog.errors == 1, "notice-not-shown: 构造失败应记录 AppLog.e");
+        AlertDialog.Builder.failAtConstruct = false;
+        AlertDialog.Builder.failAtShow = true;
+        new MainActivity(store).launch();
+        check(!store.getBoolean("first_launch_notice_shown", false),
+              "show 失败后不应写入 first_launch_notice_shown");
+        check(store.applyCalls == 0 && store.putCalls == 0,
+              "show 失败后不应持久化");
+        check(AlertDialog.Builder.shown == 0 && AlertDialog.Builder.constructed == 1,
+              "show 失败未完成展示");
+        check(AppLog.errors == 2, "show 失败应记录 AppLog.e");
+        AlertDialog.Builder.failAtShow = false;
+        new MainActivity(store).launch();
+        check(store.getBoolean("first_launch_notice_shown", false),
+              "notice-not-shown: 成功 show 后应写入标记");
+        check(store.applyCalls == 1 && store.putCalls == 1,
+              "成功 show 后仅写一次标记");
+        check(AlertDialog.Builder.shown == 1 && AlertDialog.Builder.constructed == 2,
+              "成功时应展示一次");
+        check(AppLog.errors == 2, "成功不应记录错误");
+        new MainActivity(store).launch();
+        check(AlertDialog.Builder.shown == 1 && AlertDialog.Builder.constructed == 2,
+              "重启后标记为 true 不应重复弹窗");
+        check(store.applyCalls == 1 && AppLog.errors == 2,
+              "重启后不应重复写标记/报错");
+        MainActivity activity = new MainActivity(store);
+        activity.launch();
+        Button project = activity.view.findButton("项目主页");
+        check(project != null, "onCreate 未把项目主页接入实际视图树");
+        check(activity.launched == null, "不应在点击前打开外部活动");
+        project.performClick();
+        Intent sent = activity.launched;
+        check(sent != null && Intent.ACTION_VIEW.equals(sent.action) && sent.uri != null
+                && "''' + PROJECT_HOME_URL + r'''".equals(sent.uri.text),
+              "project-intent-mismatch: 项目主页实际发送的 Intent 缺正确 action 或 URI");
+        activity.noBrowser = true;
+        activity.launched = null;
+        project.performClick();
+        check(activity.launched == null && AppLog.errors == 3
+                && "没有可用的浏览器，无法打开项目主页".equals(Toast.shown),
+              "没有浏览器应记日志并显示提示");
+    }
+}
+'''
+        src = tmp / "FirstLaunchCheck.java"
+        src.write_text(harness, encoding="utf-8")
+        cp = subprocess.run([javac, "-encoding", "UTF-8", "-d", str(tmp), str(src)],
+                            capture_output=True, text=True, errors='replace', timeout=60)
+        if cp.returncode != 0:
+            raise AssertionError("首次声明事务测试编译失败：%s"
+                                 % ((cp.stderr or cp.stdout)[-800:],))
+        run = subprocess.run([java, "-cp", str(tmp), "FirstLaunchCheck"],
+                             capture_output=True, text=True, errors='replace', timeout=30)
+        if run.returncode != 0:
+            raise AssertionError("首次声明事务测试失败：%s"
+                                 % ((run.stderr or run.stdout)[-800:],))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_app_first_launch_notice_and_project_link():
+    """服务端 App 首次启动免费声明（仅弹一次）与主界面「项目主页」按钮。"""
+    source = _read(MAIN_JAVA)
+    result = _check_notice_source(source)
+    # 负例：唯一调用变成注释后必须由 onCreate 检查拒绝。
+    for wrapper in ('//\\g<0>\n', '/*\\g<0>*/'):
+        negative = re.sub(r'\bshowFirstLaunchNoticeIfNeeded\s*\(\s*\)\s*;', wrapper, source)
+        try:
+            _check_notice_source(negative)
+        except AssertionError as exc:
+            if 'onCreate 未调用' not in str(exc):
+                raise
+        else:
+            raise AssertionError('首启声明门禁误认注释中的调用')
+    _run_first_launch_behavior(source)
+    for old, new, message in (
+            ('showFirstLaunchNoticeIfNeeded();', 'if (false) showFirstLaunchNoticeIfNeeded();',
+             'notice-not-shown'),
+            ('startActivity(i);', 'startActivity(new Intent());',
+             'project-intent-mismatch')):
+        if old == 'startActivity(i);':
+            _, project = _java_method_body(source, r'void\s+openProjectHome\s*\(\s*\)\s*\{')
+            if project is None or old not in project:
+                raise AssertionError('项目主页负例无法修改实际 Intent 发送位置')
+            negative = source.replace(project, project.replace(old, new, 1), 1)
+        else:
+            negative = source.replace(old, new, 1)
+        if negative == source:
+            raise AssertionError('首启行为门负例没有改变源码')
+        try:
+            _run_first_launch_behavior(negative)
+        except AssertionError as exc:
+            if message not in str(exc):
+                raise
+        else:
+            raise AssertionError('首启行为门误通过变异：' + new)
+    return result
+
+
+def _check_notice_source(source):
+    # 字符串和字符字面量优先，保留 URL 中的 //、转义引号及原有换行。
+    tokens = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\r\n]*|/\*[\s\S]*?\*/'''
+    text = re.sub(tokens, lambda m: ' ' if m[0].startswith('/') else m[0], source)
+    if re.search(r"androidx\.[\w.]*AlertDialog", text):
+        raise AssertionError(
+            "MainActivity.java 不得使用 androidx AlertDialog（需 android.app.AlertDialog）")
+    if not re.search(r"import\s+android\.app\.AlertDialog\s*;", text):
+        raise AssertionError("MainActivity.java 未导入 android.app.AlertDialog")
+    if FIRST_LAUNCH_NOTICE_TEXT not in text:
+        raise AssertionError("MainActivity.java 缺少免费声明精确文案：%r"
+                             % FIRST_LAUNCH_NOTICE_TEXT)
+    if not re.search(r'setMessage\(\s*"'
+                     + re.escape(FIRST_LAUNCH_NOTICE_TEXT) + r'"\s*\)', text):
+        raise AssertionError("免费声明文案未作为弹窗正文 setMessage 传入")
+    if "AlertDialog" not in text:
+        raise AssertionError("MainActivity.java 未使用 AlertDialog 弹出免费声明")
+    if not re.search(r"new\s+AlertDialog\.Builder\s*\(", text):
+        raise AssertionError("MainActivity.java 未构造 AlertDialog.Builder")
+    if "first_launch_notice_shown" not in text:
+        raise AssertionError("缺少 SharedPreferences 键 first_launch_notice_shown")
+    # 弹窗与持久化必须在同一个首启提示方法体内，避免「只声明不调用」。
+    # 2026-12-22 复核：gf_res/MODE_PRIVATE、getBoolean 读取与 early-return
+    # 原先对整份 Java 文本做 re.search，文件别处（甚至虚构方法）有同款
+    # 片段也能蒙混通过；下面全部改为在 showFirstLaunchNoticeIfNeeded()
+    # 的方法体内断言。
+    m, body = _java_method_body(
+        text, r'void\s+showFirstLaunchNoticeIfNeeded\s*\(\s*\)\s*\{')
+    if not m:
+        raise AssertionError("缺少 showFirstLaunchNoticeIfNeeded() 实现")
+    if body is None:
+        raise AssertionError("showFirstLaunchNoticeIfNeeded() 花括号未配平")
+    for label, needle in (
+            ("免费声明正文", FIRST_LAUNCH_NOTICE_TEXT),
+            ("AlertDialog.Builder", "AlertDialog.Builder"),
+            ("first_launch_notice_shown 键", "first_launch_notice_shown"),
+            ("SharedPreferences 持久化", "putBoolean"),
+            ("异常保护 try", "try"),
+            ("RuntimeException 捕获", "RuntimeException"),
+            ("AppLog.e 记录", "AppLog.e")):
+        if needle not in body:
+            raise AssertionError("showFirstLaunchNoticeIfNeeded() 缺少 %s" % label)
+    if not re.search(
+            r'getSharedPreferences\(\s*"gf_res"\s*,\s*MODE_PRIVATE\s*\)',
+            body):
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 必须使用 gf_res 偏好文件 + MODE_PRIVATE")
+    if not re.search(
+            r'getBoolean\(\s*"first_launch_notice_shown"\s*,\s*false\s*\)',
+            body):
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 未读取 first_launch_notice_shown"
+            " 判断是否已弹过")
+    if not re.search(
+            r'if\s*\(\s*\w+\.getBoolean\(\s*"first_launch_notice_shown"\s*,'
+            r'\s*false\s*\)\s*\)\s*\{\s*return\s*;', body):
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 内 first_launch_notice_shown 为 true"
+            " 时未提前返回（可能每次启动重复弹窗）")
+    if not re.search(
+            r'putBoolean\(\s*"first_launch_notice_shown"\s*,\s*true\s*\)'
+            r'\s*\.\s*(?:apply|commit)\s*\(\s*\)', body):
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 未将 first_launch_notice_shown"
+            " 写入 true 并 apply/commit 持久化")
+    if not re.search(r"try\s*\{", body):
+        raise AssertionError("showFirstLaunchNoticeIfNeeded() 缺少 try 块")
+    if not re.search(r"catch\s*\(\s*RuntimeException\b", body):
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 未捕获 RuntimeException（异常会崩主界面）")
+    if not re.search(r"AppLog\.\s*e\s*\(", body):
+        raise AssertionError("showFirstLaunchNoticeIfNeeded() 异常未用 AppLog.e 记录")
+    # .show() 必须绑定在 new AlertDialog.Builder(...) 同一语句链上（不能靠
+    # catch 块里的 Toast.show() 蒙混）；[^;{]* 不跨越语句分号/块花括号。
+    show_match = re.search(
+            r"new\s+AlertDialog\.Builder\s*\([^;{]*?\.\s*show\s*\(\s*\)\s*;",
+            body, re.S)
+    if not show_match:
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 未在 AlertDialog.Builder 链上调用 .show()")
+    # 标记只能在 show 成功之后写；提前 apply/commit 时 .show() 抛 RuntimeException
+    # 也会留下 true，让下次启动误跳过免费声明。
+    put_match = re.search(
+            r'prefs\s*\.\s*edit\s*\(\s*\)\s*\.\s*'
+            r'putBoolean\s*\(\s*"first_launch_notice_shown"\s*,\s*true\s*\)'
+            r'\s*\.\s*(?:apply|commit)\s*\(\s*\)\s*;', body)
+    if not put_match:
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 未在展示成功后持久化 "
+            "first_launch_notice_shown")
+    if put_match.start() <= show_match.end():
+        raise AssertionError(
+            "showFirstLaunchNoticeIfNeeded() 先写 first_launch_notice_shown 再 show："
+            "展示抛 RuntimeException 会跳过下次启动免费声明")
+    # 方法必须在 onCreate 方法体内被调用（按花括号截取，避免别处虚构方法蒙混）。
+    om, obody = _java_method_body(
+        text, r'onCreate\s*\([^)]*\)\s*\{')
+    if not om:
+        raise AssertionError("缺少 onCreate(...) 方法")
+    if obody is None:
+        raise AssertionError("onCreate(...) 花括号未配平")
+    if not re.search(r"\bshowFirstLaunchNoticeIfNeeded\s*\(\s*\)\s*;", obody):
+        raise AssertionError("onCreate 未调用 showFirstLaunchNoticeIfNeeded()")
+    if "项目主页" not in text:
+        raise AssertionError("MainActivity.java 缺少「项目主页」按钮文字")
+    if not re.search(
+            r'Button\s+projectBtn\s*=\s*makeButton\(\s*"项目主页"\s*,\s*false\s*,'
+            r'\s*(?:[A-Za-z_]\w*)\s*->\s*openProjectHome\(\s*\)\s*\)', obody):
+        raise AssertionError(
+            "「项目主页」按钮未绑定到 openProjectHome() 点击回调")
+    if not re.search(r"\btitleRow\s*\.\s*addView\s*\(\s*projectBtn\b", obody):
+        raise AssertionError("「项目主页」按钮 projectBtn 未 addView 进 titleRow")
+    if PROJECT_HOME_URL not in text:
+        raise AssertionError("MainActivity.java 缺少项目主页 URL：%s"
+                             % PROJECT_HOME_URL)
+    if "Intent.ACTION_VIEW" not in text:
+        raise AssertionError("打开项目主页未使用 Intent.ACTION_VIEW")
+    if not re.search(r'Intent\(\s*Intent\.ACTION_VIEW\s*,\s*'
+                     r'Uri\.parse\(\s*"' + re.escape(PROJECT_HOME_URL)
+                     + r'"\s*\)\s*\)', text):
+        raise AssertionError(
+            "项目主页按钮未用 Intent(ACTION_VIEW, Uri.parse(GitHub URL)) 打开")
+    m, body = _java_method_body(
+        text, r'void\s+openProjectHome\s*\(\s*\)\s*\{')
+    if not m:
+        raise AssertionError("缺少 openProjectHome() 实现")
+    if body is None:
+        raise AssertionError("openProjectHome() 花括号未配平")
+    for label, needle in (
+            ("ACTION_VIEW", "Intent.ACTION_VIEW"),
+            ("项目主页 URL", PROJECT_HOME_URL),
+            ("startActivity", "startActivity("),
+            ("ActivityNotFoundException 捕获", "ActivityNotFoundException"),
+            ("RuntimeException 捕获", "RuntimeException"),
+            ("AppLog.e 记录", "AppLog.e"),
+            ("Toast 提示", "Toast.makeText("),
+            ("无浏览器提示文案", "没有可用的浏览器，无法打开项目主页")):
+        if needle not in body:
+            raise AssertionError("openProjectHome() 缺少 %s" % label)
+    if not re.search(r"try\s*\{", body):
+        raise AssertionError("openProjectHome() 缺少 try 块")
+    if not re.search(r"catch\s*\(\s*ActivityNotFoundException\b", body):
+        raise AssertionError("openProjectHome() 未捕获 ActivityNotFoundException")
+    if not re.search(r"catch\s*\(\s*RuntimeException\b", body):
+        raise AssertionError("openProjectHome() 未捕获 RuntimeException")
+    if not re.search(r"AppLog\.\s*e\s*\(", body):
+        raise AssertionError("openProjectHome() 异常未用 AppLog.e 记录")
+    if not re.search(r"Toast\s*\.\s*makeText\s*\(", body):
+        raise AssertionError("openProjectHome() 无浏览器时未 Toast 提示")
+    return ("免费声明精确文案 + android.app.AlertDialog 链上 .show() + "
+            "gf_res/first_launch_notice_shown 只弹一次 + try/catch/AppLog；"
+            "「项目主页」projectBtn 挂 titleRow 并 ACTION_VIEW → %s"
+            % PROJECT_HOME_URL)
+
+
+LICENSE_SHA256 = (
+    "df23779e856a6e0136819f4072e903a9edcd091cbe4526e59e0fa6c4ec44bdd1")
+LICENSE_SECTIONS = (
+    "# PolyForm Noncommercial License 1.0.0",
+    "## Acceptance",
+    "## Copyright License",
+    "## Distribution License",
+    "## Notices",
+    "## Changes and New Works License",
+    "## Patent License",
+    "## Noncommercial Purposes",
+    "## Personal Uses",
+    "## Noncommercial Organizations",
+    "## Fair Use",
+    "## No Other Rights",
+    "## Patent Defense",
+    "## Violations",
+    "## No Liability",
+    "## Definitions",
+    "**Use** means anything you do with the software requiring one of "
+    "your licenses.",
+)
+
+
+def check_noncommercial_license():
+    """根目录 LICENSE 为非商业许可（完整原文），README 明确标注且不含「私服」。"""
+    lic = _read(ROOT_LICENSE)
+    for needle in ("PolyForm Noncommercial License 1.0.0",
+                   "Noncommercial Purposes"):
+        if needle not in lic:
+            raise AssertionError("LICENSE 缺少 %r（不是 PolyForm Noncommercial 1.0.0）"
+                                 % needle)
+    if not lic.lstrip().startswith("# PolyForm Noncommercial License 1.0.0"):
+        raise AssertionError("LICENSE 标题不是 PolyForm Noncommercial License 1.0.0")
+    if len(lic.strip()) < 1000:
+        raise AssertionError("LICENSE 内容过短（疑似占位而非完整许可正文）")
+    # 复核：不只校验标题/两个短语，还要锁完整原文（规范化换行与末尾空行后
+    # 逐字节 SHA-256 + 全部章节标题），防止删段/改写成占位仍通过。
+    lic_norm = lic.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    got_len = len(lic_norm.encode("utf-8"))
+    got_sha = hashlib.sha256(lic_norm.encode("utf-8")).hexdigest()
+    if got_sha != LICENSE_SHA256:
+        raise AssertionError(
+            "LICENSE 不是 PolyForm Noncommercial License 1.0.0 完整原文"
+            "（sha256 期望 %s，实际 %s，字节 %d）"
+            % (LICENSE_SHA256, got_sha, got_len))
+    for heading in LICENSE_SECTIONS:
+        if heading not in lic_norm:
+            raise AssertionError("LICENSE 缺少完整原文段落：%r" % heading)
+    readme = _read(ROOT_README)
+    if "PolyForm" not in readme:
+        raise AssertionError("README.md 未说明 PolyForm 许可")
+    if "LICENSE" not in readme:
+        raise AssertionError("README.md 未引用 LICENSE 文件")
+    if not any(k in readme for k in ("非商业", "非商用", "Noncommercial",
+                                     "noncommercial")):
+        raise AssertionError("README.md 未说明仅限非商业/非商用用途")
+    # 复核 9：不只校验许可名词，还要锁住「授权范围仅限原创代码/工具/文档」
+    # 与「游戏素材/第三方组件不在许可范围」两句，防止被删后语义漂移。
+    for needle in ("服务端代码、工具与脚本、文档", "仅限非商业用途"):
+        if needle not in readme:
+            raise AssertionError(
+                "README.md 许可协议缺少原创代码/工具/文档的授权范围说明：%r"
+                % needle)
+    for needle in ("美术、音频、文本、商标等素材与第三方组件",
+                   "不在本许可协议范围内"):
+        if needle not in readme:
+            raise AssertionError(
+                "README.md 许可协议缺少「游戏素材/第三方组件不在许可范围」说明：%r"
+                % needle)
+    # 禁用词覆盖 README / LICENSE / CHANGELOG / RELEASE-NOTES（口径统一
+    # 「本地移植」）；四份文件都必须存在且任一出现「私服」即 FAIL。
+    for label, path in (
+            ("README.md", ROOT_README),
+            ("LICENSE", ROOT_LICENSE),
+            ("CHANGELOG.md", ROOT / "CHANGELOG.md"),
+            ("docs/RELEASE-NOTES-v0.2.2.md",
+             ROOT / "docs" / "RELEASE-NOTES-v0.2.2.md")):
+        if not path.exists():
+            raise AssertionError("缺少 %s" % label)
+        if "私服" in _read(path):
+            raise AssertionError("%s 出现禁用词「私服」" % label)
+    return ("LICENSE=PolyForm Noncommercial License 1.0.0（含 Noncommercial "
+            "Purposes）；README 引用 LICENSE 并注明非商业用途、原创代码/工具/"
+            "文档与非许可素材边界；README/LICENSE/CHANGELOG/RELEASE-NOTES "
+            "全篇无「私服」")
+
+
 # ------------------------------------------------------------------ Python
 
 def _load_module(name, path):
@@ -278,6 +915,15 @@ def check_module_purity():
         raise AssertionError("normalize_base 仍把 via_proxy 传给 validate_url（代理可绕过）")
     if not re.search(r"def open_public_url", text):
         raise AssertionError("缺少更新器专用 open_public_url")
+    if not re.search(
+            r"def open_public_url\(url,\s*proxy_norm=None,\s*headers=None,"
+            r"\s*timeout=None\)", text):
+        raise AssertionError(
+            "open_public_url 缺少 timeout 参数（直连探测无法用短超时）")
+    if not re.search(r"open_public_url\(url,\s*None,\s*timeout=FR\."
+                     r"DIRECT_PROBE_TIMEOUT\)", text):
+        raise AssertionError(
+            "_probe_direct_public 未用 FR.DIRECT_PROBE_TIMEOUT 短超时")
     return "复用 fetch_resources，allow_local 恒 False，代理不参与放行判定"
 
 
@@ -681,8 +1327,8 @@ def check_check_json_offline():
     original = mod.open_public_url
     calls = []
 
-    def fake_open(url, proxy_norm=None, headers=None):
-        calls.append((url, proxy_norm))
+    def fake_open(url, proxy_norm=None, headers=None, timeout=None):
+        calls.append((url, proxy_norm, timeout))
         if not url.endswith("/latest.json"):
             raise AssertionError("check 请求的不是 latest.json：%s" % url)
         return _FakeResponse(body)
@@ -694,6 +1340,21 @@ def check_check_json_offline():
             raise AssertionError("check 正常路径返回失败：%r" % result)
         if not result.get("updateAvailable") or result.get("reason") != "ok":
             raise AssertionError("check 未判定出新版本：%r" % result)
+        probes = [c for c in calls if c[0].endswith("/latest.json")]
+        if len(probes) < 2:
+            raise AssertionError(
+                "check() 未经过直连探测 + latest 读取：%r" % (calls,))
+        if probes[0][2] != mod.FR.DIRECT_PROBE_TIMEOUT:
+            raise AssertionError(
+                "直连探测未用 DIRECT_PROBE_TIMEOUT（%ss）短超时，实际 %r"
+                % (mod.FR.DIRECT_PROBE_TIMEOUT, probes[0][2]))
+        if mod.FR.DIRECT_PROBE_TIMEOUT >= mod.FR.READ_TIMEOUT:
+            raise AssertionError(
+                "DIRECT_PROBE_TIMEOUT 未短于 READ_TIMEOUT：%s >= %s"
+                % (mod.FR.DIRECT_PROBE_TIMEOUT, mod.FR.READ_TIMEOUT))
+        if probes[1][2] is not None:
+            raise AssertionError(
+                "读取 latest.json 不应被探测短超时替换：%r" % (probes[1],))
         if result.get("apkUrl") != "https://example.com/upd/app-debug.apk":
             raise AssertionError("check 的 apkUrl 不是同目录固定文件名：%r" % result)
         if result.get("latestUrl") != "https://example.com/upd/latest.json":
@@ -719,7 +1380,7 @@ def check_check_json_offline():
                 raise AssertionError("内网源被拒前仍发起了请求：%r" % base)
 
         # 网络异常 → 中文错误 JSON（原始英文串只写日志，不得拼进给用户的原因）
-        def boom(url, proxy_norm=None, headers=None):
+        def boom(url, proxy_norm=None, headers=None, timeout=None):
             raise OSError("connection refused")
 
         mod.open_public_url = boom
@@ -734,7 +1395,7 @@ def check_check_json_offline():
         # 不能沿用上面 boom 的连接失败来「顺带」通过）
         oversized_requests = []
 
-        def oversized(url, proxy_norm=None, headers=None):
+        def oversized(url, proxy_norm=None, headers=None, timeout=None):
             oversized_requests.append(url)
             return _FakeResponse(b"{" + b" " * 65536)
 
@@ -791,7 +1452,7 @@ def check_download_execution():
     seen = []
 
     def make_transport(body, code=200, range_ok=True):
-        def transport(url, proxy_norm=None, headers=None):
+        def transport(url, proxy_norm=None, headers=None, timeout=None):
             headers = headers or {}
             seen.append((url, dict(headers)))
             rng = headers.get("Range")
@@ -819,7 +1480,10 @@ def check_download_execution():
                 raise AssertionError("download 落盘内容与源不一致")
             if (dest / "app-debug.apk.part").exists():
                 raise AssertionError("download 成功后 .part 未清理")
-            if not seen or not seen[0][1].get("Range"):
+            # 自动探测直连探测也会经 open_public_url 访问 latest.json（无 Range），
+            # 这里只看真正下载 APK 的那次请求必须带 Range。
+            apk_calls = [c for c in seen if c[0].endswith("/app-debug.apk")]
+            if not apk_calls or not apk_calls[0][1].get("Range"):
                 raise AssertionError("续传未发送 Range 头")
             progress = json.loads((dest / "progress.json").read_text(encoding="utf-8"))
             if progress.get("phase") != "done" or progress.get("done") != len(payload):
@@ -973,16 +1637,20 @@ def check_gen_latest_json():
         raise AssertionError("gen_latest_json 未提供 build_manifest")
     manifest = gen.build_manifest(APK)
     version_code, version_name = gen.read_version()
-    if version_code != 3 or version_name != "0.2.1":
-        raise AssertionError("gen_latest_json 读到的版本不是 3 / 0.2.1")
-    expected_sha = hashlib.sha256(APK.read_bytes()).hexdigest()
+    if version_code != 4 or version_name != "0.2.2":
+        raise AssertionError("gen_latest_json 读到的版本不是 4 / 0.2.2")
+    digest = hashlib.sha256()
+    with APK.open('rb') as fp:
+        for block in iter(lambda: fp.read(1 << 20), b''):
+            digest.update(block)
+    expected_sha = digest.hexdigest()
     if manifest["sha256"] != expected_sha:
         raise AssertionError("清单 sha256 与 APK 不一致")
     if manifest["size"] != APK.stat().st_size:
         raise AssertionError("清单 size 与 APK 不一致")
     if manifest["apk"] != "app-debug.apk":
         raise AssertionError("清单 apk 字段不是 app-debug.apk")
-    if manifest["versionCode"] != 3 or manifest["versionName"] != "0.2.1":
+    if manifest["versionCode"] != 4 or manifest["versionName"] != "0.2.2":
         raise AssertionError("清单版本字段错误")
     if not manifest["notes"].strip():
         raise AssertionError("默认 notes 为空")
@@ -1109,11 +1777,14 @@ def check_apk_freshness():
 
 
 CHECKS = [
-    ("build.gradle 版本 0.2.1 / versionCode 3", check_gradle_version),
+    ("build.gradle 版本 0.2.2 / versionCode 4", check_gradle_version),
     ("AndroidManifest 安装权限与 provider", check_manifest),
     ("UpdateApkProvider 只读契约", check_provider_contract),
     ("SelfUpdate 校验与安装契约", check_selfupdate_contract),
     ("AdminActivity 第 6 页签契约", check_admin_contract),
+    ("MainActivity 首次启动免费声明与项目主页按钮",
+     check_app_first_launch_notice_and_project_link),
+    ("LICENSE 非商业许可与 README 说明", check_noncommercial_license),
     ("self_update.py 纯标准库并复用 fetch_resources", check_module_purity),
     ("parse_latest 合法/非法", check_parse_latest),
     ("normalize_base URL 安全（含代理下内网域名）", check_normalize_base),

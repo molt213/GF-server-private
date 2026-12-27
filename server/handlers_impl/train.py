@@ -20,6 +20,41 @@ from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型�
 # 注册多别名兜底；实机走查时按 logcat 真名校正）。
 
 
+def _auto_positive(value):
+    if type(value) is int and 0 < value < 10**19:
+        return value
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal():
+        return int(value)
+    return 0
+
+
+def _pay_auto_quick(d, duration):
+    item = _game_config_int('quick_auto_mission_item', 525)
+    cost = _quick_auto_cost(duration)
+    from .common import _item_num
+    if cost <= 0 or _item_num(d, item) < cost:
+        return False
+    state.add_item(d, item, -cost)
+    return True
+
+
+def _auto_acts_out(d):
+    """auto_mission_act_info 响应形状（只读）：真实 L1 可能为 null 或坏容器，
+    一律回 list（dict → dict 行列表），避免响应回 None 让客户端空引用。"""
+    acts = d.get('auto_mission_act_info') if isinstance(d, dict) else None
+    if isinstance(acts, list):
+        return acts
+    if isinstance(acts, dict):
+        return [v for v in acts.values() if isinstance(v, dict)]
+    return []
+
+
+def _auto_empty_result():
+    return {'success_number': 0, 'add_user_exp': 0, 'add_gun': [],
+            'free_exp': 0, 'add_equip': [], 'add_prize': [],
+            'add_gun_exp': [], 'add_fairy_exp': []}
+
+
 @handler("Automission/startAutoMission")
 @handler("Automission/startAutomission")
 def start_auto_mission(uid, req):
@@ -32,18 +67,16 @@ def start_auto_mission(uid, req):
     end_time = now + 5039.duration × number；is_quick=1 时 end_time=now
     并按 quick_auto_mission_num 扣 item 525（本档 60:1;120:2;9999:3）。
     """
-    mid = int(req.get("auto_mission_id") or 0)
-    teams = _parse_team_ids(req.get("team_ids"))
-    try:
-        number = max(1, int(req.get("number") or 1))
-    except (TypeError, ValueError):
-        number = 1
-    number = min(number, _auto_mission_max_number())
-    is_quick = bool(req.get("is_quick"))
-    row = _auto_mission_row(mid)
-    if row is None:
+    mid = _auto_positive(req.get('auto_mission_id'))
+    teams = _parse_team_ids(req.get('team_ids'))
+    requested = _auto_positive(req.get('number', 1))
+    flag = req.get('is_quick', 0)
+    is_quick = flag in (1, '1')
+    row = _auto_mission_row(mid) if mid else None
+    if (row is None or not requested or type(flag) not in (int, bool, str)
+            or flag not in (0, 1, '0', '1')):
         d = state.load()
-        resp = {"auto_mission_act_info": d.get("auto_mission_act_info", []),
+        resp = {"auto_mission_act_info": _auto_acts_out(d),
                 "user_info": state.ui(d)}
         # 8 个结算键在开始响应里也给一份零值壳：客户端结算面板解析器对
         # 缺键会 get_Count 抛 "JsonData instance has to be initialized"。
@@ -58,33 +91,36 @@ def start_auto_mission(uid, req):
     if need_teams and len(teams) < need_teams:
         print("[automission] start mid=%s teams=%s < team_count=%s"
               % (mid, teams, need_teams), flush=True)
-    now = state.now()
-    end_time = now if is_quick else now + duration * number
-
     def apply(d):
-        acts = d.setdefault("auto_mission_act_info", [])
+        now = state.now()
+        number = min(requested, _auto_mission_max_number(d, now))
+        end_time = now if is_quick else now + duration * number
+        # 即使已到期，未消费的任务仍代表一次可领取收益。锁内先查再扣。
+        # 真实 L1 的 auto_mission_act_info 可能为 null（旧档/空表）：按
+        # state.rows_list 同口径先归一为 list（null→[]、dict 保留 dict 行、
+        # 标量→[] 并留痕），再判重复/追加；响应也回归一后的 list。
+        acts = d.get('auto_mission_act_info')
         if not isinstance(acts, list):
-            acts = d["auto_mission_act_info"] = []
-        acts[:] = [a for a in acts
-                   if str(a.get("auto_mission_id")) != str(mid)]
+            acts = state.rows_list(d, 'auto_mission_act_info')
+        if any(not isinstance(a, dict) or _auto_positive(a.get('auto_mission_id')) == mid
+               for a in acts):
+            return False
+        if is_quick and not _pay_auto_quick(d, duration):
+            return False
+        d['auto_mission_act_info'] = acts
         acts.append({"id": state.next_id(d, "auto_mission_act_info"),
                      "user_id": str(state.ui(d).get("id") or ""),
                      "auto_mission_id": str(mid),
                      "team_ids": ",".join(teams),
                      "end_time": str(end_time),
                      "number": str(number)})
-        if is_quick:
-            item = _game_config_int("quick_auto_mission_item", 525)
-            cost = min(_quick_auto_cost(duration), _item_number(d, item))
-            if cost > 0:
-                state.add_item(d, item, -cost)
         return True
 
     state.mutate(apply, "Automission/startAutoMission id=%s teams=%s n=%s quick=%s"
-                 % (mid, teams, number, is_quick))
+                 % (mid, teams, requested, is_quick))
     d = state.load()
     return {
-        "auto_mission_act_info": d.get("auto_mission_act_info", []),
+        "auto_mission_act_info": _auto_acts_out(d),
         "user_info": state.ui(d),
         # 8 个结算键的零值壳（理由同上方 row is None 分支）。
         "success_number": 0, "add_user_exp": 0, "add_gun": [],
@@ -107,8 +143,25 @@ def abort_auto_mission(uid, req):
 
     state.mutate(apply, "Automission/abortAutoMission id=%s" % mid)
     d = state.load()
-    return {"auto_mission_act_info": d.get("auto_mission_act_info", []),
+    return {"auto_mission_act_info": _auto_acts_out(d),
             "user_info": state.ui(d)}
+
+
+def _auto_settlement_act(d, mid):
+    """两个结算入口都在 mutate 锁内读取唯一、有效的已付费任务。"""
+    acts = d.get('auto_mission_act_info')
+    if not mid or not isinstance(acts, list):
+        return None
+    matches = [r for r in acts if isinstance(r, dict)
+               and _auto_positive(r.get('auto_mission_id')) == mid]
+    if len(matches) != 1 or _auto_mission_row(mid) is None:
+        return None
+    act = matches[0]
+    number = _auto_positive(act.get('number'))
+    end = _auto_positive(act.get('end_time'))
+    if number and end and number <= max(_auto_mission_limits()):
+        return act, number, end
+    return None
 
 
 @handler("Automission/quickAutoMission")
@@ -116,38 +169,25 @@ def abort_auto_mission(uid, req):
 def quick_auto_mission(uid, req):
     """快速自律（立即完成）：清 act 行，按 5039 立即结算。
 
-    与 finishAutomission 共用 _automission_settle；number 取 act 行/请求，
-    按 quick_auto_mission_num 扣 item 525 后一次性发满批收益（CBT-09/10）。
+    独立快速购买由 startAutoMission(is_quick=1) 付费创建立即到期的 act。
+    本接口没有独立订单凭据，不以请求批次和梯队代替已消费的 act。
     """
-    mid = int(req.get("auto_mission_id") or 0)
+    mid = _auto_positive(req.get('auto_mission_id'))
 
     def apply(d):
-        acts = d.get("auto_mission_act_info") or []
-        act = None
-        for r in acts:
-            if str(r.get("auto_mission_id")) == str(mid):
-                act = r
-                break
-        d["auto_mission_act_info"] = [
-            a for a in acts if str(a.get("auto_mission_id")) != str(mid)]
-        try:
-            number = max(1, int((act or {}).get("number")
-                                or req.get("number") or 1))
-        except (TypeError, ValueError):
-            number = 1
-        number = min(number, _auto_mission_max_number())
-        teams = _parse_team_ids((act or {}).get("team_ids")
-                                if act is not None else req.get("team_ids"))
-        item = _game_config_int("quick_auto_mission_item", 525)
-        cost = min(_quick_auto_cost(_auto_mission_duration(mid)),
-                   _item_number(d, item))
-        if cost > 0:
-            state.add_item(d, item, -cost)
-        return _automission_settle(d, mid, number, teams)
+        task = _auto_settlement_act(d, mid)
+        if not task:
+            return _auto_empty_result()
+        act, number, end = task
+        if end > state.now() and not _pay_auto_quick(d, _auto_mission_duration(mid)):
+            return _auto_empty_result()
+        d['auto_mission_act_info'].remove(act)
+        return _automission_settle(d, mid, number, _parse_team_ids(act.get('team_ids')),
+                                   authorized=True)
 
     res = state.mutate(apply, "Automission/quickAutoMission id=%s" % mid)
     d = state.load()
-    res["auto_mission_act_info"] = d.get("auto_mission_act_info", [])
+    res["auto_mission_act_info"] = _auto_acts_out(d)
     res["user_info"] = state.ui(d)
     return res
 
@@ -2705,6 +2745,8 @@ def equip_develop_multi(uid, req):
         quick = False
 
     def apply(d):
+        if per is None:
+            return {"why": "invalid-costs", "ids": [], "slots": [], "qrows": []}
         if num > EQUIP_BUILD_MULTI_MAX:
             return {"why": "multi-range:%d>%d"
                            % (num, EQUIP_BUILD_MULTI_MAX), "ids": [],
@@ -2816,7 +2858,7 @@ def equip_develop_multi(uid, req):
     made_total = res.get("made_total")
     if not isinstance(made_total, dict):
         made_total = {k: v * len(res.get("slots") or [])
-                      for k, v in per.items()}
+                      for k, v in (per or {}).items()}
     if res.get("why"):
         state.log_note("Equip/developMulti 未落账 start=%s n=%s 实选槽=%d "
                        "made 口径 costs=%s 原因=%s"
@@ -3206,14 +3248,37 @@ def _auto_mission_duration(mid):
     return max(1, _mi_int(_auto_mission_row(mid), "duration", 1))
 
 
-def _auto_mission_max_number():
-    """number 上限：game_config auto_mission_times（本档 "3,5" → 5）。"""
-    vals = []
-    for part in _game_config_str("auto_mission_times").split(","):
-        part = part.strip()
-        if part.isdigit():
-            vals.append(int(part))
-    return max(vals) if vals else 1
+def _auto_mission_limits():
+    vals = [int(part.strip()) for part in _game_config_str('auto_mission_times').split(',')
+            if part.strip().isascii() and part.strip().isdigit()]
+    return (vals[0], vals[1]) if len(vals) >= 2 else (3, 5)
+
+
+def _auto_mission_max_number(d=None, now=None):
+    """自律作战单次 number 上限：按自律月卡（monthlycard3）有效期选 3/5。
+
+    game_config auto_mission_times（本档 "3,5"）：第一项 = 无月卡上限，
+    第二项 = 月卡上限；配置不足两项时兜底 3/5。客户端
+    Data::AutoMonthlyInTime 按 now < user_info.monthlycard3_end_time 选 5，
+    所以服务端必须同口径（旧实现无脑取 max()=5，未买卡也能 5 批）。
+    d 可传当前 mutate 中的 L1（避免重复读盘/读到旧档）；缺省 state.load()。
+    """
+    normal, plus = _auto_mission_limits()
+    if d is None:
+        d = state.load()
+    now = state.now() if now is None else now
+    try:
+        u = (d or {}).get("user_info") if isinstance(d, dict) else None
+        if not isinstance(u, dict):
+            u = {}
+        end = int(u.get("monthlycard3_end_time") or 0)
+    except (TypeError, ValueError, OverflowError):
+        end = 0
+    try:
+        active = end > int(now)
+    except (TypeError, ValueError, OverflowError):
+        active = False
+    return plus if active else normal
 
 
 def _csv_ints(text):
@@ -3275,7 +3340,7 @@ def _automission_team_fairies(d, team_ids):
             and str(f.get("team_id")) in teams]
 
 
-def _automission_settle(d, mid, number, team_ids):
+def _automission_settle(d, mid, number, team_ids, *, authorized=False):
     """按 5039 发奖：四资源 / 指挥官经验 / 人形 / 装备 / 组件 / 全局经验。
 
     返回 RequestFinishAutoMissionHandler(0x2a8d104) 的 8 个键。条目形状按
@@ -3292,7 +3357,13 @@ def _automission_settle(d, mid, number, team_ids):
            "add_gun_exp": [], "add_fairy_exp": []}
     row = _auto_mission_row(mid)
     batches = max(0, int(number or 0))
-    if not row or batches <= 0:
+    if not row:
+        return out
+    # 持久化 act 的批次已在开始时授权；月卡到期只影响新请求。
+    cap = max(_auto_mission_limits()) if authorized else _auto_mission_max_number(d)
+    if batches > cap:
+        batches = cap
+    if batches <= 0:
         return out
     # 任务进度：自律作战完成（5188 auto_battle「自律作战」/bingo auto_mission
     # 「任意关卡完成自律作战」）。finishAutomission 与 quickAutoMission 共用本
@@ -3419,39 +3490,29 @@ def automission_finish(uid, req):
     get_component_num×批次抽池。批次 = act 行 number（到点完成）或
     elapsed//duration（未到点只结已完成批次）。
     """
-    mid = int(req.get("auto_mission_id") or 0)
-    now = state.now()
+    mid = _auto_positive(req.get('auto_mission_id'))
+
     def apply(d):
-        rows = d.get("auto_mission_act_info") or []
-        act = None
-        for r in rows:
-            if str(r.get("auto_mission_id")) == str(mid):
-                act = r
-                break
-        if mid:
-            rows = [r for r in rows if str(r.get("auto_mission_id")) != str(mid)]
-        else:
-            rows = []
-        d["auto_mission_act_info"] = rows
-        number = int((act or {}).get("number") or req.get("number") or 1)
-        teams = _parse_team_ids((act or {}).get("team_ids")
-                                if act is not None else req.get("team_ids"))
+        task = _auto_settlement_act(d, mid)
+        if not task:
+            return _auto_empty_result()
+        act, number, end_time = task
+        now = state.now()
         done = number
-        if act is not None:
+        if end_time > now:
             duration = _auto_mission_duration(mid)
-            end_time = int(act.get("end_time") or 0)
-            if end_time > now:
-                start_time = end_time - duration * max(1, number)
-                done = max(0, min(number, (now - start_time) // duration))
-        if done > 0:
-            return _automission_settle(d, mid, done, teams)
-        return {"success_number": 0, "add_user_exp": 0, "add_gun": [],
-                "free_exp": 0, "add_equip": [], "add_prize": [],
-                "add_gun_exp": [], "add_fairy_exp": []}
+            start_time = end_time - duration * number
+            done = max(0, min(number, (now - start_time) // duration))
+        if not done:
+            # 过早的 finish 不能抢先吃掉 quick 尚未结算的凭据。
+            return _auto_empty_result()
+        d['auto_mission_act_info'].remove(act)
+        return _automission_settle(d, mid, done, _parse_team_ids(act.get('team_ids')),
+                                   authorized=True)
 
     res = state.mutate(apply, "Automission/finishAutomission id=%s" % mid)
     d = state.load()
-    res["auto_mission_act_info"] = d.get("auto_mission_act_info", [])
+    res["auto_mission_act_info"] = _auto_acts_out(d)
     res["user_info"] = state.ui(d)
     return res
 
@@ -3526,52 +3587,53 @@ def _free_fix_slot(l1):
     return None
 
 
-def settle_fixes(l1):
-    """结算到期的修复：`fix_end_time` 非 0 且已过期 → 生命补满，并摘掉
-    对应的 `fix_act_info` 行（槽位随结算清空）。
+def _fix_record_rows(value):
+    if isinstance(value, dict):
+        return value.values()
+    return value if isinstance(value, list) else ()
 
-    调用点：登录（Index/index，gfserver.py）与修复开始。真实服务端是在
-    定时器到点时把 life 写满；本地移植没有常驻定时器，就在下次登录时补算。
-    """
+
+def _due_fix_guns(l1):
     now = state.now()
-    n = 0
-    done = set()
-    active_repairs = {str(r.get("gun_with_user_id")) for r in _fix_rows(l1)}
-    for g in l1.get("gun_with_user_info") or []:
+    active_repairs = {str(r["gun_with_user_id"])
+                      for r in _fix_record_rows(l1.get("fix_act_info"))
+                      if isinstance(r, dict) and r.get("gun_with_user_id")}
+    for g in _fix_record_rows(l1.get("gun_with_user_info")):
+        if not isinstance(g, dict) or str(g.get("id")) not in active_repairs:
+            continue
         try:
             end = int(g.get("fix_end_time") or 0)
-            life = int(g.get("life") or 0)
-        except (TypeError, ValueError):
+            int(g.get("life") or 0)
+        except (TypeError, ValueError, OverflowError):
             continue
-        if end and end <= now and str(g.get("id")) in active_repairs:
-            g["life"] = str(_gun_max_hp(g))
-            done.add(str(g.get("id")))
-            n += 1
+        if end and end <= now:
+            yield g
+
+
+def settle_fixes(l1):
+    """登录或开始修理时，为到期枪行补满生命并释放对应修理槽。"""
+    done = set()
+    n = 0
+    for g in _due_fix_guns(l1):
+        g["life"] = str(_gun_max_hp(g))
+        done.add(str(g["id"]))
+        n += 1
     if done:
-        l1["fix_act_info"] = [r for r in _fix_rows(l1)
-                              if str(r.get("gun_with_user_id")) not in done]
+        l1["fix_act_info"] = [r for r in _fix_record_rows(l1.get("fix_act_info"))
+                              if isinstance(r, dict)
+                              and str(r.get("gun_with_user_id")) not in done]
     return n
 
 
 def _fixes_due(l1):
-    now = state.now()
-    active_repairs = {str(r.get("gun_with_user_id")) for r in _fix_rows(l1)}
-    for g in l1.get("gun_with_user_info") or []:
-        try:
-            end = int(g.get("fix_end_time") or 0)
-            life = int(g.get("life") or 0)
-        except (TypeError, ValueError):
-            continue
-        if end and end <= now and str(g.get("id")) in active_repairs:
-            return True
-    return False
+    return next(_due_fix_guns(l1), None) is not None
 
 
 def settle_fixes_now():
     """登录时的到期修复结算（没有到期项就不写盘）。"""
-    if not _fixes_due(state.load()):
-        return 0
-    return state.mutate(settle_fixes, "settleFixes: 到期修复补满生命")
+    ok, count = state.mutate_if(_fixes_due, settle_fixes,
+                                "settleFixes: 到期修复补满生命")
+    return count if ok else 0
 
 
 @handler("Dorm/giftToSangvis")

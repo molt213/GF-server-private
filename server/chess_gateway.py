@@ -122,14 +122,20 @@ import threading
 import time
 from datetime import datetime
 
-import state  # 单一时钟源（GF_CLIENT_NOW 测试钩子，默认关闭）
-
 BASE = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(BASE, "logs")
-LOG_FILE = os.path.join(LOG_DIR, "chess_gateway.log")
 STC_DIR = os.path.join(BASE, "data", "stc")
-# 玩家状态（与 handlers.py:28 / state.py:15 同一份文件；本文件只读它取持枪列表）
-L1_FILE = os.path.join(BASE, "content", "player", "l1.json")
+
+
+def _bind_runtime():
+    global state, LOG_DIR, LOG_FILE, L1_FILE
+    import state  # 单一时钟源（GF_CLIENT_NOW 测试钩子，默认关闭）
+    LOG_DIR = state._runtime_path(os.path.join(BASE, "logs"))
+    LOG_FILE = os.path.join(LOG_DIR, "chess_gateway.log")
+    L1_FILE = state._runtime_path(os.path.join(BASE, "content", "player", "l1.json"))
+
+
+if __name__ != "__main__":
+    _bind_runtime()
 
 # ---------------------------------------------------------------- 协议号
 P_C_VERIFY_SESSION = 6001
@@ -779,6 +785,10 @@ def l1_player():
 
 # ------------------------------------------- 任务进度（对局结束记 chess）
 QUEST_PROGRESS_KEY = "quest_progress"
+# --selftest 离线自测标记：模拟局会走 finish()，不能再把「兵棋对局」记进
+# 真实 content/player/l1.json（门禁每次跑 selftest 都会 +2，导致刚构建的
+# APK 与仓库源 l1.json 立即不一致）。生产路径（不带 --selftest）保持写。
+_SELFTEST_MODE = False
 
 
 def _bj_day_start(ts):
@@ -804,7 +814,12 @@ def _quest_tick_local(*keys, n=1):
 
     只做「写」这一半：跨日/跨周时整桶重置（与 handlers 的写侧口径一致），
     然后把每个 key 同时加进 daily 与 weekly 两个桶。
+
+    --selftest 离线自测下直接返回 []，不写真实 L1（见 _SELFTEST_MODE）。
     """
+    if _SELFTEST_MODE:
+        log("selftest: 跳过 quest_progress 记账（不写真实 l1.json）")
+        return []
     now = state.now()
     day_end, week_end = _quest_period_ends(now)
 
@@ -2179,29 +2194,69 @@ def selftest_game(rounds=3, verbose=True):
 
     gw = Gateway(tick=0.005, turn_timeout=2.0, max_rounds=rounds, seed=20261013, speed=0.02)
     loop = asyncio.new_event_loop()
-
+    ready = threading.Event()
     started = {}
 
     async def _serve():
-        server = await asyncio.start_server(
-            lambda r, w: Session(w, w.get_extra_info("peername"), gw).run(r),
-            "127.0.0.1", 0)
-        started["port"] = server.sockets[0].getsockname()[1]
-        started["ev"] = asyncio.Event()
-        started["ev"].set()
-        async with server:
-            await server.serve_forever()
+        stop = asyncio.Event()
+        started["stop"] = stop
+        sessions = set()
 
-    th = threading.Thread(target=lambda: loop.run_until_complete(_serve()), daemon=True)
+        def accepted(reader, writer):
+            task = asyncio.create_task(Session(writer, writer.get_extra_info("peername"), gw).run(reader))
+            sessions.add((task, writer))
+
+        async with await asyncio.start_server(accepted, "127.0.0.1", 0) as listener:
+            started["port"] = listener.sockets[0].getsockname()[1]
+            ready.set()
+            await stop.wait()
+            listener.close()
+            for task, writer in sessions:
+                writer.close()
+                task.cancel()
+            await asyncio.gather(*(task for task, _ in sessions), return_exceptions=True)
+            await asyncio.gather(*(writer.wait_closed() for _, writer in sessions), return_exceptions=True)
+
+    def serve_thread():
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(_serve())
+        except BaseException as exc:
+            started["error"] = exc
+        finally:
+            ready.set()
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
+
+    th = threading.Thread(target=serve_thread, name="chess-selftest")
     th.start()
-    for _ in range(200):
-        if "port" in started:
-            break
-        time.sleep(0.02)
-    port = started["port"]
+    try:
+        ready.wait()
+        if "error" in started:
+            raise started["error"]
+        with _socket.create_connection(("127.0.0.1", started["port"]), 3) as s:
+            s.settimeout(15)
+            return _selftest_play_game(s, gw, verbose)
+    finally:
+        try:
+            if th.is_alive() and "stop" in started and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(started["stop"].set)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+        finally:
+            th.join()
+        if "error" in started:
+            raise started["error"]
 
-    s = _socket.create_connection(("127.0.0.1", port), 3)
-    s.settimeout(15)
+
+def _selftest_play_game(s, gw, verbose):
     human_uid = 9900001
     s.sendall(encode_frame(P_C_VERIFY_SESSION,
                            bytes([0x08]) + pb_varint(human_uid) + bytes([0x12, 8]) + b"selftest"))
@@ -2310,7 +2365,6 @@ def selftest_game(rounds=3, verbose=True):
             break
     else:
         raise AssertionError("整局超时（90s）")
-    s.close()
     room = list(gw.rooms.values())[0]
     assert room.finished, "对局没有正常结束"
     assert room.winner is not None, "没有胜者"
@@ -2365,26 +2419,27 @@ def main():
     ap.add_argument("--selftest", nargs="?", const="", metavar="HOST:PORT",
                     help="离线自测（不带参数=帧编解码+模拟局；带 HOST:PORT=连真网关握手）")
     args = ap.parse_args()
-    if args.selftest is not None:
-        if args.selftest:
-            selftest_live(args.selftest)
-            return
-        checks = selftest_codec()
-        print("帧编解码自测通过：%d 项" % len(checks))
-        for c in checks:
-            print("   OK  %s" % c)
-        for line in selftest_board():
-            print("   棋盘 %s" % line)
-        for line in selftest_rules():
-            print("   规则 %s" % line)
-        for line in selftest_team():
-            print("   编队 %s" % line)
-        info = selftest_game(rounds=3)
-        print("模拟局通过：room=%d winner=%s moves=%d" % (info["room"], info["winner"], info["moves"]))
-        print("   17204 真人槽位=%r" % (info["my_gun_ids"],))
-        print("   17204 全批 GunId=%r（32 个唯一）" % (info["team_gun_ids"],))
-        print("   收到 S 消息统计：%s" % info["stages"])
+    if args.selftest:
+        # Live handshake is an explicit network diagnostic, not an offline gate.
+        selftest_live(args.selftest)
         return
+    if args.selftest is not None:
+        from pathlib import Path
+        root = Path(BASE).parent
+        sys.path.insert(0, str(root / "tools"))
+        try:
+            from test_isolation import isolated_test
+            # Built-in synthetic ownership exercises the original held-first assertions.
+            fixture = {"gun_with_user_info": [{"gun_id": str(i)} for i in range(16, 24)]}
+            with isolated_test(root, seed=fixture):
+                _bind_runtime()
+                _run_offline_selftest()
+        finally:
+            sys.path.pop(0)
+        return
+    if __name__ == "__main__":
+        sys.path.insert(0, BASE)  # also valid with Python -I
+        _bind_runtime()
     log("启动 chess_gateway pid=%d py=%s tick=%s"
         % (os.getpid(), sys.version.split()[0], args.tick))
     gw = Gateway(tick=args.tick, turn_timeout=args.turn_timeout, max_rounds=args.max_rounds,
@@ -2393,6 +2448,26 @@ def main():
         asyncio.run(serve(args.host, args.port, gw))
     except KeyboardInterrupt:
         log("停止（KeyboardInterrupt）")
+
+
+def _run_offline_selftest():
+    global _SELFTEST_MODE
+    _SELFTEST_MODE = True
+    checks = selftest_codec()
+    print("帧编解码自测通过：%d 项" % len(checks))
+    for c in checks:
+        print("   OK  %s" % c)
+    for line in selftest_board():
+        print("   棋盘 %s" % line)
+    for line in selftest_rules():
+        print("   规则 %s" % line)
+    for line in selftest_team():
+        print("   编队 %s" % line)
+    info = selftest_game(rounds=3)
+    print("模拟局通过：room=%d winner=%s moves=%d" % (info["room"], info["winner"], info["moves"]))
+    print("   17204 真人槽位=%r" % (info["my_gun_ids"],))
+    print("   17204 全批 GunId=%r（32 个唯一）" % (info["team_gun_ids"],))
+    print("   收到 S 消息统计：%s" % info["stages"])
 
 
 if __name__ == "__main__":

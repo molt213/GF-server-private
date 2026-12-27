@@ -1,0 +1,4399 @@
+{
+ "schema": "asset_manifest_request/maps/v1",
+ "tool": "tools/fix_map_sprites.py",
+ "manifest": "server/data/cdn/ResConfigLocal",
+ "resVison_at_read": "190218",
+ "scope": "60 map bundles lacking Sprite: rebuild Sprite from the in-bundle _Y Texture2D, add _N container alias, refresh fileHash/size, add one _N manifest row per bundle",
+ "hashCodeProposal": {
+  "start": 590001,
+  "end": 590060,
+  "note": "proposed only; manifest owner must ensure uniqueness (ASSET_DIFF 8.3 proposes 585578+ for iconops)"
+ },
+ "counts": {
+  "bundles": 60,
+  "new_asset_rows": 60
+ },
+ "shaderNote": "the 140 map bundles contain 0 Shader/Material objects, so 'shader platform 5' is not applicable here; assetshader.ab is 142/144 platforms=[5] with 2 [4] blobs (SharpShader/sfx/mask, SharpShader/sfx/all) that have no mobile counterpart (M33 needs-decision, not modified)",
+ "entries": [
+  {
+   "bundle": "asset_mapchapter12",
+   "file": "c6ee004a6dbe6ad740d0721478d1466eassetmapchapter12.ab",
+   "layer": "Base",
+   "resName": "Wi2CqgIeq74V9EUWqLxWkpBtsBHwxydhUuOQ00sGTHvsNbxJ5ewgfjjSukArDassetmapchapter12",
+   "pathKey": "Assets/Resources/DaBao/Maps/Chapter12_Y.png",
+   "hasCodes": [],
+   "fileHash": "C7-28-AA-F5-D7-DB-D4-AB-87-31-DB-1E-B3-21-58-4C-D4-19-93-B9",
+   "size": 1727104,
+   "sizeOriginal": 1727104,
+   "sizeCompress": 1727104,
+   "oldFileHash": "36-E2-9B-85-1E-A8-96-3D-F3-B9-EF-EA-30-82-55-76-7C-2B-28-31",
+   "oldSize": 1725338,
+   "hashString": "c6ee004a6dbe6ad740d0721478d1466e",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/Chapter12_Y.png",
+     "resName": "Chapter12_Y.png",
+     "abName": "asset_mapchapter12",
+     "prefabName": "",
+     "hashCode": 535242,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/Chapter12_N.png",
+     "resName": "Chapter12_N.png",
+     "abName": "asset_mapchapter12",
+     "prefabName": "",
+     "hashCode": 590001,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "Chapter12_Y",
+    "pid": 2921702006250281929,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 460,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "Chapter12_Y",
+    "pid": 4159259103839978364,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-dfdb7c76bf4edce9ae39338b45ae0f52.resS",
+    "payload_sha256": "5753cbedf21d206eda507cded683f36a38c6a2457d87ea395f1e4cee1b4aaa48"
+   },
+   "pc": {
+    "file": "e8h3SvGcYFMcRvZl38UBabWzD3WpKLtViklDN8wdlHNOtcKKXB7YwGX00JgUxFassetmapchapter12.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops100",
+   "file": "30954b6effd33353f7fd20ed66ce6d92assetmapops100.ab",
+   "layer": "Base",
+   "resName": "n5x6IHnNHBzCTZHebi3I2V6lttlKyJBNmJdNTt59Gxz03PVk9Z2cnOo5PqBQSassetmapops100",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS100_Y.png",
+   "hasCodes": [],
+   "fileHash": "77-E4-28-19-38-64-68-0F-2B-27-02-41-F7-61-CE-35-73-89-10-53",
+   "size": 1127203,
+   "sizeOriginal": 1127203,
+   "sizeCompress": 1127203,
+   "oldFileHash": "B4-CA-B9-43-42-2D-5C-7B-24-9B-07-DE-57-21-60-4C-7E-02-7A-9F",
+   "oldSize": 1124337,
+   "hashString": "30954b6effd33353f7fd20ed66ce6d92",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS100_Y.png",
+     "resName": "OPS100_Y.png",
+     "abName": "asset_mapops100",
+     "prefabName": "",
+     "hashCode": 535278,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS100_N.png",
+     "resName": "OPS100_N.png",
+     "abName": "asset_mapops100",
+     "prefabName": "",
+     "hashCode": 590002,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS100_Y",
+    "pid": -4223780586456031217,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS100_Y",
+    "pid": 6793151287452998842,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-c44fd7016a283501eafc3942128f0146.resS",
+    "payload_sha256": "05ab702648670eef81653f0215efa694a92902527f7d33ca4981d8f67533a5ca"
+   },
+   "pc": {
+    "file": "efSXGMgSXJ79LRjZdSqPvDoruArQgRwNHcoXYR8BYaIKjV1agNZEPZziUzMkb1Cassetmapops100.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops101",
+   "file": "042a26bc55ee816b09f9e24abcb4560bassetmapops101.ab",
+   "layer": "Base",
+   "resName": "lt8jcwnKF3qd4UA6KhN0sFmqX21svnAw7ruh2vXfeosgEI6EI2J1NefHdcig0jassetmapops101",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS101_Y.png",
+   "hasCodes": [],
+   "fileHash": "C5-B7-86-65-77-F6-8F-BC-F4-B7-F2-C9-A7-75-B6-98-36-46-B1-E3",
+   "size": 5531171,
+   "sizeOriginal": 5531171,
+   "sizeCompress": 5531171,
+   "oldFileHash": "76-4D-2B-62-18-6F-F8-D4-39-C6-A9-34-C6-C8-A0-3E-8B-77-66-17",
+   "oldSize": 5526790,
+   "hashString": "042a26bc55ee816b09f9e24abcb4560b",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS101_Y.png",
+     "resName": "OPS101_Y.png",
+     "abName": "asset_mapops101",
+     "prefabName": "",
+     "hashCode": 535280,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS101_N.png",
+     "resName": "OPS101_N.png",
+     "abName": "asset_mapops101",
+     "prefabName": "",
+     "hashCode": 590003,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS101_Y",
+    "pid": 2452292394083538420,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2018.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1009.0
+    }
+   },
+   "texture": {
+    "name": "OPS101_Y",
+    "pid": -8618249322725107900,
+    "w": 2048,
+    "h": 2018,
+    "fmt": 3,
+    "complete_image_size": 12398592,
+    "streamed": true,
+    "payload": "resS:CAB-336ad9d45b0cd9332ce7058a26aa5e11.resS",
+    "payload_sha256": "949dda91150249b0f4106d01ab4c8fb730caafa6e540e98f344e6346dcb0ed5f"
+   },
+   "pc": {
+    "file": "dD6qS7IsjDpxBl1EoG4AgVzh2pZNPtL15NPbpP6WcVoPJqOs09eoS1zy2ktjeb6aassetmapops101.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops102",
+   "file": "4e2cbe402063be1ad3948a97636baaefassetmapops102.ab",
+   "layer": "Base",
+   "resName": "QFEfJZawV9j3582b56Mg43WbhoRONAXzK1xgJNcBcBjgUpmzXzdMtEdW69RYVqxassetmapops102",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS102_Y.png",
+   "hasCodes": [],
+   "fileHash": "67-47-7A-FD-14-3F-50-85-23-AF-DD-91-8F-01-B1-E1-D3-F2-1F-9B",
+   "size": 1687625,
+   "sizeOriginal": 1687625,
+   "sizeCompress": 1687625,
+   "oldFileHash": "DE-B3-A0-03-DB-D2-68-9A-98-1E-26-41-22-AB-92-71-42-8D-E1-C0",
+   "oldSize": 1686169,
+   "hashString": "4e2cbe402063be1ad3948a97636baaef",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS102_Y.png",
+     "resName": "OPS102_Y.png",
+     "abName": "asset_mapops102",
+     "prefabName": "",
+     "hashCode": 535282,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS102_N.png",
+     "resName": "OPS102_N.png",
+     "abName": "asset_mapops102",
+     "prefabName": "",
+     "hashCode": 590004,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS102_Y",
+    "pid": 4986591813813841629,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS102_Y",
+    "pid": 2431612305937196881,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-31a9f459f451eb055f56fdb1a32c2aff.resS",
+    "payload_sha256": "5feffc8d3b141d217518c5a3a54c7fafbee98c9fdf20efc7b1597b9e0f924ca6"
+   },
+   "pc": {
+    "file": "yy9m1jPncR7qsogIIuORtXEvlduJEicegLEccMnWD5K4cBPQKa9JZ2hCwNaIgassetmapops102.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops103",
+   "file": "57c5d689aa9026869dc5a964f779fb74assetmapops103.ab",
+   "layer": "Base",
+   "resName": "MTGUdqGmfwjLU1ODQCCZJFGzJRkYnRzW9LNP4kPmry7K5qDHMEuDS8S872dNVMassetmapops103",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS103_Y.png",
+   "hasCodes": [],
+   "fileHash": "73-DC-5A-25-9C-8F-78-49-39-A9-24-33-E2-DF-BD-E1-42-F7-F7-FD",
+   "size": 1867149,
+   "sizeOriginal": 1867149,
+   "sizeCompress": 1867149,
+   "oldFileHash": "C6-9D-EF-71-59-7D-AA-0F-2A-F8-21-9B-1B-CE-83-A0-CF-17-5E-67",
+   "oldSize": 1865142,
+   "hashString": "57c5d689aa9026869dc5a964f779fb74",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS103_Y.png",
+     "resName": "OPS103_Y.png",
+     "abName": "asset_mapops103",
+     "prefabName": "",
+     "hashCode": 535284,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS103_N.png",
+     "resName": "OPS103_N.png",
+     "abName": "asset_mapops103",
+     "prefabName": "",
+     "hashCode": 590005,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS103_Y",
+    "pid": 6362161766791184021,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS103_Y",
+    "pid": 2542194334972145279,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-126737c61872ec3836da1b8425da9920.resS",
+    "payload_sha256": "6e77a1a6e01598ce02991c8842155cf2e12133dd56da57fc153a682705f5fb3a"
+   },
+   "pc": {
+    "file": "QV6AhWYc7HeSVUyL2JPXrqcoyl8mLaAu8LOUUdStmRv6GuzHpLMzwIro4owncassetmapops103.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops104",
+   "file": "036e68b134064e27dfae9c50c1568455assetmapops104.ab",
+   "layer": "Base",
+   "resName": "gCfFrrcCx6ilJxrfakTdMylu2e5Zk4sLj0BJ9AP4NH95hAeoaZ8dKkSh4BLpOpZassetmapops104",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS104_Y.png",
+   "hasCodes": [],
+   "fileHash": "53-B3-7E-91-8F-30-F2-39-69-CF-14-C3-30-58-79-6D-E5-4E-9B-EB",
+   "size": 1781002,
+   "sizeOriginal": 1781002,
+   "sizeCompress": 1781002,
+   "oldFileHash": "C0-1C-DA-7A-ED-38-EC-87-2E-E6-2A-FF-14-DA-30-E9-A4-5C-05-02",
+   "oldSize": 1778749,
+   "hashString": "036e68b134064e27dfae9c50c1568455",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS104_Y.png",
+     "resName": "OPS104_Y.png",
+     "abName": "asset_mapops104",
+     "prefabName": "",
+     "hashCode": 535286,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS104_N.png",
+     "resName": "OPS104_N.png",
+     "abName": "asset_mapops104",
+     "prefabName": "",
+     "hashCode": 590006,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS104_Y",
+    "pid": -6073177419666068253,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS104_Y",
+    "pid": -5738191558193283695,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-7284cafe82e5755dabffcbccf28db342.resS",
+    "payload_sha256": "5b73bcfb8fa4ee2b01ace84be400e59dc5f49b5b940c92bca127aaace52ed077"
+   },
+   "pc": {
+    "file": "02HN6nRbYO0jgyZ7cC7cYSI37Y37udU7hv4aLpDikGB3n3vcMvY8tFkLu9MuIMassetmapops104.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops110",
+   "file": "1bc42559fd8f7dca0bd8cbb2ba6e5835assetmapops110.ab",
+   "layer": "Base",
+   "resName": "6oysoo9St3w4baYr5gkO8OohTgyOKCDGdIMLbjLQmZDvKvsVDJyVjeO4IhUKp1PAassetmapops110",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS110_Y.png",
+   "hasCodes": [],
+   "fileHash": "17-07-EB-11-AF-EF-29-FA-32-C4-8D-D4-98-61-88-8E-AC-F9-97-BD",
+   "size": 1865941,
+   "sizeOriginal": 1865941,
+   "sizeCompress": 1865941,
+   "oldFileHash": "44-CE-22-F2-80-59-94-8B-B3-5C-97-93-2E-4C-EA-56-9A-17-AA-E4",
+   "oldSize": 1863814,
+   "hashString": "1bc42559fd8f7dca0bd8cbb2ba6e5835",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS110_Y.png",
+     "resName": "OPS110_Y.png",
+     "abName": "asset_mapops110",
+     "prefabName": "",
+     "hashCode": 535290,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS110_N.png",
+     "resName": "OPS110_N.png",
+     "abName": "asset_mapops110",
+     "prefabName": "",
+     "hashCode": 590007,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS110_Y",
+    "pid": -195391453060074321,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS110_Y",
+    "pid": 6555298777076183312,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "7c86e1909686e9e2d9ae9d59a28f2baac41cbdf71a078948ac9e97e2522cbe49"
+   },
+   "pc": {
+    "file": "S9UZ9ie2MwxvZ3WXbZq30VGgvxP4B361ajmnNAsDKzVL5yQLoFtZDIMRjNubqzXassetmapops110.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops20",
+   "file": "a3b8537f51e8ff1686919130def5f24dassetmapops20.ab",
+   "layer": "Base",
+   "resName": "ccHdWpOuOZBM5B17jKwT6sCmGVk82E2NUr66Hjt15IKU4ArWkP8Uhkft2LlfEPassetmapops20",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS20_Y.png",
+   "hasCodes": [],
+   "fileHash": "C5-4C-49-EE-B4-34-C6-69-79-B4-24-B2-65-A4-20-99-49-09-73-9B",
+   "size": 474224,
+   "sizeOriginal": 474224,
+   "sizeCompress": 474224,
+   "oldFileHash": "DE-CE-61-46-CD-68-9E-AA-29-91-66-23-ED-09-B4-C9-95-4B-D9-C2",
+   "oldSize": 472764,
+   "hashString": "a3b8537f51e8ff1686919130def5f24d",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS20_Y.png",
+     "resName": "OPS20_Y.png",
+     "abName": "asset_mapops20",
+     "prefabName": "",
+     "hashCode": 535320,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS20_N.png",
+     "resName": "OPS20_N.png",
+     "abName": "asset_mapops20",
+     "prefabName": "",
+     "hashCode": 590008,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS20_Y",
+    "pid": 8419482640489884124,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS20_Y",
+    "pid": -1447640753097441653,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-9ac3e15504b7db2362ddb59c5d530c80.resS",
+    "payload_sha256": "79015b8ac56e498b0e2f8ffd4c898d842d02c2d50d7fd57ba12bb4b64b2d2830"
+   },
+   "pc": {
+    "file": "ZHQXhtKnhubixRsjUWJzTAVGOyxVz8lOY7Zl6Z7hgKrfdimno5VjfIyQyYvgccYassetmapops20.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops25",
+   "file": "67a03661a61f9aba663befdb08f1c873assetmapops25.ab",
+   "layer": "Base",
+   "resName": "9V7PHaJ0veWfdM7aQ3JmBF1r13ZjMXrsryTNmPfUhdVrZkMRkiqdFauFoDwassetmapops25",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS25_Y.png",
+   "hasCodes": [],
+   "fileHash": "EA-06-DB-6D-F6-1C-C3-C5-77-0B-3F-A1-BE-B1-55-7D-35-CA-F9-A5",
+   "size": 1327034,
+   "sizeOriginal": 1327034,
+   "sizeCompress": 1327034,
+   "oldFileHash": "E3-C3-89-01-E0-24-D1-7E-28-DA-EA-18-17-3F-29-EF-DB-CE-BB-9F",
+   "oldSize": 1325674,
+   "hashString": "67a03661a61f9aba663befdb08f1c873",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS25_Y.png",
+     "resName": "OPS25_Y.png",
+     "abName": "asset_mapops25",
+     "prefabName": "",
+     "hashCode": 535336,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS25_N.png",
+     "resName": "OPS25_N.png",
+     "abName": "asset_mapops25",
+     "prefabName": "",
+     "hashCode": 590009,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS25_Y",
+    "pid": -3235254925943317114,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS25_Y",
+    "pid": 8953699391593642302,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "c4a4ef3bc97f77157d73b1cb31a373d63b2457ac245cb02d4c4bc7c28ed8a91b"
+   },
+   "pc": {
+    "file": "41wT5gJJHWhPv4BsIsJwymQE00j28vUl9kUy6omB8ThHXFZR6nwrHp5uCHGCassetmapops25.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops301",
+   "file": "1e8b20c5cc73c7fd8b9e905a3f4fee9eassetmapops301.ab",
+   "layer": "Base",
+   "resName": "IzXmdx7KL3DK7ulunrztPgjOjV0MPwDfcUqas2z7UbZFty1voJb8TpcGzni4tivassetmapops301",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS301_Y.png",
+   "hasCodes": [],
+   "fileHash": "0E-2B-A6-BD-E9-74-92-5F-F4-81-A1-6B-E4-6A-35-F5-02-AB-B5-90",
+   "size": 1640208,
+   "sizeOriginal": 1640208,
+   "sizeCompress": 1640208,
+   "oldFileHash": "8A-98-BC-C6-C4-BF-BA-0C-33-57-E0-BE-10-2F-63-1C-60-F8-84-BD",
+   "oldSize": 1637987,
+   "hashString": "1e8b20c5cc73c7fd8b9e905a3f4fee9e",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS301_Y.png",
+     "resName": "OPS301_Y.png",
+     "abName": "asset_mapops301",
+     "prefabName": "",
+     "hashCode": 535346,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS301_N.png",
+     "resName": "OPS301_N.png",
+     "abName": "asset_mapops301",
+     "prefabName": "",
+     "hashCode": 590010,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS301_Y",
+    "pid": -4264901031100047154,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS301_Y",
+    "pid": -7769596271179505399,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "5241819312126c363cae7c46f6907d2a8fcdee8d5a88b7d61f878cb0a52a84fa"
+   },
+   "pc": {
+    "file": "Jc2OwXgNk4Qb8npnjkDSRVYxYTMf4ijv25Ohcj0th3sTY5HCKhuAoGvKsBxLghfassetmapops301.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops302",
+   "file": "73a1d63a099a00ca266afe25d6145796assetmapops302.ab",
+   "layer": "Base",
+   "resName": "ZbnYiYWBeaNBRf3ZFQOcepBIwrAztvgq3L8tuzCgJgzkfvOykUPPO96f0Lpassetmapops302",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS302_Y.png",
+   "hasCodes": [],
+   "fileHash": "9B-CF-6E-5E-84-88-B0-33-CD-DA-63-92-15-86-15-47-92-6C-71-0F",
+   "size": 1713988,
+   "sizeOriginal": 1713988,
+   "sizeCompress": 1713988,
+   "oldFileHash": "56-01-46-98-BD-07-B9-6C-29-66-47-B5-A2-A4-93-56-8A-7B-0B-7C",
+   "oldSize": 1712207,
+   "hashString": "73a1d63a099a00ca266afe25d6145796",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS302_Y.png",
+     "resName": "OPS302_Y.png",
+     "abName": "asset_mapops302",
+     "prefabName": "",
+     "hashCode": 535348,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS302_N.png",
+     "resName": "OPS302_N.png",
+     "abName": "asset_mapops302",
+     "prefabName": "",
+     "hashCode": 590011,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS302_Y",
+    "pid": 8129711596191374704,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS302_Y",
+    "pid": 3235308788044449003,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "a0573a7aa94e759b4c55136bb472d3c9a21519092da41d45f098bedbed4188f1"
+   },
+   "pc": {
+    "file": "mRtfaYp1PU9dFrDBVAqttiaJfPIiOcLcfbrh6VX4Z1AUyHhKHezH7FNei7fi1assetmapops302.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops303",
+   "file": "d62c81aa2084db8c9fb777c0dcb71a06assetmapops303.ab",
+   "layer": "Base",
+   "resName": "VmPjOGkjmcqQ73FtqkPBZxcZ7uoijwVcYfxtCWgji9ZPX4WkeCnEu7F6KZXMFKEDassetmapops303",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS303_Y.png",
+   "hasCodes": [],
+   "fileHash": "B8-63-73-51-CB-FA-92-43-24-23-CB-B9-63-BA-44-49-60-6E-A2-69",
+   "size": 1653476,
+   "sizeOriginal": 1653476,
+   "sizeCompress": 1653476,
+   "oldFileHash": "6F-01-01-72-2A-F7-47-3B-34-C5-DE-84-22-65-D9-26-40-03-68-D0",
+   "oldSize": 1651395,
+   "hashString": "d62c81aa2084db8c9fb777c0dcb71a06",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS303_Y.png",
+     "resName": "OPS303_Y.png",
+     "abName": "asset_mapops303",
+     "prefabName": "",
+     "hashCode": 535350,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS303_N.png",
+     "resName": "OPS303_N.png",
+     "abName": "asset_mapops303",
+     "prefabName": "",
+     "hashCode": 590012,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS303_Y",
+    "pid": -6333841424841469229,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS303_Y",
+    "pid": -5090992128183073711,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "76fa75bb0e191e1121f34eba2f20ec0230c37e810b2476810e4cdf3e8005bbff"
+   },
+   "pc": {
+    "file": "iiSADuhl0a1Gsn4HJh0tc1aXOzZ2v9zjuUouDDhBgb3466gA1qEn5EYsrQCN1AWNassetmapops303.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops304",
+   "file": "c28dc3d99febe984480ad4ecb8898bd1assetmapops304.ab",
+   "layer": "Base",
+   "resName": "WQ25yk6GOs7GdqQdIcIy9vwtrfxeMOqW6ILkwd9ppjZPfYbEGJZHOUXbaI5YYaEassetmapops304",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS304_Y.png",
+   "hasCodes": [],
+   "fileHash": "65-95-85-E5-88-7C-2E-C8-D3-BC-AC-F2-7E-82-1C-F9-85-80-82-4C",
+   "size": 1750688,
+   "sizeOriginal": 1750688,
+   "sizeCompress": 1750688,
+   "oldFileHash": "DE-93-53-A5-9B-8A-DD-D8-9D-25-12-75-4A-AF-37-67-02-B1-CD-F1",
+   "oldSize": 1748698,
+   "hashString": "c28dc3d99febe984480ad4ecb8898bd1",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS304_Y.png",
+     "resName": "OPS304_Y.png",
+     "abName": "asset_mapops304",
+     "prefabName": "",
+     "hashCode": 535352,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS304_N.png",
+     "resName": "OPS304_N.png",
+     "abName": "asset_mapops304",
+     "prefabName": "",
+     "hashCode": 590013,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS304_Y",
+    "pid": 1873236061445578478,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS304_Y",
+    "pid": 5445683553318414326,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "982a999e12c853291635e18a9eb262b25bb936b3908477823650bb9b066d1061"
+   },
+   "pc": {
+    "file": "4rEpcpoDYAj0lnUSB1Ne8SnRO7mZ54LLVzbgyVG1eLyZSOAERi9rkQebrwCLUassetmapops304.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops305",
+   "file": "07aefe0028dad26b89a6d16af364ab5aassetmapops305.ab",
+   "layer": "Base",
+   "resName": "J0IZXcjky82GObWzGUL60UbcvnnVja6XwzqDx8uvlWKp7boP6QbzV9TMfxyzW7assetmapops305",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS305_Y.png",
+   "hasCodes": [],
+   "fileHash": "B9-0F-1A-83-70-CA-56-0F-1E-B6-47-92-A9-7D-CB-55-23-EA-09-39",
+   "size": 662220,
+   "sizeOriginal": 662220,
+   "sizeCompress": 662220,
+   "oldFileHash": "27-CD-21-1D-C6-33-E8-8C-AE-86-BD-85-FC-07-A1-70-72-66-D6-60",
+   "oldSize": 662048,
+   "hashString": "07aefe0028dad26b89a6d16af364ab5a",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS305_Y.png",
+     "resName": "OPS305_Y.png",
+     "abName": "asset_mapops305",
+     "prefabName": "",
+     "hashCode": 535354,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS305_N.png",
+     "resName": "OPS305_N.png",
+     "abName": "asset_mapops305",
+     "prefabName": "",
+     "hashCode": 590014,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS305_Y",
+    "pid": 9039003315429751348,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS305_Y",
+    "pid": -1489159447890965457,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "227be2feb8bd165bbba30319291211b1538cbfbd94206b02eea8be4807372c7f"
+   },
+   "pc": {
+    "file": "VaZRgX1Y9iIvDwl1lp5sf962LecaNvFMceHj6qHfSNCYTn038BvnYPUDcyKJM4Vassetmapops305.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops310",
+   "file": "538c6977368d401204bbd2b19b3d1fa3assetmapops310.ab",
+   "layer": "Base",
+   "resName": "uUij9tODNJ5kcxpmuBd0odL25NaDCjmnaoMI34blfx6ndmcsKqYnqBJlTRyKiIcXassetmapops310",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS310_Y.png",
+   "hasCodes": [],
+   "fileHash": "EA-65-26-ED-7F-76-BE-7E-86-74-52-64-CA-47-26-6A-23-CB-E2-2C",
+   "size": 1428152,
+   "sizeOriginal": 1428152,
+   "sizeCompress": 1428152,
+   "oldFileHash": "90-0D-6E-6E-DF-76-B3-33-36-FC-50-4F-82-F3-D6-8E-92-7D-C7-7D",
+   "oldSize": 1426139,
+   "hashString": "538c6977368d401204bbd2b19b3d1fa3",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS310_Y.png",
+     "resName": "OPS310_Y.png",
+     "abName": "asset_mapops310",
+     "prefabName": "",
+     "hashCode": 535366,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS310_N.png",
+     "resName": "OPS310_N.png",
+     "abName": "asset_mapops310",
+     "prefabName": "",
+     "hashCode": 590015,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS310_Y",
+    "pid": -7185366546544549984,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS310_Y",
+    "pid": -5676894594643426243,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "93ccd886c5e5d4b5b36e5a1a4817fd2455d223ffa4360538a5d286338e4ac6ec"
+   },
+   "pc": {
+    "file": "B4n54tRgkYBj7ypBeG1WFYCZQDFbi1lfiDIs7Brkh8PkMC1o3SFkH93XiB9mL2assetmapops310.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops311",
+   "file": "6d8c526a903eb0b8c97b74277e309ce9assetmapops311.ab",
+   "layer": "Base",
+   "resName": "YqoEHQeW8WZDGQODI0uwK0tiwTyjkf2KrnjalZ8Fbx7HwP3oPbXGA4pkHgHdViassetmapops311",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS311_Y.png",
+   "hasCodes": [],
+   "fileHash": "EF-2E-84-CB-FB-D2-93-AD-DF-CA-68-D2-A5-23-5E-08-DC-2F-0D-8A",
+   "size": 1884579,
+   "sizeOriginal": 1884579,
+   "sizeCompress": 1884579,
+   "oldFileHash": "C7-2A-7E-24-4D-BF-8B-01-06-A9-9E-77-2B-2B-96-92-BE-5A-DE-C6",
+   "oldSize": 1882324,
+   "hashString": "6d8c526a903eb0b8c97b74277e309ce9",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS311_Y.png",
+     "resName": "OPS311_Y.png",
+     "abName": "asset_mapops311",
+     "prefabName": "",
+     "hashCode": 535368,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS311_N.png",
+     "resName": "OPS311_N.png",
+     "abName": "asset_mapops311",
+     "prefabName": "",
+     "hashCode": 590016,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS311_Y",
+    "pid": -5941621770438114625,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS311_Y",
+    "pid": -2928234572042343515,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "0584a6cea1b76a203821f7a3895ec1dabbc1a8dcbffe5bd7b8ceffc7e1623e11"
+   },
+   "pc": {
+    "file": "lLtC24KOGISzLAN7VPFxYcGHh8KlAHqZRUPapLWjDIlOBJht4d6jpfBQsxz3Oassetmapops311.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops312",
+   "file": "412e5fb53f193758628ab899e48c8600assetmapops312.ab",
+   "layer": "Base",
+   "resName": "BInU2ko8E6hwIH4uDYx18ADaozshCZVUXhv7wipepZUFc894dFakYLq8j8Lsassetmapops312",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS312_Y.png",
+   "hasCodes": [],
+   "fileHash": "77-E4-2F-46-42-86-B5-E5-D7-E0-70-C5-15-73-77-3D-91-3A-F9-FC",
+   "size": 1675118,
+   "sizeOriginal": 1675118,
+   "sizeCompress": 1675118,
+   "oldFileHash": "A4-26-7A-2A-1F-58-80-18-90-0C-76-B8-75-7A-5E-04-A9-6B-55-6B",
+   "oldSize": 1673478,
+   "hashString": "412e5fb53f193758628ab899e48c8600",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS312_Y.png",
+     "resName": "OPS312_Y.png",
+     "abName": "asset_mapops312",
+     "prefabName": "",
+     "hashCode": 535370,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS312_N.png",
+     "resName": "OPS312_N.png",
+     "abName": "asset_mapops312",
+     "prefabName": "",
+     "hashCode": 590017,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS312_Y",
+    "pid": 2795843531543179190,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS312_Y",
+    "pid": 9057777431898635908,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "dcb284934ba8093f5792a3640440cbc91418194761b2f462a5281884b12120d0"
+   },
+   "pc": {
+    "file": "qbzHyvHjuv1hokVzYIHTBSbRsDet7iEcp3Y0UROTEYGBZRRF5MHj1SomGsK2dYassetmapops312.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops313",
+   "file": "f661e253037e5aa475509f4d960298c7assetmapops313.ab",
+   "layer": "Base",
+   "resName": "BGKNayzPHu5cA1QmwJYxCnkkcMydTCQZxIu8iEloFZn9x2PktkKYlKODtUUassetmapops313",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS313_Y.png",
+   "hasCodes": [],
+   "fileHash": "2E-B6-AE-2B-82-ED-9F-03-EE-A7-C6-E9-05-35-9C-04-60-1C-2C-11",
+   "size": 1476562,
+   "sizeOriginal": 1476562,
+   "sizeCompress": 1476562,
+   "oldFileHash": "47-DB-A3-2D-21-2F-F2-C1-72-BE-B4-5B-08-AD-EC-29-6C-65-AA-D8",
+   "oldSize": 1475208,
+   "hashString": "f661e253037e5aa475509f4d960298c7",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS313_Y.png",
+     "resName": "OPS313_Y.png",
+     "abName": "asset_mapops313",
+     "prefabName": "",
+     "hashCode": 535372,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS313_N.png",
+     "resName": "OPS313_N.png",
+     "abName": "asset_mapops313",
+     "prefabName": "",
+     "hashCode": 590018,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS313_Y",
+    "pid": -7078134545544675334,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS313_Y",
+    "pid": -5975308157330054532,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "15817fcefa901ad06caf32e8e810834cf1474ed196993f255d7a73e751ea460e"
+   },
+   "pc": {
+    "file": "Oj70gOh1gN1HIwwySghnqMik6ChohOYir7EEMRi09vtfy9Dm4P1ptrQOZXSmsu9assetmapops313.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops314",
+   "file": "y7PzvynIPNEggLIbMMWeBdhYDtRKbbJQ9HALbBFobULeyQopIUHhQ1rpG8assetmapops314.ab",
+   "layer": "Add",
+   "resName": "1110eab787ca4ce5cfefd6e1e79f0967c000424easset_mapops314",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS314_Y.png",
+   "hasCodes": [],
+   "fileHash": "55-FB-76-06-55-64-67-96-14-F2-1D-BF-B6-02-FF-24-C7-08-33-C4",
+   "size": 1527296,
+   "sizeOriginal": 1527296,
+   "sizeCompress": 1527296,
+   "oldFileHash": "31-62-A1-FC-5C-BE-36-FC-34-10-47-16-3B-F5-F6-77-C0-31-95-39",
+   "oldSize": 1525997,
+   "hashString": "1110eab787ca4ce5cfefd6e1e79f0967c000424e",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS314_Y.png",
+     "resName": "OPS314_Y.png",
+     "abName": "asset_mapops314",
+     "prefabName": "",
+     "hashCode": 583737,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS314_N.png",
+     "resName": "OPS314_N.png",
+     "abName": "asset_mapops314",
+     "prefabName": "",
+     "hashCode": 590019,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS314_Y",
+    "pid": 529023593876855187,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS314_Y",
+    "pid": 3740677485338833999,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "83a721077290abf6b23ff8f27501f6c3dea45879a91048d691230bf99169c188"
+   },
+   "pc": {
+    "file": "y7PzvynIPNEggLIbMMWeBdhYDtRKbbJQ9HALbBFobULeyQopIUHhQ1rpG8assetmapops314.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops316",
+   "file": "N6kODs5tx2TQb1Nf79YEDK9mAWKpLITcPNfpRSTNBJuiMsbiErGr86vnwNzauassetmapops316.ab",
+   "layer": "Add",
+   "resName": "c38e1e02a9736f78aef1656896f3cf1169ba6ac0asset_mapops316",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS316_Y.png",
+   "hasCodes": [],
+   "fileHash": "84-7E-49-23-6C-80-C7-E6-E2-18-77-3C-31-33-73-0F-3B-94-EB-5C",
+   "size": 1159011,
+   "sizeOriginal": 1159011,
+   "sizeCompress": 1159011,
+   "oldFileHash": "BD-94-3E-76-35-57-14-ED-18-58-F9-41-E2-12-58-7C-C1-8E-D4-DE",
+   "oldSize": 1156300,
+   "hashString": "c38e1e02a9736f78aef1656896f3cf1169ba6ac0",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS316_Y.png",
+     "resName": "OPS316_Y.png",
+     "abName": "asset_mapops316",
+     "prefabName": "",
+     "hashCode": 582476,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS316_N.png",
+     "resName": "OPS316_N.png",
+     "abName": "asset_mapops316",
+     "prefabName": "",
+     "hashCode": 590020,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS316_Y",
+    "pid": 4953438108147832240,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS316_Y",
+    "pid": 8085277198663807559,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-25421e2d30c347c69d47295155a42061.resS",
+    "payload_sha256": "a8ca209765fd66ad5926658426654e94eae2a077de4482b4a0ea7e5da43884ea"
+   },
+   "pc": {
+    "file": "N6kODs5tx2TQb1Nf79YEDK9mAWKpLITcPNfpRSTNBJuiMsbiErGr86vnwNzauassetmapops316.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops317",
+   "file": "4wUkWPw2caCv2ds1yCN4n1lDAO5tt5gEklVjedyyU2mNBTQ0FSFafTTfRqnZNlgYassetmapops317.ab",
+   "layer": "Add",
+   "resName": "8d74009d53676af5533eef9c1046d5db58eb0299asset_mapops317",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS317_Y.png",
+   "hasCodes": [],
+   "fileHash": "AB-A6-D4-43-4E-7A-8F-4B-7B-AC-43-99-9E-BC-BD-C0-55-FA-E4-E6",
+   "size": 1395863,
+   "sizeOriginal": 1395863,
+   "sizeCompress": 1395863,
+   "oldFileHash": "58-D5-ED-CA-64-ED-03-67-EA-B4-9C-D4-FB-C0-05-CE-2F-65-92-6F",
+   "oldSize": 1393382,
+   "hashString": "8d74009d53676af5533eef9c1046d5db58eb0299",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS317_Y.png",
+     "resName": "OPS317_Y.png",
+     "abName": "asset_mapops317",
+     "prefabName": "",
+     "hashCode": 581856,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS317_N.png",
+     "resName": "OPS317_N.png",
+     "abName": "asset_mapops317",
+     "prefabName": "",
+     "hashCode": 590021,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS317_Y",
+    "pid": -8833264090732902846,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS317_Y",
+    "pid": 5913030666370432446,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-675623e829930ce9912faa9086b674a7.resS",
+    "payload_sha256": "f8030aadd8af76f1e35051f0507a2ecd8aabc89f8050e8532effc368cae5ba67"
+   },
+   "pc": {
+    "file": "4wUkWPw2caCv2ds1yCN4n1lDAO5tt5gEklVjedyyU2mNBTQ0FSFafTTfRqnZNlgYassetmapops317.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops32",
+   "file": "60d5f809cc7a858097d771bddbca6c08assetmapops32.ab",
+   "layer": "Base",
+   "resName": "fezDptAkj1tVMk95f4n2GuLZKQdEoKav3BTdrpSssYqFkpDOtqoa5ctlG498assetmapops32",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS32_Y.png",
+   "hasCodes": [],
+   "fileHash": "E8-18-71-30-4A-73-A3-C8-10-DF-46-D0-CA-CC-08-D0-BF-DB-44-F5",
+   "size": 1629144,
+   "sizeOriginal": 1629144,
+   "sizeCompress": 1629144,
+   "oldFileHash": "DD-4E-40-F3-E2-91-F8-EA-AB-D4-14-D1-3C-A0-CF-AF-6A-2F-3E-5C",
+   "oldSize": 1627351,
+   "hashString": "60d5f809cc7a858097d771bddbca6c08",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS32_Y.png",
+     "resName": "OPS32_Y.png",
+     "abName": "asset_mapops32",
+     "prefabName": "",
+     "hashCode": 535376,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS32_N.png",
+     "resName": "OPS32_N.png",
+     "abName": "asset_mapops32",
+     "prefabName": "",
+     "hashCode": 590022,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS32_Y",
+    "pid": -8024343336404534839,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS32_Y",
+    "pid": 8862289787884569067,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-752a599f8353f910baddc116a932c692.resS",
+    "payload_sha256": "2196327b49ccc3ce2a6d6a1cf2fd471cb7058055c8b8356ecd6e1a749a0b748d"
+   },
+   "pc": {
+    "file": "vZFzC7eq6w2B70IHYUePzP78XCTRKG3t5fJbNAno8ersVuge427Tr6LWTvpOassetmapops32.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops33",
+   "file": "21d59e373d44098726e47e592c3a8254assetmapops33.ab",
+   "layer": "Base",
+   "resName": "YEreQQel9sMxLg0VVjJlifF2SAE8xgK3Mzn3U1s0HbHHeXWQcmN7ivu8AkanPkmeassetmapops33",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS33_Y.png",
+   "hasCodes": [],
+   "fileHash": "9E-9F-7D-BC-33-99-C1-CE-0B-0E-4F-FB-0F-17-6F-EF-EE-1B-9E-0F",
+   "size": 1819755,
+   "sizeOriginal": 1819755,
+   "sizeCompress": 1819755,
+   "oldFileHash": "EB-78-19-CC-D5-55-A0-3F-8F-6D-2C-7D-6A-F6-93-00-DD-ED-68-90",
+   "oldSize": 1817788,
+   "hashString": "21d59e373d44098726e47e592c3a8254",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS33_Y.png",
+     "resName": "OPS33_Y.png",
+     "abName": "asset_mapops33",
+     "prefabName": "",
+     "hashCode": 535378,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS33_N.png",
+     "resName": "OPS33_N.png",
+     "abName": "asset_mapops33",
+     "prefabName": "",
+     "hashCode": 590023,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS33_Y",
+    "pid": -8551849439438592736,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS33_Y",
+    "pid": -8321557632728009528,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-480d4ad040bb4243ee611902b911310e.resS",
+    "payload_sha256": "4196477dc6237879f77b9628dd815b374b8d43bee7cd23e34980d8f8dc8a6d16"
+   },
+   "pc": {
+    "file": "WcSoukmQx85LyFfxV55Jhe5qbJ8VHFVBT6uXAGu6qLwmO56QhnJUDyydo4wCnDassetmapops33.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops34",
+   "file": "f3bd05ba544d9f7a71f9740b1bcafca8assetmapops34.ab",
+   "layer": "Base",
+   "resName": "3opBqcVod6ephpIo3T8jnsv7YhmYcmINWBzYzdAUlOi05YdXje2r15urXgVjSM4assetmapops34",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS34_Y.png",
+   "hasCodes": [],
+   "fileHash": "2D-A2-4C-85-2C-FD-B6-CB-DE-26-79-03-78-0E-39-98-12-91-95-0B",
+   "size": 608112,
+   "sizeOriginal": 608112,
+   "sizeCompress": 608112,
+   "oldFileHash": "79-FB-90-FB-1F-6A-55-C8-26-B2-74-B6-32-37-10-BE-4F-FE-7B-CC",
+   "oldSize": 607262,
+   "hashString": "f3bd05ba544d9f7a71f9740b1bcafca8",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS34_Y.png",
+     "resName": "OPS34_Y.png",
+     "abName": "asset_mapops34",
+     "prefabName": "",
+     "hashCode": 535380,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS34_N.png",
+     "resName": "OPS34_N.png",
+     "abName": "asset_mapops34",
+     "prefabName": "",
+     "hashCode": 590024,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS34_Y",
+    "pid": -3710366167059428932,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS34_Y",
+    "pid": 4343464656335231325,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "f2879d37c71d66204e8e736c67926186a4322489b15ead4d3f91f96e3afe4401"
+   },
+   "pc": {
+    "file": "PoyQ8Sr4AibkfAtco8fF6Cylh6KqfV0q9gJ5jH2WvgDxyru7WgijxfbJWLjNVfXqassetmapops34.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops36",
+   "file": "b577431633d46e14a17faa95f8b39030assetmapops36.ab",
+   "layer": "Base",
+   "resName": "c1iPSwXFgTHBD5TUTst60kGFldKVJNe6Fd2s8ywWYSodis3uQIwGnEcRLE0Ierassetmapops36",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS36_Y.png",
+   "hasCodes": [],
+   "fileHash": "BA-3E-E8-41-C2-60-D5-37-EC-D1-48-B1-1E-69-C2-30-A1-9B-D5-A5",
+   "size": 411246,
+   "sizeOriginal": 411246,
+   "sizeCompress": 411246,
+   "oldFileHash": "CF-76-66-4B-CF-9E-17-8D-97-1A-A9-C8-2C-F6-EF-D6-EF-C9-21-51",
+   "oldSize": 409510,
+   "hashString": "b577431633d46e14a17faa95f8b39030",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS36_Y.png",
+     "resName": "OPS36_Y.png",
+     "abName": "asset_mapops36",
+     "prefabName": "",
+     "hashCode": 535384,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS36_N.png",
+     "resName": "OPS36_N.png",
+     "abName": "asset_mapops36",
+     "prefabName": "",
+     "hashCode": 590025,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS36_Y",
+    "pid": -5797074749606553699,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS36_Y",
+    "pid": 8149332922876807062,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "f01d1d9974c741f60a099cdf00e6c3c59b46cbc193e4d25b0817377ce8293a95"
+   },
+   "pc": {
+    "file": "sdiCbD5XtRwzR4Smtivpt1v7myhOFsQV4njQJdqaGJfg7ItYVJwYsqn35qYscassetmapops36.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops37",
+   "file": "a864a87492b505e505b4d251d2b5281aassetmapops37.ab",
+   "layer": "Base",
+   "resName": "OdaeYExsFDXkhMT5tYh99JCatsqxxJ5wY7XW5GTvZVt0GgYLoXVHBdyZyVRg2Wassetmapops37",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS37_Y.png",
+   "hasCodes": [],
+   "fileHash": "58-CA-4C-58-95-48-AD-6D-35-7A-B7-86-9F-3E-CC-A3-23-75-59-FE",
+   "size": 1818918,
+   "sizeOriginal": 1818918,
+   "sizeCompress": 1818918,
+   "oldFileHash": "31-32-F3-6D-E7-08-2D-DA-17-2D-52-BE-CB-3C-4E-27-1F-8D-11-88",
+   "oldSize": 1817207,
+   "hashString": "a864a87492b505e505b4d251d2b5281a",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS37_Y.png",
+     "resName": "OPS37_Y.png",
+     "abName": "asset_mapops37",
+     "prefabName": "",
+     "hashCode": 535386,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS37_N.png",
+     "resName": "OPS37_N.png",
+     "abName": "asset_mapops37",
+     "prefabName": "",
+     "hashCode": 590026,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS37_Y",
+    "pid": 6447281690347870604,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS37_Y",
+    "pid": -5914162064662057747,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "38e76eb7f09e034a225e3d420b4a3a03edbf225e14444e2625d06d8767a7033d"
+   },
+   "pc": {
+    "file": "aCACvi4GXZxFd7HvH44LI9hBad2kjZsHFxllv72GWx9HvVKM4PsEAidFCo21NZassetmapops37.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops38",
+   "file": "38431b582783114be380567eb29e8244assetmapops38.ab",
+   "layer": "Base",
+   "resName": "RM8DM4vGyVGdIuwmcOZmH5KwjfCgO1AeVgJter39ouGWwAt3QdxeeuDopOspoATassetmapops38",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS38_Y.png",
+   "hasCodes": [],
+   "fileHash": "B0-99-20-73-BB-21-A0-BC-FA-8F-E0-A1-61-BF-E4-28-FD-0D-B8-69",
+   "size": 1794876,
+   "sizeOriginal": 1794876,
+   "sizeCompress": 1794876,
+   "oldFileHash": "EB-5F-B6-7B-CE-74-40-3D-19-32-C0-3A-15-A3-3A-37-E4-EE-90-3C",
+   "oldSize": 1793224,
+   "hashString": "38431b582783114be380567eb29e8244",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS38_Y.png",
+     "resName": "OPS38_Y.png",
+     "abName": "asset_mapops38",
+     "prefabName": "",
+     "hashCode": 535388,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS38_N.png",
+     "resName": "OPS38_N.png",
+     "abName": "asset_mapops38",
+     "prefabName": "",
+     "hashCode": 590027,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS38_Y",
+    "pid": -1827166602014694391,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS38_Y",
+    "pid": -2254671566892916243,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "ee1d080239f6c9b0aa900bc7912fa15b1912dbacb622387f6699828346a8bdf8"
+   },
+   "pc": {
+    "file": "4ujVCjrFcDN8USSYt8RNWxMmyX42VmscynmdUZ3m5yjzIDqKj2OZ9v8nw6fRXiassetmapops38.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops39",
+   "file": "6e058d029ed5ef32144e8f0ace237a0eassetmapops39.ab",
+   "layer": "Base",
+   "resName": "xOoDrbSHDyN5MlqCYrBfkbJ00j9oTV1ANdDidPav04Jwufp69wJK1i4pB7mQdRassetmapops39",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS39_Y.png",
+   "hasCodes": [],
+   "fileHash": "17-EE-8E-04-60-0C-36-7B-6D-EE-B4-28-F7-B0-65-A4-4D-10-89-98",
+   "size": 1580035,
+   "sizeOriginal": 1580035,
+   "sizeCompress": 1580035,
+   "oldFileHash": "85-F9-C6-7E-53-91-40-C3-19-86-1C-DC-69-4F-FE-42-B0-7E-19-4B",
+   "oldSize": 1578159,
+   "hashString": "6e058d029ed5ef32144e8f0ace237a0e",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS39_Y.png",
+     "resName": "OPS39_Y.png",
+     "abName": "asset_mapops39",
+     "prefabName": "",
+     "hashCode": 535390,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS39_N.png",
+     "resName": "OPS39_N.png",
+     "abName": "asset_mapops39",
+     "prefabName": "",
+     "hashCode": 590028,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS39_Y",
+    "pid": 9005258989167463929,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS39_Y",
+    "pid": 6795149821255910330,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "e978348f0a75e0319832b54950f43168535f0c1563e8d3c417dc80973cf304dd"
+   },
+   "pc": {
+    "file": "dPYXhd7GxAUKNhy0Frf8Q6MA0DrXnAOu5pfA2QeBEt8DViY7LCxfRDhLDa1BZassetmapops39.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops40",
+   "file": "4fc5c6437a96e3d18d3d5912e5345bdbassetmapops40.ab",
+   "layer": "Base",
+   "resName": "WKJWNhnCSq0vTbYugE5igK3nnhi6q2PTtfs2T9ybNIVNrEqKsnFGcfzadW98CKvassetmapops40",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS40_Y.png",
+   "hasCodes": [],
+   "fileHash": "8A-65-64-05-F6-0F-E6-C0-2F-FD-41-AD-1D-87-07-6D-5D-8A-BF-96",
+   "size": 383741,
+   "sizeOriginal": 383741,
+   "sizeCompress": 383741,
+   "oldFileHash": "C4-60-8A-F5-A0-28-37-FC-39-F0-40-C9-4A-41-9C-2E-F0-17-AF-AB",
+   "oldSize": 383006,
+   "hashString": "4fc5c6437a96e3d18d3d5912e5345bdb",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS40_Y.png",
+     "resName": "OPS40_Y.png",
+     "abName": "asset_mapops40",
+     "prefabName": "",
+     "hashCode": 535394,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS40_N.png",
+     "resName": "OPS40_N.png",
+     "abName": "asset_mapops40",
+     "prefabName": "",
+     "hashCode": 590029,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS40_Y",
+    "pid": 7912508361049897554,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS40_Y",
+    "pid": 4405047258949275475,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "8b655396c4c67c0206afff605211484b1e49dd8088e6f9e48a94d760ff42b9f4"
+   },
+   "pc": {
+    "file": "fEyeu9aDC71DbiPMoST9jGXgqe8wo0aheP2nZ2ZjbWXaCTTxX3GpOffX7A3bH56assetmapops40.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops41",
+   "file": "b207648e1ab7e9afdc4069ddaafa4d9aassetmapops41.ab",
+   "layer": "Base",
+   "resName": "wK8vP3h84kRSkxIswcKQAdGQdTM51TazCm9O6I2a2P45ukWa7meomTIoUxJszucassetmapops41",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS41_Y.png",
+   "hasCodes": [],
+   "fileHash": "EB-CF-AF-CD-FC-E1-27-B8-3B-B1-01-F4-B1-13-E0-41-C9-78-F6-58",
+   "size": 1910673,
+   "sizeOriginal": 1910673,
+   "sizeCompress": 1910673,
+   "oldFileHash": "8E-5D-BC-91-B5-47-21-58-60-F4-46-9E-80-A4-E3-7D-D4-96-53-1B",
+   "oldSize": 1908582,
+   "hashString": "b207648e1ab7e9afdc4069ddaafa4d9a",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS41_Y.png",
+     "resName": "OPS41_Y.png",
+     "abName": "asset_mapops41",
+     "prefabName": "",
+     "hashCode": 535396,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS41_N.png",
+     "resName": "OPS41_N.png",
+     "abName": "asset_mapops41",
+     "prefabName": "",
+     "hashCode": 590030,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS41_Y",
+    "pid": 3195784764878488408,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS41_Y",
+    "pid": -4991286060357403829,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "d41687035ece8771d6097da02cdc899de559919988a07be8e41d19d68cf255e1"
+   },
+   "pc": {
+    "file": "2NRhvuM3YZoc2xXI1rb2rVO7ORyxXttAaGvcCW52V9fRsDz6IzOVt8ZHHDYfVYassetmapops41.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops50",
+   "file": "180d4f802626294c36763fe84e17e6b0assetmapops50.ab",
+   "layer": "Base",
+   "resName": "696gk58IyEMTyOAyhdFNgdjPqwgosY38VuSkRJntbhFQpApCZ2CJB8u3sPi6CLassetmapops50",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS50_Y.png",
+   "hasCodes": [],
+   "fileHash": "09-C9-81-BD-01-BF-36-3D-90-AE-D4-D1-3F-88-0C-97-06-7D-7F-5A",
+   "size": 1389043,
+   "sizeOriginal": 1389043,
+   "sizeCompress": 1389043,
+   "oldFileHash": "A8-BC-B0-A4-72-08-32-B9-A1-DB-B3-13-2C-AC-38-40-00-FA-D3-C3",
+   "oldSize": 1387935,
+   "hashString": "180d4f802626294c36763fe84e17e6b0",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS50_Y.png",
+     "resName": "OPS50_Y.png",
+     "abName": "asset_mapops50",
+     "prefabName": "",
+     "hashCode": 535416,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS50_N.png",
+     "resName": "OPS50_N.png",
+     "abName": "asset_mapops50",
+     "prefabName": "",
+     "hashCode": 590031,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS50_Y",
+    "pid": 8989555803169255491,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS50_Y",
+    "pid": -6448580237068614784,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-cb5c58b05000efd26cfb97a2c072b7d7.resS",
+    "payload_sha256": "ccc5b89f0b24db3140430cdd4a3dfe8fc1865e13bffa277c04183acb4f7db5ef"
+   },
+   "pc": {
+    "file": "eJBOSiDcQ5Md8TZP8d2WVnWqbhGScuuQWGzjajfWUHTE7gR5kXEf8RnztBcEMDMassetmapops50.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops53",
+   "file": "0744350323aefbd1e2e87231657f1e5dassetmapops53.ab",
+   "layer": "Base",
+   "resName": "Z9S70r2Slc1Y1iocdxgPEIzHjfoTZAImyD1liJUdeyyqUzZBNcSH7wKtoDYRWassetmapops53",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS53_Y.png",
+   "hasCodes": [],
+   "fileHash": "D4-E1-68-82-D0-49-D5-7F-D2-5E-47-8B-76-2F-25-D1-09-CA-06-6C",
+   "size": 1269531,
+   "sizeOriginal": 1269531,
+   "sizeCompress": 1269531,
+   "oldFileHash": "D3-49-9E-06-43-8A-16-E9-55-39-CC-0B-7D-DA-46-80-6B-B7-20-F7",
+   "oldSize": 1268698,
+   "hashString": "0744350323aefbd1e2e87231657f1e5d",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS53_Y.png",
+     "resName": "OPS53_Y.png",
+     "abName": "asset_mapops53",
+     "prefabName": "",
+     "hashCode": 535422,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS53_N.png",
+     "resName": "OPS53_N.png",
+     "abName": "asset_mapops53",
+     "prefabName": "",
+     "hashCode": 590032,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS53_Y",
+    "pid": -5448673708480622403,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS53_Y",
+    "pid": 8886997666443041310,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "80c6fbe4e4e77fb3b72391c124f1f9a8045c8e52776e96aecafd97578ff616d1"
+   },
+   "pc": {
+    "file": "WBT6i35qMr5nG5L86wWugnxRpPvwgsHMu9Bn460KY35KSWjpGW9rAEMQGQrLpLassetmapops53.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops54",
+   "file": "e3053be5c8bc6e3dbe0c308b42f7a799assetmapops54.ab",
+   "layer": "Base",
+   "resName": "NleZsXNRgLCMs5AmECpnL6tEhsmEK642RYYLThiGpym4w7Z0v3QQ34VstBWdkzKassetmapops54",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS54_Y.png",
+   "hasCodes": [],
+   "fileHash": "AA-31-BD-52-14-58-C2-29-26-C6-5E-BA-D8-33-8B-73-BA-AE-79-EB",
+   "size": 764081,
+   "sizeOriginal": 764081,
+   "sizeCompress": 764081,
+   "oldFileHash": "12-B7-BE-D8-32-C0-5C-FF-4E-98-1F-BB-00-6E-D9-73-04-3C-D9-5C",
+   "oldSize": 763744,
+   "hashString": "e3053be5c8bc6e3dbe0c308b42f7a799",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS54_Y.png",
+     "resName": "OPS54_Y.png",
+     "abName": "asset_mapops54",
+     "prefabName": "",
+     "hashCode": 535424,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS54_N.png",
+     "resName": "OPS54_N.png",
+     "abName": "asset_mapops54",
+     "prefabName": "",
+     "hashCode": 590033,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS54_Y",
+    "pid": -6891848358069095986,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS54_Y",
+    "pid": -4441971287389799878,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "278b16581f6d582b64044f17e72e87b20a3a1e373962b3dc9afdfc763f68f228"
+   },
+   "pc": {
+    "file": "S9Kzw9uyEZkjtDEIsycsDiYC7zyII0gvGkMcftjtQmECAwTKbCa6P0eRKQNtmCAassetmapops54.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops57",
+   "file": "902ad17082ec738132ae212405fd0e89assetmapops57.ab",
+   "layer": "Base",
+   "resName": "f5IzX1cmZvkzOp81IHMYTjCugljqVsyRlBWQJUUCUywSOHzxz6dBHAEVFxVzibIassetmapops57",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS57_Y.png",
+   "hasCodes": [],
+   "fileHash": "7F-A7-B3-E4-69-AD-F9-59-CD-89-43-64-51-73-22-15-3D-E9-49-F6",
+   "size": 1312182,
+   "sizeOriginal": 1312182,
+   "sizeCompress": 1312182,
+   "oldFileHash": "BE-11-A6-60-7A-53-26-C2-02-2E-08-79-01-6E-65-46-C4-EE-B8-6A",
+   "oldSize": 1310617,
+   "hashString": "902ad17082ec738132ae212405fd0e89",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS57_Y.png",
+     "resName": "OPS57_Y.png",
+     "abName": "asset_mapops57",
+     "prefabName": "",
+     "hashCode": 535430,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS57_N.png",
+     "resName": "OPS57_N.png",
+     "abName": "asset_mapops57",
+     "prefabName": "",
+     "hashCode": 590034,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS57_Y",
+    "pid": 387489368687206964,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS57_Y",
+    "pid": 7544399756062568876,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "b9610c9c2c6848545880e981ebbfe46cc2211bcc14c461ef27fe40ffc4cb60b7"
+   },
+   "pc": {
+    "file": "YPwCoObOzH6HyNS5OlJ5zn2JZnWy9Zy8RVo1UJhcDhtwZrlwSh70reLKUjx4ilQassetmapops57.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops58",
+   "file": "68e9e296bef28f7df782689980d2b892assetmapops58.ab",
+   "layer": "Base",
+   "resName": "I4fmJaVYVo1UxfLyzy7WVIZM7YbXXm9mCtfmapAa3MBJrDX2kmv7azYsRDKSbZ6assetmapops58",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS58_Y.png",
+   "hasCodes": [],
+   "fileHash": "C4-E4-57-AC-18-6F-A4-FA-37-D2-D5-19-96-26-84-0E-70-AE-EF-20",
+   "size": 1397889,
+   "sizeOriginal": 1397889,
+   "sizeCompress": 1397889,
+   "oldFileHash": "CB-6E-14-AF-EB-B8-C7-31-86-17-E3-9B-10-E2-47-4B-CA-61-17-28",
+   "oldSize": 1396645,
+   "hashString": "68e9e296bef28f7df782689980d2b892",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS58_Y.png",
+     "resName": "OPS58_Y.png",
+     "abName": "asset_mapops58",
+     "prefabName": "",
+     "hashCode": 535432,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS58_N.png",
+     "resName": "OPS58_N.png",
+     "abName": "asset_mapops58",
+     "prefabName": "",
+     "hashCode": 590035,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS58_Y",
+    "pid": -8546234965573608082,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS58_Y",
+    "pid": 1515122257845933029,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "7a68ead95d22aa7d048b9d3544f6a8b5231f0e9f5acd804d887dae54acce100d"
+   },
+   "pc": {
+    "file": "l0rOzRgFkVKhjdNLaqFmTH8N94ylNlDcKIbfZ056WTRdSfqRMew4DLsKvddM1assetmapops58.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops59",
+   "file": "3ae2cd8e197caf6cc735d0c65c3d5abdassetmapops59.ab",
+   "layer": "Base",
+   "resName": "jHqqcl8L1qQYENEkd58XftUO9afTVUP67D6qg9d88zhUPJTcZ2Y6ESxKBltpOcpassetmapops59",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS59_Y.png",
+   "hasCodes": [],
+   "fileHash": "F9-3B-B3-6C-E6-A8-6B-A4-3B-99-3E-C0-E6-D7-81-51-1A-34-B3-3D",
+   "size": 1412101,
+   "sizeOriginal": 1412101,
+   "sizeCompress": 1412101,
+   "oldFileHash": "FB-08-2D-96-35-11-BC-6D-2A-43-13-63-F5-01-07-FC-76-52-12-30",
+   "oldSize": 1410366,
+   "hashString": "3ae2cd8e197caf6cc735d0c65c3d5abd",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS59_Y.png",
+     "resName": "OPS59_Y.png",
+     "abName": "asset_mapops59",
+     "prefabName": "",
+     "hashCode": 535434,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS59_N.png",
+     "resName": "OPS59_N.png",
+     "abName": "asset_mapops59",
+     "prefabName": "",
+     "hashCode": 590036,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS59_Y",
+    "pid": 6239682769792433385,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS59_Y",
+    "pid": -6050757635481789083,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "ad493b2b24964e5a174f68eb4976c25940380d8a3b3be4aad128408f9ccaa8c9"
+   },
+   "pc": {
+    "file": "WWp0B7wM5Zrl4JsSXImNrcWW8SU7CbRzrTWj0P1x7FnZiQCOiE13d67hCXSSanGEassetmapops59.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops60",
+   "file": "f2c75f7b24737da55c27db735b80b3a5assetmapops60.ab",
+   "layer": "Base",
+   "resName": "ddL8Gcimm1F2JXNUDm9G7NcSUGJaJ4zgifP10unyOlb3bAyZxdck3ZsNiuWqLassetmapops60",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS60_Y.png",
+   "hasCodes": [],
+   "fileHash": "6F-89-B3-93-79-66-44-14-30-51-DE-49-1F-1E-9E-E0-F1-F7-26-AB",
+   "size": 1197179,
+   "sizeOriginal": 1197179,
+   "sizeCompress": 1197179,
+   "oldFileHash": "D5-66-47-4A-7A-AB-CF-65-B3-99-E5-97-A4-37-60-EB-D6-EB-DE-50",
+   "oldSize": 1196381,
+   "hashString": "f2c75f7b24737da55c27db735b80b3a5",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS60_Y.png",
+     "resName": "OPS60_Y.png",
+     "abName": "asset_mapops60",
+     "prefabName": "",
+     "hashCode": 535438,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS60_N.png",
+     "resName": "OPS60_N.png",
+     "abName": "asset_mapops60",
+     "prefabName": "",
+     "hashCode": 590037,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS60_Y",
+    "pid": 6836824563541429490,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS60_Y",
+    "pid": -3224804341673641040,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "330cb45c362f59f10713aba430969fc63f9699258f9ffb23595c8ddd36b13f06"
+   },
+   "pc": {
+    "file": "I0lL6paSQm3esX8Akv76F74nqoNjetxC0trPzztoInJeQW6wnvCTXYoeZ7WxmR9assetmapops60.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops61",
+   "file": "2b695c9fd73cecbdea6b016b1084a9a3assetmapops61.ab",
+   "layer": "Base",
+   "resName": "TU6a9ZbTSdBzxSp2IQ5E2RxGBmy5eu4VJr5AMlHbda4VJQeCpZUDEJHtA0AEuiassetmapops61",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS61_Y.png",
+   "hasCodes": [],
+   "fileHash": "D8-B5-F2-BB-BF-46-FC-33-27-86-53-F3-77-D3-A3-99-34-87-92-22",
+   "size": 1379204,
+   "sizeOriginal": 1379204,
+   "sizeCompress": 1379204,
+   "oldFileHash": "1F-DD-0C-B7-33-68-C0-C4-5A-CE-B5-AA-45-48-83-29-B3-7E-63-45",
+   "oldSize": 1377818,
+   "hashString": "2b695c9fd73cecbdea6b016b1084a9a3",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS61_Y.png",
+     "resName": "OPS61_Y.png",
+     "abName": "asset_mapops61",
+     "prefabName": "",
+     "hashCode": 535440,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS61_N.png",
+     "resName": "OPS61_N.png",
+     "abName": "asset_mapops61",
+     "prefabName": "",
+     "hashCode": 590038,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS61_Y",
+    "pid": 815266397297351573,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS61_Y",
+    "pid": -5775222131703521972,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "7c4382b518f10ce6089809c57527471dccb24102a5c07b04c9ae50f53a78a414"
+   },
+   "pc": {
+    "file": "bHCI7w4d7rDoLVL6xj3pBXh3DD882ynYAxj67jEY0gh0HBBECeqTCm6uXu7assetmapops61.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops70",
+   "file": "8db0e2b77976ee3f7326117b92159f12assetmapops70.ab",
+   "layer": "Base",
+   "resName": "ufadymzxIyi2rmve7PShZvLvIUXbQxnJkVZvkMsPuBs4reeoqzN042tcwJxDXKyassetmapops70",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS70_Y.png",
+   "hasCodes": [],
+   "fileHash": "41-F5-B7-F8-14-0D-D8-67-B8-81-40-2F-A9-2B-5B-EE-65-9B-B0-9B",
+   "size": 1266502,
+   "sizeOriginal": 1266502,
+   "sizeCompress": 1266502,
+   "oldFileHash": "0F-2A-76-DA-79-AA-46-F6-F5-06-1C-24-C2-46-AC-6D-25-CF-42-31",
+   "oldSize": 1265435,
+   "hashString": "8db0e2b77976ee3f7326117b92159f12",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS70_Y.png",
+     "resName": "OPS70_Y.png",
+     "abName": "asset_mapops70",
+     "prefabName": "",
+     "hashCode": 535460,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS70_N.png",
+     "resName": "OPS70_N.png",
+     "abName": "asset_mapops70",
+     "prefabName": "",
+     "hashCode": 590039,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS70_Y",
+    "pid": -2241757332845189362,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS70_Y",
+    "pid": 7553320063936253142,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "82e2bb3d81f608132020f13aa12eb5172026a8709a90213e84bcf85de7c26780"
+   },
+   "pc": {
+    "file": "Arykk5P0yq80oPtVYwuX0C6hTYHoD36CqbMy1kCwIVcwazyMfEgINlS2HwFcpassetmapops70.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops73",
+   "file": "66640996691742ee15967514cdd5d5e4assetmapops73.ab",
+   "layer": "Base",
+   "resName": "FzKm6K0T3C5KR3vllHpWGDivPmqRKmZcC4pDzDsM2rvVJZEVAxI8n62gUn4cQCHassetmapops73",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS73_Y.png",
+   "hasCodes": [],
+   "fileHash": "16-5D-AC-6D-4D-53-7C-1E-A7-1D-56-FD-8A-B4-5E-26-47-97-E2-E2",
+   "size": 1877403,
+   "sizeOriginal": 1877403,
+   "sizeCompress": 1877403,
+   "oldFileHash": "24-53-79-B5-4D-4F-D0-23-A7-35-F0-4C-20-16-E0-CC-D7-65-08-3A",
+   "oldSize": 1875494,
+   "hashString": "66640996691742ee15967514cdd5d5e4",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS73_Y.png",
+     "resName": "OPS73_Y.png",
+     "abName": "asset_mapops73",
+     "prefabName": "",
+     "hashCode": 535466,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS73_N.png",
+     "resName": "OPS73_N.png",
+     "abName": "asset_mapops73",
+     "prefabName": "",
+     "hashCode": 590040,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS73_Y",
+    "pid": 8418113242593761693,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS73_Y",
+    "pid": 6190254412608973457,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-d4c0d72f647ea254a34c4898e09b945e.resS",
+    "payload_sha256": "79b5401bebc247136f4c28e11d3f11c47a7faf6b9f8e374ef9068fcbb6440ac0"
+   },
+   "pc": {
+    "file": "TdYvX2UOySLNLdiW9QqT7nYqeYEoZN80G8qAtIDQAxSkEdvElc94UeEPlMvrOkrassetmapops73.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops74",
+   "file": "751e88f28d1c431e7e323fdbef1e8d7eassetmapops74.ab",
+   "layer": "Base",
+   "resName": "SEFOoiUPKVkOqmFg95em7HaLwahW3uykCZtlfqKwEby3emmJXWwT51s97Zgcrnassetmapops74",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS74_Y.png",
+   "hasCodes": [],
+   "fileHash": "2E-55-F0-B8-05-10-05-A5-06-E2-02-1E-07-A8-13-8A-42-BC-C8-AD",
+   "size": 1693924,
+   "sizeOriginal": 1693924,
+   "sizeCompress": 1693924,
+   "oldFileHash": "46-37-31-48-C4-CE-F8-86-63-7A-00-F6-0F-99-70-7A-44-9D-39-5D",
+   "oldSize": 1691918,
+   "hashString": "751e88f28d1c431e7e323fdbef1e8d7e",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS74_Y.png",
+     "resName": "OPS74_Y.png",
+     "abName": "asset_mapops74",
+     "prefabName": "",
+     "hashCode": 535468,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS74_N.png",
+     "resName": "OPS74_N.png",
+     "abName": "asset_mapops74",
+     "prefabName": "",
+     "hashCode": 590041,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS74_Y",
+    "pid": 109888586056846150,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS74_Y",
+    "pid": -3551990415553017085,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-22fde2abd735163f4d4d564d88a1e0a0.resS",
+    "payload_sha256": "33c7c00586df013183b77469381ebb9e30bc6ae0efb6e4517ded8c81bc4dfd89"
+   },
+   "pc": {
+    "file": "V2rkPRl8e2yQLypcVWQsiQairdFTnj9WJupuPIl0vdVgKh4kwuRyZeFdmgUfyassetmapops74.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops75",
+   "file": "e0d744770240ea90fa3d1c612182b0b5assetmapops75.ab",
+   "layer": "Base",
+   "resName": "BOoujqcFvGkjvyIgzXbODMNeVIwmKxKtwqRiYsbP6s9UN3zT0hxcx1Xand55KITassetmapops75",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS75_Y.png",
+   "hasCodes": [],
+   "fileHash": "C9-71-95-31-6B-B5-23-3C-CC-12-51-80-58-5B-9E-72-9B-83-F0-25",
+   "size": 1669935,
+   "sizeOriginal": 1669935,
+   "sizeCompress": 1669935,
+   "oldFileHash": "06-22-A2-7C-B8-FC-A4-30-A1-92-4E-CD-61-82-46-CE-CE-61-29-0F",
+   "oldSize": 1667736,
+   "hashString": "e0d744770240ea90fa3d1c612182b0b5",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS75_Y.png",
+     "resName": "OPS75_Y.png",
+     "abName": "asset_mapops75",
+     "prefabName": "",
+     "hashCode": 535470,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS75_N.png",
+     "resName": "OPS75_N.png",
+     "abName": "asset_mapops75",
+     "prefabName": "",
+     "hashCode": 590042,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS75_Y",
+    "pid": -7487713264597845570,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS75_Y",
+    "pid": -3117712311300847831,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-3c08429b4c737866b1b1045c01b3eb9b.resS",
+    "payload_sha256": "bc8bb1467bb8a47853e17e12d9821966d68a80ff3cd4e232ed4f1d7640769bd8"
+   },
+   "pc": {
+    "file": "6bxKDk3kuglC2mD2lfeR7N4v4H3grR4AubchAf7nRAN8RXjQzdHDHMNTL7D76boassetmapops75.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops76",
+   "file": "3960f4d301eb49e9490b5f4e9cb7696cassetmapops76.ab",
+   "layer": "Base",
+   "resName": "qp7dcACQl1prJ42OdLI7THqBHB7FGPWlkUDUicZcXnXeKGVykeB3fRhV6612Cyassetmapops76",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS76_Y.png",
+   "hasCodes": [],
+   "fileHash": "9B-74-B2-21-10-95-F5-0B-06-BC-6D-77-DA-1E-8E-55-93-10-3A-F8",
+   "size": 1846580,
+   "sizeOriginal": 1846580,
+   "sizeCompress": 1846580,
+   "oldFileHash": "72-68-14-03-D3-F2-55-D4-A2-06-8D-DD-FD-1A-2A-5D-D6-40-69-B9",
+   "oldSize": 1844461,
+   "hashString": "3960f4d301eb49e9490b5f4e9cb7696c",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS76_Y.png",
+     "resName": "OPS76_Y.png",
+     "abName": "asset_mapops76",
+     "prefabName": "",
+     "hashCode": 535472,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS76_N.png",
+     "resName": "OPS76_N.png",
+     "abName": "asset_mapops76",
+     "prefabName": "",
+     "hashCode": 590043,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS76_Y",
+    "pid": -7457759922390101881,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS76_Y",
+    "pid": 7074243322079895418,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-d94e52dfe0f44111eacec11fb51d8bea.resS",
+    "payload_sha256": "07d2b266bdb0d03d58194036c5e10a51ee75d6a8152a6c0f03ca2bbe5d73f66e"
+   },
+   "pc": {
+    "file": "PeCnUfqp4kvKeOMuNHeILMP1wZNdpPU541sZDvIgdIrDmJqgeDDbO312qQx2Avassetmapops76.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops77",
+   "file": "b8828af26c46a327e1ea9dc0821691bfassetmapops77.ab",
+   "layer": "Base",
+   "resName": "CYPht5ESerBf8l0YeC5HzYaY5VsbIOG9kXFuvgKJYBBc2QbB0uxM3uq0k7BprCOassetmapops77",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS77_Y.png",
+   "hasCodes": [],
+   "fileHash": "6B-75-9F-00-B2-46-0E-12-27-3F-6B-BE-B2-95-34-DA-5F-77-C9-97",
+   "size": 1954684,
+   "sizeOriginal": 1954684,
+   "sizeCompress": 1954684,
+   "oldFileHash": "F7-A4-22-27-3E-18-38-4A-78-BA-5B-50-A4-E8-19-39-19-DA-EE-8D",
+   "oldSize": 1952697,
+   "hashString": "b8828af26c46a327e1ea9dc0821691bf",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS77_Y.png",
+     "resName": "OPS77_Y.png",
+     "abName": "asset_mapops77",
+     "prefabName": "",
+     "hashCode": 535474,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS77_N.png",
+     "resName": "OPS77_N.png",
+     "abName": "asset_mapops77",
+     "prefabName": "",
+     "hashCode": 590044,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS77_Y",
+    "pid": 7360130324219756690,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS77_Y",
+    "pid": -8220926722844339517,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-afa38608e017de2acc687ae1cc1d0bb1.resS",
+    "payload_sha256": "a68b0f6543dd11b556da3fbb822059f83dbb39b889de4a4061134d0a48638cd0"
+   },
+   "pc": {
+    "file": "8d31XyIcXiYMf6Gr7yQvNO2Rnd8VrE550I9zh9BwkmXcLvA5EJg7mIHhuvxrIassetmapops77.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops78",
+   "file": "e50c9e0f46dc8e3326dc6e2e2fd69e25assetmapops78.ab",
+   "layer": "Base",
+   "resName": "1iLkk0pEN6ddZFmFRRmDkwqnYKIb0p78ihL9sz0XO2XSl4vCAdLQee2SfcGi1eAyassetmapops78",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS78_Y.png",
+   "hasCodes": [],
+   "fileHash": "CC-C5-26-19-33-75-77-87-95-A1-F1-6A-3F-4C-6C-AF-F8-15-CE-7F",
+   "size": 1447774,
+   "sizeOriginal": 1447774,
+   "sizeCompress": 1447774,
+   "oldFileHash": "92-4B-E2-95-F6-ED-99-96-61-A2-DA-A9-7F-82-5F-FD-22-23-BE-77",
+   "oldSize": 1446093,
+   "hashString": "e50c9e0f46dc8e3326dc6e2e2fd69e25",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS78_Y.png",
+     "resName": "OPS78_Y.png",
+     "abName": "asset_mapops78",
+     "prefabName": "",
+     "hashCode": 535476,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS78_N.png",
+     "resName": "OPS78_N.png",
+     "abName": "asset_mapops78",
+     "prefabName": "",
+     "hashCode": 590045,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS78_Y",
+    "pid": 1165828615617390697,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS78_Y",
+    "pid": -4436537673998281940,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-235655de491e5cd11f6789d97002a22d.resS",
+    "payload_sha256": "050fa5d3e6a766d86764ede9e4fb3a5e2a6630e63a57fd598b0f43caa34dfc2e"
+   },
+   "pc": {
+    "file": "2AkzS16Kkmtt26pgxpx48Snwb9uiL0ODQbHY1bPpqM3WkuYlfEyEVe5XqBlaassetmapops78.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops79",
+   "file": "2fa98f170266e5623017d0a25cd339d6assetmapops79.ab",
+   "layer": "Base",
+   "resName": "qYE1ljmw4y7v0jGIN5Rvh8Flm6pnujIo8fnLAOAAI6izxdE05HMpv4BaeYCQjassetmapops79",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS79_Y.png",
+   "hasCodes": [],
+   "fileHash": "19-1E-AF-DF-95-DA-58-43-01-69-EC-D8-7B-CC-76-2D-7C-5D-E3-2B",
+   "size": 1502346,
+   "sizeOriginal": 1502346,
+   "sizeCompress": 1502346,
+   "oldFileHash": "20-F2-E7-E4-48-AB-4B-EC-6B-9D-71-41-CE-70-7C-6F-FF-7A-B0-7A",
+   "oldSize": 1500465,
+   "hashString": "2fa98f170266e5623017d0a25cd339d6",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS79_Y.png",
+     "resName": "OPS79_Y.png",
+     "abName": "asset_mapops79",
+     "prefabName": "",
+     "hashCode": 535478,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS79_N.png",
+     "resName": "OPS79_N.png",
+     "abName": "asset_mapops79",
+     "prefabName": "",
+     "hashCode": 590046,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS79_Y",
+    "pid": -8910645190691990493,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS79_Y",
+    "pid": -5175942995720857205,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-a226a97346ebc3d6336336533cda5923.resS",
+    "payload_sha256": "ab4fa03838b6ccc497b18a9f262970bd0544cf861dc686cf6787e74c56a64cf3"
+   },
+   "pc": {
+    "file": "PKhbMtSwpm9UXLNOz4rbfT1id0opV7c7hiQA7iwYrdXyOrOBVIwPYyfjfuToassetmapops79.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops80",
+   "file": "e95fa78d84ad8626734536400608e954assetmapops80.ab",
+   "layer": "Base",
+   "resName": "x5NQyNz26UmUYv4lUy4WhvjQeuEkqzDfE2JYRNBOgrHLlaUJc505EodgWra7SKLuassetmapops80",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS80_Y.png",
+   "hasCodes": [],
+   "fileHash": "43-06-85-C3-1C-15-2E-CF-E9-45-97-16-50-3B-70-BA-31-F7-51-0C",
+   "size": 1202467,
+   "sizeOriginal": 1202467,
+   "sizeCompress": 1202467,
+   "oldFileHash": "6A-66-0D-E7-87-8F-6C-8E-E8-76-6F-45-E0-6D-A0-E8-32-29-BE-CA",
+   "oldSize": 1201135,
+   "hashString": "e95fa78d84ad8626734536400608e954",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS80_Y.png",
+     "resName": "OPS80_Y.png",
+     "abName": "asset_mapops80",
+     "prefabName": "",
+     "hashCode": 535482,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS80_N.png",
+     "resName": "OPS80_N.png",
+     "abName": "asset_mapops80",
+     "prefabName": "",
+     "hashCode": 590047,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS80_Y",
+    "pid": -5079601808620434714,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS80_Y",
+    "pid": 1206413550953117248,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-c2138db2d45b44369f6e3c04ad7bb745.resS",
+    "payload_sha256": "fbb9ba7cf63f03654c402fd2c1eee151a0cc6d719ce183a4556b0d417088f550"
+   },
+   "pc": {
+    "file": "Jm1cMQsT5d68cemz2NMEJdKrl51jpcPDXO2a4CMILj7JKQ5ZINiYfgBqGZI2eassetmapops80.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops81",
+   "file": "dcfa396aa7fcd641216917ba8a9dff78assetmapops81.ab",
+   "layer": "Base",
+   "resName": "76tICNhIfJqe2IECVWNhDmmUHwZIaXjWeiacUJjbbvfM8hOG8agWm9O4Wv5q0assetmapops81",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS81_Y.png",
+   "hasCodes": [],
+   "fileHash": "43-6E-3B-02-25-E1-9F-70-FD-53-7E-61-EA-CB-2E-8D-12-F2-6D-C5",
+   "size": 1165354,
+   "sizeOriginal": 1165354,
+   "sizeCompress": 1165354,
+   "oldFileHash": "F2-48-4D-1D-BC-D6-66-08-51-6A-08-8C-3E-B8-37-64-E4-D3-5D-FA",
+   "oldSize": 1163661,
+   "hashString": "dcfa396aa7fcd641216917ba8a9dff78",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS81_Y.png",
+     "resName": "OPS81_Y.png",
+     "abName": "asset_mapops81",
+     "prefabName": "",
+     "hashCode": 535484,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS81_N.png",
+     "resName": "OPS81_N.png",
+     "abName": "asset_mapops81",
+     "prefabName": "",
+     "hashCode": 590048,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS81_Y",
+    "pid": -7079211899387587595,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS81_Y",
+    "pid": -4364340688195830259,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-735107d0991e3b044337f0ef62d30870.resS",
+    "payload_sha256": "b85ce16f0dbf54afb752f680f03d738ac7c76aad10f955ceb384ec0e03670ed2"
+   },
+   "pc": {
+    "file": "UFcSBIdoAA3yNE1gS2whhFKvNFPZbp6NOLkrGhwak5lRT9XFiKpoHxd947Kwe3assetmapops81.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops82",
+   "file": "377fb182d611e2862f7450d7fdc79923assetmapops82.ab",
+   "layer": "Base",
+   "resName": "nSOfFyJkJSgKPqODrlI7b52dGbVqy60kmxbarX5LI4WRQVUGQNV0pbjrLDAOassetmapops82",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS82_Y.png",
+   "hasCodes": [],
+   "fileHash": "FA-6B-1C-13-90-8C-36-33-F7-1B-45-95-DE-B0-19-5F-3D-55-5F-AF",
+   "size": 1878809,
+   "sizeOriginal": 1878809,
+   "sizeCompress": 1878809,
+   "oldFileHash": "34-0A-CB-93-25-31-80-BB-2B-05-E8-03-0B-35-88-0F-0E-21-2E-E8",
+   "oldSize": 1876693,
+   "hashString": "377fb182d611e2862f7450d7fdc79923",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS82_Y.png",
+     "resName": "OPS82_Y.png",
+     "abName": "asset_mapops82",
+     "prefabName": "",
+     "hashCode": 535486,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS82_N.png",
+     "resName": "OPS82_N.png",
+     "abName": "asset_mapops82",
+     "prefabName": "",
+     "hashCode": 590049,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS82_Y",
+    "pid": 3190349967719183175,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS82_Y",
+    "pid": -8873225439286459304,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-ab6c2db4d9f1e87e7a8362d557e219b0.resS",
+    "payload_sha256": "e89af8469a6d91fc159117aa5811a3ed823d9e0c4e69e633b3ae2864d220fe08"
+   },
+   "pc": {
+    "file": "Apl4X4O88SDZ1FQQeayAEWZPbzUT9vKuygh4V75R9xjqykxNEQEurYdm6FkE0assetmapops82.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops85",
+   "file": "a12c35991734de0b862f6d9d8c98397cassetmapops85.ab",
+   "layer": "Base",
+   "resName": "h0XmuZeMbtCM4Yb9GFANeoUBbeUTC5yDJOo5ieACW7qymSiMDLl7SxIjB4MajaCassetmapops85",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS85_Y.png",
+   "hasCodes": [],
+   "fileHash": "78-34-DD-E7-AF-6B-67-B8-DE-FF-EF-EB-B5-05-74-8B-52-FE-D1-99",
+   "size": 839393,
+   "sizeOriginal": 839393,
+   "sizeCompress": 839393,
+   "oldFileHash": "D8-D1-29-39-DC-7F-72-E8-9A-02-A5-F4-6D-F6-2B-59-4B-E2-37-5E",
+   "oldSize": 838353,
+   "hashString": "a12c35991734de0b862f6d9d8c98397c",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS85_Y.png",
+     "resName": "OPS85_Y.png",
+     "abName": "asset_mapops85",
+     "prefabName": "",
+     "hashCode": 535492,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS85_N.png",
+     "resName": "OPS85_N.png",
+     "abName": "asset_mapops85",
+     "prefabName": "",
+     "hashCode": 590050,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS85_Y",
+    "pid": 2408572319870075922,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS85_Y",
+    "pid": 664739425147075788,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": false,
+    "payload": "inline",
+    "payload_sha256": "1935b837521d1f3ce246ff8172f85a624125788f83e6cde3b993045336d40ca0"
+   },
+   "pc": {
+    "file": "4By0eIpPjhAHCfLsNQHUyNWpRUZENBqwvxpRArUaffgyHW8bdjwsOxXJGMTukjOTassetmapops85.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops90",
+   "file": "faee434793972be231fa55791055dfebassetmapops90.ab",
+   "layer": "Base",
+   "resName": "IKklevJ0QzAIcmGp3fEuZokwMZAaGVuxsbv4t61NQbKLQ5uZcjNaldWPDGDpqc4assetmapops90",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS90_Y.png",
+   "hasCodes": [],
+   "fileHash": "AC-0F-3C-D8-01-D0-09-44-48-D9-0D-8A-90-18-DD-5E-A4-2F-5C-20",
+   "size": 1273952,
+   "sizeOriginal": 1273952,
+   "sizeCompress": 1273952,
+   "oldFileHash": "DF-57-35-0C-A8-7A-08-BE-6E-D1-FE-A7-3D-59-3A-1F-4E-93-95-B6",
+   "oldSize": 1272799,
+   "hashString": "faee434793972be231fa55791055dfeb",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS90_Y.png",
+     "resName": "OPS90_Y.png",
+     "abName": "asset_mapops90",
+     "prefabName": "",
+     "hashCode": 535504,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS90_N.png",
+     "resName": "OPS90_N.png",
+     "abName": "asset_mapops90",
+     "prefabName": "",
+     "hashCode": 590051,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS90_Y",
+    "pid": 8657541801245530346,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS90_Y",
+    "pid": -4000934087253010241,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-c09e599ab1e0abfd08692b2a4d513f97.resS",
+    "payload_sha256": "a82f1b0591b0c3a29351a0f98dc62216cd6183c40a803b950f6fe8b9ae27b3c9"
+   },
+   "pc": {
+    "file": "DyEtInSO9SCmiO6A2oqQcSCldlZV7wGFGTLumdYtVuk2wYMA8tepNNXjTxQGFCoassetmapops90.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops91",
+   "file": "1172c0f0ff0ca625b77c952ce95c8937assetmapops91.ab",
+   "layer": "Base",
+   "resName": "GkeDjcDeeqhtqtA1mROBmcOXk5cwX7F7Ekn6f6x8Z7irNOpZtFuFPCQ70hiqcoassetmapops91",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS91_Y.png",
+   "hasCodes": [],
+   "fileHash": "8B-EC-3D-A9-54-87-BF-24-95-37-52-62-F1-8F-1A-21-DA-21-5A-4F",
+   "size": 1126959,
+   "sizeOriginal": 1126959,
+   "sizeCompress": 1126959,
+   "oldFileHash": "63-C6-F9-97-AE-E8-62-81-83-D2-46-0E-92-0B-19-D4-A0-21-C3-28",
+   "oldSize": 1125442,
+   "hashString": "1172c0f0ff0ca625b77c952ce95c8937",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS91_Y.png",
+     "resName": "OPS91_Y.png",
+     "abName": "asset_mapops91",
+     "prefabName": "",
+     "hashCode": 535506,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS91_N.png",
+     "resName": "OPS91_N.png",
+     "abName": "asset_mapops91",
+     "prefabName": "",
+     "hashCode": 590052,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS91_Y",
+    "pid": -4432763303509667549,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS91_Y",
+    "pid": -5828908463346789269,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-1db6a07a57954ff3391a601177b0351a.resS",
+    "payload_sha256": "b5e1bd052e828090c0c56432bc79f63919ab83a49dfbf6b1acbdc2c61627bb92"
+   },
+   "pc": {
+    "file": "7MozEInnRQ6LbOt3m41XGfvpexgsl5swmUo2qzEwW9Z4lWrmzKLEF2WY7hOMyMBassetmapops91.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops92",
+   "file": "a46bd544036c058ce08b000caab5303cassetmapops92.ab",
+   "layer": "Base",
+   "resName": "A2w1e2TlBBpk9q8ZrbFE6yOl10V2TIRo9ZnsVRVgKpt4BAidlKiKEQ26h5IBfzKXassetmapops92",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS92_Y.png",
+   "hasCodes": [],
+   "fileHash": "4D-42-90-27-11-21-10-39-87-B8-70-7E-17-7B-FD-99-E3-73-7D-C8",
+   "size": 978208,
+   "sizeOriginal": 978208,
+   "sizeCompress": 978208,
+   "oldFileHash": "A5-0E-C2-B5-4F-E5-65-7F-64-43-12-0E-53-A2-CF-4D-C1-75-87-58",
+   "oldSize": 976535,
+   "hashString": "a46bd544036c058ce08b000caab5303c",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS92_Y.png",
+     "resName": "OPS92_Y.png",
+     "abName": "asset_mapops92",
+     "prefabName": "",
+     "hashCode": 535508,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS92_N.png",
+     "resName": "OPS92_N.png",
+     "abName": "asset_mapops92",
+     "prefabName": "",
+     "hashCode": 590053,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS92_Y",
+    "pid": -865563601848829815,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS92_Y",
+    "pid": 4740614903224012853,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-7c4defd94fda7a99c1c2491d63a6f1b2.resS",
+    "payload_sha256": "17a345876f5da404914eab516249e65958a0409a7c0e1a5360841f909f26e3ae"
+   },
+   "pc": {
+    "file": "NsfyOstMbXf3uYvHtf4uokPVdtDRGWfuE9ZnPcC1iSeprmMUmIHu7EKcwvIb3Gassetmapops92.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops93",
+   "file": "8d18c6a54e387605d7bd6d070c9c540cassetmapops93.ab",
+   "layer": "Base",
+   "resName": "LTHTYacDhPCrL6nfA75dgrJUn10cdmFM4Gwu37Q6FOsW2zbWhND7HYSBtTBvCrN8assetmapops93",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS93_Y.png",
+   "hasCodes": [],
+   "fileHash": "EF-C0-CE-DB-A7-49-DB-51-8C-99-17-9F-3A-76-0E-15-1E-82-6F-B0",
+   "size": 1864528,
+   "sizeOriginal": 1864528,
+   "sizeCompress": 1864528,
+   "oldFileHash": "2C-9D-65-DD-A1-D4-C9-AF-FF-C9-23-EB-74-9A-09-29-6F-0D-6E-A8",
+   "oldSize": 1862680,
+   "hashString": "8d18c6a54e387605d7bd6d070c9c540c",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS93_Y.png",
+     "resName": "OPS93_Y.png",
+     "abName": "asset_mapops93",
+     "prefabName": "",
+     "hashCode": 535510,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS93_N.png",
+     "resName": "OPS93_N.png",
+     "abName": "asset_mapops93",
+     "prefabName": "",
+     "hashCode": 590054,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS93_Y",
+    "pid": 2187282785642765813,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS93_Y",
+    "pid": -2412346105623992179,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-e40eb4acd701873c63993aae526d3eac.resS",
+    "payload_sha256": "fbb0244425a1d2d0de2012ca02d1f9f6d8cc388adb29112bd45ec60f19331680"
+   },
+   "pc": {
+    "file": "pwwmjJMJdyyUml4hOb3ILe8Qeb1Zc84f3YTcSpfc76cb0tWKlxX05hDiDxc8assetmapops93.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops94",
+   "file": "6f311eb7011ef40d635a992ea6ca1f54assetmapops94.ab",
+   "layer": "Base",
+   "resName": "sNXQmLXvO2l3Kg7I5sWsrMx02djBG8SiyCWI7zbmQdh3opczBjy4cBCfxlQhRdVZassetmapops94",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS94_Y.png",
+   "hasCodes": [],
+   "fileHash": "2A-E5-8E-E5-24-4C-D6-56-A0-2A-2A-3E-C0-22-BF-60-CD-DF-86-55",
+   "size": 1261933,
+   "sizeOriginal": 1261933,
+   "sizeCompress": 1261933,
+   "oldFileHash": "34-E4-BA-CA-A2-3E-D3-4F-CA-29-2D-4B-6D-08-23-FE-8B-81-1D-02",
+   "oldSize": 1260963,
+   "hashString": "6f311eb7011ef40d635a992ea6ca1f54",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS94_Y.png",
+     "resName": "OPS94_Y.png",
+     "abName": "asset_mapops94",
+     "prefabName": "",
+     "hashCode": 535512,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS94_N.png",
+     "resName": "OPS94_N.png",
+     "abName": "asset_mapops94",
+     "prefabName": "",
+     "hashCode": 590055,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS94_Y",
+    "pid": -5640814837749167394,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS94_Y",
+    "pid": 8663858010869790685,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-58f2d55ec3fa27eb53a9bcba16ff83de.resS",
+    "payload_sha256": "d4d2918b0a860d57b3b9bae11207f675f013543aaf8843df03941a0f40fc15a8"
+   },
+   "pc": {
+    "file": "tdgmdvqhNvAwdYt8mX9v30xNSjiXUOgscwfgK86GNUJW4x7ewxhpZ98rx2uyJassetmapops94.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops95",
+   "file": "9ffe79bbda8cf50319ad9192651a96e8assetmapops95.ab",
+   "layer": "Base",
+   "resName": "b90RdCncjJl8brDgz4M5I5KOgg0XCFMhuY5pXf4txsDVSNsIjGg9x4cMSr1oassetmapops95",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS95_Y.png",
+   "hasCodes": [],
+   "fileHash": "FE-B6-84-1B-28-80-9E-B8-63-10-A7-D1-B0-F0-2C-30-A3-B8-E0-B4",
+   "size": 854993,
+   "sizeOriginal": 854993,
+   "sizeCompress": 854993,
+   "oldFileHash": "D1-11-F4-47-54-4C-41-3E-B1-65-17-61-2C-BA-80-BD-6E-D4-61-1D",
+   "oldSize": 852501,
+   "hashString": "9ffe79bbda8cf50319ad9192651a96e8",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS95_Y.png",
+     "resName": "OPS95_Y.png",
+     "abName": "asset_mapops95",
+     "prefabName": "",
+     "hashCode": 535514,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS95_N.png",
+     "resName": "OPS95_N.png",
+     "abName": "asset_mapops95",
+     "prefabName": "",
+     "hashCode": 590056,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS95_Y",
+    "pid": 2507974764408754729,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS95_Y",
+    "pid": -2923333117683564503,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-90252cb2e41d64f7a691946c9075c5c1.resS",
+    "payload_sha256": "cdc175a5a57ac587f9aa12f20eba195e89d0038bc2c58d1111980f432724af15"
+   },
+   "pc": {
+    "file": "V2YUrD0zcgcksL2JdAUhJ0k8XVSNiIytisTUWX2eOiewP7DUjkE4yUZolelAgEassetmapops95.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops96",
+   "file": "9fb42c52975103f63f547dff7ba5c914assetmapops96.ab",
+   "layer": "Base",
+   "resName": "hwT6HpO5TWZbTiyrHtAii0HAO7O8OdrfFYkGQHKqjjvDrdFLRuFNmvmMCH10dXxassetmapops96",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS96_Y.png",
+   "hasCodes": [],
+   "fileHash": "6A-85-A1-2B-8B-3E-11-29-17-D9-69-0B-03-DE-63-17-8D-E1-72-B1",
+   "size": 775102,
+   "sizeOriginal": 775102,
+   "sizeCompress": 775102,
+   "oldFileHash": "8D-E4-FE-BC-E8-BE-44-F7-65-EF-9A-D5-0C-6E-FA-90-F5-BB-8C-DA",
+   "oldSize": 772443,
+   "hashString": "9fb42c52975103f63f547dff7ba5c914",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS96_Y.png",
+     "resName": "OPS96_Y.png",
+     "abName": "asset_mapops96",
+     "prefabName": "",
+     "hashCode": 535516,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS96_N.png",
+     "resName": "OPS96_N.png",
+     "abName": "asset_mapops96",
+     "prefabName": "",
+     "hashCode": 590057,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS96_Y",
+    "pid": -9007547596555616296,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS96_Y",
+    "pid": 5688662125909607621,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-515ef47c7afd5e10bf28fd8e69be9251.resS",
+    "payload_sha256": "e2dead296a3996907d8ccffb6ce6e868451d85a0f44dc9af96ac2b3066557b29"
+   },
+   "pc": {
+    "file": "ErfDwUH0yaBFT697Npx7bhBLnOKcTCMPIIPNgYGzVXBExGG1C06poj8FONEoassetmapops96.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops97",
+   "file": "f0f6abf512c78764bf6bf37ce7046fa9assetmapops97.ab",
+   "layer": "Base",
+   "resName": "oxi5upFDqFip0ok0awPOxq7IC6HtR4t9rWz8pE1a1XlXcOMIlKeNwhkDVcvDsoJassetmapops97",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS97_Y.png",
+   "hasCodes": [],
+   "fileHash": "FC-DF-2F-89-E9-7E-C3-C1-65-B3-7D-F2-8D-A5-2C-12-58-59-84-D3",
+   "size": 1929300,
+   "sizeOriginal": 1929300,
+   "sizeCompress": 1929300,
+   "oldFileHash": "9C-51-C9-C6-D2-A4-4B-3C-83-68-0D-3B-42-86-6A-FF-02-DD-E0-72",
+   "oldSize": 1927260,
+   "hashString": "f0f6abf512c78764bf6bf37ce7046fa9",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS97_Y.png",
+     "resName": "OPS97_Y.png",
+     "abName": "asset_mapops97",
+     "prefabName": "",
+     "hashCode": 535518,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS97_N.png",
+     "resName": "OPS97_N.png",
+     "abName": "asset_mapops97",
+     "prefabName": "",
+     "hashCode": 590058,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS97_Y",
+    "pid": -8822641990347740964,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS97_Y",
+    "pid": 5414012751342870446,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-adcfc5d4ca7c8605fe9ba91a555e8907.resS",
+    "payload_sha256": "f8a305c679cd7e575f6217a30122856385bb85ed33d5d849f5adf11acc8d08b0"
+   },
+   "pc": {
+    "file": "ZuzUTha4jecn1BlZuIde4LUTs6f0tarXd5djzOLyQnQmqulfzuvS3cGCUUrg6assetmapops97.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops98",
+   "file": "cf5844449d2a1455101c936168f4c591assetmapops98.ab",
+   "layer": "Base",
+   "resName": "e8NLkCUIuqhPJfEj9GJ4ZIR48yQV73gHAFFYXwfufNaXfusGCL2IczBHNl5vjassetmapops98",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS98_Y.png",
+   "hasCodes": [],
+   "fileHash": "CC-C8-25-7D-6B-E4-B6-70-C6-7F-3A-7C-7C-C6-C9-8A-8D-D9-50-CA",
+   "size": 672632,
+   "sizeOriginal": 672632,
+   "sizeCompress": 672632,
+   "oldFileHash": "34-25-DD-25-03-31-13-D6-5A-D8-E5-93-D0-0B-6D-C3-2D-41-94-CE",
+   "oldSize": 670289,
+   "hashString": "cf5844449d2a1455101c936168f4c591",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS98_Y.png",
+     "resName": "OPS98_Y.png",
+     "abName": "asset_mapops98",
+     "prefabName": "",
+     "hashCode": 535520,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS98_N.png",
+     "resName": "OPS98_N.png",
+     "abName": "asset_mapops98",
+     "prefabName": "",
+     "hashCode": 590059,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS98_Y",
+    "pid": -1341960352164542722,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS98_Y",
+    "pid": -5592632685961263356,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-c6d9213260d58da7cba9dfe686f49ca1.resS",
+    "payload_sha256": "e4d17c6ace9ec64e01177080200465cb3fb60a57682337779814641807808a7b"
+   },
+   "pc": {
+    "file": "MI3RyZrsFNcAjLE7CLQqdLrVBEWnsfGgzmugUwiGcF8izDusp9l6j5tSJHIassetmapops98.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  },
+  {
+   "bundle": "asset_mapops99",
+   "file": "d85624079f4b56891efa01721d6e3278assetmapops99.ab",
+   "layer": "Base",
+   "resName": "8uX92lZs0marWtVRnYKWlxvYhlz6IZoGO95ZyT2ilZj36QGFyFyv7OtPaOp8kassetmapops99",
+   "pathKey": "Assets/Resources/DaBao/Maps/OPS99_Y.png",
+   "hasCodes": [],
+   "fileHash": "51-70-0E-49-D8-D7-13-DA-94-06-E7-EC-59-6B-2C-82-0F-6C-03-98",
+   "size": 1651980,
+   "sizeOriginal": 1651980,
+   "sizeCompress": 1651980,
+   "oldFileHash": "ED-FE-79-E5-04-CF-F4-8B-88-79-06-FF-CE-23-64-5F-82-75-F6-54",
+   "oldSize": 1649621,
+   "hashString": "d85624079f4b56891efa01721d6e3278",
+   "assetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS99_Y.png",
+     "resName": "OPS99_Y.png",
+     "abName": "asset_mapops99",
+     "prefabName": "",
+     "hashCode": 535522,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "addAssetRows": [
+    {
+     "pathKey": "Assets/Resources/DaBao/Maps/OPS99_N.png",
+     "resName": "OPS99_N.png",
+     "abName": "asset_mapops99",
+     "prefabName": "",
+     "hashCode": 590060,
+     "packing": false,
+     "hasCodes": []
+    }
+   ],
+   "sprite": {
+    "name": "OPS99_Y",
+    "pid": 6984596009581439426,
+    "ppu": 100.0,
+    "type_id": 2,
+    "raw_len": 456,
+    "rect": {
+     "x": 0.0,
+     "y": 0.0,
+     "width": 2048.0,
+     "height": 2048.0
+    },
+    "uvTransform": {
+     "x": 100.0,
+     "y": 1024.0,
+     "z": 100.0,
+     "w": 1024.0
+    }
+   },
+   "texture": {
+    "name": "OPS99_Y",
+    "pid": 1632881113493196898,
+    "w": 2048,
+    "h": 2048,
+    "fmt": 10,
+    "complete_image_size": 2097152,
+    "streamed": true,
+    "payload": "resS:CAB-cb11e2ea3851ce015da4ef7cef5b2ea3.resS",
+    "payload_sha256": "b679a3563e09075f5965ffda0a0b1d87e1c99d606f64c5ff26d0a3be05ac3e26"
+   },
+   "pc": {
+    "file": "0TouZh4ytAE8txSFuGD0ZOigRP5WepR0RHou8FKB8yrKBrfzPGJ0o2gJPkojmSassetmapops99.ab",
+    "has_sprite": false,
+    "texture_match": true
+   },
+   "verified": true
+  }
+ ]
+}

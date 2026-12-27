@@ -30,6 +30,7 @@ import time
 import traceback
 import urllib.parse
 import zipfile
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -43,8 +44,8 @@ import state  # 单一时钟源（GF_CLIENT_NOW 测试钩子，默认关闭）
 BASE = os.path.dirname(os.path.abspath(__file__))
 CDN_DIR = os.path.join(BASE, "data", "cdn")
 CONTENT_DIR = os.path.join(BASE, "content")
-PLAYER_DIR = os.path.join(CONTENT_DIR, "player")
-LOG_DIR = os.path.join(BASE, "logs")
+PLAYER_DIR = state._runtime_path(os.path.join(CONTENT_DIR, "player"))
+LOG_DIR = state._runtime_path(os.path.join(BASE, "logs"))
 CERT_DIR = os.environ.get("GF_CERT_DIR") or os.path.join(BASE, "certs")
 REQUEST_LOG = os.path.join(LOG_DIR, "requests.log")
 CRASH_LOG = os.path.join(LOG_DIR, "crashlog.txt")
@@ -269,8 +270,8 @@ ADMIN_HOME_HTML = (
 #     单段 Range，不会把大文件整份读进内存。
 _ADMIN_RESOURCE_ROOTS = ("data", "content", "certs")
 _ADMIN_UPLOAD_MAX = 64 * 1024 * 1024
-_ADMIN_BACKUP_UPLOADS = os.path.join(BASE, "data", "backup_uploads")
-_ADMIN_SAVE_BACKUP_ROOT = os.path.join(BASE, "backup")
+_ADMIN_BACKUP_UPLOADS = state._runtime_path(os.path.join(BASE, "data", "backup_uploads"))
+_ADMIN_SAVE_BACKUP_ROOT = state._runtime_path(os.path.join(BASE, "backup"))
 _ADMIN_STAMP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}$")
 _ADMIN_SAVE_FILES = (
     "content/player/l1.json",
@@ -293,7 +294,7 @@ _ADMIN_RESERVED_NAMES = frozenset(
 # *.py，槽不会被启动覆盖。绝不放 backup/ 下（会混进 _admin_save_backups 的
 # stamp 正则目录）。频繁切槽会让 backup/ stamp 目录持续累积（列表只显示 20 个
 # 但全留盘）——UI 文案已提醒。
-_ADMIN_SLOT_ROOT = os.path.join(BASE, "saves")
+_ADMIN_SLOT_ROOT = state._runtime_path(os.path.join(BASE, "saves"))
 _ADMIN_SLOT_RE = re.compile(r"^[0-9A-Za-z_\-]{1,40}$")
 
 SERVER_VERSION = "0.1"
@@ -410,6 +411,35 @@ def _admin_parse_range(value, size):
     if not first:
         n = int(last)
         if n <= 0 or size <= 0:
+            return None
+        return max(0, size - n), size - 1
+    start = int(first)
+    if start >= size:
+        return None
+    end = int(last) if last else size - 1
+    if end < start:
+        return None
+    return start, min(end, size - 1)
+
+
+def _parse_single_range(value, size):
+    """本地文件单段 Range → (start, end) 闭区间；忽略非法/多段（回 None）。
+
+    支持 `bytes=start-end` / `bytes=start-` / `bytes=-suffix`；多段
+    （逗号）、越界起点、end<start、空文件等一律回 None，由调用方按 200
+    全量下发（不引入 416 分支，绝不因坏 Range 崩溃）。
+    """
+    if not value or size <= 0:
+        return None
+    m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", value)
+    if not m:
+        return None
+    first, last = m.group(1), m.group(2)
+    if not first and not last:
+        return None
+    if not first:
+        n = int(last)
+        if n <= 0:
             return None
         return max(0, size - n), size - 1
     start = int(first)
@@ -1042,7 +1072,7 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     # 也是 WWW::get_text → ConnectionController::CheckONE
                     # （0x03809ae0），只认「解密结果 == []」→ 成功必须明文
                     # 回 []；带 '#'+gzip 会 CheckONE 失败 → 弹「程序运行错误」
-                    # （requests.log:165689 实抓 {"type":10,"num":1} 落兜底
+                    # （requests.log:165689 实抓 type=10 num=1 落兜底
                     # 后客户端即弹此窗）。handler 见 handlers.mall_gem_to_max。
                     "Mall/gemToMax",
                     # 人形/重装特效开关（2026-10-13 反汇编定案）：
@@ -1261,7 +1291,36 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     "Theater/abortExercise", "Theater/finishExercise",
                     "Theater/makeConstruction", "Theater/startTheaterBattle",
                     "Theater/startTheaterExercise", "Theater/team",
-                    "Theater/teams", "Theater/vote", "Theater/withdrawExercise"}
+                    "Theater/teams", "Theater/vote", "Theater/withdrawExercise",
+                    # 装备/芯片上锁解锁（2026-12-21 反汇编定案）：
+                    #   Equip/changeLock RequestLockHandle meta 56098 /
+                    #     VA 0x2e7c454 在 0x2e7c51c 走 CheckONE(0x27ab950)，
+                    #     只认 WWW.text == "1" / AuthCode::Decode(...) == "[]" /
+                    #     null，否则弹「程序运行错误！请重新登录」；不读整表
+                    #     响应 → handler 必须回 [] 且走明文 ack。
+                    #   Chip/changeLock RequestSquadChipLock::SuccessHandleData
+                    #     meta 95457 / VA 0x2633f9c：0x2634030 WWW::get_text →
+                    #     0x2634064 CheckONE(0x27ab950)，成功路径只改本地
+                    #     lock_chips/unlock_chips 标志、无 JsonData 读取 →
+                    #     同为明文 ack，handler 回 []。
+                    "Equip/changeLock", "Chip/changeLock",
+                    # 普通建造资源不足「花钻石补资源」（2026-12-21 核实）：
+                    # OneClickBuyPackage.QuicklyBuyResourceHandle 走
+                    # WWW.get_text → ConnectionController.CheckONE（只认明文
+                    # [] / 1），成功后本地 AddUserResource + set_gem，不读响应
+                    # JSON；回 '#'+gzip 或对象必弹错。handler 见
+                    # handlers.mall_quick_buy_resource（成功回 []；失败
+                    # __raw_text__ 明文错误）。
+                    "Mall/quickBuyResource",
+                    # 自己的名片 6 个设置端点（2026-12-21 客户端反汇编核实）：
+                    # Friend/setTeam|setCard|setDorm|setIntro|setMedal|
+                    # setMedalIsVisible 的 SuccessHandleData 都走 WWW.get_text
+                    # → ConnectionController::CheckONE（只认明文 "[]" / "1"）；
+                    # handler 全部 return []。漏注册 = '#'+gzip → CheckONE 失败
+                    # 弹「程序运行错误！请重新登录」。
+                    "Friend/setTeam", "Friend/setCard", "Friend/setDorm",
+                    "Friend/setIntro", "Friend/setMedal",
+                    "Friend/setMedalIsVisible"}
 # 注：Dorm/get_data_cell **不在**上面——它的响应被 RequestDormGetDataCell.
 # SuccessJsonHandleData 当 JSON 解析（get_Item("base_cell") 等），必须走
 # 标准 '#'+gzip 信封；放 PLAIN_ACK 里会解出非 JSON → "Instance of JsonData
@@ -1304,7 +1363,7 @@ PUBLIC_BASE = (os.environ.get("GF_PUBLIC_ADDR")
 DEFAULT_UID = "9900001"
 
 # ---- L1 玩家数据（server/content/player/l1.json，改文件即改游戏）-----------
-L1_FILE = os.path.join(PLAYER_DIR, "l1.json")
+L1_FILE = state._runtime_path(os.path.join(CONTENT_DIR, "player", "l1.json"))
 _L1_LOCK = threading.Lock()
 _L1_CACHE = {"mtime": None, "text": None}
 
@@ -1463,11 +1522,24 @@ _CDN_FILES = {}
 # 兜底匹配用清单导出的内容名表（data/android_keys.json，tools/trim_manifest.py
 # --emit keys 生成）：取请求名的最长匹配内容名，再找以它结尾的产物文件。
 ANDROID_DIR = os.path.join(CDN_DIR, "android3060")
-ANDROID_KEYS_FILE = os.path.join(BASE, "data", "android_keys.json")
+ANDROID_KEYS_FILE = state._runtime_path(os.path.join(BASE, "data", "android_keys.json"))
 _ANDROID_FILES = {}
 _ANDROID_KEYS = []
+# 分桶索引：{归一化内容名: [filename, ...]}（内容名兜底用，见 lookup_android）。
+# 与 _ANDROID_FILES/_ANDROID_KEYS 同一把锁下原子发布。
+_ANDROID_BUCKETS = {}
+# 一致快照：(files, keys, buckets)。读路径只取一次这个元组引用，刷新时整组
+# 引用替换 → 不持锁也不会看到「新文件表 + 旧桶」的撕裂状态。
+_ANDROID_SNAPSHOT = ({}, [], {})
 _ANDROID_STAMP = None
 _CONTENT_KEYS = []
+# lookup_android 结果缓存：{请求名: (snapshot, (path, via_suffix))}，有界 LRU，
+# 上限 2048，索引刷新时换新 OrderedDict（清空）；缓存项带 snapshot 身份，旧
+# 快照结果不会被新快照误用。键用原始请求名而不是归一化名：精确名/别名区分
+# 大小写与符号，归一化同名（如 a_b.ab 与 a-b.ab）不能共用缓存项。
+_ANDROID_LOOKUP_CACHE = OrderedDict()
+_ANDROID_LOOKUP_CACHE_MAX = 2048
+_ANDROID_CACHE_LOCK = threading.Lock()
 # 目录索引整体发布锁。客户端首次下载会并发几十个请求，同时每个 .dat 生成又
 # 会改变目录 mtime；若一边 clear 原字典、一边 os.scandir，其他线程会看到
 # “空洞”，把明明存在的裸音频报成 missing。扫描完成后只做一次引用替换，读
@@ -1517,7 +1589,7 @@ def _audio_dat_lock(name):
 # 回来 —— 两个名字的内容名后缀本身就不一样（如 ...2023Spring 与
 # ...2023SpringEvent），`endswith(key)` 匹配不到保留的那份。所以去重时把
 # 映射落盘，lookup 时先查它，行为与删除前完全一致。
-DEDUP_ALIAS_FILE = os.path.join(CDN_DIR, "android_dedup.json")
+DEDUP_ALIAS_FILE = state._runtime_path(os.path.join(CDN_DIR, "android_dedup.json"))
 _DEDUP_ALIAS = {}
 
 
@@ -1546,8 +1618,31 @@ def load_content_keys():
         _CONTENT_KEYS = []
 
 
+def _build_android_buckets(keys, content_keys):
+    """(规范化文件名, filename) 列表 → {内容名: [filename…]} 分桶索引。
+
+    与旧线性兜底 `[fn for k, fn in _ANDROID_KEYS if k.endswith(key)]` 完全
+    等价：对每个文件的归一化键，枚举其长度 >= 6 的后缀，凡是出现在内容名
+    表里的后缀都收进对应桶。桶内顺序沿用扫描顺序（同名多份任取时与原逻辑
+    取到同一份）。只依赖内容名集合，不依赖文件名的 hash 前缀长度。
+    """
+    content = {k for k in content_keys if len(k) >= 6}
+    buckets = {}
+    if not content:
+        return buckets
+    longest = max(len(k) for k in content)
+    for k, name in keys:
+        start = max(0, len(k) - longest)
+        for i in range(start, len(k) - 6 + 1):
+            suffix = k[i:]
+            if suffix in content:
+                buckets.setdefault(suffix, []).append(name)
+    return buckets
+
+
 def refresh_android_index():
     global _ANDROID_STAMP, _ANDROID_FILES, _ANDROID_KEYS
+    global _ANDROID_BUCKETS, _ANDROID_SNAPSHOT, _ANDROID_LOOKUP_CACHE
     try:
         st = os.stat(ANDROID_DIR)
         stamp = (st.st_mtime_ns, st.st_size)
@@ -1580,39 +1675,85 @@ def refresh_android_index():
                         continue
                     key = _norm_key(name[:-3] if name.endswith(".ab") else name)
                     keys.append((key, name))
-        # 原子发布完整快照；旧读者持有的旧 dict 仍保持完整可读。
+        buckets = _build_android_buckets(keys, list(_CONTENT_KEYS))
+        # 原子发布完整快照；旧读者持有的旧 dict/元组仍保持完整可读。
         _ANDROID_FILES = files
         _ANDROID_KEYS = keys
+        _ANDROID_BUCKETS = buckets
+        _ANDROID_SNAPSHOT = (files, keys, buckets)
+        # 换新缓存引用清空（旧读者手里的旧缓存带着旧 snapshot 身份，不会
+        # 污染新快照）。
+        _ANDROID_LOOKUP_CACHE = OrderedDict()
         _ANDROID_STAMP = stamp
+
+
+def _android_cache_get(cache, snap, name):
+    with _ANDROID_CACHE_LOCK:
+        item = cache.get(name)
+        if item is None or item[0] is not snap:
+            return None
+        cache.move_to_end(name)
+        return item[1]
+
+
+def _android_cache_put(cache, snap, name, result):
+    if len(name) > 512:                  # 超长请求名不进缓存（防内存放大）
+        return
+    with _ANDROID_CACHE_LOCK:
+        if cache is not _ANDROID_LOOKUP_CACHE:   # 已有新快照发布，丢弃旧结果
+            return
+        cache[name] = (snap, result)
+        cache.move_to_end(name)
+        while len(cache) > _ANDROID_LOOKUP_CACHE_MAX:
+            cache.popitem(last=False)
 
 
 def lookup_android(name):
     """精确名 -> 去重别名 -> 内容名兜底（返回 (路径, 是否间接命中)）。"""
-    full = _ANDROID_FILES.get(name)
+    snap = _ANDROID_SNAPSHOT
+    files, _keys, buckets = snap
+    cache = _ANDROID_LOOKUP_CACHE
+    cached = _android_cache_get(cache, snap, name)
+    if cached is not None:
+        return cached
+
+    result = None
+    full = files.get(name)
     if full is not None:
-        return full, False
-    keep = _DEDUP_ALIAS.get(name)
-    if keep is not None:
-        path = _ANDROID_FILES.get(keep)
-        if path is not None:          # 资源被重新拉回来后别名会指向不存在的
-            return path, True         # 文件，这种情况退回后面的兜底
-    req = _norm_key(name[:-3] if name.endswith(".ab") else name)
-    for key in _CONTENT_KEYS:                 # 长 -> 短，取最长匹配
-        if len(key) >= 6 and req.endswith(key):
-            hits = [fn for k, fn in _ANDROID_KEYS if k.endswith(key)]
-            if len(hits) == 1:
-                return _ANDROID_FILES[hits[0]], True
-            # 同名多份（清单命名 32hex 前缀 / 客户端命名 62 字符前缀）：
-            # 大小全等 => 同一 bundle，任取；否则宁可 404 也不喂错包。
-            if len(hits) > 1:
-                try:
-                    sizes = {os.path.getsize(_ANDROID_FILES[fn]) for fn in hits}
-                except OSError:
-                    sizes = None
-                if sizes is not None and len(sizes) == 1:
-                    return _ANDROID_FILES[hits[0]], True
-            return None, False
-    return None, False
+        result = (full, False)
+    else:
+        keep = _DEDUP_ALIAS.get(name)
+        if keep is not None:
+            path = files.get(keep)
+            if path is not None:      # 资源被重新拉回来后别名会指向不存在的
+                result = (path, True)  # 文件，这种情况退回后面的兜底
+        if result is None:
+            req = _norm_key(name[:-3] if name.endswith(".ab") else name)
+            for key in _CONTENT_KEYS:                 # 长 -> 短，取最长匹配
+                if len(key) >= 6 and req.endswith(key):
+                    result = (None, False)
+                    hits = buckets.get(key) or []
+                    if len(hits) == 1:
+                        path = files.get(hits[0])
+                        if path is not None:
+                            result = (path, True)
+                    elif len(hits) > 1:
+                        # 同名多份（清单命名 32hex 前缀 / 客户端命名 62 字符
+                        # 前缀）：大小全等 => 同一 bundle，任取；否则宁可 404
+                        # 也不喂错包。
+                        try:
+                            sizes = {os.path.getsize(files[fn]) for fn in hits}
+                        except (OSError, KeyError):
+                            sizes = None
+                        if sizes is not None and len(sizes) == 1:
+                            path = files.get(hits[0])
+                            if path is not None:
+                                result = (path, True)
+                    break
+    if result is None:
+        result = (None, False)
+    _android_cache_put(cache, snap, name, result)
+    return result
 
 
 def refresh_cdn_index():
@@ -1634,8 +1775,8 @@ def refresh_cdn_index():
 #
 # 路径一律取自 os.scandir 的 entry.path，不拿名字去拼 —— 别名表虽然只由
 # 本程序生成，也不能当场名来源。
-DEDUP_PLAN_FILE = os.path.join(CDN_DIR, "android_dedup.plan.json")
-DEDUP_PROGRESS_FILE = os.path.join(CDN_DIR, "android_dedup.progress.json")
+DEDUP_PLAN_FILE = state._runtime_path(os.path.join(CDN_DIR, "android_dedup.plan.json"))
+DEDUP_PROGRESS_FILE = state._runtime_path(os.path.join(CDN_DIR, "android_dedup.progress.json"))
 _DEDUP_LOCK = threading.Lock()
 _DEDUP_RUNNING = [False]
 
@@ -1886,25 +2027,112 @@ def log_crash(plain):
                 time.strftime("%Y-%m-%d %H:%M:%S"), ctx, "-" * 60))
 
 
+KEEPALIVE_IDLE_TIMEOUT = 30
+KEEPALIVE_TIMEOUT = 15
+KEEPALIVE_MAX = 200
+
+
+def _should_keep_alive(version, connection_header, served=0,
+                       max_served=KEEPALIVE_MAX,
+                       body_consumed=True, must_close=False):
+    """HTTP 连接复用判定（纯函数，便于回归门单测）。
+
+    * 请求头带 Connection: close / 请求体没读完 / 标记必须关 → 关；
+    * HTTP/1.0 且没有 Connection: keep-alive → 关；
+    * HTTP/1.1 默认复用；其它版本保守关；
+    * served（含当前响应的本连接已服务计数）达到 max_served → 关
+      （第 200 个响应发完即关，符合 Keep-Alive: max=200 语义）。
+    """
+    if must_close or not body_consumed:
+        return False
+    tokens = {t.strip().lower()
+              for t in (connection_header or "").split(",") if t.strip()}
+    if "close" in tokens:
+        return False
+    ver = (version or "").upper()
+    if ver == "HTTP/1.0":
+        if "keep-alive" not in tokens:
+            return False
+    elif ver != "HTTP/1.1":
+        return False
+    if served >= max_served:
+        return False
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "gfserver/0.1"
+    # 空闲连接读超时（StreamRequestHandler.setup 会把 timeout 应用到 socket；
+    # handle_one_request 捕获 TimeoutError 后置 close_connection=True）。
+    timeout = 30
+
+    def setup(self):
+        self._served = 0
+        self._must_close = False
+        self._body_consumed = True
+        super().setup()
 
     # ---------- 基础设施 ----------
+    def _keep_alive_now(self):
+        """每次发响应前调用一次：计数 + 决定本响应是否复用连接。"""
+        self._served = getattr(self, "_served", 0) + 1
+        ka = _should_keep_alive(
+            getattr(self, "request_version", "HTTP/1.1"),
+            self.headers.get("Connection"),
+            served=self._served,
+            body_consumed=getattr(self, "_body_consumed", True),
+            must_close=getattr(self, "_must_close", False),
+        )
+        self.close_connection = not ka
+        return ka
+
+    def _send_connection_headers(self, keep_alive):
+        if keep_alive:
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", "timeout=%d, max=%d"
+                             % (KEEPALIVE_TIMEOUT, KEEPALIVE_MAX))
+        else:
+            # BaseHTTPRequestHandler.send_header("Connection", "close") 会把
+            # self.close_connection 置 True，与 _keep_alive_now 的判定一致。
+            self.send_header("Connection", "close")
+
     def _read_body(self):
+        if self.headers.get("Transfer-Encoding"):
+            # 未实现 chunked 解码：请求体没读完，不能复用连接。
+            self._must_close = True
+            self._body_consumed = False
+            return b""
+        raw_len = self.headers.get("Content-Length")
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = int(raw_len or 0)
         except ValueError:
-            n = 0
-        return self.rfile.read(n) if n > 0 else b""
+            self._must_close = True
+            self._body_consumed = False
+            return b""
+        if n < 0:
+            self._must_close = True
+            self._body_consumed = False
+            return b""
+        if n <= 0:
+            self._body_consumed = True
+            return b""
+        body = self.rfile.read(n)
+        if len(body) < n:
+            self._must_close = True
+            self._body_consumed = False
+        else:
+            self._body_consumed = True
+        return body
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
+        ka = self._keep_alive_now()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        self._send_connection_headers(ka)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1925,10 +2153,11 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {"Accept-Ranges": "bytes",
                            "Content-Range": "bytes %d-%d/%d"
                            % (start, end, size)}
+            ka = self._keep_alive_now()
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(length))
-            self.send_header("Connection", "close")
+            self._send_connection_headers(ka)
             self.send_header("Cache-Control", "no-store")
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -1945,6 +2174,14 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
     def _route(self, method):
+        # 每个请求重置复用判定状态（_served 是连接级计数，不重置）。
+        self._must_close = False
+        self._body_consumed = (method != "POST")
+        if method != "POST":
+            # 非 POST 若意外带请求体，本服务不读取 → 不能复用连接。
+            clen = (self.headers.get("Content-Length") or "").strip()
+            if self.headers.get("Transfer-Encoding") or (clen and clen != "0"):
+                self._must_close = True
         try:
             self._do_route(method)
         except (BrokenPipeError, ConnectionResetError):
@@ -2125,6 +2362,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 return self._admin_json(400, {"ok": False, "error": "请求体不完整"})
+            self._body_consumed = True
             try:
                 req = _admin_json_body(body)
             except AdminError as exc:
@@ -2732,11 +2970,16 @@ class Handler(BaseHTTPRequestHandler):
         if full is None:
             logline("   -> 404 android3060 miss %s" % name[-70:])
             return self._send(404, "missing\n", "text/plain")
-        with open(full, "rb") as f:
-            data = f.read()
+        try:
+            size = os.path.getsize(full)
+        except OSError:
+            logline("   -> 404 android3060 miss %s" % name[-70:])
+            return self._send(404, "missing\n", "text/plain")
         logline("   -> 200 android3060 %s%s (%dB)"
-                % (name[-70:], " [suffix]" if via_suffix else "", len(data)))
-        self._send(200, data, "application/octet-stream")
+                % (name[-70:], " [suffix]" if via_suffix else "", size))
+        # 客户端会将续传响应追加到已有 .temp，必须按 Range 只发送缺失部分。
+        self._serve_local_file(full, size, "android3060 %s" % name[-70:],
+                               android_resume=True)
 
     def _serve_audio_dat(self, name):
         """音频 .dat 按需生成/校验。返回 (是否已处理, 响应)。
@@ -2827,19 +3070,43 @@ class Handler(BaseHTTPRequestHandler):
         return self._serve_local_file(target, dat_size, "audio dat %s"
                                       % name[-70:])
 
-    def _serve_local_file(self, full, size, label):
+    def _serve_local_file(self, full, size, label, *, android_resume=False):
         """流式下发本地文件（不整份读入内存），返回 (True, None)。
 
         音频 .dat 最大约 45 MB，客户端热更 20+ 并发；整块 f.read() 再写会让
         设备进程瞬时占用数百 MB。这里按 256 KB 分块直写 socket。
+        支持单段 Range（bytes=start-end / start- / -suffix）：命中回 206 +
+        Content-Range，非法/多段忽略 Range 回 200 全量（绝不因坏头崩溃）。
         """
+        value = self.headers.get("Range")
+        # 热更清空 .temp 后仍可能 AddRange(0)，此时按全量请求处理。
+        if android_resume and value and re.fullmatch(r"\s*bytes=0+-\s*", value):
+            rng = None
+        else:
+            try:
+                rng = _parse_single_range(value, size)
+            except ValueError:  # 超长十进制字段超过 Python 的 int 转换限制
+                rng = None
         with open(full, "rb") as f:
-            self.send_response(200)
+            if rng is None:
+                code, start, length = 200, 0, size
+                headers = {"Accept-Ranges": "bytes"}
+            else:
+                start, end = rng
+                code, length = 206, max(0, end - start + 1)
+                headers = {"Accept-Ranges": "bytes",
+                           "Content-Range": "bytes %d-%d/%d"
+                           % (start, end, size)}
+            ka = self._keep_alive_now()
+            self.send_response(code)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(length))
+            self._send_connection_headers(ka)
+            for k, v in headers.items():
+                self.send_header(k, v)
             self.end_headers()
-            remaining = size
+            f.seek(start)
+            remaining = length
             while remaining > 0:
                 chunk = f.read(min(262144, remaining))
                 if not chunk:
@@ -3060,9 +3327,11 @@ class Handler(BaseHTTPRequestHandler):
             openid = (form.get("openid") or [""])[0]
             sid = (form.get("sid") or [""])[0]
             uid, sign = issue_session(openid)
-            # is_username_exist=true 表示"老号"：客户端跳过起名流程直接进主数据。
+            # Match the first-name handler: a name in either legacy record
+            # skips the naming flow; a truly unnamed save enters it.
+            from handlers_impl.index import has_user_name
             payload = json.dumps({"uid": uid, "sign": sign,
-                                  "is_username_exist": True})
+                                  "is_username_exist": has_user_name(state.load())})
             body_out = "#" + gfcrypto.encode_json_text(payload, gfcrypto.QUEUE_KEY)
             logline("   -> 200 getUidEnMicaQueue openid=%r sid=%r -> uid=%s sign=%s…"
                     % (openid, sid[:16], uid, sign[:8]))
@@ -3135,6 +3404,11 @@ class Handler(BaseHTTPRequestHandler):
             br = handlers.settle_base_resources_now()
             if any(br):
                 logline("   -> 登录结算：四基础资源恢复 +%d/+%d/+%d/+%d" % br)
+            # 主线 196 关行预置（新档缺行默认锁定、1-1 开放；已有行不动）。
+            # 必须在 settle_mission_unlocks_now 之前：后者按已有胜场翻转锁定行。
+            mm = handlers.settle_main_missions_precreate_now()
+            if mm:
+                logline("   -> 登录结算：预置主线关卡行 %d 条（1-1 开放）" % mm)
             # 主线/紧急/夜战已通关关卡自愈，补齐下一关和缺漏的首通赠枪邮件。
             mu = handlers.settle_mission_unlocks_now()
             if mu:
@@ -3180,6 +3454,33 @@ class Handler(BaseHTTPRequestHandler):
             dr = handlers.settle_develop_reconcile_now()
             if dr:
                 logline("   -> 登录结算：制造 act/pending 对账 %d 处" % dr)
+            # 道具实例 id 补齐（item 3=快速制造契约）：缺 id 的行客户端
+            # GameData.SetItem 注入失败 → quickDevelop=0。必须赶在
+            # load_l1_text() 之前（客户端从这份 L1 原文读）。
+            ii = handlers.settle_item_ids_now()
+            if ii:
+                logline("   -> 登录结算：补齐 item_with_user_info 缺失 id %d 行" % ii)
+            # 改名卡 item13：账号完全没有该行时补 1 张（已有行 number=0 不再补）。
+            rc = handlers.settle_rename_card_now()
+            if rc:
+                logline("   -> 登录结算：补发改名卡 item13×1")
+            # 旧档人形好感迁移（favor 缺失/0 → 500000=50 心）。
+            gf = handlers.settle_gun_favor_now()
+            if gf:
+                logline("   -> 登录结算：人形好感迁移 %d 行 -> 500000" % gf)
+            # 跨月首屏归一签到已签进度（31 日写下的 "32" 不能让次月整月误判已签）。
+            sa = handlers.settle_attendance_month_now()
+            if sa:
+                logline("   -> 登录结算：跨月签到进度归一 %d 项" % sa)
+            # 月卡每日权益（钻石/物资）幂等结算：必须赶在 load_l1_text() 之前，
+            # 登录响应的 user_info 才带最新 gem/资源与 monthlycardN_end_time。
+            mc = handlers.settle_monthly_cards_now()
+            if mc:
+                logline("   -> 登录结算：月卡每日权益 %d 张" % mc)
+            # 前线协议 pt 兼容键对齐单一真源 item 10606（item_with_user_info）。
+            bpt = handlers.settle_battlepass_pt_now()
+            if bpt:
+                logline("   -> 登录结算：battlepass_pt_item.10606 对齐 item 10606")
             text = load_l1_text()
             if text is None:
                 logline("   !! content/player/l1.json 缺失，回 error:0")
@@ -3191,6 +3492,14 @@ class Handler(BaseHTTPRequestHandler):
                 text = prepare_wish_login(text, state.now())
             except Exception:
                 logline("   !! event_control overlay failed\n" + traceback.format_exc()[-500:])
+            # 前线协议 pt 登录原文按当期视图下发（与 Index/home / Battlepass/
+            # index / Mall/staticTables 同口径；落盘镜像仍保留全局量 10606）。
+            try:
+                from handlers_impl.shop import patch_battlepass_pt_login_text
+                text = patch_battlepass_pt_login_text(text)
+            except Exception:
+                logline("   !! battlepass pt login view failed\n"
+                        + traceback.format_exc()[-500:])
             body_out = "#" + gfcrypto.encode_json_text(text, sign)
             logline("   -> index 响应 L1 JSON %d 字节（信封 %d 字节）"
                     % (len(text), len(body_out)))
@@ -3245,6 +3554,16 @@ class Handler(BaseHTTPRequestHandler):
                 resp = {"null": None, "array": [], "object": {}}.get(mode, None)
                 logline("   -> 200 gw %s [skip-pv] mode=%s" % (key, mode))
             else:
+                # 首页请求时若月卡每日权益到期即幂等结算（Mall/staticTables
+                # 在 handler 内部也自带同一入口）；无到期不写盘。
+                if key == "Index/home":
+                    try:
+                        mc = handlers.settle_monthly_cards_now()
+                        if mc:
+                            logline("   -> Index/home 月卡每日权益结算 %d 张" % mc)
+                    except Exception:
+                        logline("   !! Index/home 月卡结算失败\n"
+                                + traceback.format_exc()[-500:])
                 resp = handlers.dispatch(key, uid, req_obj)
                 if key == "Gun/wishGunDevelop" and isinstance(resp, dict) and "_wish_error" in resp:
                     reason = resp["_wish_error"]
@@ -3375,7 +3694,8 @@ class GfServer(ThreadingHTTPServer):
     # 默认 backlog 只有 5。客户端热更时 DownLoadThread 会同时开 20+ 条连接，
     # 超出部分的 SYN 直接被 RST，.NET 侧报 ConnectFailure (Connection refused)，
     # 表现为「检测到有资源需要更新」却永远下不下来。设备上 ss -lnt 实测 Send-Q=5。
-    request_queue_size = 128
+    # 2026-12-21：128 → 256，给并发热更留更充足 accept 队列。
+    request_queue_size = 256
     # 平台差异：
     # - Windows 的 SO_REUSEADDR 允许第二个进程绑定已被占用的端口，两个 gfserver
     #   会同时监听 80/443、各写各的 l1.json。关掉复用，让重复启动在 bind 阶段失败。
@@ -3386,6 +3706,10 @@ class GfServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     # SO_REUSEPORT 两边都必须关：它才真会让两个进程同时监听同一端口。
     allow_reuse_port = False
+    # 可选 TLS 上下文：httpsd 在 serve_forever 前设置。TLS 握手在
+    # process_request_thread 的工作线程里做，accept 线程立即返回，不会被
+    # 慢握手/半开连接阻塞后续 accept。
+    tls_ctx = None
 
     def get_request(self):
         try:
@@ -3393,6 +3717,32 @@ class GfServer(ThreadingHTTPServer):
         except OSError as e:
             logline("!! accept aborted: %r" % (e,))
             raise
+
+    def process_request_thread(self, request, client_address):
+        """工作线程入口：可选 TLS 握手后交 ThreadingMixIn 原流程处理。
+
+        原实现把监听 socket 直接 wrap_socket，TLS 握手发生在 accept 线程里
+        （serve_forever 单线程），一个慢客户端就能卡住所有新连接。现在
+        accept 仍由主线程瞬间完成，握手移到本线程；握手失败（SSLError /
+        OSError / 超时）静默关闭该连接，不把异常抛回主线程。
+        """
+        tls = self.tls_ctx
+        if tls is not None:
+            try:
+                request.settimeout(30)
+                request = tls.wrap_socket(request, server_side=True)
+            except (ssl.SSLError, OSError):
+                try:
+                    self.shutdown_request(request)
+                except Exception:  # noqa: BLE001 - 握手失败静默收尾
+                    pass
+                return
+        try:
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001 - 保持 ThreadingMixIn 原异常处理
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
 
     def handle_error(self, request, client_address):
         logline("!! server-side error %s\n%s" % (client_address, traceback.format_exc()))
@@ -3418,10 +3768,63 @@ def _sni_log(sslsoc, sni, ctx):
 
 # 端口绑定的重试策略。Android 上前一个实例刚退出时，8080/8443 可能还在
 # TIME_WAIT（或刚被系统回收），bind 会短暂失败；原来一次失败就 sys.exit(2)，
-# 用户看到的就是 Chaquopy 抛的 "SystemExit: 2"。最多试 3 次、每次间隔 2 秒，
-# 仍失败才按原样报错退出。
-BIND_ATTEMPTS = 3
-BIND_RETRY_DELAY = 2.0
+# 用户看到的就是 Chaquopy 抛的 "SystemExit: 2"。最多试 12 次、每次间隔
+# 0.4 秒（约 4.8 秒），仍失败才按原样报错退出。
+BIND_ATTEMPTS = 12
+BIND_RETRY_DELAY = 0.4
+
+# 兵棋 socket 网关（同进程本地化）：默认只监听本机回环，客户端同机连
+# 127.0.0.1:19711；可用 GF_CHESS_GATEWAY_HOST / GF_CHESS_GATEWAY_PORT 覆盖，
+# GF_CHESS_GATEWAY_DISABLE=1 可跳过（测试/排障用）。
+CHESS_GATEWAY_HOST = "127.0.0.1"
+CHESS_GATEWAY_PORT = 19711
+
+
+def _chess_gateway_target():
+    """兵棋网关监听目标 (host, port)；禁用时返回 None。"""
+    if os.environ.get("GF_CHESS_GATEWAY_DISABLE") == "1":
+        return None
+    host = os.environ.get("GF_CHESS_GATEWAY_HOST") or CHESS_GATEWAY_HOST
+    port = _env_int("GF_CHESS_GATEWAY_PORT", CHESS_GATEWAY_PORT, 1, 65535)
+    return host, port
+
+
+def _run_chess_gateway(host, port):
+    """在 daemon 线程里跑 chess_gateway.serve（asyncio.run 建新 loop）。
+
+    缺依赖 / 端口已占用 / 运行异常都只 logline 记一行并返回；绝不退出
+    进程，绝不阻断主 HTTP 服务。
+    """
+    try:
+        import asyncio
+        import chess_gateway
+    except Exception:
+        logline("!! chess_gateway 不可用（主服务继续）：%s"
+                % traceback.format_exc()[-400:])
+        return
+    try:
+        gw = chess_gateway.Gateway(tick=1.0, turn_timeout=8.0,
+                                   max_rounds=5, speed=1.0)
+        asyncio.run(chess_gateway.serve(host, port, gw))
+    except OSError as exc:
+        logline("!! chess_gateway 启动失败 %s:%d: %s（主服务继续）"
+                % (host, port, exc))
+    except Exception:
+        logline("!! chess_gateway 异常（主服务继续）：\n"
+                + traceback.format_exc()[-800:])
+
+
+def start_chess_gateway():
+    """起兵棋网关 daemon 线程（name="chess-gateway"）；禁用/失败不影响主服务。"""
+    target = _chess_gateway_target()
+    if target is None:
+        logline("chess_gateway 已禁用（GF_CHESS_GATEWAY_DISABLE=1）")
+        return None
+    host, port = target
+    th = threading.Thread(target=_run_chess_gateway, args=(host, port),
+                          name="chess-gateway", daemon=True)
+    th.start()
+    return th
 
 
 def main():
@@ -3449,7 +3852,7 @@ def main():
         if bind_err is None:
             break
         if attempt < BIND_ATTEMPTS:
-            print("端口 %d 绑定失败（第 %d/%d 次）：%s，%.0f 秒后重试"
+            print("端口 %d 绑定失败（第 %d/%d 次）：%s，%.1f 秒后重试"
                   % (bind_err[0], attempt, BIND_ATTEMPTS, bind_err[1],
                      BIND_RETRY_DELAY), file=sys.stderr, flush=True)
             time.sleep(BIND_RETRY_DELAY)
@@ -3464,7 +3867,9 @@ def main():
     print("gfserver http  %s (bind %s:%d)" % (PUBLIC_BASE, BIND_HOST, PORT_HTTP), flush=True)
 
     httpsd.daemon_threads = True
-    httpsd.socket = make_tls_context().wrap_socket(httpsd.socket, server_side=True)
+    # TLS 握手不在 accept 线程里做：上下文挂到 GfServer，由
+    # process_request_thread 在工作线程里 wrap_socket（见 GfServer 注释）。
+    httpsd.tls_ctx = make_tls_context()
     t2 = threading.Thread(target=httpsd.serve_forever, daemon=True)
     t2.start()
     print("gfserver https https://%s:%d (self-signed, bind %s:%d)"
@@ -3476,6 +3881,11 @@ def main():
             local_ui.install()
         except Exception:
             logline("native settings unavailable " + traceback.format_exc()[-600:])
+    try:
+        start_chess_gateway()
+    except Exception:
+        logline("!! chess_gateway 启动线程失败（主服务继续）：%s"
+                % traceback.format_exc()[-600:])
 
     try:
         while True:

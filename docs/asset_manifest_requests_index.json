@@ -1,0 +1,308 @@
+{
+  "agent": "图鉴资源员",
+  "round": 9,
+  "scope": "ITEMS 6/7 资源部分：新人形大立绘 / _big_HE / GunCamps 背景 / 语音包 / 语言键",
+  "generated_at": "2026-10-28",
+  "target_manifest": "server/data/cdn/ResConfigLocal",
+  "manifest_kind": "UnityFS bundle，ResData=AssetBundleDataObject；本文件只提出请求，不改清单",
+  "requests": {
+    "bundle_files": [],
+    "bytes_files": [
+      {
+        "fileName": "FM24.acb",
+        "resName": "Xiy7Vs894gMrroEQhWW1NSGufvfB7tP4UjxS12O7a5MsdXxVyXXtEcCqh55dnXf6FM24acb3060",
+        "pathKey": "voice_jp/FM24.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "89-28-4C-03-A5-8B-76-C4-D2-EC-1B-85-CE-B6-C5-36-CA-C2-FD-61",
+        "fileHashs": [
+          "7C-56-88-15-15-19-02-B8-2A-CA-77-A1-3E-2A-DE-5F-53-A9-03-A4",
+          "C9-A3-61-D7-2E-D2-BC-0E-CB-C9-69-D5-DD-8C-21-59-E4-8D-A5-5C"
+        ],
+        "size": 1984608,
+        "sizeOriginal": 1984608,
+        "sizeCompress": 1953754,
+        "stagedAs": [
+          "server/data/cdn/android3060/FM24.acb.bytes",
+          "server/data/cdn/android3060/Xiy7Vs894gMrroEQhWW1NSGufvfB7tP4UjxS12O7a5MsdXxVyXXtEcCqh55dnXf6FM24acb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/FM24.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "MG15.acb",
+        "resName": "Bwzxu0I1mv92Kmo7hkX6Jh7tDHxuCLM2PgS1OzMsVmNHvf0yRazxDlyW9jCoNMG15acb3060",
+        "pathKey": "voice_jp/MG15.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "CD-A0-AB-70-6F-12-4F-FC-F1-44-23-97-C2-A9-F4-97-8E-CB-19-4F",
+        "fileHashs": [
+          "FB-7C-BF-BF-3E-3C-AF-91-B9-94-5D-F2-3A-8F-71-0E-6E-E4-31-29",
+          "4D-07-AC-BA-07-CE-A7-51-1D-97-4B-23-0D-D2-CE-A6-FC-2D-E9-C6"
+        ],
+        "size": 2044224,
+        "sizeOriginal": 2044224,
+        "sizeCompress": 2015428,
+        "stagedAs": [
+          "server/data/cdn/android3060/MG15.acb.bytes",
+          "server/data/cdn/android3060/Bwzxu0I1mv92Kmo7hkX6Jh7tDHxuCLM2PgS1OzMsVmNHvf0yRazxDlyW9jCoNMG15acb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/MG15.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "Stevens520.acb",
+        "resName": "xCjNDQNE1iudzxwzmr6riGDMWAV51ClN1LmSXKoxvwnq2V8J2QhMdMbskStevens520acb3060",
+        "pathKey": "voice_jp/Stevens520.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "88-65-4A-7A-86-44-A7-46-36-35-7D-DB-70-6E-D3-0A-D0-D7-0A-17",
+        "fileHashs": [
+          "61-A1-68-D3-9F-8B-FC-C7-4E-AE-4E-0D-24-B9-25-5A-08-8B-51-43",
+          "B3-13-3B-DE-1E-E7-73-67-A4-0A-D7-A2-6B-B4-82-88-0F-5F-F2-71"
+        ],
+        "size": 1719072,
+        "sizeOriginal": 1719072,
+        "sizeCompress": 1690711,
+        "stagedAs": [
+          "server/data/cdn/android3060/Stevens520.acb.bytes",
+          "server/data/cdn/android3060/xCjNDQNE1iudzxwzmr6riGDMWAV51ClN1LmSXKoxvwnq2V8J2QhMdMbskStevens520acb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/Stevens520.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "Stevens620.acb",
+        "resName": "Ak0AR2Gok5SeYgRYz4ATB8MQYeUh4JZDqlGncnqfsxsc75VMu4COWU7bPkzDrfStevens620acb3060",
+        "pathKey": "voice_jp/Stevens620.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "64-11-56-8B-79-CB-FD-60-6D-2F-D5-4F-D9-24-31-9D-7A-AE-93-11",
+        "fileHashs": [
+          "E7-AA-80-9A-8D-DC-FB-D2-75-1B-46-1B-A1-43-23-04-D0-1F-44-3F",
+          "D5-C3-F7-F2-6F-67-D6-FE-A2-D6-35-08-5C-A5-8C-76-34-8E-D5-FB"
+        ],
+        "size": 2013984,
+        "sizeOriginal": 2013984,
+        "sizeCompress": 1982739,
+        "stagedAs": [
+          "server/data/cdn/android3060/Stevens620.acb.bytes",
+          "server/data/cdn/android3060/Ak0AR2Gok5SeYgRYz4ATB8MQYeUh4JZDqlGncnqfsxsc75VMu4COWU7bPkzDrfStevens620acb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/Stevens620.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "P2000.acb",
+        "resName": "MtdCoYAW35ky4Gv1fXAL00ZshQA7IBlLSdA9A1An0Q1zGNffHfQ0gC72YJua9CP2000acb3060",
+        "pathKey": "voice_jp/P2000.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "CC-6C-2F-27-99-99-DA-8E-E6-53-0D-94-D4-E9-4C-0D-11-E8-5D-24",
+        "fileHashs": [
+          "67-51-C8-1B-7E-27-A1-46-5F-9A-32-3F-B2-AC-D0-E2-3F-31-11-0E",
+          "B6-34-95-F8-29-56-AC-EF-81-34-C3-88-13-D2-B5-DE-3C-CB-B2-0C"
+        ],
+        "size": 1707392,
+        "sizeOriginal": 1707392,
+        "sizeCompress": 1678550,
+        "stagedAs": [
+          "server/data/cdn/android3060/P2000.acb.bytes",
+          "server/data/cdn/android3060/MtdCoYAW35ky4Gv1fXAL00ZshQA7IBlLSdA9A1An0Q1zGNffHfQ0gC72YJua9CP2000acb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/P2000.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "M1851N.acb",
+        "resName": "Pq74uAhNA8DSuRvHxnjEPMaTmxyOfS55kRhnmOqLTDbI5PBqW5VP2WZlLOsM1851Nacb3060",
+        "pathKey": "voice_jp/M1851N.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "49-CF-EF-67-0D-8C-BE-5A-F3-B6-52-59-7E-E9-07-A9-29-C8-39-0D",
+        "fileHashs": [
+          "9A-9A-36-30-E9-C6-91-4B-11-29-42-3C-9F-82-51-E4-6C-98-37-57",
+          "83-61-48-46-87-E2-59-2C-0E-A0-A1-D7-7D-8E-1D-47-0F-BD-AE-AC"
+        ],
+        "size": 1946048,
+        "sizeOriginal": 1946048,
+        "sizeCompress": 1911103,
+        "stagedAs": [
+          "server/data/cdn/android3060/M1851N.acb.bytes",
+          "server/data/cdn/android3060/Pq74uAhNA8DSuRvHxnjEPMaTmxyOfS55kRhnmOqLTDbI5PBqW5VP2WZlLOsM1851Nacb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/M1851N.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "P50.acb",
+        "resName": "ZzwJUtaw9uUxQyZidmnAhGR5RysYKJMlc8soTU9p4wSxHQcg36CNQGO6X1GZyLP50acb3060",
+        "pathKey": "voice_jp/P50.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "E5-A5-DB-4E-46-CB-2E-8F-B8-1C-E0-A1-B7-39-E2-54-B2-FA-2B-27",
+        "fileHashs": [
+          "0F-67-31-A1-81-8A-96-71-88-65-41-21-34-D1-64-B5-9E-18-BB-EA",
+          "89-F5-C0-07-34-9C-33-3F-39-0D-65-D5-C8-36-29-C9-1A-93-7A-E6"
+        ],
+        "size": 1681024,
+        "sizeOriginal": 1681024,
+        "sizeCompress": 1646500,
+        "stagedAs": [
+          "server/data/cdn/android3060/P50.acb.bytes",
+          "server/data/cdn/android3060/ZzwJUtaw9uUxQyZidmnAhGR5RysYKJMlc8soTU9p4wSxHQcg36CNQGO6X1GZyLP50acb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/P50.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "MartiniHenry.acb",
+        "resName": "YspqkNYCMaPeWZPiPrNwhVYxX0Gw33aZTXQ3wDtYnM6uxTMImLM8u94lU1NEmlMartiniHenryacb3060",
+        "pathKey": "voice_jp/MartiniHenry.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "30-16-E4-3B-40-D3-7D-DF-5D-87-E2-91-F8-08-8E-7B-05-7E-51-1E",
+        "fileHashs": [
+          "61-AC-62-E2-09-DB-9A-0F-EE-AF-2E-AB-EC-EA-2F-F8-B8-15-C3-2A",
+          "56-FB-78-2D-F5-BE-04-32-44-8D-21-31-8D-AB-6B-DD-E7-2E-F4-E7"
+        ],
+        "size": 2062848,
+        "sizeOriginal": 2062848,
+        "sizeCompress": 2025171,
+        "stagedAs": [
+          "server/data/cdn/android3060/MartiniHenry.acb.bytes",
+          "server/data/cdn/android3060/YspqkNYCMaPeWZPiPrNwhVYxX0Gw33aZTXQ3wDtYnM6uxTMImLM8u94lU1NEmlMartiniHenryacb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/MartiniHenry.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "Motoko.acb",
+        "resName": "eG8vr88UInr1eiq0cY1LWxmMbUckYzgddWhqdLVGyvtkf2Jq43JZTuqLmUEkZhlMotokoacb3060",
+        "pathKey": "voice_jp/Motoko.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "88-4F-65-58-7A-D4-BD-58-78-B0-85-94-DA-88-4E-8C-66-50-6C-B1",
+        "fileHashs": [
+          "1F-FB-3E-56-91-D6-A9-0A-96-5D-D9-48-6A-1D-FB-62-29-41-1A-3C",
+          "0E-72-BE-A6-E7-36-17-99-F6-37-E7-62-B1-EC-B9-B2-5E-A1-5A-ED"
+        ],
+        "size": 923520,
+        "sizeOriginal": 923520,
+        "sizeCompress": 902953,
+        "stagedAs": [
+          "server/data/cdn/android3060/Motoko.acb.bytes",
+          "server/data/cdn/android3060/eG8vr88UInr1eiq0cY1LWxmMbUckYzgddWhqdLVGyvtkf2Jq43JZTuqLmUEkZhlMotokoacb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/Motoko.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "Ezaki.acb",
+        "resName": "StZwSBad7a7pOZWH7WpL4A53QCRphZ3fa9zTe1xu1H5bgzKTxro4ECcMw3OPQEzakiacb3060",
+        "pathKey": "voice_jp/Ezaki.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "D8-8D-19-43-2E-E0-85-3A-DA-0C-98-5B-14-A8-8D-7F-8C-97-8C-E3",
+        "fileHashs": [
+          "49-70-11-7D-6D-62-50-4B-2C-67-F1-3F-50-6B-19-C7-25-D4-75-16",
+          "A8-B6-2D-A6-BD-1F-4D-F2-01-DE-E1-7A-B2-81-92-66-6C-85-A5-73"
+        ],
+        "size": 1177472,
+        "sizeOriginal": 1177472,
+        "sizeCompress": 1155252,
+        "stagedAs": [
+          "server/data/cdn/android3060/Ezaki.acb.bytes",
+          "server/data/cdn/android3060/StZwSBad7a7pOZWH7WpL4A53QCRphZ3fa9zTe1xu1H5bgzKTxro4ECcMw3OPQEzakiacb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/Ezaki.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      },
+      {
+        "fileName": "Mizukinn.acb",
+        "resName": "msMUudjVVvYPf6U0y0nQiF7CBp4dHc5kh1On61oqvUBzSiF0jf2hEwzb6PfSdMizukinnacb3060",
+        "pathKey": "voice_jp/Mizukinn.acb.bytes",
+        "hasCodes": [],
+        "fileInABC": 2,
+        "fileHash": "C4-57-BF-30-7A-73-91-7C-2F-CC-2E-6C-2B-B2-0E-00-07-B9-3F-79",
+        "fileHashs": [
+          "14-AE-5C-4F-D6-75-BC-97-B8-31-FC-51-9F-6C-76-81-E6-1E-4F-E0",
+          "2B-1A-6E-A5-A1-E3-10-4E-1A-38-9B-81-46-66-CB-AD-9F-07-C6-9F"
+        ],
+        "size": 683712,
+        "sizeOriginal": 683712,
+        "sizeCompress": 667050,
+        "stagedAs": [
+          "server/data/cdn/android3060/Mizukinn.acb.bytes",
+          "server/data/cdn/android3060/msMUudjVVvYPf6U0y0nQiF7CBp4dHc5kh1On61oqvUBzSiF0jf2hEwzb6PfSdMizukinnacb3060"
+        ],
+        "source": "PC StreamingAssets/Res/Pc/Mizukinn.acb.bytes",
+        "verified": "SHA1 == official resdata_mono.bin bytesData.fileHash；size 相同"
+      }
+    ]
+  },
+  "no_change_verified": {
+    "big_picture_and_spine": {
+      "result": "36/36 新人形在 PC 与 android3060 都有 character<code>.ab + character<code>_spine.ab；逐包 UnityPy 对象名比较 0 差异；_big.prefab 的 Image m_Sprite 指向包内 Sprite（非 0/0）",
+      "codes": [
+        "FM24", "MG15", "Stevens520", "Stevens620", "P2000", "M1851N", "P50", "MartiniHenry",
+        "SIGCROSS", "MK18", "SIGM400", "XM556", "HTI", "Maxim9", "HecateII", "Mini14", "IA2",
+        "XCR", "Unica6", "M&P9", "wz63", "SSGM1", "EF88", "ChiappaTripleCrown", "93R", "RexAlpha",
+        "HiPointC9", "Mx4Storm", "LR300", "M887", "Type53", "Motoko", "Ezaki", "Mizukinn", "Evita", "Hecate"
+      ],
+      "manifest_rows": "全部 base/spine 行在 ResConfigLocal 的 Base/Add 中，文件在 android3060 存在"
+    },
+    "big_he": {
+      "result": "官方只有 Stevens620 / P2000 有 _he 包（character_stevens620_he / character_p2000_he），两者 PC 与 Android 均存在且对象名一致；其余 34 个人形官方无 HE 资源，不是缺包",
+      "hasCodes": "he 包内 _big_HE.prefab 的 hasCodes 已指向包内 Pic_HE 纹理码，无需改"
+    },
+    "guncamps": {
+      "result": "36 行 5005 的 gun_detail_bg 非空值只有 5 类：nation_US / nation_German / nation_Italy / nation_China / collab；resourceguncamps.ab 的 136 个 GameObject 全部包含；空值行有 DefaultCamps 兜底",
+      "missing": []
+    },
+    "language": {
+      "result": "asset_texttable.ab 的 gun 文本表含 675 个 gun-1/gun-4/gun-5/gun-6 键，与 5005 的 675 行 id 集合完全一致；36 个新人形 4 类键 0 缺失；无需补键",
+      "empty_values": "gun-6 全表为空、1042-1046 的 gun-5 为空，均与官方 PC 一致，不覆盖",
+      "dialogue_col": "5005 col4 introduce / col5 dialogue 对 36 个新人形均为空，与 PC 官方逐行一致；无台词键可补，不伪造文本"
+    },
+    "voice_text_table": {
+      "result": "NewCharacterVoice.txt（asset_textes / ProfilesConfig）含 36 个新人形的语音词条：31 个常规人形各 35 条（395 的语音 code 是 FM24，不是数字 395），5 个联动角色 Motoko/Ezaki/Mizukinn/Evita/Hecate 各 28 条；语音文本完整"
+    },
+    "mp5_skins_item7": {
+      "result": "MP5 skin_source=3 的 4 个皮肤 3 / 1205 / 1903 / 3006 及其 _spine 包均在 android3060 且清单有行；皮肤渠道下发属服务端项，不在本代理改动范围",
+      "bundles": [
+        "character_mp5_3", "character_mp5_3_spine",
+        "character_mp5_1205", "character_mp5_1205_spine",
+        "character_mp5_1903", "character_mp5_1903_spine",
+        "character_mp5_3006", "character_mp5_3006_spine"
+      ]
+    }
+  },
+  "blocked": [
+    {
+      "topic": "403-425 / 1045 / 1046 共 25 个人形的语音包",
+      "reason": "PC Res/Pc 无 <code>.acb.bytes；官方 Android 清单 resdata_mono.bin 的 bytesData 无对应 <code>.acb 行；APK assets 未见 ACB/AWB。无本地源，无法生成语音",
+      "codes": [
+        "SIGCROSS", "MK18", "SIGM400", "XM556", "HTI", "Maxim9", "HecateII", "Mini14", "IA2", "XCR",
+        "Unica6", "M&P9", "wz63", "SSGM1", "EF88", "ChiappaTripleCrown", "93R", "RexAlpha",
+        "HiPointC9", "Mx4Storm", "LR300", "M887", "Type53", "Evita", "Hecate"
+      ]
+    },
+    {
+      "topic": "11 个人形语音的实际下发链路",
+      "reason": "官方 bytesData 对这 11 个 ACB 的 fileInABC=2（语音打包在 JPVoiceData ABC 容器内）。本地没有该容器/格式，也没有官方客户端实际下载请求（requests.log 0 次 .acb/.bytes 下载）。文件已按两种候选名 stage 到 android3060，/android3060/<name> 本地 200 可下发；但客户端是否按 <resName> / <fileName>.bytes 取件、以及 fileInABC=2 是否必须容器，未证死。清单加 bytesData 行后需实机验证，否则可能静默不播",
+      "codes": ["FM24", "MG15", "Stevens520", "Stevens620", "P2000", "M1851N", "P50", "MartiniHenry", "Motoko", "Ezaki", "Mizukinn"]
+    },
+    {
+      "topic": "语音音频缺失的整体影响",
+      "reason": "除上述 11 个外，BGM/SE/语音在 android3060 全部为 0 个 .acb（voiceFilesCount=0、bytesData 为空）；ITEMS 6 的验收文案不包含语音播放，故不作为图鉴资源门槛"
+    }
+  ],
+  "apply_notes": [
+    "清单请求只针对 11 条 bytesData；不要用 --keep-bytes 全量保留（官方 1063 条里 1052 条本地无文件，会让客户端下载 404）",
+    "若清单工具只支持 AssetBundle 行，请新增/改造 bytesData 写入路径，字段顺序见 tools/trim_manifest.py:195",
+    "所有 fileHash 必须大写、短横线分隔；本文件已给官方值与本地 SHA1 校验结果",
+    "不要改 5005.stc：36 个新人形 col4/col5 为空与 PC 官方一致；不要给 gun-6/联动的 gun-5 填占位文本",
+    "语音 stage 的两种文件名：<fileName>.bytes 与 <resName>（无扩展名）；确认客户端请求名后可删掉另一份"
+  ]
+}

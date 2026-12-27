@@ -50,9 +50,11 @@ def check(name, cond, extra=""):
         print("  FAIL  %s %s" % (name, extra))
 
 
-def setup(target_number="1", extra=None, equips=None):
+def setup(target_number="1", extra=None, equips=None, core="100000"):
     d = {
-        "user_info": {"id": UID},
+        # v0.2.2：核心库存真源 = user_info.core（不再查 item 10 行）。
+        # core="0" 用于「没有有效副本 → 核心不足拒绝、数量不变」的旧语义用例。
+        "user_info": {"id": UID, "core": str(core)},
         "gun_with_user_info": [
             {"id": "T1", "gun_id": "369", "number": target_number,
              "equip1": "0", "equip2": "0", "equip3": "0", "equip4": "0"},
@@ -84,9 +86,7 @@ r = handlers.dispatch("Gun/combineGun", UID,
 d = l1_now()
 check("number 1→2", num(d) == "2", num(d))
 check("副本已移除", ids(d) == ["T1"], repr(ids(d)))
-check("响应三键（无 status）",
-      sorted(r) == ["gun_with_user_info", "item_with_user_info", "user_info"],
-      repr(sorted(r)))
+check("响应为明文 ack []（CheckONE）", r == [], repr(r))
 
 print("== 2. 副本装备解绑回仓库")
 setup("1", [{"id": "C1", "gun_id": "369", "number": "1", "equip1": "E1"}],
@@ -100,7 +100,8 @@ check("装备行改为未绑定（不再悬挂在已删枪上）",
       d["equip_with_user_info"]["E1"]["gun_with_user_id"])
 
 print("== 3. 锁定副本 / 在队副本 → 跳过不吃")
-setup("1", [{"id": "C1", "gun_id": "369", "number": "1", "is_locked": "1"}])
+setup("1", [{"id": "C1", "gun_id": "369", "number": "1", "is_locked": "1"}],
+      core="0")
 handlers.dispatch("Gun/combineGun", UID,
                   {"gun_with_user_id": "T1", "combine": ["C1"]})
 d = l1_now()
@@ -108,7 +109,8 @@ check("锁定副本保留", "C1" in ids(d))
 check("number 不变", num(d) == "1", num(d))
 check("留痕（锁定）", any("跳过锁定副本" in n for n in NOTES), repr(NOTES))
 
-setup("1", [{"id": "C1", "gun_id": "369", "number": "1", "team_id": "3"}])
+setup("1", [{"id": "C1", "gun_id": "369", "number": "1", "team_id": "3"}],
+      core="0")
 handlers.dispatch("Gun/combineGun", UID,
                   {"gun_with_user_id": "T1", "combine": ["C1"]})
 d = l1_now()
@@ -121,7 +123,7 @@ setup("abc", [{"id": "C1", "gun_id": "369", "number": "1"}])
 r = handlers.dispatch("Gun/combineGun", UID,
                       {"gun_with_user_id": "T1", "combine": ["C1"]})
 d = l1_now()
-check("回 {'status': 0}", r == {"status": 0}, repr(r))
+check("回明文 ack []（拒绝）", r == [], repr(r))
 check("数据零变动", num(d) == "abc" and "C1" in ids(d), repr(ids(d)))
 check("留痕（number 非法）", any("number 非法" in n for n in NOTES), repr(NOTES))
 
@@ -148,10 +150,11 @@ setup("4", [{"id": "C1", "gun_id": "369", "number": "1"},
 handlers.dispatch("Gun/combineGun", UID,
                   {"gun_with_user_id": "T1", "combine": ["C1", "C2"]})
 d = l1_now()
-check("4+2 只吃到 5", num(d) == "5" and ids(d) == ["T1", "C2"],
+check("4+2 → 5（有效副本全部消耗，扩编 +1）",
+      num(d) == "5" and ids(d) == ["T1"],
       "%s %s" % (num(d), ids(d)))
 
-setup("1", [{"id": "C1", "gun_id": "118", "number": "1"}])
+setup("1", [{"id": "C1", "gun_id": "118", "number": "1"}], core="0")
 handlers.dispatch("Gun/combineGun", UID,
                   {"gun_with_user_id": "T1", "combine": ["C1", "T1", "NOPE"]})
 d = l1_now()

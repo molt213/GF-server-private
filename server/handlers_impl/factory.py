@@ -23,8 +23,14 @@ GUN_COLLECT_KEY = "gun_collect"
 
 
 def _gun_collect_ids(d):
-    """user_info.gun_collect → (有序 id 列表, set)；空/非数字/重复都丢掉。"""
-    raw = str((d.get("user_info") or {}).get(GUN_COLLECT_KEY) or "")
+    """user_info.gun_collect → (有序 id 列表, set)；空/非数字/重复都丢掉。
+
+    user_info 坏容器（None/标量/list）按空串处理，不抛 AttributeError
+    （2026-12-22 复核：登录 settle_mission_unlocks_now 会经此读取）。
+    """
+    ui = d.get("user_info") if isinstance(d, dict) else None
+    raw = str((ui.get(GUN_COLLECT_KEY)
+               if isinstance(ui, dict) else "") or "")
     out, seen = [], set()
     for tok in raw.split(","):
         tok = tok.strip()
@@ -34,6 +40,75 @@ def _gun_collect_ids(d):
     return out, seen
 
 
+def _gun_rows_read(d):
+    """gun_with_user_info 只读行列表（坏容器 None/标量/dict 均安全）。"""
+    rows = d.get("gun_with_user_info") if isinstance(d, dict) else None
+    if isinstance(rows, list):
+        return [r for r in rows if isinstance(r, dict)]
+    if isinstance(rows, dict):
+        return [v for v in rows.values() if isinstance(v, dict)]
+    return []
+
+
+def _rows_writable(d, key):
+    """取可追加的行 list；坏容器（None/标量/dict）归一为 list 并留痕。
+
+    dict 坏容器保留其中的 dict 行；标量归一为 []。与 sangvis 的
+    _gun_rows_writable/_develop_rows_writable 同口径（2026-12-22 复核：
+    Gun/getAllDevelopGun 在快建领取链上对这些容器直接 .keys()/for/append
+    会 AttributeError/TypeError → 500）。
+    """
+    rows = d.get(key) if isinstance(d, dict) else None
+    if isinstance(rows, list):
+        return rows
+    src = rows
+    if isinstance(rows, dict):
+        rows = [v for v in rows.values() if isinstance(v, dict)]
+    else:
+        rows = []
+    d[key] = rows
+    if src is not None:
+        state.log_note("%s=%s 坏档已归一为 list（%d 行）"
+                       % (key, type(src).__name__, len(rows)))
+    return rows
+
+
+def _gun_rows_writable(d):
+    """gun_with_user_info 可追加 list（dict 保留有效行，标量归一为 []）。"""
+    return _rows_writable(d, "gun_with_user_info")
+
+
+def _develop_rows_writable(d):
+    """develop_act_info 可追加 list（dict 保留有效行，标量归一为 []）。"""
+    if 'develop_act_info' not in d:
+        return []
+    return _rows_writable(d, "develop_act_info")
+
+
+def _start_gun_pending(d):
+    """开工校验通过后、扣费前，将可写字典挂在当前存档上。"""
+    pending = d['_build_pending'] = _build_pending_writable(d)
+    return pending
+
+
+def _build_pending_writable(d):
+    """_build_pending 可写 dict；非 dict 坏档归一为 {} 并留痕。
+
+    缺失键返回一个未挂到 d 的临时 {}（保持旧行为：只有真正领到产物/有槽位
+    需要清理时才写 _build_pending），坏值则必须写回归一后的空 dict。
+    """
+    pending = d.get("_build_pending") if isinstance(d, dict) else None
+    if isinstance(pending, dict):
+        return pending
+    if isinstance(d, dict) and "_build_pending" not in d:
+        return {}
+    if isinstance(d, dict) and "_build_pending" in d:
+        state.log_note("_build_pending=%s 坏档已归一为 dict"
+                       % type(pending).__name__)
+        pending = d["_build_pending"] = {}
+    return pending if isinstance(pending, dict) else {}
+
+
 def _gun_collect_migrate(d):
     """一次性迁移：把 gun_with_user_info 的全部 gun_id 补进收集串。
 
@@ -41,16 +116,16 @@ def _gun_collect_migrate(d):
     （官方档遗留的“收集未持有”不动）。返回新增数量。
     """
     n = 0
-    for r in d.get("gun_with_user_info") or []:
-        if isinstance(r, dict) and _gun_collect_add(d, r.get("gun_id")):
+    for r in _gun_rows_read(d):
+        if _gun_collect_add(d, r.get("gun_id")):
             n += 1
     return n
 
 
 def _gun_collect_due(d):
     _, seen = _gun_collect_ids(d)
-    for r in d.get("gun_with_user_info") or []:
-        gid = str(r.get("gun_id") or "").strip() if isinstance(r, dict) else ""
+    for r in _gun_rows_read(d):
+        gid = str(r.get("gun_id") or "").strip()
         if gid.isdigit() and gid not in seen:
             return True
     return False
@@ -129,20 +204,16 @@ def _collect_build(d, slot, quick):
     allowed, pay_quick = _collect_gate(d, "gun", slot, quick, 1)
     if not allowed:
         return None, None, 0
-    pending = d.get("_build_pending") or {}
-    try:
-        gun_id = int(pending.get(str(slot), 0) or 0)
-    except (TypeError, ValueError):
-        gun_id = 0
-    acts = d.get("develop_act_info") or []
+    pending = _build_pending_writable(d)
+    from .shop import _develop_uint, _gun_pending_keys, _gun_slot
+    keys = _gun_pending_keys(d, str(slot))  # 闸门已拒绝重复键
+    gun_id = _develop_uint(pending[keys[0]]) if keys else None
+    acts = _develop_rows_writable(d)
     kept = []
     for a in acts:
-        if isinstance(a, dict) and str(a.get("build_slot") or a.get("slot")) == str(slot):
+        if isinstance(a, dict) and _gun_slot(a.get("build_slot") or a.get("slot")) == str(slot):
             if not gun_id:
-                try:
-                    gun_id = int(a.get("gun_id") or 0)
-                except (TypeError, ValueError):
-                    gun_id = 0
+                gun_id = _develop_uint(a.get('gun_id'))
             continue
         kept.append(a)
     if not gun_id:
@@ -153,10 +224,11 @@ def _collect_build(d, slot, quick):
         if not ok:
             # 契约不足：不发放、不动 pending/act（只补不清）
             return None, None, 0
-    pending.pop(str(slot), None)
+    if keys:
+        del pending[keys[0]]
     d["develop_act_info"] = kept
     gun_row = _new_gun_row(d, gun_id)
-    d.setdefault("gun_with_user_info", []).append(gun_row)
+    _gun_rows_writable(d).append(gun_row)
     _gun_collect_add(d, gun_id)
     room = state.find_slot(d, "outhouse_establish_info",
                            room_id=str(slot), establish_type="101")
@@ -217,35 +289,35 @@ def _multi_costs(req):
     顶层 part 回填放大）。请求没有 costs 键时整体回退到顶层四键。
     """
     keys = ("mp", "ammo", "mre", "part")
-    out = {k: 0 for k in keys}
-    raw = req.get("costs")
-    src = None
-    if isinstance(raw, dict):
-        src = raw
-    elif isinstance(raw, list) and raw:
-        cands = [x for x in raw if isinstance(x, dict)]
-        if cands:
-            src = cands[0]
-    if isinstance(src, dict):
-        for k in keys:
-            try:
-                out[k] = max(0, int(src.get(k) or 0))
-            except (TypeError, ValueError):
-                pass
-        # 只有 costs 明确缺的键才回填顶层；明确给了 0 的是合法单件成本
-        for k in keys:
-            if k not in src:
-                try:
-                    out[k] = max(0, int(req.get(k) or 0))
-                except (TypeError, ValueError):
-                    pass
-        return out
-    for k in keys:
-        try:
-            out[k] = max(0, int(req.get(k) or 0))
-        except (TypeError, ValueError):
-            pass
+    from .common import _request_uint
+    raw = req.get('costs', {})
+    rows = raw if isinstance(raw, list) else [raw]
+    if not rows:
+        return None
+    # 列表仍取第一份单价，但不能让坏字段被覆盖、跳过或当成免费。
+    out = {}
+    for i, row in enumerate([req, *rows]):
+        if not isinstance(row, dict):
+            return None
+        for key in keys:
+            value = _request_uint(row, (key,), 0)
+            if value is None:
+                return None
+            if i == 0 or (i == 1 and key in row):
+                out[key] = value
     return out
+
+
+def _gun_batch_fields(req):
+    from .common import _request_uint
+    if not isinstance(req, dict):
+        return None, None, None, None, None, None
+    return (_request_uint(req, ('build_multi', 'developNum', 'develop_num', 'num'), 1, 1, 10),
+            _request_uint(req, ('build_slot',), 1, 1, 6),
+            _request_uint(req, ('input_level', 'devLevel', 'inputLevel'), 0, high=3),
+            _request_uint(req, ('build_heavy',), 0, high=1),
+            _request_uint(req, ('build_quick',), 0, high=1),
+            _multi_costs(req))
 
 
 def _wallet_payable(d, cost):
@@ -358,18 +430,18 @@ def get_all_develop_gun(uid, req):
     见 _develop_collectible）。未完成的槽：请求 quick 为真且快速契约足够时
     才领，否则**跳过**（不领、不清 act/pending），倒计时结束再来领。
     """
-    try:
-        quick = bool(int(req.get("isUseQuickBuild") or req.get("if_quick") or 0))
-    except (TypeError, ValueError):
-        quick = False
+    if not isinstance(req, dict):
+        return _gun_develop_resp(state.load())
+    quick = _build_quick_flag(req)
+    if quick is None:
+        return _gun_develop_resp(state.load())
 
     def apply(d):
-        slots = list((d.get("_build_pending") or {}).keys())
-        for a in d.get("develop_act_info") or []:
-            if isinstance(a, dict):
-                s = str(a.get("build_slot") or a.get("slot") or "")
-                if s and s not in slots:
-                    slots.append(s)
+        from .shop import _gun_slot, _act_rows_of
+        slots = dict.fromkeys(_gun_slot(k) for k in _build_pending_writable(d))
+        _develop_rows_writable(d)
+        slots.update(dict.fromkeys(s for s, _ in _act_rows_of(d, 'gun')))
+        slots.pop(None, None)
         rows = []
         paid = 0
         skipped = 0
@@ -385,35 +457,62 @@ def get_all_develop_gun(uid, req):
         if skipped:
             state.log_note("Gun/getAllDevelopGun 跳过未完成/无产物槽 %d 个"
                            % skipped)
-        return rows, paid
+        add = [dict(row, build_slot=int(slot)) for slot, row in rows]
+        return _gun_develop_resp(d, add, paid)
 
-    rows, paid = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
+    response = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
     state.log_note("Gun/getAllDevelopGun quick=%s -> n=%s paid_item3=%s"
-                   % (quick, len(rows or []), paid))
-    d = state.load()
-    add = []
-    for slot, r in rows or []:
-        r2 = dict(r)
-        r2["build_slot"] = int(slot)
-        add.append(r2)
-    return _gun_develop_resp(d, add, paid)
+                   % (quick, len(response['gun_with_user_add_list']), response['cost_item3_num']))
+    return response
+
+
+def _single_build_error():
+    # 网关在 CheckONE/JSON 编码前透传错误，避免客户端进入单领成功回调。
+    return {'__raw_text__': 'error:1|请检查制造栏位、剩余时间与快速制造契约。\n',
+            'gun_with_user_add_list': [], 'cost_item3_num': 0}
 
 
 def _finish_develop_gun(uid, req, slot, quick):
     def apply(d):
-        return _collect_build(d, slot, quick)
+        if not _single_build_valid(d):
+            return _single_build_error()
+        _develop_rows_writable(d)
+        gun_row, _room, paid = _collect_build(d, slot, quick)
+        if not gun_row:
+            return _single_build_error()
+        r = dict(gun_row, build_slot=int(slot))
+        return _gun_develop_resp(d, [r], paid, single=r)
 
-    gun_row, _room, paid = state.mutate(
-        apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
+    response = state.mutate(apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
     state.log_note("Gun/finishDevelop slot=%s quick=%s -> gun=%s paid_item3=%s"
-                   % (slot, quick, (gun_row or {}).get("gun_id"), paid))
-    d = state.load()
-    add = []
-    if gun_row:
-        r = dict(gun_row)
-        r["build_slot"] = int(slot)
-        add.append(r)
-    return _gun_develop_resp(d, add, paid, single=(add[0] if add else None))
+                   % (slot, quick, response.get("gun_with_user_add", {}).get("gun_id"),
+                      response["cost_item3_num"]))
+    return response
+
+
+def _build_quick_flag(req):
+    flags = set()
+    for key in ('if_quick', 'isUseQuickBuild'):
+        if key in req:
+            raw = req[key]
+            if type(raw) not in (bool, int, str) or raw not in (0, 1, '0', '1'):
+                state.log_note('Gun/develop 非法快速标记 %s' % key)
+                return None
+            flags.add(bool(int(raw)))
+    if len(flags) > 1:
+        state.log_note('Gun/develop 快速标记冲突')
+        return None
+    return next(iter(flags), False)
+
+
+def _single_build_slot(req):
+    from .shop import _gun_slot
+    return _gun_slot(req.get('build_slot')) if isinstance(req, dict) else None
+
+
+def _single_build_valid(d):
+    return (isinstance(d.get('_build_pending', {}), dict)
+            and isinstance(d.get('develop_act_info', []), (list, dict)))
 
 
 @handler("Gun/quickDevelop")
@@ -429,33 +528,35 @@ def gun_quick_develop(uid, req):
     DevelopController::RequestFinishDevelopGunHandle 会抛
     「Instance of JsonData is not a dictionary」（实机 crashlog 证）。
     """
-    slot = str(int(req.get("build_slot") or 1))
+    slot = _single_build_slot(req)
+    if slot is None:
+        return _single_build_error()
 
     def apply(d):
-        has = str(slot) in (d.get("_build_pending") or {})
-        if not has:
-            for a in d.get("develop_act_info") or []:
-                if isinstance(a, dict) and str(
-                        a.get("build_slot") or a.get("slot")) == str(slot):
-                    has = True
-                    break
-        if not has:
+        if not _single_build_valid(d):
+            return None
+        from .shop import _develop_collectible
+        ready, reason = _develop_collectible(d, 'gun', slot)
+        if ready:
             return 0
+        if reason != 'unfinished':
+            return None
         paid, ok = _pay_quick_item(d, 1)
         if not ok:
-            # 契约不足：不完成计时（act 行 start_time 保持原值），
-            # 槽位留着继续倒计时，客户端本地扣的 1 由重登以服务端 L1 为准回补。
-            return 0
+            return None
+        from .shop import _act_rows_of
+        _develop_rows_writable(d)
         long_ago = state.now() - 86400 * 30
-        for a in d.get("develop_act_info") or []:
-            if isinstance(a, dict) and str(
-                    a.get("build_slot") or a.get("slot")) == str(slot):
+        for key, a in _act_rows_of(d, 'gun'):
+            if key == slot:
                 a["start_time"] = str(long_ago)
         return paid
 
     paid = state.mutate(apply, "Gun/quickDevelop slot=%s" % slot)
     state.log_note("Gun/quickDevelop slot=%s paid_item3=%s（产物留给 finishDevelop）"
                    % (slot, paid))
+    if paid is None:
+        return _single_build_error()
     _ensure_plain_ack("Gun/quickDevelop")
     return []
 
@@ -465,11 +566,12 @@ def gun_quick_develop(uid, req):
 def gun_finish_develop(uid, req):
     """单个领取（G9）：请求 {build_slot, if_quick/isUseQuickBuild}；
     if_quick 时才扣快速制造契约。"""
-    slot = str(int(req.get("build_slot") or 1))
-    try:
-        quick = bool(int(req.get("if_quick") or req.get("isUseQuickBuild") or 0))
-    except (TypeError, ValueError):
-        quick = False
+    slot = _single_build_slot(req)
+    if slot is None:
+        return _single_build_error()
+    quick = _build_quick_flag(req)
+    if quick is None:
+        return _single_build_error()
     return _finish_develop_gun(uid, req, slot, quick)
 
 
@@ -481,33 +583,22 @@ def gun_develop_multi(uid, req):
     四资源按 costs×N 扣，人形制造契约 item 1 扣 N；逐槽写 develop_act_info
     与 _build_pending。响应回 gun_ids + act/item/user 全表。
     """
-    try:
-        num = int(req.get("developNum") or req.get("develop_num")
-                  or req.get("num") or 1)
-    except (TypeError, ValueError):
-        num = 1
-    num = max(1, num)
-    try:
-        start = int(req.get("build_slot") or 1)
-    except (TypeError, ValueError):
-        start = 1
-    per = _multi_costs(req)
+    fields = _gun_batch_fields(req)
+    num, start, lv, heavy, quick, per = fields
+    if None in fields or min(per.values()) <= 0:
+        return dict(_gun_develop_resp(state.load()), gun_ids=[], gun_id=0)
     total = {k: v * num for k, v in per.items()}
-    lv = _formula_input_level(req)
-    heavy = int(req.get("build_heavy") or 0)
 
     def apply(d):
-        if min(per.values()) <= 0:
-            return {"why": "invalid-costs", "ids": []}
         max_slot = 0
         try:
             max_slot = int(state.ui(d).get("max_build_slot") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             max_slot = 0
-        occupied = set((d.get("_build_pending") or {}).keys())
-        for a in d.get("develop_act_info") or []:
-            if isinstance(a, dict):
-                occupied.add(str(a.get("build_slot") or a.get("slot") or ""))
+        if max_slot > 0 and start > max_slot:
+            return {"why": "slot-range", "ids": []}
+        from .shop import _gun_busy_slots
+        occupied = _gun_busy_slots(d)
         # 人形硬上界独立传 6（max_build_slot 正常值）：max_build_slot 缺失
         # 时不能借装备/妖精的默认 8 接受槽 7/8。
         slots = _multi_slots(d, start, num, max_slot, occupied, hard_cap=6)
@@ -523,16 +614,14 @@ def gun_develop_multi(uid, req):
         if not cok:
             return {"why": cwhy, "ids": []}
         ids = []
-        acts = d.setdefault("develop_act_info", [])
-        pending = d.setdefault("_build_pending", {})
+        acts = _rows_writable(d, 'develop_act_info')
+        pending = _start_gun_pending(d)
         now = state.now()
         for s in slots:
             gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
                            input_level=lv, build_heavy=heavy, costs=dict(per))
             ids.append(gid)
             pending[str(s)] = str(gid)
-            acts[:] = [a for a in acts if str((a or {}).get("build_slot")
-                                              or (a or {}).get("slot")) != str(s)]
             acts.append({"id": state.next_id(d, "develop_act_info"),
                          "develop_type": "0", "item_type": "0",
                          "build_slot": str(s), "start_time": str(now),
@@ -1952,11 +2041,11 @@ def _equip_adjust_cost(adjust_count):
 def _wallet_num(d, key):
     """四基础资源当前持有量（explore_info 是客户端钱包锚，缺键回 user_info）。"""
     try:
-        ex = d.get("explore_info") or {}
+        ex = state.explore_info(d, create=False)
         if ex.get(key) is not None:
-            return int(ex.get(key) or 0)
-        return int(state.ui(d).get(key) or 0)
-    except (TypeError, ValueError):
+            return state._int_or_zero(ex.get(key))
+        return state._int_or_zero(state.ui(d).get(key))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -2528,15 +2617,20 @@ def _mindupdate_have(d, item_id):
     「核心 9170」== l1.json user_info.core=9170；官方样本 samples.json 同项
     1198 也只在 user_info）。记忆碎片（item 45）走 item_with_user_info。"""
     if int(item_id) == MINDUPDATE_CORE_ITEM:
+        # 只读 user_info：坏档缺 user_info 时回 0，不通过 state.ui(d) 的
+        # setdefault 在拒绝路径凭空建空 user_info（保持零改动）。
+        u = d.get("user_info")
+        if not isinstance(u, dict):
+            return 0
         try:
-            return int((state.ui(d)).get("core") or 0)
-        except (TypeError, ValueError):
+            return int(u.get("core") or 0)
+        except (TypeError, ValueError, OverflowError):
             return 0
     for it in d.get("item_with_user_info") or []:
         if str(it.get("item_id")) == str(item_id):
             try:
                 return int(it.get("number") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0
     return 0
 
@@ -3013,6 +3107,9 @@ def gun_combine(uid, req):
     响应必须是明文 ack []（RequestCombineHandle meta 78378 → CheckONE，
     实机点「扩编」弹「程序运行错误」的根因）。核心消耗见
     _combine_core_cost（实机读屏定案）；同名副本每只抵 1 个星级核心值。
+    核心库存唯一真源 = user_info.core（L1 无 item 10 行；同
+    _mindupdate_have/_mindupdate_take 口径，旧实现查道具表 item_id=="10"
+    恒得 0，need>0 时静默拒绝却照回 [] 导致重登 number 回退）。
 
     健壮性（沿用 2026-10-12 G-S4 复核）：
       · 锁定的副本（is_locked=1）与在队副本（team_id!=0）**不吃**（客户端材料
@@ -3020,14 +3117,24 @@ def gun_combine(uid, req):
       · 副本带的装备先解绑回仓库；
       · 目标 number 非数字（脏数据）**拒绝整单**；缺字段/空串按 1 处理。"""
     gun_key = str(req.get("gun_with_user_id") or "")
-    combine = req.get("combine") or []
+    combine = req.get('combine')
     if not isinstance(combine, list):
-        combine = []
+        state.log_note('Gun/combineGun -> reject invalid combine type')
+        return []
 
-    def apply(d):
+    def _combine_eval(d, log_skips):
+        """只读评估扩编请求（不写 d）。
+
+        返回 (reject, gun, cur, valid, star, need, have)。reject 为 None 表示
+        核心校验通过；否则为拒绝原因（no-gun / bad-number / full / no-core）。
+        log_skips 控制「跳过锁定/在队副本」「已满编」「number 非法」「等级不足」
+        留痕：**预检阶段（mutate 之外的只读快照）传 True**，保留拒绝诊断与旧
+        行为一致；**apply 阶段传 False**，避免同一次请求在预检之后重复写这些
+        日志（no-core 在预检已拒绝并直接返回，不进 apply；apply 里的 no-core
+        只在快照与 mutate 之间数据变化时补充）。"""
         gun = _gun_row_by_id(d, gun_key)
         if gun is None:
-            return "no-gun"
+            return "no-gun", None, 0, [], 0, 0, 0
         raw_num = gun.get("number")
         if raw_num in (None, ""):
             cur = 1
@@ -3035,13 +3142,15 @@ def gun_combine(uid, req):
             try:
                 cur = int(raw_num)
             except (TypeError, ValueError):
-                state.log_note("Gun/combineGun number 非法，拒绝 gun=%s number=%r"
-                               % (gun_key, raw_num))
-                return "bad-number"
+                if log_skips:
+                    state.log_note("Gun/combineGun number 非法，拒绝 gun=%s number=%r"
+                                   % (gun_key, raw_num))
+                return "bad-number", gun, 0, [], 0, 0, 0
         if cur >= GUN_LINK_MAX:
-            state.log_note("Gun/combineGun 已满编 gun=%s number=%d"
-                           % (gun_key, cur))
-            return "full"
+            if log_skips:
+                state.log_note("Gun/combineGun 已满编 gun=%s number=%d"
+                               % (gun_key, cur))
+            return "full", gun, cur, [], 0, 0, 0
         # 先收集有效副本（同名/未锁/不在队，与客户端材料列表过滤对称）
         valid = []
         for cid in combine:
@@ -3051,10 +3160,12 @@ def gun_combine(uid, req):
             if str(row.get("gun_id")) != str(gun.get("gun_id")):
                 continue
             if str(row.get("is_locked") or "0") not in ("", "0"):
-                state.log_note("Gun/combineGun 跳过锁定副本 %s" % cid)
+                if log_skips:
+                    state.log_note("Gun/combineGun 跳过锁定副本 %s" % cid)
                 continue
             if str(row.get("team_id") or "0") not in ("", "0"):
-                state.log_note("Gun/combineGun 跳过在队副本 %s" % cid)
+                if log_skips:
+                    state.log_note("Gun/combineGun 跳过在队副本 %s" % cid)
                 continue
             if row not in valid:
                 valid.append(row)
@@ -3064,22 +3175,44 @@ def gun_combine(uid, req):
             gun_level = int(gun.get("gun_level") or 0)
         except (TypeError, ValueError):
             gun_level = 0
-        if req_level and gun_level < req_level:
+        if log_skips and req_level and gun_level < req_level:
             state.log_note("Gun/combineGun 等级不足（客户端应已拦）gun=%s lv=%s<%s"
                            % (gun_key, gun_level, req_level))
         need = _combine_core_cost(star, cur, len(valid))
-        core_item = None
-        for it in d.get("item_with_user_info") or []:
-            if str(it.get("item_id")) == "10":
-                core_item = it
-                break
-        have = int(core_item.get("number") or 0) if core_item is not None else 0
-        if need > have:
+        # 核心库存唯一真源 = user_info.core（L1 没有 item 10 行；口径同
+        # _mindupdate_have/_mindupdate_take）。旧实现去道具表找 item_id=="10"
+        # 恒得 have=0，need>0 时静默拒绝但 handler 仍回明文 []，
+        # 客户端本地把 number+1 显示成功，重登 Index/index 读回旧 number → 扩编
+        # 结果不保存。need==0（副本抵足）时不读也不扣核心；成功时扣到
+        # user_info.core（先校验 need<=have，不写负值）。
+        have = 0
+        if need:
+            have = _mindupdate_have(d, MINDUPDATE_CORE_ITEM)
+            if need > have:
+                return "no-core", gun, cur, valid, star, need, have
+        return None, gun, cur, valid, star, need, have
+
+    # 核心不足前置拒绝（2026-12-22 复核）：在 state.mutate 之外先用只读快照
+    # 评估；need>have 时只写一条具体「核心不足」留痕，不进入 mutate→save，
+    # 因此不会重写 l1.json、也不追加通用操作 note（数据与文件零写入）。
+    # 预检阶段保留「跳过锁定/在队副本」「已满编」「number 非法」「等级不足」
+    # 诊断留痕（与旧行为一致，拒绝路径也不漏日志）；apply 再评估时不再重复
+    # 写这些诊断。两次评估在同一 L1 可重入锁下进行，避免并发消耗核心。
+
+    def apply(d):
+        reject, gun, cur, valid, star, need, have = _combine_eval(d, False)
+        if reject == "no-gun":
+            return "no-gun"
+        if reject == "bad-number":
+            return "bad-number"
+        if reject == "full":
+            return "full"
+        if reject == "no-core":
             state.log_note("Gun/combineGun 核心不足 gun=%s need=%d have=%d"
                            % (gun_key, need, have))
             return "no-core"
-        if need and core_item is not None:
-            core_item["number"] = str(have - need)
+        if need:
+            _mindupdate_take(d, MINDUPDATE_CORE_ITEM, need)
         rows = d.setdefault("gun_with_user_info", [])
         for row in valid:
             for i in range(1, 5):
@@ -3093,8 +3226,14 @@ def gun_combine(uid, req):
         _adjust_gun_hp(gun, previous_hp)
         return "ok star=%s cost=%d dupes=%d" % (star, need, len(valid))
 
-    res = state.mutate(apply, "Gun/combineGun gun=%s combine=%s"
-                       % (gun_key, combine))
+    with state._lock:
+        reject, _, _, _, _, need, have = _combine_eval(state.load(), True)
+        if reject == 'no-core':
+            state.log_note('Gun/combineGun 核心不足 gun=%s need=%d have=%d'
+                           % (gun_key, need, have))
+            return []
+        res = state.mutate(apply, "Gun/combineGun gun=%s combine=%s"
+                           % (gun_key, combine))
     if isinstance(res, str) and res.startswith("ok"):
         state.log_note("Gun/combineGun -> %s" % res)
     return []

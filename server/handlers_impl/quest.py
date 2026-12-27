@@ -27,7 +27,7 @@ from .common import l1, stc, handler, _career_int, _bj_day_start, _fi_int, _priz
 #       accomplish_quest_ids:"逗号串"}]（Quest 0x2e90ec8 get_Count + get_Item(int)）；
 #     Index/home = 对象 {"<gradeId>": "<数字串>"}（home 0x2e9d43c get_Keys →
 #       0x2e9d554 Int32::Parse 当作 **档位 id** 反查）。
-CAREER_CLAIM_LEDGER_FILE = os.path.join(BASE, "data", "career_claim_ledger.json")
+CAREER_CLAIM_LEDGER_FILE = state._runtime_path(os.path.join(BASE, "data", "career_claim_ledger.json"))
 
 
 def _rows_of(d, key):
@@ -658,9 +658,9 @@ def _refresh_count_csv(ids):
 #
 # 周期判定只看记录里的 time，不额外存周期字段（账本形状保持上面那样）：
 # daily 用 _bj_day_start 比自然日，weekly 用 _quest_period_ends 比自然周。
-QUEST_CLAIM_LEDGER_FILE = os.path.join(BASE, "data", "quest_claim_ledger.json")
+QUEST_CLAIM_LEDGER_FILE = state._runtime_path(os.path.join(BASE, "data", "quest_claim_ledger.json"))
 # 原子写的临时落点（与正式文件同目录的固定文件名，不参与路径拼接）。
-QUEST_CLAIM_LEDGER_TMP = os.path.join(BASE, "data", "quest_claim_ledger.tmp")
+QUEST_CLAIM_LEDGER_TMP = state._runtime_path(os.path.join(BASE, "data", "quest_claim_ledger.tmp"))
 _QUEST_KINDS = ("daily", "weekly")
 
 
@@ -906,7 +906,7 @@ def _quest_claim_ids(req, *keys):
 # 次数」落盘，让 Index/Quest 与 Index/refreshDailyQuest 共用同一份列表。
 # 刷新计数语义见协议分析：get_CanRefresh 判 RefreshCount < task_refresh
 # （config=1），初始 0 → 刷新后 1，即计数是「已刷新次数」，不是剩余次数。
-DAILY_QUEST_STATE_FILE = os.path.join(BASE, "data", "daily_quest_state.json")
+DAILY_QUEST_STATE_FILE = state._runtime_path(os.path.join(BASE, "data", "daily_quest_state.json"))
 _DAILY_LOCK = threading.RLock()
 
 
@@ -2163,7 +2163,11 @@ def dorm_get_data_cell(uid, req):
                 (iid_p, per_p, cap_p, store_p, "senior")):
             row = by_id.get(str(iid))
             if row is None:
-                row = {"item_id": str(iid), "number": "0", "last_recover_time": "0"}
+                # 复核 3：新建行即带实例 id（客户端按 id 注入 item；缺 id 的
+                # 行要等下次登录 repair_missing_item_ids 才可见）。
+                row = {"id": state.next_id(d, "item_with_user_info"),
+                       "item_id": str(iid), "number": "0",
+                       "last_recover_time": "0"}
                 items.append(row)
                 by_id[str(iid)] = row
             try:

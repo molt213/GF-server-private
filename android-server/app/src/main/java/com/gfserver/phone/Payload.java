@@ -111,7 +111,76 @@ final class Payload {
                     "data/cdn/android3060/IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine.ab",
                     "data/cdn/android3060/MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander.ab"));
 
+    // The existing full payload already carries these three coupled files.
+    // Do not add them to server-code.zip or extend CODE_EXTRA. Publish the
+    // client-visible version last, after staging and checking all three files.
+    private static final String[] STC_PATHS = {
+            "data/cdn/stc_package.zip",
+            "data/stc/game_config_info.json",
+            "data/cdn/stc_version.json"
+    };
+    private static final String[] STC_SHA256 = {
+            "c9fafdcaaad19efb7b4db51c6d6d97e596c2e2b1c947c0ddf7259c78356626fb",
+            "d47e6892a65fe99ffdca977ea9bef867c1f07dc39501fec001f608209752233d",
+            "92d891aef9c0c6d41b8a95e7462ebf2e2726687e99601416ef8c98aea8b973fd"
+    };
+
     private Payload() {
+    }
+
+    static void ensureStc(Context ctx, File dir) throws IOException {
+        File staged = sideFile(dir, ".stc.tmp");
+        deleteTree(staged); // Recover a previous interrupted startup.
+        String base = dir.getCanonicalPath() + File.separator;
+        Map<String, String> wanted = new HashMap<>();
+        for (int i = 0; i < STC_PATHS.length; i++) {
+            File dst = new File(dir, STC_PATHS[i]);
+            if (!dst.getCanonicalPath().startsWith(base)) {
+                throw new IOException("STC 路径越界：" + STC_PATHS[i]);
+            }
+            if (!dst.isFile() || !STC_SHA256[i].equals(sha256File(dst))) {
+                wanted.put(STC_PATHS[i], STC_SHA256[i]);
+            }
+        }
+        if (wanted.isEmpty()) {
+            return;
+        }
+        try {
+            try (InputStream raw = ctx.getAssets().open(ASSET);
+                 ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
+                ZipEntry entry;
+                while (!wanted.isEmpty() && (entry = zip.getNextEntry()) != null) {
+                    String rel = entry.getName();
+                    String expected = wanted.get(rel);
+                    if (expected == null || entry.isDirectory()) {
+                        continue;
+                    }
+                    File out = new File(staged, rel);
+                    Files.createDirectories(out.getParentFile().toPath());
+                    Files.copy(zip, out.toPath());
+                    if (!expected.equals(sha256File(out))) {
+                        throw new IOException("APK 的 STC 条目摘要不符：" + rel);
+                    }
+                    wanted.remove(rel);
+                }
+            }
+            if (!wanted.isEmpty()) {
+                throw new IOException("APK 缺少 STC 条目：" + wanted.keySet());
+            }
+            for (String rel : STC_PATHS) {
+                File src = new File(staged, rel);
+                if (!src.isFile()) {
+                    continue;
+                }
+                File dst = new File(dir, rel);
+                Files.createDirectories(dst.getParentFile().toPath());
+                Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+            AppLog.i("STC 文件已迁移并校验（不修改存档）");
+        } finally {
+            deleteTree(staged);
+        }
     }
 
     /** 与 gfserver 树同级的配套文件（标记、临时目录），不污染服务端目录。 */
@@ -148,6 +217,9 @@ final class Payload {
 
     static void ensure(Context ctx, File dir) throws IOException {
         if (ready(dir)) {
+            // Startup requires this version-coupled set before Python can serve it.
+            // On failure let the startup caller stop; the next launch retries.
+            ensureStc(ctx, dir);
             AppLog.i("服务端文件已就位，跳过解包");
             return;
         }

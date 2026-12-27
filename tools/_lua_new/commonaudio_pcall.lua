@@ -5212,3 +5212,346 @@ end)
 print('[gf-battle] t0 instrument ok=' .. tostring(okGfBattleT0)
 	.. ' err=' .. tostring(okGfBattleT0 and '' or errGfBattleT0))
 
+-- >>> gf welcome dialog snippet begin
+-- ===== gf-ui welcome dialog (v0.2.2 2c) =====
+-- 进入 Home 场景时（HomeController.InitUIElements 后延迟 0.5s）按当前副官
+-- GetVoiceDialogCode()/GetVoiceCode() + 登录语音事件类型（Data.GetAudioEventClass(1).enumName，
+-- 缺省 'HELLO'）查 CommonAudioController.GetCharacterDialog，并调用
+-- HomeController.UpdateDialogText(text, true) 显示对话框。
+-- 所有外部调用 pcall 保护，失败留 [gf-ui] 诊断日志，不每帧重试。
+-- 注（2026-12-23 复核记录）：AudioEventIDData 表实测只含 id 154–292（无
+-- id=1），Data.GetAudioEventClass(1) 大概率返回 nil / 在 C# 侧记一条
+-- "invalid arguments" 错误日志；此时 type_key 退化为 'HELLO'，与
+-- NewCharacterVoice 表类型列 'HELLO' 口径一致（已用 NewCharacterVoice
+-- 对照验证）。该退化路径为已知妥协，实机待验证。
+pcall(function() xlua.private_accessible(CS.HomeController) end)
+pcall(function() xlua.private_accessible(CS.HomeAdjutantController) end)
+pcall(function() xlua.private_accessible(CS.Data) end)
+pcall(function() xlua.private_accessible(CS.CommonAudioController) end)
+pcall(function() xlua.private_accessible(CS.AdjutantInfo) end)
+
+local gf_welcome_seq = 0
+local gf_welcome_pending = false
+local gf_welcome_pending_at = 0
+-- 防重复标记兜底超时（秒）：CommonController.Invoke 在目标 GameObject 未激活
+-- 时直接返回不调度协程；若回调丢失，gf_welcome_pending 会永为 true 导致本次
+-- 会话再也不用 InitUIElements 弹欢迎框。超过该秒数允许下次 Init 重排并留诊断。
+-- 2026-12-23 复核：时间基准改 os.time()（墙钟秒）。Unity/xLua 的 os.clock 是
+-- 进程 CPU 时间，App 空闲等待时几乎不推进，回调丢失时 5 秒超时可能永不触发。
+local GF_WELCOME_PENDING_TIMEOUT = 5
+
+-- Data.GetHomeAdjutantInfo() 返回集合（List<AdjutantInfo>，原生脚本
+-- homecontroller.lua.txt 写法为 CS.Data.GetHomeAdjutantInfo()[0]；IL2CPP
+-- 0x21a6514 返回该 List）。不能把整个 List 当 AdjutantInfo 用：那样
+-- adj:GetVoiceDialogCode() 必然 pcall 失败 → code=nil 直接跳过对话框。
+local function gf_welcome_first_adjutant(raw)
+	if raw == nil then
+		return nil
+	end
+	local ok0, first = pcall(function()
+		return raw[0]
+	end)
+	if ok0 and first ~= nil then
+		return first
+	end
+	local okg, first2 = pcall(function()
+		return raw:get_Item(0)
+	end)
+	if okg and first2 ~= nil then
+		return first2
+	end
+	-- 兼容直接返回单个 AdjutantInfo 的形态（没有索引但本身有方法）。
+	local okm, method = pcall(function()
+		return raw.GetVoiceDialogCode
+	end)
+	if okm and method ~= nil then
+		return raw
+	end
+	return nil
+end
+
+local function gf_welcome_adjutant(home)
+	local ok, raw = pcall(function()
+		return CS.Data.GetHomeAdjutantInfo()
+	end)
+	if ok and raw ~= nil then
+		local adj = gf_welcome_first_adjutant(raw)
+		if adj ~= nil then
+			return adj
+		end
+		print('[gf-ui] welcome dialog GetHomeAdjutantInfo unwrap nil')
+	end
+	local ok2, raw2 = pcall(function()
+		if home == nil then
+			return nil
+		end
+		local ac = home.adjutantController
+		if ac == nil then
+			return nil
+		end
+		return ac.adjutantInfo
+	end)
+	if ok2 and raw2 ~= nil then
+		local adj2 = gf_welcome_first_adjutant(raw2)
+		if adj2 ~= nil then
+			return adj2
+		end
+	end
+	print('[gf-ui] welcome dialog adjutant nil; Data.GetHomeAdjutantInfo ok='
+		.. tostring(ok) .. ' fallback ok=' .. tostring(ok2)
+		.. ' err=' .. tostring(ok and '' or raw))
+	return nil
+end
+
+local function gf_welcome_type_key()
+	local type_key = nil
+	local ok, ev = pcall(function()
+		return CS.Data.GetAudioEventClass(1)
+	end)
+	if ok and ev ~= nil then
+		local ok1, en = pcall(function() return ev.enumName end)
+		if ok1 and en ~= nil and tostring(en) ~= '' then
+			type_key = tostring(en)
+		end
+		if type_key == nil then
+			local ok2, an = pcall(function() return ev.audioName end)
+			if ok2 and an ~= nil and tostring(an) ~= '' then
+				type_key = tostring(an)
+			end
+		end
+	end
+	if type_key == nil or type_key == '' then
+		type_key = 'HELLO'
+	end
+	return type_key
+end
+
+local function gf_welcome_show(seq, home)
+	if seq ~= gf_welcome_seq then
+		return
+	end
+	if home == nil then
+		local okh, h = pcall(function()
+			return CS.UnityEngine.Object.FindObjectOfType(typeof(CS.HomeController))
+		end)
+		if okh then
+			home = h
+		end
+	end
+	if home == nil then
+		print('[gf-ui] welcome dialog skipped: HomeController nil')
+		return
+	end
+	local adj = gf_welcome_adjutant(home)
+	if adj == nil then
+		return
+	end
+	local code = nil
+	local okc, c = pcall(function() return adj:GetVoiceDialogCode() end)
+	if okc and c ~= nil and tostring(c) ~= '' then
+		code = tostring(c)
+	end
+	if code == nil then
+		local okc2, c2 = pcall(function() return adj:GetVoiceCode() end)
+		if okc2 and c2 ~= nil and tostring(c2) ~= '' then
+			code = tostring(c2)
+		end
+	end
+	if code == nil then
+		print('[gf-ui] welcome dialog skipped: empty voice code ('
+			.. tostring(okc) .. ')')
+		return
+	end
+	local type_key = gf_welcome_type_key()
+	local text = nil
+	local okd, dres = pcall(function()
+		local inst = nil
+		pcall(function() inst = CS.CommonAudioController.Instance end)
+		if inst == nil then
+			inst = CS.CommonAudioController.Instance
+		end
+		return inst:GetCharacterDialog(code, type_key)
+	end)
+	if not okd then
+		print('[gf-ui] welcome dialog GetCharacterDialog failed code=' .. code
+			.. ' typeKey=' .. type_key .. ' err=' .. tostring(dres))
+		return
+	end
+	text = dres
+	if text == nil or tostring(text) == '' then
+		local diag_ok, diag = pcall(function()
+			local inst = CS.CommonAudioController.Instance
+			if inst == nil then
+				return 'audioInstance=nil'
+			end
+			local map = inst.characterDialogs
+			if map == nil then
+				return 'characterDialogs=nil'
+			end
+			return 'characterDialogs=ok'
+		end)
+		print('[gf-ui] welcome dialog empty code=' .. code .. ' typeKey='
+			.. type_key .. ' text=' .. tostring(text) .. ' diag_ok='
+			.. tostring(diag_ok) .. ' diag=' .. tostring(diag))
+		return
+	end
+	text = tostring(text)
+	local okup, erru = pcall(function()
+		home:UpdateDialogText(text, true)
+	end)
+	if okup then
+		print('[gf-ui] welcome dialog shown code=' .. code .. ' typeKey='
+			.. type_key .. ' text=' .. text)
+	else
+		print('[gf-ui] welcome dialog UpdateDialogText failed code=' .. code
+			.. ' err=' .. tostring(erru))
+	end
+end
+
+-- Home 已显示任何台词后，不再用延迟欢迎框覆盖（弱键不持有已卸载场景）。
+local gf_dialog_seen = setmetatable({}, { __mode = 'k' })
+local gf_pending_home
+local function gf_dialog_update(self, text, ...)
+	local ret = self:UpdateDialogText(text, ...)
+	if text ~= nil and tostring(text) ~= '' then gf_dialog_seen[self] = true end
+	return ret
+end
+local function gf_init_ui_elements(self, ...)
+	local ret = self:InitUIElements(...)
+	if gf_dialog_seen[self] then return ret end
+	local now = os.time()
+	if gf_welcome_pending and gf_pending_home == self then
+		local age = (gf_welcome_pending_at > 0)
+			and (now - gf_welcome_pending_at) or 0
+		if gf_welcome_pending_at > 0
+				and age >= 0 and age < GF_WELCOME_PENDING_TIMEOUT then
+			return ret
+		end
+		print('[gf-ui] welcome dialog pending timeout/rearm age='
+			.. tostring(age) .. ' (callback lost?)')
+		gf_welcome_seq = gf_welcome_seq + 1
+		gf_welcome_pending = false
+		gf_welcome_pending_at = 0
+	end
+	local active = true
+	pcall(function()
+		if self ~= nil and self.gameObject ~= nil then
+			active = self.gameObject.activeInHierarchy
+		end
+	end)
+	if not active then
+		print('[gf-ui] welcome dialog deferred: HomeController inactive '
+			.. 'in InitUIElements')
+		return ret
+	end
+	gf_welcome_seq = gf_welcome_seq + 1
+	local seq = gf_welcome_seq
+	gf_welcome_pending = true
+	gf_pending_home = self
+	gf_welcome_pending_at = now
+	local function deliver()
+		if seq ~= gf_welcome_seq or gf_pending_home ~= self then return end
+		local ok, err = pcall(function()
+			if not gf_dialog_seen[self] and self.gameObject.activeInHierarchy then
+				gf_welcome_show(seq, self)
+			end
+		end)
+		if seq == gf_welcome_seq then
+			gf_welcome_pending = false
+			gf_pending_home = nil
+			gf_welcome_pending_at = 0
+		end
+		if not ok then print('[gf-ui] welcome callback failed: ' .. tostring(err)) end
+	end
+	local ok_inv, err_inv = pcall(function()
+		CS.CommonController.Invoke(deliver, 0.5, self)
+	end)
+	if not ok_inv then
+		print('[gf-ui] welcome dialog invoke failed: ' .. tostring(err_inv))
+		deliver()
+	end
+	return ret
+end
+local gf_welcome_hook_ok, gf_welcome_hook_err = pcall(function()
+	util.hotfix_ex(CS.HomeController, 'UpdateDialogText', gf_dialog_update)
+	util.hotfix_ex(CS.HomeController, 'InitUIElements', gf_init_ui_elements)
+end)
+print('[gf-ui] welcome dialog hook ok=' .. tostring(gf_welcome_hook_ok)
+	.. ' err=' .. tostring(gf_welcome_hook_err))
+-- <<< gf welcome dialog snippet end
+
+-- >>> gf audio stale cleanup begin
+-- patch_active_lua.py embeds the seed names here at build time (one per line).
+do
+    local names = [=[
+__GF_AUDIO_SEED_NAMES__
+]=]
+    local tag = 'gf_audio_stale_cleanup_v022'
+    local removed, failed = 0, 0
+    local zeros = string.rep('\0', 65536)
+    local function inspect(f)
+        local size = assert(f:seek('end'))
+        assert(f:seek('set', 0) == 0)
+        local pos = 0
+        while pos < size do
+            local n = math.min(size - pos, pos == 0 and 4 or 65536)
+            local block = assert(f:read(n))
+            assert(#block == n)
+            if pos == 0 and (block == '@UTF' or block == 'CRID') then return false end
+            -- Unknown nonzero content: neither a verified audio file nor a placeholder.
+            if block ~= zeros and block ~= zeros:sub(1, n) then return nil end
+            pos = pos + n
+        end
+        local extra, err = f:read(1)
+        assert(extra == nil and err == nil and f:seek('end') == size)
+        return true
+    end
+    local function scan(path)
+        local f, _, errno = io.open(path, 'rb')
+        if not f then return errno == 2 end -- Android ENOENT only
+        local ok, stale = pcall(inspect, f)
+        local closed = f:close()
+        if not closed or not ok or stale == nil then return false end
+        if stale then
+            local called, deleted = pcall(os.remove, path)
+            if not called or not deleted then return false end
+            removed = removed + 1
+        end
+        return true
+    end
+    local ok, result = pcall(function()
+        local root = CS.UnityEngine.Application.persistentDataPath
+        assert(type(root) == 'string' and root:sub(1, 1) == '/')
+        local marker = root .. '/' .. tag .. '.done'
+        local done, _, errno = io.open(marker, 'rb')
+        if done then
+            -- EOF returns nil; an I/O failure returns nil, message, errno even under pcall.
+            local readOK, value, readErr, readCode = pcall(function() return done:read(4) end)
+            assert(done:close() and readOK and readErr == nil and readCode == nil)
+            if value == 'done' then return 'cached' end
+        else
+            assert(errno == 2)
+        end
+        local dir = root .. '/Android/New/'
+        local count = 0
+        for name in names:gmatch('[^\r\n]+') do
+            assert(name:match('%.acb$') or name:match('%.usm$'))
+            assert(not name:find('[/\\]'))
+            count = count + 1
+            local ran, success = pcall(scan, dir .. name .. '.bytes')
+            if not ran or not success then failed = failed + 1 end
+        end
+        assert(count == 986 and failed == 0)
+        -- Publish only after a successful write and close, never an empty marker.
+        local tmp = marker .. '.tmp'
+        local out = assert(io.open(tmp, 'w'))
+        local wrote, value = pcall(function() return out:write('done') end)
+        assert(out:close() and wrote and value)
+        assert(os.rename(tmp, marker))
+        return 'done'
+    end)
+    pcall(print, '[gf-audio] ' .. tag .. ' stale bytes removed=' .. removed
+        .. ' failed=' .. failed .. ' status=' .. (ok and result or 'retry'))
+end
+-- <<< gf audio stale cleanup end
+

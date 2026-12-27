@@ -1,0 +1,2 @@
+tools/regression_check.py text eol=lf
+tools/verify_plan2.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

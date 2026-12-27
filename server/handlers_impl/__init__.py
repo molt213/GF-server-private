@@ -28,6 +28,14 @@ from .factory import _equip_strengthen_exp, _feed_gains, _EQUIP_RANK_FALLBACK, _
 from .activity import _returnback_due
 from .shop import _vehicle_component_lv_of, _develop_finished
 from .common import _stc_rows, _save_mails
+# v0.2.2 登录 settle 导出（含 state.repair_missing_item_ids 的 common 别名）
+from .common import repair_missing_item_ids, settle_item_ids_now, settle_gun_favor_now
+# v0.2.2 第二批登录/首页/商城 settle（月卡每日权益、前线协议 pt 镜像同步）
+from .shop import settle_monthly_cards_now, settle_battlepass_pt_now
+# v0.2.2 第三批登录 settle（改名卡补发 index；主线关预置 battle_settle）
+from .index import settle_rename_card_now
+from .index import settle_attendance_month_now
+from .battle_settle import settle_main_missions_precreate_now
 from .battle_settle import _mission_row
 from .explore import _explore_adaptive
 from .sangvis import _sangvis_level_of
@@ -133,7 +141,9 @@ _BACKFILL = (
     ("index", "shop", ("_act_rows_of", "_bp_pt_view", "_develop_duration",
         "_develop_ident", "_develop_quick_ok", "_equip_acts",
         "_formula_5068_gun_ids", "_formula_input_level", "_formula_of",
-        "_obtain_flags", "_org_bounty_claimed", "_pending_key",)),
+        "_obtain_flags", "_org_bounty_claimed", "_pending_key",
+        "ensure_battlepass_row_now", "settle_monthly_cards_now",
+        "settle_battlepass_pt_now",)),
     ("index", "social", ("_bc_collectible", "_dorm_current_room", "_gun_row",
         "_refresh_dorm_meta", "_self_friend_uid",
         "settle_blackcard_mirror_now",)),

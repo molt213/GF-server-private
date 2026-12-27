@@ -9,8 +9,11 @@
 
 口径：
   * 只读。导入 server/handlers.py 之前先把 state.mutate / state.save /
-    state.log_note 打成不落盘；导入后把 handlers._save_battle_state /
-    _clear_battle_l1 / _finish_battle 打成空操作。运行前后对
+    state.log_note 打成不落盘；导入后把 handlers_impl 包及各子模块中的
+    _save_battle_state / _clear_battle_l1 / _finish_battle 等落盘入口跨模块
+    统一置空，并把 MAIL_FILE / _BATTLE_STATE_PATH / *.ledger 等固定路径
+    与 tempfile 根指到 .tmp 隔离目录（2026-12-24 复核：handlers.py 拆包为
+    facade 后只改 facade 属性不会影响子模块直接引用）。运行前后对
     l1.json / l1.changes.log / battle_state.json 做 SHA256 比对。
   * PASS = 本次运行真实复现了报告 §4 记录的可机器判定断言；
     FAIL = 断言不成立（不得为凑数放宽）；
@@ -21,6 +24,7 @@
 """
 import argparse
 import ast
+import atexit
 import copy
 import hashlib
 import inspect
@@ -28,9 +32,12 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
+import tempfile
 import textwrap
 import traceback
+import types
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -84,6 +91,80 @@ def hash_snapshot():
     }
 
 
+def _handler_modules():
+    """handlers facade + handlers_impl 包及其全部实现子模块。"""
+    import handlers as _facade
+    import handlers_impl as _pkg
+    mods = [_facade, _pkg]
+    seen = {id(_facade), id(_pkg)}
+    for obj in list(vars(_pkg).values()):
+        if (isinstance(obj, types.ModuleType)
+                and obj.__name__.startswith("handlers_impl")
+                and id(obj) not in seen):
+            seen.add(id(obj))
+            mods.append(obj)
+    return mods
+
+
+_FACADE_MISSING = object()
+
+
+class _FacadeBridge(types.ModuleType):
+    """handlers facade 属性赋值转发到持有同一旧引用的实现子模块。
+
+    2026-12-24 复核：handlers.py 拆成 facade 后，测试里的
+    `H._map_spots = lambda ...` / `H._fairy_for_team = ...` /
+    `H.mails_content = ...` 只改 facade 的模块 dict，不改变各实现子模块以
+    `from .battle import ...` / `from .common import ...` 绑定的独立引用，
+    导致 7 条既有断言（4/5/14/20/30/31/37）失真。这里在只读验收器内把
+    facade 换成转发子类：赋值新对象时，凡子模块 dict 里仍指向同一旧对象的
+    同名符号同步替换；赋值同一对象不转发。只恢复 monkeypatch 语义，不改
+    任何断言。仅由 verify_plan2.load_handlers 安装，不影响生产服务端。
+    """
+
+    def __setattr__(self, name, value):
+        old = self.__dict__.get(name, _FACADE_MISSING)
+        super().__setattr__(name, value)
+        if old is _FACADE_MISSING or old is value:
+            return
+        for mod in _handler_modules()[1:]:
+            if mod.__dict__.get(name) is old:
+                setattr(mod, name, value)
+
+
+def _install_facade_bridge():
+    import handlers as _facade
+    if not isinstance(_facade, _FacadeBridge):
+        _facade.__class__ = _FacadeBridge
+
+
+def _bind_handler_ref(name, new_value, old_value):
+    """跨 facade/包/子模块替换同一对象引用，返回恢复函数（2026-12-24 复核）。
+
+    handlers.py 拆包为 facade 后，各实现模块以 `from .common import ...` /
+    `from .battle import ...` 持有直接引用；旧打桩只改 facade 属性，写入函数
+    仍走原始实现并污染真实 battle_state.json / mail.json / logs。
+    """
+    saved = []
+    for mod in _handler_modules():
+        if hasattr(mod, name) and getattr(mod, name) is old_value:
+            saved.append((mod, getattr(mod, name)))
+            setattr(mod, name, new_value)
+
+    def restore():
+        for mod, cur in reversed(saved):
+            setattr(mod, name, cur)
+    return restore
+
+
+def _bind_handler_value(name, new_value):
+    """跨模块把 name 从当前值替换为 new_value（不要求传入 old 引用）。"""
+    old = getattr(H, name, None)
+    if old is None:
+        return lambda: None
+    return _bind_handler_ref(name, new_value, old)
+
+
 def load_handlers():
     """导入 handlers，并确保所有落盘入口都已打桩。"""
     global H, STATE
@@ -117,13 +198,71 @@ def load_handlers():
     state_mod.log_note = lambda note="": _NOTES.append(str(note))
 
     import handlers as handlers_mod
-
-    handlers_mod._save_battle_state = lambda: None
-    handlers_mod._clear_battle_l1 = lambda mid: None
-    handlers_mod._finish_battle = lambda mid: None
+    import handlers_impl as pkg
 
     STATE = state_mod
     H = handlers_mod
+    _install_facade_bridge()
+
+    # 1) 只把原本设计为“空操作”的三个结算写入入口跨模块置空（旧实现只改
+    #    facade，battle_settle 仍调用原函数并写真实 battle_state.json）。
+    for name in ("_save_battle_state", "_clear_battle_l1", "_finish_battle"):
+        old = getattr(H, name, None)
+        if old is not None:
+            _bind_handler_ref(name, lambda *a, **k: None, old)
+
+    # 2) 其它读写路径全部重定向到 .tmp/verify_plan2_iso_*（不落系统 TEMP，
+    #    也不碰真实存档/日志/账本）；初始 mail/battle_state 从真实文件只读拷贝，
+    #    保留被测逻辑所需的初始内容。
+    tmp_root = GF_DIR / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tempfile.tempdir = str(tmp_root)
+    iso = Path(tempfile.mkdtemp(prefix="verify_plan2_iso_", dir=str(tmp_root)))
+
+    def _cleanup_iso(path=str(iso), root=str(tmp_root)):
+        try:
+            os.chdir(root)
+        except OSError:
+            pass
+        shutil.rmtree(path, ignore_errors=True)
+
+    atexit.register(_cleanup_iso)
+    (iso / "logs").mkdir(parents=True, exist_ok=True)
+    mail_iso = iso / "mail.json"
+    battle_iso = iso / "battle_state.json"
+    for real, dst in ((Path(pkg.common.MAIL_FILE), mail_iso),
+                      (Path(pkg.battle._BATTLE_STATE_PATH), battle_iso)):
+        try:
+            shutil.copyfile(real, dst)
+        except OSError:
+            dst.write_text("[]" if dst is mail_iso else "{}", encoding="utf-8")
+
+    path_vals = {
+        "MAIL_FILE": str(mail_iso),
+        "_MAIL_PATH": mail_iso,
+        "_MAIL_TMP": iso / "mail.json.tmp",
+        "_BATTLE_STATE_PATH": battle_iso,
+        "MISSION_REWARD_LEDGER_FILE": str(iso / "mission_reward_ledger.json"),
+        "CAREER_CLAIM_LEDGER_FILE": str(iso / "career_claim_ledger.json"),
+        "QUEST_CLAIM_LEDGER_FILE": str(iso / "quest_claim_ledger.json"),
+        "QUEST_CLAIM_LEDGER_TMP": str(iso / "quest_claim_ledger.tmp"),
+        "DAILY_QUEST_STATE_FILE": str(iso / "daily_quest_state.json"),
+        "_OUTFIT_RATE_PATH": str(iso / "outfit_rate.json"),
+        "FRIEND_STATE_FILE": str(iso / "friend_state.json"),
+        "FRIEND_STATE_TMP": str(iso / "friend_state.tmp"),
+    }
+    for name, val in path_vals.items():
+        _bind_handler_value(name, val)
+    # 3) 测试写临时文件统一放到 .tmp 隔离根（不写系统 TEMP）。
+    os.environ["TMPDIR"] = str(tmp_root)
+    os.environ["TEMP"] = str(tmp_root)
+    os.environ["TMP"] = str(tmp_root)
+    # 4) 观测日志按 cwd 相对路径写 logs/；把进程工作目录切到隔离目录，
+    #    让 battle_settle.log / endturn_diag.log / mission_bodies.log 落入 iso/logs。
+    os.chdir(str(iso))
+
+    pkg.common._cache.pop("mails", None)
+    pkg.common._cache.pop("l1", None)
     return handlers_mod
 
 
@@ -1332,10 +1471,28 @@ def gasha_stub(fake, now=3000000, rate=10000, pick=None):
 
 @contextmanager
 def l1_stub(fake, now=3000000):
-    """临时把 L1 指到 fake（不落盘）；mutate 直接作用于 fake（跨调用保持）。"""
+    """临时把 L1 指到 fake（不落盘）；mutate 直接作用于 fake（跨调用保持）。
+
+    2026-12-21 复核：各 handlers_impl 子模块是 `from .common import l1` 的
+    直接引用，只改 H.l1（handlers facade 全局）不会影响 shop/index 等模块
+    读到的 l1()（它们仍读真实 l1.json，item59 的 index pt 视图因此读到宿主
+    1760）。这里把包内所有还指向原函数的 l1 引用一起替换，finally 还原。
+    """
     old = (H.l1, STATE.load, STATE.mutate, STATE.now)
+    old_l1 = H.l1
+    fake_l1 = lambda: fake
     STATE.load = lambda: fake
-    H.l1 = lambda: fake
+    H.l1 = fake_l1
+    import handlers_impl as _pkg
+    patched = []
+    targets = [H, _pkg]
+    for obj in list(vars(_pkg).values()):
+        if inspect.ismodule(obj):
+            targets.append(obj)
+    for mod in targets:
+        if getattr(mod, "l1", None) is old_l1:
+            setattr(mod, "l1", fake_l1)
+            patched.append(mod)
 
     def mutate(fn, note=""):
         return fn(fake)
@@ -1346,6 +1503,8 @@ def l1_stub(fake, now=3000000):
         yield fake
     finally:
         (H.l1, STATE.load, STATE.mutate, STATE.now) = old
+        for mod in patched:
+            setattr(mod, "l1", old_l1)
 
 
 def item35():
@@ -2377,7 +2536,10 @@ def item45():
         mp0 = int(u.get("mp"))
         resp = H.mall_gem_to_resource(0, {"mall_id": 1, "num": 1,
                                           "is_special": 1})
-        check(resp == {"status": 1}, "id=1 响应 %r" % (resp,))
+        # v0.2.2 契约：status=1 时带 prize=[Package]（客户端本地入账/展示）。
+        check(resp.get("status") == 1 and isinstance(resp.get("prize"), list)
+              and resp["prize"] and resp["prize"][0].get("mp") == 1500,
+              "id=1 响应 %r" % (resp,))
         check(int(u.get("gem")) == g0 - 180,
               "id=1 扣钻 %s != -180" % (int(u.get("gem")) - g0,))
         check(int(u.get("mp")) == mp0 + 1500,
@@ -2386,7 +2548,7 @@ def item45():
         g1 = int(u.get("gem"))
         mp1 = int(u.get("mp"))
         resp = H.mall_gem_to_resource(0, {"mall_id": 1, "num": 2})
-        check(resp == {"status": 1} and int(u.get("gem")) == g1 - 360
+        check(resp.get("status") == 1 and int(u.get("gem")) == g1 - 360
               and int(u.get("mp")) == mp1 + 3000,
               "num=2 %s/%s/%s" % (resp, int(u.get("gem")) - g1,
                                   int(u.get("mp")) - mp1))
@@ -3745,6 +3907,10 @@ def _r13_fake_l1():
              "is_expired": "0", "start_time": "1789315200"}],
         "item_with_user_info": [
             {"id": "9000000", "item_id": "140085", "number": "1",
+             "last_recover_time": "0"},
+            # 2026-12-21 单一真源：全局 pt 读 item 10606（battlepass_pt_item
+            # 只是兼容镜像）。假档两处都给 810，镜像与 item 对齐。
+            {"id": "9000001", "item_id": "10606", "number": "810",
              "last_recover_time": "0"}],
     }
 
@@ -3795,6 +3961,10 @@ def item59():
     check(H._bp_current_pt(d) == 0 and H._bp_level(d) == 1,
           "新期 pt/等级应从 0/1 起（got pt=%r lv=%r）"
           % (H._bp_current_pt(d), H._bp_level(d)))
+    # 单一真源是 item 10606；镜像键不再驱动 _bp_current_pt。
+    item_10606 = next(i for i in d["item_with_user_info"]
+                      if str(i.get("item_id")) == "10606")
+    item_10606["number"] = "900"
     d["battlepass_pt_item"]["10606"] = "900"
     check(H._bp_current_pt(d) == 90 and H._bp_level(d) == 4,
           "当期 +90pt 应到等级 4（got pt=%r lv=%r）"
@@ -3848,16 +4018,22 @@ def item59():
         resp2 = H.battlepass_all_bonus(9900001, {})
     cur_row = next(r for r in fake["battlepass_with_user"]
                    if str(r["battlepass_id"]) == cur)
-    check(r99 == {"bonus": {}} and r99b == {"bonus": {}},
-          "type=99 响应形状: %r / %r" % (r99, r99b))
+    boxes = H._bp_unlock_boxes(H.battlepass_rewards().get(cur) or {})
+    check(r99.get("bonus") == {} and r99.get("unlock_items") == boxes
+          and r99.get("battlepass_id") == int(cur)
+          and r99b.get("unlock_items") == boxes,
+          "type=99 响应形状（保留 bonus {} + unlock_items 当期 boxes）: %r / %r"
+          % (r99, r99b))
     check(cur_row["extra_bonus"] == "1", "type=99 应写当期行 extra_bonus=1")
     check(int(fake["user_info"]["gem"]) == 100 - price,
           "type=99 应按行扣钻一次（老期道具在手不解锁）: %r"
           % (fake["user_info"]["gem"],))
-    marker = [i for i in fake["item_with_user_info"]
-              if str(i["item_id"]) == "140085"]
-    check(marker and int(marker[0]["number"]) >= 2,
-          "type=99 道具 140085 应照发（PlayerFlags 兼容）: %r" % (marker,))
+    # 解锁道具取当期 5187.boxes（45 期=140089/140090），不再写死 140085。
+    for box in boxes:
+        got = [i for i in fake["item_with_user_info"]
+               if str(i["item_id"]) == str(box)]
+        check(got and int(got[0]["number"]) >= 1,
+              "type=99 应发当期解锁道具 %s: %r" % (box, got))
     check("1" in resp2["paid_bonus"],
           "解锁后一键领取应发付费轨: %r" % (resp2["paid_bonus"],))
 
@@ -3868,6 +4044,9 @@ def item59():
     fake = _r13_fake_l1()
     with l1_stub(fake):
         H.battlepass_index(9900001, {})            # 建行（基数 810）
+        item_10606 = next(i for i in fake["item_with_user_info"]
+                          if str(i.get("item_id")) == "10606")
+        item_10606["number"] = str(810 + 30 * lv_grant)
         fake["battlepass_pt_item"]["10606"] = str(810 + 30 * lv_grant)
         r1 = H.battlepass_get_bonus(9900001,
                                     {"battlepass_id": int(cur), "type": 1,

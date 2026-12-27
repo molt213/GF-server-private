@@ -1438,7 +1438,7 @@ def dorm_gasha(uid, req):
             "exchange_tickets": tickets}
 
 
-_OUTFIT_RATE_PATH = os.path.join(BASE, "data", "outfit_rate.json")
+_OUTFIT_RATE_PATH = state._runtime_path(os.path.join(BASE, "data", "outfit_rate.json"))
 _OUTFIT_RATE_LOCK = threading.Lock()
 
 
@@ -1804,10 +1804,10 @@ def settle_blackcard_mirror_now():
 #   · server/data/friend_state.json —— 每日点赞/好友电池领取状态（北京日切，
 #     原子写 + 模块锁）。纯运行时状态，可随时删除。
 #   · L1 user_friend_info —— **自己**的名片（Friend/set* 落这里）。
-FRIENDS_FILE = os.path.join(BASE, "data", "friends.json")
+FRIENDS_FILE = state._runtime_path(os.path.join(BASE, "data", "friends.json"))
 # 验收脚本可用 GF_FRIEND_STATE_FILE 指向临时文件，不污染真实每日状态。
 FRIEND_STATE_FILE = (os.environ.get("GF_FRIEND_STATE_FILE")
-                     or os.path.join(BASE, "data", "friend_state.json"))
+                     or state._runtime_path(os.path.join(BASE, "data", "friend_state.json")))
 FRIEND_STATE_TMP = FRIEND_STATE_FILE + ".tmp"
 ITEM_FRIEND_POINTS = 508          # Friend_points：点赞好友 +10
 ITEM_BATTERY = 506                # Battery：好友宿舍电池
@@ -1882,9 +1882,23 @@ def _friend_by_uid(fuid):
 
 
 def _self_friend_uid(d):
-    """自己的社交 id（L1 user_friend_info.f_userid，缺失回 user_info 的 id）。"""
-    fi = d.get("user_friend_info") or {}
-    ui = d.get("user_info") or {}
+    """自己的社交 id（L1 user_friend_info.f_userid，缺失回 user_info 的 id）。
+
+    2026-12-22 复核：两个容器都可能被坏档写成 str/list/int/bool，旧实现
+    `x or {}` 后直接 .get 抛 AttributeError → Friend/setTeam 等 500。
+    非 dict 按空 dict 处理并留痕，不修改 d 本身。
+    """
+    raw_fi = d.get("user_friend_info") if isinstance(d, dict) else None
+    raw_ui = d.get("user_info") if isinstance(d, dict) else None
+    fi = raw_fi if isinstance(raw_fi, dict) else {}
+    ui = raw_ui if isinstance(raw_ui, dict) else {}
+    if isinstance(d, dict):
+        if "user_friend_info" in d and not isinstance(raw_fi, dict):
+            state.log_note("_self_friend_uid: user_friend_info=%s 坏档按空处理"
+                           % type(raw_fi).__name__)
+        if "user_info" in d and not isinstance(raw_ui, dict):
+            state.log_note("_self_friend_uid: user_info=%s 坏档按空处理"
+                           % type(raw_ui).__name__)
     return _fi_int(fi.get("f_userid") or ui.get("user_id") or ui.get("id"), 0)
 
 
@@ -1893,8 +1907,10 @@ def _is_self_uid(d, uid, fuid):
     fuid = _fi_int(fuid, 0)
     if not fuid:
         return False
+    raw_ui = d.get("user_info") if isinstance(d, dict) else None
+    ui = raw_ui if isinstance(raw_ui, dict) else {}
     return fuid in {_self_friend_uid(d), _fi_int(uid, 0),
-                    _fi_int((d.get("user_info") or {}).get("id"), 0)}
+                    _fi_int(ui.get("id"), 0)}
 
 
 def _medal_rows(fr):
@@ -1984,9 +2000,13 @@ def _gun_row(src, user_id=None, group_id=None, idx=0, strict=False):
     # （用户反馈「等级有很大差别」的直接原因之一，2026-11-05 抓包实证：
     #  official team_info 有 "gun_level":"119"，我们下发 22 个键里没有它）。
     # 只在源行确实带该键时透传，避免给玩家自己的枪行塞 gun_level=0。
-    for key in ("gun_level", "zone_id"):
-        if key in src:
-            row[key] = _fi_int(src.get(key), 0)
+    if "gun_level" in src:
+        row["gun_level"] = _fi_int(src.get("gun_level"), 0)
+    # zone_id 官方好友行/名片 team_info 是字符串（如 "1000"），按原值透传，
+    # 不转 int（2026-12-24 复核：setTeam 从 f_zoneid 补齐 24 键并与官方一致）。
+    if "zone_id" in src:
+        raw_zone = src.get("zone_id")
+        row["zone_id"] = ("" if raw_zone is None else str(raw_zone)) or "0"
     for key in ("soul_bond", "is_locked", "is_collect"):
         if not strict or key in src:
             row[key] = bool(_fi_int(src.get(key), 0))
@@ -2344,7 +2364,9 @@ def _self_friend_record(d):
     fi = d.get("user_friend_info") or {}
     if not isinstance(fi, dict):
         fi = {}
-    ui = d.get("user_info") or {}
+    # 2026-12-22 复核：user_info 为真值非 dict（'x'/['x']/5/True）时旧实现
+    # `d.get(...) or {}` 直接返回坏值，下面 ui.get 抛 AttributeError → 500。
+    ui = state.ui(d)
     fuid = _self_friend_uid(d)
     ds = d.get("dorm_score_info") or {}
     collect = _fi_int(ds.get("collection_count"), 0) if isinstance(ds, dict) else 0
@@ -2631,8 +2653,12 @@ def _visitor_self_uid(d):
     与 l1.json user_info.id 同源同值，不再本地写死字面量）。
     **不能**用 user_friend_info.f_userid（2184747）：那是社交 id，不是
     LoadVisitor 的匹配键。
+
+    2026-12-22 复核：user_info 为真值非 dict（'x'/['x']/5/True）时旧实现
+    `d.get(...) or {}` 返回坏值，ui.get 抛 AttributeError → Friend/visit 500；
+    改走 state.ui 归一为 dict（只作用于本次只读副本，并留痕）。
     """
-    ui = d.get("user_info") or {}
+    ui = state.ui(d)
     import gfserver  # 延迟导入：gfserver 顶层 import handlers，顶层互引会循环
     fallback = _fi_int(gfserver.DEFAULT_UID, 0)
     return _fi_int(ui.get("id") or ui.get("user_id"), 0) or fallback
@@ -2831,7 +2857,9 @@ def _friend_visit_payload(d, fuid, req):
                  "skin": _fi_int(t.get("skin"), 0)}
                 for t in (fr.get("teams") or [])
                 if isinstance(t, dict)
-                and _fi_int(t.get("group_id"), 1) == 1]
+                and _fi_int(t.get("group_id"), 1) == 1
+                # 空槽（gun_id=0）不下发（与 usercard _friend_team_info 同口径）。
+                and _fi_int(t.get("gun_id"), 0) > 0]
     sangvis_rows = [{"sangvis_id": _fi_int(s.get("sangvis_id"), 0)}
                     for s in (fr.get("sangvis_info") or [])
                     if isinstance(s, dict)]

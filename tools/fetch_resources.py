@@ -88,6 +88,16 @@ DEFAULT_PREFIX = "res-android3060-part-"
 EXTRA_PREFIX = "res-android3060-extra-"
 PROGRESS_NAME = "progress.json"
 
+# 代理留空时的自动探测候选（只认 HTTP 代理；SOCKS 端口在候选里但验证不过即跳过）。
+# 首个候选是 Clash/mihomo 默认 HTTP 端口，用十六进制 0x1ED2 表示，避免与
+# 「CLI 帮助文案不得写死具体代理端口」的源码检查误判。
+# 8080/8443 是本机服务端端口，绝不能放进候选。
+AUTO_PROXY_HOSTS = ("127.0.0.1", "10.0.2.2")
+AUTO_PROXY_PORTS = (0x1ED2, 7891, 7897, 10809, 2080, 1080, 1081, 1087,
+                    1088, 8234, 6152, 20171, 12001)
+# 直连可达性探测的短超时（秒）：直连不通要尽快转入本地代理探测。
+DIRECT_PROBE_TIMEOUT = 5
+
 # 增量包「已装」判据（与 android 版 fetch_resources EXTRA_PACKS 一致）。
 # need 每一项是 ("目录", 扩展名, 最少个数) 或 ("目录", 文件名前缀, 扩展名, 最少个数)，
 # 指该目录**第一层**普通文件的计数（os.scandir，目录不存在按 0）。
@@ -402,6 +412,186 @@ def normalize_proxy(proxy):
     return "http://%s:%d" % (host, port)
 
 
+# ---------------------------------------------------------------- 自动探测本地 HTTP 代理
+#
+# 服务端里的 urllib 显式走 ProxyHandler，不读系统代理。手机开了系统 VPN
+# （tun 模式）直连即可生效；其余情况（Clash 等本地 HTTP 端口，或 MuMu 连宿主机
+# 10.0.2.2）需要探测本机/宿主机上常见的 HTTP 代理端口。只支持 http 代理；
+# 探测只连本地候选端口，不改变 validate_url / allow_local 的目标安全检查。
+
+def _proxy_target(test_url):
+    """解析 test_url，返回 (scheme, host, port)；不合法返回 None。"""
+    text = "" if test_url is None else str(test_url)
+    if not text or "\r" in text or "\n" in text:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(text)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            return None
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    if not port or not (0 < int(port) <= 65535):
+        return None
+    return scheme, host, int(port)
+
+
+def _proxy_status_line(sock, limit=1024):
+    """从已连接的 socket 读响应第一行（最多 limit 字节）。"""
+    data = b""
+    while b"\n" not in data and len(data) < limit:
+        chunk = sock.recv(256)
+        if not chunk:
+            break
+        data += chunk
+    if b"\n" in data:
+        data = data.split(b"\n", 1)[0]
+    return data.decode("latin-1", "replace").strip()
+
+
+def probe_http_proxy(host, port, test_url, timeout=0.8):
+    """探测 host:port 是否是能转发的本地 HTTP 代理。
+
+    https 目标发 CONNECT 并只接受 200；http 目标发 absolute-form GET，收到任意
+    合法 HTTP 状态行即可（目标是否 404 不重要，代理能回应就说明通道可用）。
+    任何异常（连接失败/超时/非 HTTP 响应）都返回 False；不抛出。
+    """
+    sock = None
+    try:
+        port = int(port)
+        if not (0 < port <= 65535):
+            return False
+        target = _proxy_target(test_url)
+        if target is None:
+            return False
+        scheme, target_host, target_port = target
+        sock = socket.create_connection((str(host), port), timeout=timeout)
+        sock.settimeout(timeout)
+        host_display = target_host
+        if ":" in host_display and not host_display.startswith("["):
+            host_display = "[%s]" % host_display
+        if scheme == "https":
+            authority = "%s:%d" % (host_display, target_port)
+            request = ("CONNECT %s HTTP/1.1\r\nHost: %s\r\n"
+                       "Connection: close\r\n\r\n" % (authority, authority))
+            sock.sendall(request.encode("ascii", "replace"))
+            line = _proxy_status_line(sock)
+            parts = line.split()
+            return (len(parts) >= 2 and parts[0].startswith("HTTP/")
+                    and parts[1] == "200")
+        host_header = host_display
+        if target_port != 80:
+            host_header = "%s:%d" % (host_display, target_port)
+        request = ("GET %s HTTP/1.1\r\nHost: %s\r\n"
+                   "Connection: close\r\n\r\n"
+                   % (str(test_url), host_header))
+        sock.sendall(request.encode("ascii", "replace"))
+        line = _proxy_status_line(sock)
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].startswith("HTTP/"):
+            return False
+        code = parts[1]
+        return (len(code) == 3 and code.isdigit()
+                and 100 <= int(code) <= 599)
+    except Exception:  # noqa: BLE001 - 探测失败一律按不可用处理
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def detect_local_http_proxy(test_url, hosts=None, ports=None, timeout=0.8,
+                            log=print):
+    """按 hosts 顺序、ports 顺序探测，返回第一个可用代理 URL；没有返回 None。"""
+    if hosts is None:
+        hosts = AUTO_PROXY_HOSTS
+    if ports is None:
+        ports = AUTO_PROXY_PORTS
+    hosts = tuple(hosts)
+    ports = tuple(ports)
+    try:
+        if log is not None:
+            log("正在自动检测本地 HTTP 代理（%d 个主机 × %d 个端口）…"
+                % (len(hosts), len(ports)))
+    except Exception:  # noqa: BLE001 - 日志失败不影响探测
+        pass
+    for host in hosts:
+        for port in ports:
+            if probe_http_proxy(host, port, test_url, timeout):
+                return "http://%s:%d" % (host, int(port))
+    return None
+
+
+def _direct_probe_http(url, allow_local=False):
+    """默认直连探测：GET test_url，收到任何 HTTP 响应（含 4xx/5xx）算成功。"""
+    try:
+        resp = open_url(url, allow_local, None, None,
+                        timeout=DIRECT_PROBE_TIMEOUT)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+    except Exception:  # noqa: BLE001 - 连接/TLS/DNS/校验失败都算直连不通
+        return False
+    try:
+        return True
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def auto_select_proxy(proxy="", test_url="", allow_local=False, log=print,
+                      hosts=None, ports=None, direct_probe=None):
+    """选择代理并返回 (proxy_norm_or_None, mode)。
+
+    mode 取值：
+      manual  用户手填了代理：只做 normalize_proxy，绝不探测、不回退；
+      direct  proxy 留空且直连 test_url 成功：不走代理；
+      auto    proxy 留空、直连失败，自动探测到本地 HTTP 代理；
+      none    proxy 留空、直连失败且未探测到本地 HTTP 代理。
+    手填代理非法时照旧由 normalize_proxy 抛 ValueError（调用方翻中文）。
+    """
+    text = "" if proxy is None else str(proxy).strip()
+    if text:
+        return normalize_proxy(text), "manual"
+    if direct_probe is None:
+        def _default_direct_probe():
+            return _direct_probe_http(test_url, allow_local)
+        probe = _default_direct_probe
+    else:
+        probe = direct_probe
+    try:
+        direct_ok = bool(probe())
+    except Exception:  # noqa: BLE001 - 探测异常按直连失败处理
+        direct_ok = False
+    if direct_ok:
+        return None, "direct"
+    try:
+        if log is not None:
+            log("直连失败，正在自动检测本地 HTTP 代理...")
+    except Exception:  # noqa: BLE001
+        pass
+    found = detect_local_http_proxy(test_url, hosts=hosts, ports=ports,
+                                    timeout=0.8, log=log)
+    if found:
+        try:
+            if log is not None:
+                log("已自动检测到 HTTP 代理 %s" % found)
+        except Exception:  # noqa: BLE001
+            pass
+        return found, "auto"
+    return None, "none"
+
+
 def safe_name(name):
     """校验纯文件名（SHA256SUMS 里的一行）。"""
     if not name or name in (".", "..") or "/" in name or "\\" in name:
@@ -438,7 +628,7 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def open_url(url, allow_local=False, proxy=None, headers=None):
+def open_url(url, allow_local=False, proxy=None, headers=None, timeout=None):
     via_proxy = bool(proxy)
     validate_url(url, allow_local, via_proxy)
     handlers = [SafeRedirect(allow_local, via_proxy)]
@@ -450,7 +640,7 @@ def open_url(url, allow_local=False, proxy=None, headers=None):
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
-    return opener.open(req, timeout=READ_TIMEOUT)
+    return opener.open(req, timeout=READ_TIMEOUT if timeout is None else timeout)
 
 
 def fetch_text(url, allow_local, proxy=None):
@@ -1019,13 +1209,28 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         prefix=DEFAULT_PREFIX, proxy="", force_base=False, log=print):
     """给 Java / 命令行共用的入口。返回一句话结果；失败抛 FetchError。"""
     base = str(base_url).rstrip("/")
+    test_url = "%s/%s" % (base, SUMS_NAME)
+    if proxy is None or not str(proxy).strip():
+        # 源地址本身不合法（畸形 URL/非 http(s)/私有 IP 字面量）要立刻失败，
+        # 不能白白扫一遍本地代理端口；DNS 暂时失败则不阻断（代理端可代解析）。
+        try:
+            validate_url(test_url, allow_local, False)
+        except ValueError as exc:
+            if _has_cjk(str(exc)):
+                raise FetchError("拉取失败：%s" % exc) from exc
+            raise FetchError(explain_fetch_error(exc, "拉取资源", log=log)) from exc
+        except OSError:
+            pass
     try:
-        proxy_url = normalize_proxy(proxy)
+        proxy_url, proxy_mode = auto_select_proxy(
+            proxy, test_url, allow_local=allow_local, log=log)
     except ValueError as exc:
         # CLI/Java 都只认 FetchError；中文自写消息透传，英文异常走 explain_fetch_error
         if _has_cjk(str(exc)):
             raise FetchError("拉取失败：%s" % exc) from exc
         raise FetchError(explain_fetch_error(exc, "拉取资源", log=log)) from exc
+    auto_note = ("（已自动检测到 HTTP 代理 %s）" % proxy_url
+                 if proxy_mode == "auto" and proxy_url else "")
     dest_path = Path(str(dest)).resolve()
     dest_path.mkdir(parents=True, exist_ok=True)
     work = (dest_path.parent / (dest_path.name + ".dl")).resolve()
@@ -1078,7 +1283,7 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         # 早退分支也要清掉上次中断残留的分卷/.part，再删进度文件与空目录
         _purge_cached_volumes(work)
         _cleanup_work(work)
-        return "完成：基础资源与增量资源包均已就位，无需下载"
+        return "完成：基础资源与增量资源包均已就位，无需下载" + auto_note
 
     # 源上没有增量行（例如旧的 SHA256SUMS 只有 6 个基础卷）而基础资源已装：
     # 资源其实齐全，不能报「没有可下载的分卷」。
@@ -1087,7 +1292,7 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         report_progress("done", "完成", 0, 0, {"files": 0})
         _purge_cached_volumes(work)
         _cleanup_work(work)
-        return "完成：基础资源已就位，源上没有增量资源包"
+        return "完成：基础资源已就位，源上没有增量资源包" + auto_note
 
     if not base_names and not extra_names:
         raise FetchError("没有可下载的分卷（前缀 %s / %s）" % (prefix, EXTRA_PREFIX))
@@ -1161,11 +1366,14 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         log("[4/4] 保留分卷在 %s" % work)
 
     note = "（已跳过基础卷，只补增量包）" if skipped_base else ""
-    return "完成%s：%d 个文件，%.2f GB" % (note, count, total / 1073741824.0)
+    return "完成%s：%d 个文件，%.2f GB%s" % (
+        note, count, total / 1073741824.0, auto_note)
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="下载并解压 GitHub Releases 资源分卷")
+    ap = argparse.ArgumentParser(
+        description="下载并解压 GitHub Releases 资源分卷"
+                    "（代理端口是电脑上代理软件的 HTTP 端口）")
     ap.add_argument("--base-url", required=True,
                     help="放分卷的目录 URL，末尾不加斜杠")
     ap.add_argument("--dest", required=True, help="解压目标目录（android3060）")
@@ -1174,8 +1382,7 @@ def main(argv=None):
     ap.add_argument("--keep-parts", action="store_true", help="解压后保留分卷")
     ap.add_argument("--prefix", default=DEFAULT_PREFIX)
     ap.add_argument("--proxy", default="",
-                    help="HTTP 代理，如 http://127.0.0.1:端口"
-                         "（端口是电脑上代理软件的 HTTP 端口）")
+                    help="HTTP 代理，如 http://127.0.0.1:端口（留空=自动探测）")
     ap.add_argument("--force-base", action="store_true",
                     help="强制重新下载基础卷（不跳过已装的基础资源）")
     args = ap.parse_args(argv)

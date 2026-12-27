@@ -115,7 +115,14 @@ def _settle_cycle_income(d, item_id, max_count, interval, per_cycle,
     只把时间戳推进**整数个周期**，零头留到下次，避免每次查询都把进度抹掉。
     """
     now = int(state.now())
-    owner = d.setdefault(owner_key, {})
+    owner = d.get(owner_key)
+    if not isinstance(owner, dict):
+        src_owner = owner
+        owner = {}
+        d[owner_key] = owner
+        if src_owner is not None:
+            state.log_note("_settle_cycle_income: %s=%s 坏档已归一为 dict"
+                           % (owner_key, type(src_owner).__name__))
     last = int(owner.get(ts_key) or 0)
     if last <= 0:
         owner[ts_key] = str(now)
@@ -162,7 +169,13 @@ def _settle_energy(d):
 
 
 def _recovery_due(d, owner_key, ts_key, interval):
-    last = int((d.get(owner_key) or {}).get(ts_key) or 0)
+    owner = d.get(owner_key) if isinstance(d, dict) else None
+    if not isinstance(owner, dict):
+        return False
+    try:
+        last = int(owner.get(ts_key) or 0)
+    except (TypeError, ValueError):
+        last = 0
     return last > 0 and interval > 0 and (int(state.now()) - last) >= interval
 
 
@@ -530,9 +543,8 @@ def settle_simulation_missions(d):
     （counter/type5_score 等）一律不覆盖。顺带把 trial 两键的 user_id 归一
     成本档 uid。返回改动计数。
     """
-    rows = d.get("mission_with_user_info")
-    if not isinstance(rows, list):
-        rows = d["mission_with_user_info"] = []
+    from .battle_settle import _mission_rows_writable
+    rows = _mission_rows_writable(d)
     have = {str(r.get("mission_id")) for r in rows if isinstance(r, dict)}
     added = 0
     for mid in _simulation_table_ids():
@@ -544,16 +556,15 @@ def settle_simulation_missions(d):
 
 def settle_simulation_missions_now():
     """登录/主界面路径的播种（没缺就不写盘）。"""
+    from .battle_settle import _mission_rows_read
     d = l1()
-    have = {str(r.get("mission_id"))
-            for r in d.get("mission_with_user_info") or []
-            if isinstance(r, dict)}
+    have = {str(r.get('mission_id')) for r in _mission_rows_read(d)}
     missing = [m for m in _simulation_table_ids() if m not in have]
-    uid = str((d.get("user_info") or {}).get("id") or "")
-    trial_ok = all(
-        str((d.get(k) or {}).get("user_id") or "") == uid
-        for k in ("trial_with_user_info", "trial_exercise_info"))
-    if not missing and trial_ok:
+    user = d.get('user_info')
+    uid = str(user.get('id') or '') if isinstance(user, dict) else ''
+    trial_ok = all(not isinstance(r, dict) or str(r.get('user_id') or '') == uid
+                   for r in (d.get('trial_with_user_info'), d.get('trial_exercise_info')))
+    if not missing and trial_ok and isinstance(d.get('mission_with_user_info'), list):
         return 0
     return state.mutate(
         settle_simulation_missions,

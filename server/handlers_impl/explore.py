@@ -537,17 +537,40 @@ def _effect_item_ids():
 
 
 def settle_effects(d):
-    """把缺失/数量<=0 的特效道具补成 EFFECT_GRANT_NUM 件（幂等）。返回补了几件。"""
+    """把缺失/数量<=0 的特效道具补成 EFFECT_GRANT_NUM 件（幂等）。返回补了几件。
+
+    item_with_user_info 坏容器（None/17/True/3.5/str/dict）不得抛
+    TypeError/AttributeError：dict 保留其中 dict 行并归一为 list，标量归一为
+    []；非 None 坏容器留痕；列表中的非 dict 行跳过（2026-12-22 复核）。
+    """
+    if not isinstance(d, dict):
+        return 0
+    items = d.get("item_with_user_info")
+    if not isinstance(items, list):
+        src = items
+        if isinstance(items, dict):
+            items = [v for v in items.values() if isinstance(v, dict)]
+        else:
+            items = []
+        d["item_with_user_info"] = items
+        if src is not None:
+            state.log_note("item_with_user_info=%s 坏档已归一为 list（%d 行）"
+                           % (type(src).__name__, len(items)))
     ids = _effect_item_ids()
     if not ids:
         return 0
-    items = d.setdefault("item_with_user_info", [])
-    by_id = {str(i.get("item_id")): i for i in items}
+    by_id = {}
+    for i in items:
+        if isinstance(i, dict):
+            by_id[str(i.get("item_id"))] = i
     n = 0
     for iid in ids:
         row = by_id.get(str(iid))
         if row is None:
-            row = {"item_id": str(iid), "number": str(EFFECT_GRANT_NUM),
+            # 复核 3：新建行必须带实例 id（客户端 GameData.SetItem 按 id 注入，
+            # 缺 id 的行读不到；以前依赖下次登录 repair_missing_item_ids 补）。
+            row = {"id": state.next_id(d, "item_with_user_info"),
+                   "item_id": str(iid), "number": str(EFFECT_GRANT_NUM),
                    "last_recover_time": "0"}
             items.append(row)
             by_id[str(iid)] = row
@@ -564,9 +587,23 @@ def settle_effects(d):
 
 
 def settle_effects_now():
-    """登录路径：特效道具补齐（没缺就不写盘）。"""
-    have = {str(i.get("item_id")): i.get("number")
-            for i in (l1().get("item_with_user_info") or [])}
+    """登录路径：特效道具补齐（没缺就不写盘）。
+
+    item_with_user_info 坏容器（非 list 且非 None）直接进 mutate 归一留痕；
+    None/缺失按空表预检（缺特效道具时由 settle_effects 建 list）。列表中的
+    非 dict 行跳过，不得 AttributeError → 登录链 500。
+    """
+    d = l1()
+    if not isinstance(d, dict):
+        return 0
+    raw = d.get("item_with_user_info")
+    if not isinstance(raw, list):
+        if raw is not None:
+            return state.mutate(settle_effects, "settleEffects: 补特效道具")
+        rows = []
+    else:
+        rows = [i for i in raw if isinstance(i, dict)]
+    have = {str(i.get("item_id")): i.get("number") for i in rows}
     for iid in _effect_item_ids():
         v = have.get(str(iid))
         if v is None:
@@ -2226,11 +2263,14 @@ def explore_buy(uid, req):
 #        C_VerifySession.Sessionkey
 #      guid       (int64,  可选) → +0x50 → GameData 静态 +0xc38 →
 #        C_VerifySession.Uid
-#    地址必须让模拟器里的客户端连得上：MuMu 的 QEMU SLIRP 里 guest 用
-#    10.0.2.2 打宿主机回环（HTTP 全链就是这么走的，requests.log 实证；
-#    实测 `nc 10.0.2.2 19711` 在服务端记到 peer=127.0.0.1），
-#    chess_gateway.py 监听 0.0.0.0:19711 同时覆盖回环与外部网卡。
-CHESS_GATEWAY = "10.0.2.2:19711"
+#    gateway 现在由同进程的 gfserver.main() 起线程监听本机回环
+#    （默认 127.0.0.1:19711），客户端与它在同一台机器上，直接连
+#    127.0.0.1 即可（10.0.2.2 是本地化之前「模拟器打宿主机」的旧宿主
+#    地址说法：MuMu QEMU SLIRP 里 guest 用 10.0.2.2 打宿主机回环，HTTP
+#    全链曾这么走；安卓服务端自带网关后不再需要）。可用环境变量
+#    GF_CHESS_GATEWAY 覆盖（纯 "ip:port"，无 scheme）——
+#    chess_gateway.py 的 serve(host, port) 仍支持 0.0.0.0 覆盖外部网卡。
+CHESS_GATEWAY = os.environ.get("GF_CHESS_GATEWAY") or "127.0.0.1:19711"
 
 
 def _chess_guid(uid):
@@ -2355,13 +2395,19 @@ def _chess_pool():
 
 
 def _chess_grant_gift(d, gid, num):
-    """礼物入账（gift_with_user_info 行 {item_id, number}，与 _gift_consume 同形）。"""
-    gifts = d.setdefault("gift_with_user_info", [])
+    """礼物入账（gift_with_user_info 行 {item_id, number}，与 _gift_consume 同形）。
+
+    坏容器（None/标量/dict/夹杂非 dict 行）按 state.rows_list 归一为 list 并
+    留痕（2026-12-22 复核：旧实现 setdefault 后直接遍历/append，坏档抛
+    TypeError/AttributeError → 商城/发奖路径 500）；已有行 number 坏值按 0。
+    """
+    gifts = state.rows_list(d, "gift_with_user_info")
     for r in gifts:
         if isinstance(r, dict) and str(r.get("item_id")) == str(gid):
-            r["number"] = str(int(r.get("number") or 0) + int(num))
+            r["number"] = str(state._int_or_zero(r.get("number"))
+                              + state._int_or_zero(num))
             return r
-    row = {"item_id": str(gid), "number": str(int(num))}
+    row = {"item_id": str(gid), "number": str(state._int_or_zero(num))}
     gifts.append(row)
     return row
 
