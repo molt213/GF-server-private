@@ -405,12 +405,22 @@ def _seven_candidate(rec, old, period, now, rows):
                                   "paid": sorted(paid), "last_id": max([old.get("last_id", 0)] + ids)})
 
 
+def _broadcast_mail_active(mail, now):
+    """全服信按收发时间窗展示和领取，兼容未设时间的旧信。"""
+    if str(mail.get("type")) != "6":
+        return True
+    start = _seven_uint(mail.get("start_time", 0), high=253402271999)
+    end = _seven_uint(mail.get("end_time", 253402271999), high=253402271999)
+    return start is not None and end is not None and start <= now <= end
+
+
 def _client_mails(mails, d=None):
     """主线、七日补给和生涯都按邮件存在性判可领。已领原件只留在存档。"""
     result, seen = [], set()
     seven = None
+    now = state.now()
     for m in mails:
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or not _broadcast_mail_active(m, now):
             continue
         kind = str(m.get("type"))
         if str(m.get("if_received")) == "1" and (
@@ -421,7 +431,6 @@ def _client_mails(mails, d=None):
                 d = state.load()
             book = d.get("_career_quests", {})
             key = str(m.get("sub_id"))
-            now = state.now()
             if (key in book.get("paid", {}) or key not in book.get("done", {})
                     or book.get("mail_id", {}).get(key) != _mi_int(m, "id")
                     or ("21", key) in seen or not _career_mail_open(m, now)):
@@ -431,7 +440,6 @@ def _client_mails(mails, d=None):
             if d is None:
                 d = state.load()
             if seven is None:
-                now = state.now()
                 period = _seven_period(d, now)
                 book = _seven_receipts(d)
                 rows = [(row, day) for row in mails if (day := _seven_day(row, period, now))]

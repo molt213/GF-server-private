@@ -1866,7 +1866,9 @@ def game_setting(uid, req):
         st = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
     if isinstance(st, str) and st:
         def apply(d):
-            ug = d.setdefault("user_game_setting", {})
+            ug = d.get("user_game_setting")
+            if not isinstance(ug, dict):
+                ug = d["user_game_setting"] = {}
             ug["uid"] = str(state.ui(d).get("user_id") or ug.get("uid") or "")
             ug["settings"] = st
         state.mutate(apply, "Index/gameSetting len=%d" % len(st))

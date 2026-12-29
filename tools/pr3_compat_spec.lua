@@ -317,6 +317,45 @@ local function timed()
     end
 end
 
+local function guide()
+    bridge()
+    local bits, sends, fail = {Length = 221, [4] = true}, 0, false
+    local c = {arrGuideStatus = bits, currentGuide = 173}
+    CS.GuideType = {End = 221}
+    CS.CommonGuideController = {Instance = c}
+    CS.GuideManagerController = {}
+    typeof = function(t) return t end
+    CS.System = {Boolean = {}, Array = {CreateInstance = function(_, n) return {Length = n} end}}
+    function CS.CommonGuideController.RequestSetGuideInfo(self)
+        assert(self.arrGuideStatus == bits and bits[4] and bits[173])
+        for i = 0, 220 do
+            assert(i == 4 or i == 173 or not bits[i], 'skip changed another step')
+        end
+        if fail then error('send failed') end
+        sends = sends + 1
+    end
+    function CS.GuideManagerController.Skip()
+        for i = 0, c.arrGuideStatus.Length - 1 do c.arrGuideStatus[i] = true end
+        c.currentAction = function() return 'finish' end
+        c:RequestSetGuideInfo()
+    end
+    return function()
+        c.RequestSetGuideInfo = CS.CommonGuideController.RequestSetGuideInfo
+        local manager = {currentGuide = 173, Skip = CS.GuideManagerController.Skip}
+        fail = true
+        manager:Skip()
+        assert(c.arrGuideStatus == bits and not bits[173] and not c.currentAction and sends == 0)
+        fail = false
+        manager:Skip()
+        assert(sends == 1 and c.currentAction() == 'finish' and bits[173])
+        manager.currentGuide = 174
+        manager:Skip()
+        assert(not bits[174] and sends == 1, 'stale guide submitted')
+        c:RequestSetGuideInfo()
+        assert(sends == 2, 'unrelated guide request swallowed')
+    end
+end
+
 local function conflicts()
     bridge()
     local mallSlot, giftSlot, repaint = function() end, function() end, 0
@@ -348,4 +387,4 @@ end
 
 return {baseline = baseline, surround = surround, gift = gift,
         mall = function() return inventory(false) end, home = function() return inventory(true) end,
-        tickets = tickets, timed = timed, conflicts = conflicts, mail = mail}
+        tickets = tickets, timed = timed, guide = guide, conflicts = conflicts, mail = mail}

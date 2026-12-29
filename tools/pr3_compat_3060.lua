@@ -23,6 +23,7 @@ util.hotfix_ex(CS.ConnectionController, 'ReLogin', ReLogin)
 -- PR3 additive client consumers. Preserve native callback errors and results;
 -- only ordinary timer starts with a valid matching row avoid the settlement path.
 do
+    -- >>> timed mission and current guide
     local function guarded(fn, ...)
         if not pcall(fn, ...) then print('[gf-pr3] compatibility callback unavailable') end
     end
@@ -36,6 +37,100 @@ do
             util.hotfix_ex(class, method, callback)
         end)
     end
+
+    local function startTimed(self, data)
+        if tonumber(self.isQuick) ~= 0 or not data or not data:Contains('auto_mission_act_info') then return false end
+        local missionId = tonumber(self.autoMissionInfo.missionId)
+        local game = CS.GameData
+        local mission = game.listMission:GetDataById(missionId)
+        if not mission then return false end
+        local rows = data:GetValue('auto_mission_act_info')
+        for i = 0, rows.Count - 1 do
+            local row = rows[i]
+            if tonumber(row:GetValue('auto_mission_id').String) == missionId then
+                local action = CS.AutoMissionAction(row)
+                local teams = action.listTeamId
+                if action.restTime <= 0 or teams.Count ~= self.listTeamIds.Count then return false end
+                for j = 0, teams.Count - 1 do
+                    if teams[j] ~= self.listTeamIds[j] then return false end
+                end
+                local current = game.listAutoMissionAction
+                self.mission = mission
+                for j = 0, current.Count - 1 do
+                    if tonumber(current[j].info.missionId) == missionId then
+                        current[j] = action
+                        return true
+                    end
+                end
+                current:Add(action)
+                return true
+            end
+        end
+        return false
+    end
+
+    install(CS.RequestStartAutoMission, 'SuccessJsonHandleData', function(self, data)
+        local ok, handled = pcall(startTimed, self, data)
+        if ok and handled then return end
+        return self:SuccessJsonHandleData(data)
+    end)
+
+    guarded(function()
+        local C, M = CS.CommonGuideController, CS.GuideManagerController
+        if not C or not M then return end
+        xlua.private_accessible(C)
+        xlua.private_accessible(M)
+        if C.__Hotfix0_RequestSetGuideInfo or M.__Hotfix0_Skip then return end
+
+        -- Native Skip sets the completion action but also marks every step.
+        -- Defer its synchronous request while it operates on an empty array.
+        local owner, requested
+        util.hotfix_ex(C, 'RequestSetGuideInfo', function(self)
+            if self == owner then
+                requested = true
+                return
+            end
+            return self:RequestSetGuideInfo()
+        end)
+
+        local function index(value)
+            return tonumber(value) or CS.System.Convert.ToInt32(value)
+        end
+
+        local function skip(manager)
+            local c = C.Instance
+            local bits, step = c.arrGuideStatus, index(manager.currentGuide)
+            local limit = index(CS.GuideType.End)
+            if owner or step ~= index(c.currentGuide) or step < 0 or step >= limit or step >= bits.Length then return end
+            -- The server rejects a fully set course, even on the final bit.
+            local spare = false
+            for i = 0, bits.Length - 1 do
+                if i < limit and i ~= step and not bits[i] then spare = true break end
+            end
+            if not spare then return end
+
+            local empty = CS.System.Array.CreateInstance(typeof(CS.System.Boolean), 0)
+            local previous, done = c.currentAction, bits[step]
+            owner, requested = c, false
+            local ok = pcall(function()
+                c.arrGuideStatus = empty
+                assert(c.arrGuideStatus.Length == 0)
+                manager:Skip()
+            end)
+            owner = nil
+            c.arrGuideStatus = bits
+            if ok and requested then
+                bits[step] = true
+                if pcall(function() c:RequestSetGuideInfo() end) then return end
+                bits[step] = done
+            end
+            c.currentAction = previous
+            print('[guide] skip interrupted')
+        end
+
+        util.hotfix_ex(M, 'Skip', function(self) guarded(skip, self) end)
+    end)
+    -- <<< timed mission and current guide
 
     local function after(fn, data, ...)
         guarded(fn, data)
@@ -122,43 +217,6 @@ do
     end)
     install(CS.RequestHomeData, 'SuccessJsonHandleData', function(self, data)
         return after(syncHome, data, self:SuccessJsonHandleData(data))
-    end)
-
-    local function startTimed(self, data)
-        if tonumber(self.isQuick) ~= 0 or not data or not data:Contains('auto_mission_act_info') then return false end
-        local missionId = tonumber(self.autoMissionInfo.missionId)
-        local game = CS.GameData
-        local mission = game.listMission:GetDataById(missionId)
-        if not mission then return false end
-        local rows = data:GetValue('auto_mission_act_info')
-        for i = 0, rows.Count - 1 do
-            local row = rows[i]
-            if tonumber(row:GetValue('auto_mission_id').String) == missionId then
-                local action = CS.AutoMissionAction(row)
-                local teams = action.listTeamId
-                if action.restTime <= 0 or teams.Count ~= self.listTeamIds.Count then return false end
-                for j = 0, teams.Count - 1 do
-                    if teams[j] ~= self.listTeamIds[j] then return false end
-                end
-                local current = game.listAutoMissionAction
-                self.mission = mission
-                for j = 0, current.Count - 1 do
-                    if tonumber(current[j].info.missionId) == missionId then
-                        current[j] = action
-                        return true
-                    end
-                end
-                current:Add(action)
-                return true
-            end
-        end
-        return false
-    end
-
-    install(CS.RequestStartAutoMission, 'SuccessJsonHandleData', function(self, data)
-        local ok, handled = pcall(startTimed, self, data)
-        if ok and handled then return end
-        return self:SuccessJsonHandleData(data)
     end)
 
     local function mirrorTickets(total)

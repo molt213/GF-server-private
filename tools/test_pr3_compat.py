@@ -13,7 +13,7 @@ CANDIDATE = ROOT / 'tools/pr3_compat_3060.lua'
 SPEC = ROOT / 'tools/pr3_compat_spec.lua'
 PRELUDE = ROOT / 'tools/pr3_lua_sandbox.lua'
 LIMIT = 256 * 1024
-CASES = ('negative', 'baseline', 'surround', 'gift', 'mall', 'home', 'tickets', 'timed', 'conflicts', 'mail')
+CASES = ('negative', 'baseline', 'surround', 'gift', 'mall', 'home', 'tickets', 'timed', 'guide', 'conflicts', 'mail')
 
 
 def plain(path, kind):

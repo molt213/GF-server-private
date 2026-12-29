@@ -15,7 +15,7 @@ from .common import _formation_id as _battle_formation_id
 from .common import _advance_gun_exp, _grant_inventory_item, _item_num, _stc_rows
 from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
 from .common import (_ensure_plain_ack, _arg_int, _package, _grant_package,
-                     mails_content, _client_mails, _game_config_int, _stc_objs,
+                     mails_content, _client_mails, _broadcast_mail_active, _game_config_int, _stc_objs,
                      _prize_all_row, BASE, STC_DIR, add_commander_experience)
 from .battle import (BATTLE_AP_SPOT_TYPES, _BATTLE, _battle_l1_record, _battle_mirror_moves,
                      _battle_mirror_rows, _battle_settle_log,
@@ -2626,48 +2626,27 @@ def _grant_main_quest_mail(d, mid, now, reward=None):
 FIRST_MAIN_MISSION_KEY = (1, 0, 1)   # 1-1：campaign=1/emergency=0/sub=1
 
 
-def _main_mission_entries():
-    """5016 主线索引 → 按 key 排序的 [(key, mission_id)]。"""
-    idx = _main_story_index()
-    return [(key, int(idx[key])) for key in sorted(idx)]
-
-
-def _main_missions_missing(d):
-    """mission_with_user_info 缺失的主线 (key, mission_id) 列表。
-
-    键值为 None / 非 list（坏档）按空列表处理，避免 `_mission_user_row`
-    setdefault 拿到 None 后在 for 迭代抛 TypeError 让登录 500。
-    """
-    have = _mission_groups(_mission_rows_read(d))
-    return [(key, mid) for key, mid in _main_mission_entries()
-            if _mission_key(mid) not in have]
-
-
 def settle_main_missions_precreate(d):
-    """补齐 196 个主线 mission_with_user_info 缺行（默认锁定，1-1 开放）。
-
-    新补行：is_open='0'、is_close='0'（官方行形由 _mission_user_row 生成，
-    id 唯一）；第一个普通关 1-1 的新补行标 is_open='1' 让新号能开打。
-    已有行（任何 open/close/胜场）不在此列表，保持原样。返回补行数。
-    """
-    added = 0
-    for key, mid in _main_missions_missing(d):
-        row = _mission_user_row(d, mid)
-        row["is_open"] = "1" if key == FIRST_MAIN_MISSION_KEY else "0"
-        row["is_close"] = "0"
-        added += 1
-    return added
+    """只补普通 1-1。506 会把尚未开放的占位行也当作解锁依据。"""
+    mid = _main_story_index().get(FIRST_MAIN_MISSION_KEY)
+    if not mid:
+        return 0
+    rows = _mission_rows_writable(d)
+    count = len(rows)
+    _mission_user_row(d, mid)
+    return len(rows) - count
 
 
 def settle_main_missions_precreate_now():
-    """登录预置全部主线行（196）；无缺行不写盘，幂等。"""
+    """保留已有进度，缺行或旧字典需要归一时才写盘。"""
     if not _main_story_index():
         return 0
     with state._lock:
         d = state.load()
+        original = d.get("mission_with_user_info")
         added = settle_main_missions_precreate(d)
-        if added:
-            state.save(d, "登录自愈：预置主线 mission_with_user_info 缺行（1-1 开放）")
+        if added or d.get("mission_with_user_info") is not original:
+            state.save(d, "登录自愈：主线入口与关卡行结构")
         return added
 
 
@@ -5365,6 +5344,8 @@ def _grant_mail(d, mail):
     「领取全部」打成 500 —— 2026-10-14 实机验收：coins='1-1120' 让
     int('1-1120') 抛 ValueError，整次领取失败、客户端一直转圈）。
     返回 True 表示新发奖，None 表示仅修复已入账的邮件状态，False 表示未领取。"""
+    if not _broadcast_mail_active(mail, state.now()):
+        return False
     if str(mail.get("type")) == "21":
         return False  # 只能由 _career_claim 校验并提交
     try:
@@ -5632,8 +5613,18 @@ def get_mail_resource(uid, req):
 @handler("Index/quickGetResourceInMails")
 def quick_get_resource_in_mails(uid, req):
     """一键领取全部可领邮件。"""
+    from .factory import _wallet_num
+
+    delta = {}
+
+    def balances(d):
+        wallet = {key: _wallet_num(d, key) for key in state.WALLET_KEYS}
+        wallet["gem"] = state._int_or_zero(state.ui(d).get("gem"))
+        return wallet
 
     def apply(_d):
+        # 同一个锁内，生涯包已经入账。只计本轮其余成功附件的净变化。
+        before = balances(_d)
         mails = mails_content()
         n = 0
         removed = 0
@@ -5652,6 +5643,8 @@ def quick_get_resource_in_mails(uid, req):
                 if str(m.get("type")) == "2":
                     mails.remove(m)
                     removed += 1
+        if n:
+            delta.update((k, v - before[k]) for k, v in balances(_d).items())
         return n, removed, repaired
 
     n, removed, package = _claim_mails(apply, "Index/quickGetResourceInMails")
@@ -5661,6 +5654,8 @@ def quick_get_resource_in_mails(uid, req):
     result = _mail_result(state.load())
     if package["career_mail_ids"]:
         result.update(package)
+    for key, amount in delta.items():
+        result[key] = result.get(key, 0) + amount
     if n or package['career_mail_ids']:
         result = _MailClaimReply(result)
         result.achievement_inventory_changed = True

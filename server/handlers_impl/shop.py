@@ -1278,8 +1278,7 @@ def mall_gem_to_resource(uid, req):
 def _mall_req_ids(req):
     """请求里的 mall_list → [(mall_id(str), num)]（键名与容器形状都做兼容）。
 
-    `mall_list` 是 RequestClothes（clsfields meta 12067，字段 mallList）与
-    RequestBuyVehicleSkin（meta 12217，字段 mallList）的**唯一**请求字段，
+    RequestBuyVehicleSkin（meta 12217，字段 mallList）的旧格式，
     但 JSON 键名与容器形状没有键名级实证（keyscan 109382 / 109333 只打出
     无关 UI 路径串，symmap 方法归属错位）→ 这里同时吃：
       · list：元素是 dict{id|mall_id, num} 或裸 id；
@@ -1376,6 +1375,54 @@ def _mall_ids_of(value):
     return [i for i in _int_csv(value) if i > 0]
 
 
+def _uniform_order(req):
+    """按 506 顺序返回商品号，空请求返回空表，非法项使整单无效。"""
+    if not req:
+        return []
+    if not isinstance(req, (dict, list)):
+        return None
+    aliases = ("mall_list", "mallList", "mall_data", "mallData")
+    if isinstance(req, dict) and "mall_ids" in req:
+        if any(k in req for k in (*aliases, "id", "mall_id", "num")):
+            return None
+        ids = req["mall_ids"]
+        if not isinstance(ids, list) or not ids or not all(isinstance(x, str) for x in ids):
+            return None
+        rows = ids
+    else:
+        raw = req
+        if isinstance(req, dict):
+            keys = [k for k in aliases if k in req]
+            if len(keys) > 1 or (keys and any(k in req for k in ("id", "mall_id", "num"))):
+                return None
+            if keys:
+                raw = req[keys[0]]
+            elif "id" not in req and "mall_id" not in req:
+                return None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        if isinstance(raw, dict):
+            if "id" in raw or "mall_id" in raw:
+                raw = [raw]
+            else:
+                raw = [dict(id=k, num=v) for k, v in raw.items()]
+        if not isinstance(raw, list) or len(raw) != 1:
+            return None
+        rows = raw
+
+    result = []
+    for item in rows:
+        row = item if isinstance(item, dict) else dict(id=item)
+        mid = _request_uint(row, ("id", "mall_id"), low=1)
+        if mid is None or _request_uint(row, ("num",), default=1) != 1:
+            return None
+        result.append(str(mid))
+    return result
+
+
 @handler("Mall/buyUniform")
 def mall_buy_uniform(uid, req):
     """钻石购买指挥官制服（客户端 RequestClothes → Mall/buyUniform）。
@@ -1394,8 +1441,7 @@ def mall_buy_uniform(uid, req):
     0x430→134 GemBuyRes = mall_gem_to_resource handlers.py:6451、
     0x438→135 GemBuyItem = mall_gem_to_item handlers.py:6295）。
 
-    请求键：`mall_list`（RequestClothes 字段 mallList；JSON 键名未做键名级
-    实证，容器形状见 _mall_req_ids）。requiredKeys 空 → 解析不出按 status=0。
+    请求键：506 使用有序字符串数组 mall_ids，保留旧单件入口。
     响应键：**无实证** —— keyscan 109383 --all 只打出无关 UI 路径串
     'Img_Tips'（symmap 方法归属错位）→ 按同族购买端点 mall_gem_to_giftbag
     （handlers.py:6244；MallGood::RequestBuyGoodHandle 以 status==1 为成功
@@ -1410,36 +1456,40 @@ def mall_buy_uniform(uid, req):
     color_get:[], get_color_num:"0", create_time}。幂等：已拥有同 id 时
     不扣钻、回 status=0（重复购买不该白扣）。
     """
-    pairs = _mall_req_ids(req)
+    pairs = _uniform_order(req)
+    if pairs is None:
+        return {"status": 0}
     if not pairs:
         state.log_note("Mall/buyUniform 无可解析 mall_list req=%r"
                        % (str(req)[:200],))
         return {"status": 0}
-    mid, num = pairs[0]
-    good = _mall_info_row(mid)
-    if good is None:
-        return {"status": 0}
-    uids = _uniform_ids(good.get("prize_id"))
-    if not uids:
-        state.log_note("Mall/buyUniform id=%s 非制服商品 prize_id=%s"
-                       % (mid, good.get("prize_id")))
-        return {"status": 0}
-    price = int(good.get("gemprice") or 0) * num
-    cu_id = str(uids[0])
-    have = {str(r.get("commander_uniform_id"))
-            for r in (l1().get("commander_uniform_info") or [])
-            if isinstance(r, dict)}
-    if cu_id in have:
-        state.log_note("Mall/buyUniform id=%s 制服 %s 已拥有，不重复成交"
-                       % (mid, cu_id))
-        return {"status": 0}
+    uniforms = []
+    price = 0
+    for mid in pairs:
+        good = _mall_info_row(mid)
+        if not good or str(good.get("type")) != "66":
+            return {"status": 0}
+        cost = _request_uint(good, ("gemprice",), low=1)
+        ids = _uniform_ids(good.get("prize_id"))
+        if cost is None or len(ids) != 1 or ids[0] in uniforms:
+            return {"status": 0}
+        price += cost
+        uniforms.append(ids[0])
 
-    def apply(d):
+    def valid(d):
+        wallet = d.get("user_info")
+        if not isinstance(wallet, dict) or _request_uint(wallet, ("gem",), low=price) is None:
+            return False
+        rows = d.get("commander_uniform_info")
+        if rows is None:
+            return True
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            return False
+        owned = {_request_uint(r, ("commander_uniform_id",), low=1) for r in rows}
+        return None not in owned and owned.isdisjoint(uniforms)
+
+    def add_uniform(d, cu_id):
         u = state.ui(d)
-        if int(u.get("gem") or 0) < price:
-            return None
-        if price:
-            state.add_res(d, gem=-price)
         rows = d.get("commander_uniform_info")
         if not isinstance(rows, list):
             rows = d["commander_uniform_info"] = []
@@ -1447,15 +1497,14 @@ def mall_buy_uniform(uid, req):
                      "commander_uniform_id": cu_id,
                      "color_get": [], "get_color_num": "0",
                      "create_time": str(int(state.now()))})
-        return cu_id
 
-    got = state.mutate(apply, "Mall/buyUniform id=%s uniform=%s price=%d"
-                              % (mid, cu_id, price))
-    if got is None:
-        return {"status": 0}
-    state.log_note("Mall/buyUniform id=%s -> commander_uniform %s"
-                   % (mid, cu_id))
-    return {"status": 1}
+    def apply(d):
+        state.add_res(d, gem=-price)
+        for ident in uniforms:
+            add_uniform(d, str(ident))
+
+    accepted, _ = _mall_mutate(valid, apply, "Mall/buyUniform count=%d price=%d" % (len(pairs), price))
+    return {"status": int(accepted)}
 
 
 @handler("Mall/buyVehicleSkin")

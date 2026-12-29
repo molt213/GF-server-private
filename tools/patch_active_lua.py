@@ -7,10 +7,10 @@
     是 legacy，patch_cdn_lua.py 仍指向它——不要拿它当活跃包。
   * 包里 TextAsset 的 m_Script 明文用 32 字节循环密钥 XOR 加密；UnityPy 读出
     的 str 必须 encode('utf-8','surrogateescape') 再 XOR 才能无损还原中文/高字节。
-  * 620 个 TextAsset 全部保留，只替换容器路径精确匹配的目标脚本（TARGETS 三项：
+  * 620 个 TextAsset 全部保留，只替换容器路径精确匹配的目标脚本（TARGETS 四项：
     3010 PassBuyPassBoxController、3020 CommonCombatSettlementController、
-    3060 CommonAudioController 追加欢迎语音对话框段；另自动生成 PatchList.lua
-    挂载目标共 4 个）；不改容器条目，只在 PatchList.lua 的 table.insert 区
+    3060 CommonAudioController 追加欢迎语音对话框段、ConnectionController
+    追加计时自律与当前引导跳过段；另自动生成 PatchList.lua 挂载目标）；不改容器条目，只在 PatchList.lua 的 table.insert 区
     （沿用原文件行尾）补挂 patch3060 的 CommonCombatSettlement。
 
 用法：
@@ -88,6 +88,7 @@ TARGETS = [
         "name": "CommonAudioController.lua",
         "source": "tools/_lua_new/commonaudio_pcall.lua",
         "mode": "append_section",
+        "expand_audio_names": True,
         "section_begin": "-- >>> gf welcome dialog snippet begin",
         "section_end": "-- <<< gf audio stale cleanup end",
         "base_markers": ("PlayCharacterVoiceHandle", "OnClickButton"),
@@ -96,6 +97,17 @@ TARGETS = [
                     "activeInHierarchy", "capture_welcome",
                     "InsteadConfigData", "CheckResConfigAgain", "CheckResData"),
         "forbidden": (),
+    },
+    {
+        "container": "assets/resources/dabao/luapatch/3060/connectioncontroller.lua.txt",
+        "name": "ConnectionController.lua",
+        "source": "tools/pr3_compat_3060.lua",
+        "mode": "append_section",
+        "section_begin": "-- >>> timed mission and current guide",
+        "section_end": "-- <<< timed mission and current guide",
+        "base_markers": ("EnqueueAndRequest", "ReLogin"),
+        "markers": ("RequestStartAutoMission", "auto_mission_act_info",
+                    "GuideManagerController", "RequestSetGuideInfo", "currentGuide"),
     },
 ]
 
@@ -429,7 +441,7 @@ def load_source(rel_or_abs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", action="append",
-                    help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置三项 TARGETS+自动生成 PatchList 目标")
+                    help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置四项 TARGETS+自动生成 PatchList 目标")
     action = ap.add_mutually_exclusive_group()
     action.add_argument("--recover-pair", action="store_true", help="恢复中断事务的上一完整代")
     action.add_argument("--dry", action="store_true", help="预览而不写入")
@@ -462,16 +474,18 @@ def patch_bundle(a):
             if bi < 0 or ei < 0:
                 raise SystemExit("源文件 %s 缺少 snippet 标记 %r/%r"
                                  % (t["source"], begin, end))
-            import re
-            rows = json.loads(pathlib.Path(BASE, 'audio_seed_rows.json').read_text('utf-8'))
-            names = [r['fileName'] for r in rows]
             section = text[bi:ei + len(end)]
-            if (len(names) != 986 or len(set(names)) != 986
-                    or sum(n.endswith('.acb') for n in names) != 954
-                    or not all(re.fullmatch(r'[\w &()-]+\.(acb|usm)', n) for n in names)
-                    or section.count('__GF_AUDIO_SEED_NAMES__') != 1):
-                raise SystemExit('音频缓存迁移白名单或模板异常')
-            snippet = section.replace('__GF_AUDIO_SEED_NAMES__', '\n'.join(names)).encode('utf-8')
+            if t.get("expand_audio_names"):
+                import re
+                rows = json.loads(pathlib.Path(BASE, 'audio_seed_rows.json').read_text('utf-8'))
+                names = [r['fileName'] for r in rows]
+                if (len(names) != 986 or len(set(names)) != 986
+                        or sum(n.endswith('.acb') for n in names) != 954
+                        or not all(re.fullmatch(r'[\w &()-]+\.(acb|usm)', n) for n in names)
+                        or section.count('__GF_AUDIO_SEED_NAMES__') != 1):
+                    raise SystemExit('音频缓存迁移白名单或模板异常')
+                section = section.replace('__GF_AUDIO_SEED_NAMES__', '\n'.join(names))
+            snippet = section.encode('utf-8')
             t["section_snippet"] = snippet
             t["new_plain"] = snippet
         else:
@@ -656,6 +670,10 @@ def patch_bundle(a):
                        '"3020/CommonCombatSettlementController"'):
             if needed not in pl_text:
                 raise SystemExit("自检失败：PatchList.lua 缺少条目 %s" % needed)
+        if any(t["name"] == "ConnectionController.lua" for t in targets):
+            active = pl_text.partition("patch3060=")[2].partition("}")[0]
+            if active.count('"3060/ConnectionController"') != 1:
+                raise SystemExit("自检失败：patch3060 应挂载一次 ConnectionController")
         if PATCHLIST_3060_NEEDLE not in pl_text:
             raise SystemExit("自检失败：PatchList patch3060 未挂载 CommonCombatSettlement")
         log("自检 PatchList.lua 条目 3010/PassBuyPassBoxController 与 "

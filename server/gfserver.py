@@ -3756,8 +3756,8 @@ class Handler(BaseHTTPRequestHandler):
             with state._lock:
                 mc = handlers.settle_monthly_cards_now()
                 handlers.settle_base_resources_now()
-            # 主线 196 关行预置（新档缺行默认锁定、1-1 开放；已有行不动）。
-            # 必须在 settle_mission_unlocks_now 之前：后者按已有胜场翻转锁定行。
+            # 只补主线入口。506 某些入口按关卡行是否存在判定解锁。
+            # 后继关由结算或下方的胜场补跑创建。
             mm = handlers.settle_main_missions_precreate_now()
             if mm:
                 logline("   -> 登录结算：预置主线关卡行 %d 条（1-1 开放）" % mm)

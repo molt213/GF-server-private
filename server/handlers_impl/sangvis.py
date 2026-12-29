@@ -2383,8 +2383,10 @@ def _wish_game_config_int(key, default):
     return _game_config_int(key, default, reject_bool=True)
 
 
-def _wish_quick_input():
-    """只在快建读取券配置；非正、越界或非整数取默认 10。"""
+def _wish_quick_input(develop_type):
+    """普通锚定每槽一张，只有重型读取配置，坏配置沿用默认值 10。"""
+    if develop_type == "1":
+        return 1
     return _game_config_int("special_develop_quickInput", 10, exact_bounds=(1, 2147483647))
 
 
@@ -2559,7 +2561,7 @@ def gun_wish_gun_develop(uid, req):
         if conflict or not remaining:
             raise _WishReject("limit")
         n = len(slots)
-        quick_cost = n * _wish_quick_input() if quick else 0
+        quick_cost = n * _wish_quick_input(develop_type) if quick else 0
         u = state.ui(d)
         # busy 必须按归一后的 list 口径计算，不能漏掉坏 dict 里的已占用槽。
         from .shop import _gun_busy_slots
