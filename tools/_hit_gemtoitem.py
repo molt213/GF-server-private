@@ -11,9 +11,16 @@ import json
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER = os.path.join(os.path.dirname(HERE), "server")
-sys.path.insert(0, SERVER)
+from pathlib import Path
+
+ENTRY_ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ENTRY_ROOT / 'tools'))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+ROOT = require_isolated_root(ENTRY_ROOT)
+enter_copy(ROOT)
+SERVER = ROOT / 'server'
 
 import gfserver  # noqa: E402  （uid/openid/sign 的唯一事实源）
 import gfcrypto  # noqa: E402
@@ -42,8 +49,7 @@ if cmd == "enc":
     print("uid=%s&outdatacode=%s&req_id=9003"
           % (UID, gfcrypto.encode_bytes(sys.argv[2], SIGN)))
 elif cmd == "sig":
-    # 客户端 Event/letterIndex 走 signcode：密文解出来就是会话 sign 本身
-    # （实抓 server_stdout.log:6014-6016 req='a1fabea6bbb59f134392c4d3a6a0b12f'）。
+    # 客户端 Event/letterIndex 走 signcode：密文解出来就是会话 sign 本身。
     print("uid=%s&signcode=%s&req_id=9201"
           % (UID, gfcrypto.encode_bytes(SIGN, SIGN)))
 elif cmd == "sign":

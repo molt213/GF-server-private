@@ -8,21 +8,23 @@
   * certs 只收 server.crt/server.key（由客户端信任 CA 签发的本地 leaf，SAN 含
     127.0.0.1）；CA 私钥 molt_ca.key 与 molt_ca.pem/leaf2.key/server.orig.key/
     *.csr/*.srl/*.bak 一律不得进公开 APK；
-  * content/player 只收脱敏 l1.json、products.json 与空白 mail.json 模板；
-  * data 不随包 friends/battle/claim/daily/friend_state 等玩家状态；
+  * 活动玩家目录只收 products.json；两个已审核存档种子按固定摘要嵌入现有 server.zip；
+  * data 不随包 friends/battle/claim/daily/friend_state 等运行中的玩家状态；
   * 所有文本（*.py/*.json/...）逐字节脱敏：2184747→1000001、水木艚泥→指挥官，
     l1.json 的 user_info.sign 清零；
   * 根目录/data 根部的 _*.json 调试文件不收。
 
-代码与数据分离：server.zip 里含 content/player 等玩家数据，重解会覆盖存档；
+代码与数据分离：server.zip 仅有嵌套内置种子，不含活动玩家存档；
 server-code.zip 只有 server/ 下的 *.py，另加 CODE_EXTRA 白名单（热更清单、
 灰域开关、5 个只读目录JSON、8 个受审资源包的 15 个 exact+resname canonical 文件，
 以及 certs/server.crt + certs/server.key 两份证书；共 24 项），只用于覆盖设备上已有的
 服务端代码/数据。资源包目录 android3060 不进 server.zip，由 CODE_EXTRA 精确放行。
 """
 import hashlib
+import io
 import json
 import os
+import stat
 import sys
 import zipfile
 from pathlib import Path
@@ -43,8 +45,10 @@ if os.path.dirname(INDEX_OUT) != ASSETS_ROOT or INDEX_OUT != os.path.join(
 
 # android3060 不在此处剪枝：server-code.zip 的 CODE_EXTRA 需要精确收录其中
 # 资源包；server.zip 由 want() 显式拒绝 android3060 下任何文件。
-SKIP_DIRS = {"_bak_android", "__pycache__", "logs", ".mimosa", ".zcode",
-             "saves"}  # 存档槽目录（r47）：开发机测试槽不随 server.zip 分发
+PRIVATE_PATH_COMPONENTS = {"backup", "backup_uploads", "saves", "import.tmp", "_bak_android",
+                           ".account-slots", ".active-account", ".seed-installing",
+                           ".builtin-seeds", ".seed-stage"}
+SKIP_DIRS = {"__pycache__", "logs", ".mimosa", ".zcode", ".event-stc"} | PRIVATE_PATH_COMPONENTS
 SKIP_SUFFIX = (".bak", ".orig", ".pyc")
 SKIP_MARKS = (".bak_", ".pre_", "_bak", ".changes.log")
 # 「清理重复资源」的运行时状态。别名表指向的是某台设备上的具体文件名，
@@ -62,27 +66,70 @@ CLEAN_CERTS = {
     "certs/server.crt",
     "certs/server.key",
 }
-# server.zip 的 content/player 只收这三项；其余存档/备份/调试 json 全部排除。
-CLEAN_PLAYER_FILES = {
-    "content/player/l1.json",
-    "content/player/products.json",
-    "content/player/mail.json",
+# 活动玩家路径不作为构建输入；仅带只读商品表。
+CLEAN_PLAYER_FILES = {"content/player/products.json"}
+SEED_DIR = ".builtin-seeds"
+SEED_ROOT = Path(_ANDROID_SERVER_DIR).parent / ".tmp" / "v022-seeds"
+SEEDS = {
+    "new.seed.zip": (187659, "6e03a5b95815cb9ae25717762aa579bc9523f830c10bef6e878e3bfb74ce5d11"),
+    "legacy.seed.zip": (2052599, "1dbed584dc533842c11670a5f2a4d99ea6757ab17b443e9772ad4496a919f404"),
 }
+SEED_MEMBERS = {"content/player/l1.json", "content/player/mail.json", "data/friends.json"}
 # 玩家/私密状态，绝不随 server.zip 分发（新部署由服务端首次登录自行初始化）。
 PRIVATE_DATA_PATHS = {
     "data/friends.json",
     "data/battle_state.json",
+    # Local activity settings and previous rebuild outputs are not APK inputs.
+    # Bundle only the existing release STC pair, verified by Payload.java.
+    "data/events_state.json",
+    "data/events_state.json.tmp",
+    "data/cdn/stc_package.orig.zip",
+    "data/cdn/stc_version.orig.json",
+    "data/cdn/stc_package.orig.zip.tmp",
+    "data/cdn/stc_version.orig.json.tmp",
+    "data/cdn/stc_package.zip.tmp",
+    "data/cdn/stc_version.json.tmp",
     "data/career_claim_ledger.json",
     "data/daily_quest_state.json",
     "data/friend_state.json",
     "data/quest_claim_ledger.json",
     "data/outfit_rate.json",
 }
-# 全新安装时 mail.json 缺失会让 mails_content() 无缓存、邮件奖励永久跳过，
-# 且 explore.settle_daily_mail_now() 直接 return 0 永不创建；固定下发空白模板。
-GENERATED_FILES = {
-    "content/player/mail.json": b"[]",
-}
+# 旧版 clean_bytes 的脱敏兼容接口；不是正式载荷输入。
+GENERATED_FILES = {"content/player/mail.json": b"[]"}
+
+
+def capture_builtin_seeds():
+    """The approved producer's byte-pinned output, never a file from SRC."""
+    captured = {}
+    for name, (size, digest) in SEEDS.items():
+        path = SEED_ROOT / name
+        try:
+            for part in (*reversed(path.parents), path):
+                info = part.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & 1024):
+                    raise ValueError("种子路径不允许链接：" + name)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                raise ValueError("种子文件类型或大小不符：" + name)
+            with path.open("rb") as fh:
+                opened = os.fstat(fh.fileno())
+                if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                    raise ValueError("种子在读取前被替换：" + name)
+                data = fh.read(size + 1)
+        except OSError as exc:
+            raise OSError("缺少或无法读取发行种子：" + name) from exc
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("种子摘要不符：" + name)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            members = z.infolist()
+            if (len(members) != len(SEED_MEMBERS)
+                    or {m.filename for m in members} != SEED_MEMBERS
+                    or sum(m.file_size for m in members) > 8 * 1024 * 1024
+                    or z.testzip() is not None):
+                raise ValueError("种子 ZIP 成员或 CRC 不符：" + name)
+        captured[SEED_DIR + "/" + name] = data
+    return captured
 
 UID_OLD, UID_NEW = "2184747".encode("utf-8"), "1000001".encode("utf-8")
 NAME_OLD, NAME_NEW = "水木艚泥".encode("utf-8"), "指挥官".encode("utf-8")
@@ -98,6 +145,11 @@ def want(rel):
     rel_norm = rel.replace("\\", "/")
     parts = rel_norm.split("/")
     name = parts[-1]
+    # Generated seeds, imported saves and runtime backups are never read from SRC.
+    lowered = rel_norm.casefold().split("/")
+    if (PRIVATE_PATH_COMPONENTS.intersection(lowered)
+            or lowered[-1].endswith((".gfsave.zip", ".seed.zip"))):
+        return False
     # 8 GB 资源包不随 server.zip 分发：android3060 下任何文件都拒绝。
     # 仅 CODE_EXTRA 里的精确文件名可经 code_want() 进入 server-code.zip。
     if "android3060" in parts:
@@ -108,9 +160,9 @@ def want(rel):
         return False
     if name.lower() in ("nul", "con", "prn", "aux"):
         return False
-    if name.endswith(SKIP_SUFFIX):
+    if lowered[-1].endswith(SKIP_SUFFIX):
         return False
-    if any(m in name for m in SKIP_MARKS):
+    if any(m in lowered[-1] for m in SKIP_MARKS):
         return False
     # 开发期抓包/临时文件
     if name.startswith("_") and name.endswith((".bin", ".txt")):
@@ -125,10 +177,10 @@ def want(rel):
     # 证书白名单：只留 launcher/服务端必需的最小集。
     if parts[0] == "certs":
         return rel_norm in CLEAN_CERTS
-    # content/player 白名单：不把真实存档/备份/邮件正文带进公开 APK。
-    if len(parts) >= 2 and parts[0] == "content" and parts[1] == "player":
+    # Windows 源目录也必须拒绝大小写变体，避免读取活动存档。
+    if [p.casefold() for p in parts[:2]] == ["content", "player"]:
         return rel_norm in CLEAN_PLAYER_FILES
-    if rel_norm in PRIVATE_DATA_PATHS:
+    if rel_norm.casefold() in PRIVATE_DATA_PATHS:
         return False
     return True
 
@@ -251,7 +303,7 @@ def clean_bytes(rel, data):
     return data
 
 
-def build_zip(accept, out, label, generated=None):
+def build_zip(accept, out, label, generated=None, *, captured=None):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     n = 0
     raw = 0
@@ -260,7 +312,8 @@ def build_zip(accept, out, label, generated=None):
         for root, dirs, files in os.walk(SRC):
             # android3060 不在 SKIP_DIRS 里，必须走进它才能让 code_want()
             # 拿到精确/别名资源包；want() 会在 accept 层拒绝其余所有文件。
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS
+                       and d.casefold() not in PRIVATE_PATH_COMPONENTS]
             for f in files:
                 full = os.path.join(root, f)
                 if f.lower() in ("nul", "con", "prn", "aux"):
@@ -271,6 +324,8 @@ def build_zip(accept, out, label, generated=None):
                     continue
                 rel_norm = rel.replace("\\", "/")
                 if not accept(rel):
+                    continue
+                if captured and rel_norm in captured:
                     continue
                 if _needs_clean(rel_norm):
                     with open(full, "rb") as fh:
@@ -291,6 +346,12 @@ def build_zip(accept, out, label, generated=None):
                         info.compress_type = zipfile.ZIP_DEFLATED
                         z.writestr(info, raw_bytes)
                     raw += os.path.getsize(full)
+                n += 1
+                written.add(rel_norm)
+        for rel_norm, data in (captured or {}).items():
+            if accept(rel_norm):
+                z.writestr(rel_norm, data)
+                raw += len(data)
                 n += 1
                 written.add(rel_norm)
         for rel_norm, data in (generated or {}).items():
@@ -352,9 +413,31 @@ def build_code_extra_index():
     print("输出", str(target))
 
 
+def capture_active_lua_pair():
+    # Read the two small files once, before opening any output. Both ZIPs must
+    # consume these exact bytes, even if a new transaction begins mid-build.
+    tools = Path(_ANDROID_SERVER_DIR).parent / 'tools'
+    sys.path.insert(0, str(tools))
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        import patch_active_lua as patch
+    finally:
+        sys.dont_write_bytecode = old_bytecode
+        sys.path.remove(str(tools))
+    cdn = Path(SRC) / 'data' / 'cdn'
+    bundle = cdn / 'android3060' / patch.ACTIVE_BUNDLE.name
+    manifest = cdn / 'ResConfigLocal'
+    pair = patch.read_candidate_pair(bundle, manifest, cdn / '_bak_android')
+    return {path.relative_to(SRC).as_posix(): data
+            for path, data in zip((bundle, manifest), pair)}
+
+
 def main():
-    build_zip(want, OUT, "server.zip", generated=GENERATED_FILES)
-    build_zip(code_want, CODE_OUT, "server-code.zip")
+    captured = capture_active_lua_pair()
+    seeds = capture_builtin_seeds()
+    build_zip(want, OUT, "server.zip", generated=seeds, captured=captured)
+    build_zip(code_want, CODE_OUT, "server-code.zip", captured=captured)
     build_code_extra_index()
     return 0
 

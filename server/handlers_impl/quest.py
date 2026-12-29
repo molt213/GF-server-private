@@ -421,7 +421,10 @@ def _career_snapshot(event=None):
             state.log_note("career ledger unreadable, awards suspended")
         counts = _career_reconcile(d, mails, legacy or {}, issue=legacy is not None)
         if d[_CAREER_KEY] != before:
-            state.save(d, "career sync")
+            try:
+                state.save(d, "career sync")
+            except state.CommittedAuditError as exc:
+                state.report_post_commit('career sync', exc)
         _career_save_mails(d, mails)
         return d, counts, _client_mails(mails, d)
 
@@ -1385,20 +1388,21 @@ def index_list_todo(uid, req):
 
 @handler("Index/QuickGetQuestsResourceInMails")
 def quick_get_quests_resource_in_mails(uid, req):
-    """只接受 506 生涯整档领取，不允许用旧列表字段或缺省档号扩大范围。"""
+    """506 生涯整档领取：Quest 装奖包，career_mail_ids 在顶层确认已领邮件。"""
     grade = req.get("param")
     if (str(req.get("type")) != "21" or not re.fullmatch(r"[1-9][0-9]{0,8}", str(grade))
             or int(grade) not in {g["id"] for g in _career_grade_rows()}
             or any(k in req for k in ("career_ids", "career_quest_ids", "quest_ids", "grade_id"))):
-        return {"career_mail_ids": []}
+        return {"Quest": _package(), "career_mail_ids": []}
     with state._lock:
         d = state.load()
         mails = list(mails_content(for_update=True))
         result = _career_claim(d, mails, grade=int(grade))
-        if result["career_mail_ids"]:
+        mail_ids = result.pop("career_mail_ids")
+        if mail_ids:
             state.save(d, "Index/QuickGetQuestsResourceInMails grade=%s" % grade)
             _career_save_mails(d, mails, paid_only=True)
-        return result
+        return {"Quest": result if mail_ids else _package(), "career_mail_ids": mail_ids}
 
 
 # ---------------------------------------------------------------- 图鉴/任务/活动

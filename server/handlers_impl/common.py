@@ -56,6 +56,20 @@ def handler(name):
 def dispatch(key, uid, req):
     """按 "Ctl/Act" 找 handler；未知端点返回 None。"""
     fn = HANDLERS.get(key)
+    if fn and key.startswith("Mission/"):
+        from .battle_settle import _complete_reinforcement, _recover_defeat, _reinforce_save_error
+
+        with state._lock:
+            if key != 'Mission/battleFinish':
+                _recover_defeat()
+            # 不让下一次移动、结算或开局消费一笔尚未完成 L1 补给的增援。
+            # reinforceTeam 本身也支持直接调用，故由该 handler 自己处理恢复。
+            if key != "Mission/reinforceTeam":
+                try:
+                    _complete_reinforcement()
+                except (OSError, ValueError, TypeError) as exc:
+                    return _reinforce_save_error(exc)
+            return fn(uid, req)
     if key in {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam", "Gun/applyShareTeam",
                "Gun/presetToTeam", "Equip/gunEquip", "Gun/combineGun", "Commander/changeGender"}:
         # 编队等接口成功回 []，成就系统的 dict 后置钩子不处理。锁内保留短暂的达成态。
@@ -104,10 +118,9 @@ def stc(name):
 
 
 # ---------------------------------------------------------------- 压缩包内静态表
-# 少数表只在 data/cdn/stc_package.zip 里，没有落成 data/stc/<name>.json。
-# 这里只读解析（.stc 容器格式与 tools/stc_table_extract.py 相同），带 mtime
-# 缓存，**不写盘**；解析失败回 []，调用方自行回退旧逻辑。
-STC_PACKAGE_FILE = os.path.join(BASE, "data", "cdn", "stc_package.zip")
+# 少数表只在有效 STC ZIP 里，没有落成 data/stc/<name>.json。
+# 这里只读解析（.stc 容器格式与 tools/stc_table_extract.py 相同），按代缓存；
+# 解析失败回 []，调用方自行回退旧逻辑。
 _STC_ZIP_COLUMNS = {
     # 5068 Cmd.StcRecommended_formula（19 列，列名由类字段序确认）
     "5068": ("id", "develop_type", "type", "name", "en_name", "content",
@@ -215,38 +228,29 @@ def _parse_stc_blob(blob):
 
 
 def _stc_zip_rows(table_id):
-    """只读 data/cdn/stc_package.zip 里的 <table_id>.stc → [dict]（mtime 缓存）。
-
-    table_id 只允许数字；列名取 _STC_ZIP_COLUMNS（未登记的表回原始行）。
-    包不存在/条目缺失/解析失败回 []，不写盘、不抛。
-    """
+    """读取当前代的 <table_id>.stc；配置、网关与业务表使用同一包。"""
+    from event_control import open_stc_zip
     name = str(int(table_id))
-    with _lock:
-        try:
-            mtime = os.path.getmtime(STC_PACKAGE_FILE)
-        except OSError:
-            return []
-        key = "stczip:" + name
-        rec = _cache.get(key)
-        if rec and rec[0] == mtime:
-            return rec[1]
-        rows = []
-        try:
-            with zipfile.ZipFile(STC_PACKAGE_FILE) as zf:
-                entry = None
-                for n in zf.namelist():
-                    if n.rsplit("/", 1)[-1] == name + ".stc":
-                        entry = n
-                        break
-                if entry is not None:
-                    rows = _parse_stc_blob(zf.read(entry))
-        except (OSError, ValueError, zipfile.BadZipFile):
+    key = "stczip:" + name
+    try:
+        with open_stc_zip() as (version, stream, info), _lock:
+            stamp = version, info.st_ino, info.st_mtime_ns
+            rec = _cache.get(key)
+            if rec and rec[0] == stamp:
+                return rec[1]
             rows = []
-        cols = _STC_ZIP_COLUMNS.get(name)
-        if cols and rows:
-            rows = [dict(zip(cols, r)) for r in rows]
-        _cache[key] = (mtime, rows)
-        return rows
+            with zipfile.ZipFile(stream) as zf:
+                for entry in zf.namelist():
+                    if entry.rsplit("/", 1)[-1] == name + ".stc":
+                        rows = _parse_stc_blob(zf.read(entry))
+                        break
+            cols = _STC_ZIP_COLUMNS.get(name)
+            if cols and rows:
+                rows = [dict(zip(cols, r)) for r in rows]
+            _cache[key] = (stamp, rows)
+            return rows
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return []
 
 
 def _env_int(name, default=0):
@@ -268,9 +272,143 @@ def _career_mail_open(mail, now):
             <= _career_int(mail.get("end_time", 2147483647), -1))
 
 
+def _seven_uint(value, low=0, high=2147483647):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+        value = int(value)
+    return value if type(value) is int and low <= value <= high else None
+
+
+def _seven_receipts(d):
+    """缺账可从现有邮件恢复；存在但无法核验的账不参与发放或领取。"""
+    rec = d.get("user_record")
+    if isinstance(rec, dict) and any(
+            rec.get(key) not in (None, "") and _seven_uint(rec[key], high=limit) is None
+            for key, limit in (("seven_type", 2147483647), ("seven_start_time", 253402271999))):
+        return None
+    if "seven_login_supply" not in d:
+        return {}
+    return _validated_seven_book(d["seven_login_supply"])
+
+
+def _validated_seven_book(book):
+    if not isinstance(book, dict):
+        return None
+    period = book.get("period")
+    if (not isinstance(period, list) or len(period) != 2
+            or type(period[0]) is not int or not 0 < period[0] <= 2147483647
+            or type(period[1]) is not int or not 0 < period[1] <= 253402271999):
+        return None
+    days, paid, last_id = (book.get(k) for k in ("days", "paid", "last_id"))
+    for values, limit in ((days, 2147483647), (paid, 7)):
+        if (not isinstance(values, list) or len(values) > 7
+                or any(type(v) is not int or not 0 < v <= limit for v in values)
+                or len(values) != len(set(values))):
+            return None
+    if (any(day > len(days) for day in paid) or type(last_id) is not int
+            or not 0 <= last_id <= 2147483647):
+        return None
+    return book
+
+
+def _seven_activity(rec):
+    """服务端活动身份不受客户端 Int32 时间字段限制。"""
+    if isinstance(rec, dict):
+        kind = _seven_uint(rec.get("seven_type"), low=1)
+        start = _seven_uint(rec.get("seven_start_time"), low=1, high=253402271999)
+        if kind is not None and start is not None:
+            return kind, start
+
+
+def _seven_period(d, now):
+    activity = _seven_activity(d.get("user_record"))
+    if activity:
+        kind, start = activity
+        end = start + _game_config_int("seven_attendance_duration") * 86400
+        if start <= now < end:
+            return kind, start, end
+
+
+def _seven_mail_package(mail):
+    """把七日信的扁平附件解成实际可交付的 Package；发信、凭证与领取共用。"""
+    pkg = _package()
+    try:
+        for key in (*state.WALLET_KEYS, "core", "gem", "gem_pay", "user_exp", "bp_pay"):
+            raw = mail.get(key)
+            value = _seven_uint(0 if raw in (None, "") else raw)
+            if value is None:
+                return None
+            pkg[key] = value
+        for key in ("item_ids", "gift", "coins"):
+            raw = mail.get(key)
+            if raw in (None, "", "0", 0):
+                continue
+            parts = str(raw).replace("|", ",").split(",")
+            chunks = _item_chunks(raw)
+            if len(chunks) != len(parts) or any(min(chunk) <= 0 for chunk in chunks):
+                return None
+            pkg[key] = raw
+        for key in ("gun_id", "sangvis", "fairy_ids", "equip_ids", "furniture", "skin", "commander_uniform"):
+            raw = mail.get(key)
+            if raw in (None, "", "0", 0, []):
+                continue
+            text = str(raw).strip()
+            text = text.replace(";", ",") if key == "sangvis" else text
+            text = text.replace("|", ",") if key in ("sangvis", "equip_ids", "commander_uniform") else text
+            token = r"[0-9]+(?:-[0-9]+){0,3}" if key == "fairy_ids" else r"[0-9]+"
+            for part in text.split(","):
+                part = part.strip()
+                if not re.fullmatch(token, part) or _seven_uint(part.split("-", 1)[0], low=1) is None:
+                    return None
+            pkg[key] = _int_csv(text) if key == "furniture" else text
+        # 这条邮件链没有可兑现的芯片/重装组件协议，也不能自动选择多值奖池。
+        if any(mail.get(key) not in (None, "", "0", 0, []) for key in ("chip", "vehicle_component")):
+            return None
+        gun = str(pkg["gun_id"] or "").strip()
+        if gun and _seven_uint(gun, low=1) is None:
+            return None  # 邮件下发只支持单枪，不把多值串发给客户端。
+        if not _pkg_has_multi_pool(pkg) and _package_has_grantable_content(pkg):
+            return pkg
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _seven_day(mail, period, now):
+    """只认本期邮件；未领坏附件不是凭证，历史已核销标记仍保留防重。"""
+    if period and isinstance(mail, dict) and str(mail.get("type")) == "14":
+        day = _seven_uint(mail.get("sub_id"), low=1, high=7)
+        sent = _seven_uint(mail.get("start_time", period[1]), high=253402271999)
+        end = _seven_uint(mail.get("end_time", period[2] - 1), high=253402271999)
+        if (day is not None and sent is not None and end is not None and sent <= end
+                and period[1] <= sent <= now < period[2]
+                and (str(mail.get("if_received")) == "1" or _seven_mail_package(mail) is not None)):
+            return day
+
+
+def _seven_candidate(rec, old, period, now, rows):
+    """合并旧登录日和可核验的邮件证据，不截断冲突证据来制造可写账。"""
+    kind, start, _ = period
+    if old.get("period") == [kind, start]:
+        days, paid = set(old["days"]), set(old["paid"])
+    else:
+        days, paid = set(), set()
+        if not old and not rec.get("seven_period_start"):
+            today = (now - start) // 86400 + 1
+            days = {day for v in str(rec.get("seven_attendance_days") or "").split(",")
+                    if (day := _seven_uint(v, low=1, high=today)) is not None}
+        days.update((_seven_uint(m.get("start_time", start), high=253402271999) - start)
+                    // 86400 + 1 for m, _ in rows)
+    ids = [_seven_uint(m.get("id"), low=1) for m, _ in rows]
+    if None in ids or any(day > len(days) for _, day in rows):
+        return None
+    paid.update(day for m, day in rows if str(m.get("if_received")) == "1")
+    return _validated_seven_book({"period": [kind, start], "days": sorted(days),
+                                  "paid": sorted(paid), "last_id": max([old.get("last_id", 0)] + ids)})
+
+
 def _client_mails(mails, d=None):
     """主线、七日补给和生涯都按邮件存在性判可领。已领原件只留在存档。"""
     result, seen = [], set()
+    seven = None
     for m in mails:
         if not isinstance(m, dict):
             continue
@@ -290,11 +428,25 @@ def _client_mails(mails, d=None):
                 continue
             seen.add(("21", key))
         if kind == "14":
-            day = _mi_int(m, "sub_id")
-            now = state.now()
-            if day in seen or not _mi_int(m, "start_time") <= now <= _mi_int(m, "end_time", now):
+            if d is None:
+                d = state.load()
+            if seven is None:
+                now = state.now()
+                period = _seven_period(d, now)
+                book = _seven_receipts(d)
+                rows = [(row, day) for row in mails if (day := _seven_day(row, period, now))]
+                if period and book is not None:
+                    book = _seven_candidate(d["user_record"], book, period, now, rows)
+                seven = period, now, book
+            period, now, book = seven
+            day = _seven_day(m, period, now)
+            end = _seven_uint(m.get("end_time", now), high=253402271999)
+            if (not book or day is None or day > len(book["days"]) or day in book["paid"]
+                    or end is None or day in seen or now > end):
                 continue
             seen.add(day)
+            if "_seven_issue" in m:
+                m = {key: value for key, value in m.items() if key != "_seven_issue"}
         result.append(m)
     return result
 
@@ -366,13 +518,19 @@ def _item_num(d, item_id):
     return 0
 
 
-def _game_config_int(name, default=0, *, reject_bool=False):
-    """读取 game_config_info 的整型参数；可在转换前拒绝布尔值。"""
+def _game_config_int(name, default=0, *, reject_bool=False, exact_bounds=None):
+    """读取 game_config_info；指定边界时只接受范围内的精确整数。"""
     try:
         for r in stc("game_config_info"):
             if not isinstance(r, dict) or str(r.get("parameter_name")) != name:
                 continue
             raw = r.get("parameter_value")
+            if exact_bounds is not None:
+                low, high = exact_bounds
+                if isinstance(raw, float) and low <= raw <= high and raw.is_integer():
+                    raw = int(raw)
+                parsed = _request_uint({'value': raw}, ('value',), low=low, high=high)
+                return default if parsed is None else parsed
             if reject_bool and isinstance(raw, bool):
                 return default
             return int(raw or default)
@@ -1320,6 +1478,37 @@ def _stc_rows(name):
     return (table.get("rows") or []) if isinstance(table, dict) else (table or [])
 
 
+def _valid_5005_rows(rows, *, uint_columns=(), draw=False):
+    """统一验证基本字段和调用方所需列；坏的同 ID 行不遮挡后续有效行。"""
+    if not isinstance(rows, (list, tuple)):
+        return
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) <= 10:
+            continue
+        fields = dict(id=row[0], kind=row[9], rank=row[10])
+        if (_request_uint(fields, ('id',), low=1) is None
+                or _request_uint(fields, ('kind',), low=1, high=6) is None
+                or _request_uint(fields, ('rank',), low=1) is None):
+            continue
+        if any(col >= len(row) or _request_uint({'v': row[col]}, ('v',)) is None
+               for col in uint_columns):
+            continue
+        if draw and (len(row) <= 49 or not isinstance(row[49], (str, int))):
+            continue
+        yield row
+
+
+def _find_5005_row(gun_id, *, uint_columns=()):
+    ident = _request_uint({'v': gun_id}, ('v',), low=1)
+    if ident is None:
+        return None
+    return next((r for r in _valid_5005_rows(_stc_rows('5005'), uint_columns=uint_columns)
+                 if int(r[0]) == ident), None)
+
+
+_GUN_BUILD_COLUMNS = (11, 12, 13)  # 时间、基础弹药、基础口粮
+
+
 def _stc_objs(name):
     """stc 表当对象数组读（缺表/形状不对回空表）。"""
     try:
@@ -1346,6 +1535,19 @@ def _gun_row_by_id(d, key):
         if isinstance(g, dict) and str(g.get("id")) == str(key):
             return g
     return None
+
+
+def _formation_id(value):
+    """旧编成编号可有等价值表示；不能截断、溢出或把布尔当作队号。"""
+    if type(value) not in (str, int, float):
+        return 0
+    try:
+        number = Decimal(str(value))
+        if number.is_finite() and 0 < number <= 2**63 - 1 and number == number.to_integral_value():
+            return int(number)
+    except (InvalidOperation, ValueError):
+        pass
+    return 0
 
 
 def _fi_int(value, default=0):
@@ -1645,7 +1847,7 @@ def _advance_gun_exp(gun, gained, d=None):
 def _new_gun_row(d, gun_id):
     """5005 → 新枪行（Lv1 基础值）。列：r[9]=type r[10]=rank r[11]=建造秒
     r[12]=baseammo r[13]=basemre r[20..25]=life/pow/rate/speed/hit/dodge。"""
-    g = _gun_5005(gun_id)
+    g = _find_5005_row(gun_id, uint_columns=(12, 13))
     life = _gun_max_hp({"gun_id": gun_id, "gun_level": 1, "number": 1, "life": 100})
     # 不调用 state.ui：坏 user_info 不在拒绝/读路径凭空改写；非 dict 按空串
     # user_id，避免 AttributeError → 500（2026-12-22 复核）。
@@ -1698,6 +1900,25 @@ def _item_ids_need_repair(d):
     return items is not None
 
 
+class _LoginRepairNotNeeded(Exception):
+    """A concurrent login already repaired the current save."""
+
+
+def _settle_login_repair(needed, repair, note):
+    if not needed(state.load()):
+        return 0
+
+    def repair_if_needed(d):
+        if not needed(d):
+            raise _LoginRepairNotNeeded
+        return repair(d)
+
+    try:
+        return state.mutate(repair_if_needed, note)
+    except _LoginRepairNotNeeded:
+        return 0
+
+
 def settle_item_ids_now():
     """登录链：补齐 item_with_user_info 缺失/空/0 id（幂等，无差异不写盘）。
 
@@ -1705,10 +1926,8 @@ def settle_item_ids_now():
     item 3=快速制造契约）注入失败 → quickDevelop=0。修复规则见
     state.repair_missing_item_ids。返回本次补齐行数。
     """
-    if not _item_ids_need_repair(state.load()):
-        return 0
-    n = state.mutate(repair_missing_item_ids,
-                     "settleItemIds: 补齐 item_with_user_info 缺失 id")
+    n = _settle_login_repair(_item_ids_need_repair, repair_missing_item_ids,
+                             "settleItemIds: 补齐 item_with_user_info 缺失 id")
     if n:
         state.log_note("settleItemIds: 补齐 item_with_user_info 缺失 id %d 行" % n)
     return n
@@ -1760,24 +1979,23 @@ def settle_gun_favor(d):
     return n
 
 
+def _gun_favor_need_repair(d):
+    rows = d.get("gun_with_user_info") if isinstance(d, dict) else None
+    if isinstance(rows, list):
+        return any(isinstance(r, dict)
+                   and _gun_favor_needs_migration(r.get("favor"))
+                   for r in rows)
+    return rows is not None  # dict/标量坏容器需要归一
+
+
 def settle_gun_favor_now():
     """登录链：旧档 gun_with_user_info 好感迁移（无差异不写盘）。
 
     坏容器（非 list，如 17/True/3.5/dict）不得抛 TypeError/AttributeError；
     dict 归一为 list（保留 dict 行）并迁移其中好感，标量坏值归一为 [] 留痕。
     """
-    d = state.load()
-    rows = d.get("gun_with_user_info") if isinstance(d, dict) else None
-    if isinstance(rows, list):
-        need = any(isinstance(r, dict)
-                   and _gun_favor_needs_migration(r.get("favor"))
-                   for r in rows)
-    else:
-        need = rows is not None          # dict/标量坏容器需要归一
-    if not need:
-        return 0
-    n = state.mutate(settle_gun_favor,
-                     "settleGunFavor: 检查旧档人形好感与行容器")
+    n = _settle_login_repair(_gun_favor_need_repair, settle_gun_favor,
+                             "settleGunFavor: 检查旧档人形好感与行容器")
     if n:
         state.log_note("settleGunFavor: 迁移 %d 行人形 favor -> 500000" % n)
     return n

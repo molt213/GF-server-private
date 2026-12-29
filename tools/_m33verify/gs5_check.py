@@ -13,8 +13,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-SERVER = str(Path(__file__).resolve().parents[2] / "server")
-sys.path.insert(0, SERVER)
+sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+ROOT = require_isolated_root()
+enter_copy(ROOT)
+SERVER = str(ROOT / 'server')
 
 import state          # noqa: E402
 import handlers       # noqa: E402

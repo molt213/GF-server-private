@@ -8,13 +8,24 @@ import hashlib
 import sys
 import time
 
-sys.path.insert(0, r"D:\claude\gf\gfserver\server")
-sys.path.insert(0, r"D:\claude\gf\gfserver\tools")
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
+from test_isolation import local_regular, require_isolated_root
+from test_copy_runtime import enter_copy
+
+ROOT = require_isolated_root(Path(__file__).absolute().parents[2])
+# Never import this backup from an active player directory.
+BACKUP = ROOT / '.tmp/s7_l1.json.pre4507grant.bak'
+if local_regular(ROOT, BACKUP, missing=True) is None:
+    print('输入缺失，未运行：.tmp/s7_l1.json.pre4507grant.bak（须提供获授权的历史存档夹具）')
+    raise SystemExit(1)
+enter_copy(ROOT)
 
 import state      # noqa: E402
 import handlers   # noqa: E402
 
-L1 = r"D:\claude\gf\gfserver\server\content\player\l1.json"
+L1 = ROOT / 'server/content/player/l1.json'
 
 
 def sha(p):
@@ -285,7 +296,7 @@ check("到点但满额 -> 仍 mutate（写相位）add=0",
 # =========================================================== 10) 调用点
 print("\n=== 10) 两个触发点的静态核实 ===")
 import inspect
-src_gf = open(r"D:\claude\gf\gfserver\server\gfserver.py", encoding="utf-8").read()
+src_gf = (ROOT / 'server/gfserver.py').read_text(encoding='utf-8')
 check("gfserver.py 登录路径调用 settle_impulse_now()",
       "handlers.settle_impulse_now()" in src_gf)
 check("gfserver.py 在 load_l1_text() 之前结算",
@@ -312,8 +323,7 @@ lrt = int(it["last_recover_time"])
 print("   以 now=%d 计，落后 %d 个周期；cur=%s" % (NOW, (NOW - lrt) // 43200, it["number"]))
 # 与 Oct-10 备份对账：老档 (number=3, lrt=1790453896) 经一次结算后应得
 # number=min(3+k,14)、lrt=1790453896+k*43200；实档为 (14, 1791749896)
-old = json.load(open(r"D:\claude\gf\gfserver\server\content\player"
-                     r"\l1.json.pre4507grant.bak", encoding="utf-8"))
+old = json.loads(BACKUP.read_text(encoding='utf-8'))
 oit = next(x for x in old["item_with_user_info"] if str(x.get("item_id")) == "604")
 olrt, onum = int(oit["last_recover_time"]), int(oit["number"])
 k = (lrt - olrt) // 43200

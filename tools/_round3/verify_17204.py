@@ -1,14 +1,21 @@
 """17204 S_SetTeamInfo 字节级复核（2026-10-14「棋子不可见」修复）。
 
-跑法：python D:/claude/gf/gfserver/tools/_round3/verify_17204.py
+跑法（副本根）：python -B -X utf8 -I tools/_round3/verify_17204.py
 输出：每个玩家 17204 的 hex + 逐成员 17 字段解码 + GunImage ∈ STC 5005 校验 +
       「旧码（gunImage 恒 0）」的对照（证明字段 2 之前根本不在线上）。
 """
 import os
 import sys
 
-SERVER = r"D:\claude\gf\gfserver\server"
-sys.path.insert(0, SERVER)
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+ROOT = require_isolated_root()
+enter_copy(ROOT)
+SERVER = str(ROOT / 'server')
 import chess_gateway as cg  # noqa: E402
 
 
@@ -24,6 +31,7 @@ def dump(room, p):
 
 
 def main():
+    cg._bind_runtime()
     valid = cg.guninfo_ids()
     print("STC 5005: %d 条，含 0 吗？%s（这就是客户端 get_gunInfo 的键空间）"
           % (len(valid), 0 in valid))

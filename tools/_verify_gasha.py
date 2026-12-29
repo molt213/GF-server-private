@@ -15,7 +15,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(os.path.dirname(HERE), "server")
-sys.path.insert(0, SERVER)
+sys.path.insert(0, HERE)
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import handlers as H  # noqa: E402
 import state  # noqa: E402

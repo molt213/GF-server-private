@@ -1,2 +1,8 @@
 tools/regression_check.py text eol=lf
 tools/verify_plan2.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tools/_cdn_lua/CommonCombatSettlementController.lua.lua whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tools/_m33verify/gs7_check.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tools/_m33verify/s2_equip_dryrun.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tools/_m33verify/s5_gift_verify.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tools/_verify_factory_fix.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+tools/friend_audit.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

@@ -10,13 +10,18 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -35,12 +40,11 @@ import java.util.zip.ZipInputStream;
  *
  * 就绪判定 = gfserver.py 存在 + 解包完成标记存在。gfserver.py 在 server.zip 的
  * 721 个条目里排得很靠前（第 5 个），只看它的话，解包刚开始约 1 秒标记就成立，
- * 之后 160MB 解包期间进程被杀会留下永久残缺的树。所以：unzip 全部成功后才写
- * 完成标记；缺标记就重解——解包是逐条目覆盖写，对残缺树重解一次即收敛完整。
- * （旧版本装过且已完整解包的设备，升级后会重解一次，属一次性成本。）
+ * 之后 160MB 解包期间进程被杀会留下永久残缺的树。仅在载荷、首装种子及 STC
+ * 均已处理后写完成标记；缺标记可以重解只读载荷，不能据此判断可覆盖活动存档。
  *
- * 代码与数据分离：server.zip 里带着 content/player 等玩家数据，重解会覆盖存档，
- * 所以既不能每次启动都重解，也让老设备在升级 APK 后拿不到新 .py。APK 另外内置
+ * 代码与数据分离：server.zip 的两个种子不是活动存档，仅在确认为空白时启用新号。
+ * 老设备后续使用
  * server-code.zip：ensureCode() 按 sha256 判断版本，不同才解到同级临时目录，
  * 再只把 *.py 与 CODE_EXTRA 白名单文件逐个搬进 dir（含 15 个 canonical 资源包
  * 与两份证书，用于设备 android3060 按清单精确名供应、覆盖安装自愈 TLS 证书）。
@@ -48,7 +52,7 @@ import java.util.zip.ZipInputStream;
  * 2026-12-17 自愈修复：资源卷 res-v1 解压可能把 CODE_EXTRA 覆盖回旧字节，
  * ensureCode() 每次启动都会（与版本是否变化无关）按 code-extra-index.json 校验
  * 并从 server-code.zip 原子修复不一致项，同时清理旧卷残留的旧名文件。
- * 只有手动放置 .keep-local-resources 才能保留两项非空本地热补丁。
+ * 两项资源只有在完全匹配 APK 授权的外置配对时才会自动保留；手工热补丁规则不变。
  */
 final class Payload {
 
@@ -112,9 +116,10 @@ final class Payload {
                     "data/cdn/android3060/IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine.ab",
                     "data/cdn/android3060/MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander.ab"));
 
-    // The existing full payload already carries these three coupled files.
-    // Do not add them to server-code.zip or extend CODE_EXTRA. Publish the
-    // client-visible version last, after staging and checking all three files.
+    // server.zip carries the immutable STC baseline. Only install it into its
+    // reserved baseline paths. Legacy live files may contain an interrupted
+    // update; never overwrite them or infer that settings match their version.
+    // Python selects a checksum-verified complete generation before listening.
     private static final String[] STC_PATHS = {
             "data/cdn/stc_package.zip",
             "data/stc/game_config_info.json",
@@ -126,14 +131,25 @@ final class Payload {
             "92d891aef9c0c6d41b8a95e7462ebf2e2726687e99601416ef8c98aea8b973fd"
     };
 
+    private static final String[] STC_BASELINE = {
+            "data/cdn/stc_package.orig.zip",
+            STC_PATHS[1],
+            "data/cdn/stc_version.orig.json"
+    };
     private static final String KEEP_LOCAL_MARK = ".keep-local-resources";
+    private static final String EXTERNAL_PAIR_ASSET = "external-pair-v1.txt";
+    private static final String PAIR_MANIFEST = "data/cdn/ResConfigLocal";
+    private static final String PAIR_BUNDLE =
+            "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab";
+    private static final int EXTERNAL_PAIR_MAX_BYTES = 1024;
 
-    // 仅保留本机热补丁对应的两项。证书、Python、其他 CODE_EXTRA 始终按 APK 更新。
+    private static boolean isPairPath(String rel) {
+        return PAIR_MANIFEST.equals(rel) || PAIR_BUNDLE.equals(rel);
+    }
+
+    // 手工本地热补丁规则独立于 APK 授权；证书和其他 CODE_EXTRA 始终按 APK 校验。
     private static boolean keepLocal(File dir, String rel) {
-        if (!rel.equals("data/cdn/ResConfigLocal") &&
-                !rel.equals("data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab")) {
-            return false;
-        }
+        if (!isPairPath(rel)) return false;
         File file = new File(dir, rel);
         return new File(dir, KEEP_LOCAL_MARK).isFile() && file.isFile() && file.length() > 0;
     }
@@ -141,58 +157,96 @@ final class Payload {
     private Payload() {
     }
 
+    private static File stcPath(File root, String rel) throws IOException {
+        File path = new File(root, rel);
+        if (!path.getCanonicalPath().startsWith(root.getCanonicalPath() + File.separator)) {
+            throw new IOException("STC 路径越界：" + rel);
+        }
+        return path;
+    }
+
+    private static void clearStcStage(Path stage) throws IOException {
+        if (!Files.exists(stage, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        // Walk without following links, including after an interrupted update.
+        Files.walkFileTree(stage, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path path, BasicFileAttributes info) throws IOException {
+                Files.delete(path);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult postVisitDirectory(Path path, IOException error) throws IOException {
+                if (error != null) throw error;
+                Files.delete(path);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static boolean matchesStc(File file, int index) throws IOException {
+        return file.isFile() && STC_SHA256[index].equals(sha256File(file));
+    }
+
     static void ensureStc(Context ctx, File dir) throws IOException {
-        File staged = sideFile(dir, ".stc.tmp");
-        deleteTree(staged); // Recover a previous interrupted startup.
-        String base = dir.getCanonicalPath() + File.separator;
+        File stage = sideFile(dir, ".stc.tmp");
+        clearStcStage(stage.toPath());
+        File[] live = new File[STC_PATHS.length];
+        File[] baseline = new File[STC_PATHS.length];
+        for (int i = 0; i < STC_PATHS.length; i++) {
+            live[i] = stcPath(dir, STC_PATHS[i]);
+            baseline[i] = stcPath(dir, STC_BASELINE[i]);
+        }
+        boolean[] replaceBaseline = new boolean[STC_PATHS.length];
         Map<String, String> wanted = new HashMap<>();
         for (int i = 0; i < STC_PATHS.length; i++) {
-            File dst = new File(dir, STC_PATHS[i]);
-            if (!dst.getCanonicalPath().startsWith(base)) {
-                throw new IOException("STC 路径越界：" + STC_PATHS[i]);
-            }
-            if (!dst.isFile() || !STC_SHA256[i].equals(sha256File(dst))) {
+            replaceBaseline[i] = !matchesStc(baseline[i], i);
+            if (replaceBaseline[i] && (baseline[i].equals(live[i]) || !matchesStc(live[i], i))) {
                 wanted.put(STC_PATHS[i], STC_SHA256[i]);
             }
         }
-        if (wanted.isEmpty()) {
-            return;
-        }
         try {
-            try (InputStream raw = ctx.getAssets().open(ASSET);
-                 ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
-                ZipEntry entry;
-                while (!wanted.isEmpty() && (entry = zip.getNextEntry()) != null) {
-                    String rel = entry.getName();
-                    String expected = wanted.get(rel);
-                    if (expected == null || entry.isDirectory()) {
-                        continue;
-                    }
-                    File out = new File(staged, rel);
-                    Files.createDirectories(out.getParentFile().toPath());
-                    Files.copy(zip, out.toPath());
-                    if (!expected.equals(sha256File(out))) {
-                        throw new IOException("APK 的 STC 条目摘要不符：" + rel);
-                    }
-                    wanted.remove(rel);
-                }
-            }
             if (!wanted.isEmpty()) {
-                throw new IOException("APK 缺少 STC 条目：" + wanted.keySet());
-            }
-            for (String rel : STC_PATHS) {
-                File src = new File(staged, rel);
-                if (!src.isFile()) {
-                    continue;
+                try (InputStream raw = ctx.getAssets().open(ASSET);
+                     ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
+                    ZipEntry entry;
+                    while (!wanted.isEmpty() && (entry = zip.getNextEntry()) != null) {
+                        String rel = entry.getName();
+                        String expected = wanted.get(rel);
+                        if (expected == null || entry.isDirectory()) continue;
+                        File out = stcPath(stage, rel);
+                        Files.createDirectories(out.getParentFile().toPath());
+                        Files.copy(zip, out.toPath());
+                        if (!expected.equals(sha256File(out))) {
+                            throw new IOException("APK 的 STC 条目摘要不符：" + rel);
+                        }
+                        wanted.remove(rel);
+                    }
                 }
-                File dst = new File(dir, rel);
+                if (!wanted.isEmpty()) throw new IOException("APK 缺少 STC 条目：" + wanted.keySet());
+            }
+            // These three files are inputs only, not a live activity commit.
+            // If interrupted, the next launch repairs every missing/wrong input
+            // from the pinned APK hashes before any Python request is accepted.
+            for (int i = 0; i < STC_PATHS.length; i++) {
+                if (!replaceBaseline[i]) continue;
+                File source = stcPath(stage, STC_PATHS[i]);
+                File temp = stcPath(stage, "publish-" + i);
+                Files.createDirectories(stage.toPath());
+                Files.copy(source.isFile() ? source.toPath() : live[i].toPath(), temp.toPath());
+                if (!matchesStc(temp, i)) throw new IOException("STC 基线暂存摘要不符");
+                try (FileOutputStream sync = new FileOutputStream(temp, true)) {
+                    sync.getFD().sync();
+                }
+                File dst = baseline[i];
                 Files.createDirectories(dst.getParentFile().toPath());
-                Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                Files.move(temp.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
             }
-            AppLog.i("STC 文件已迁移并校验（不修改存档）");
+            for (int i = 0; i < STC_PATHS.length; i++) {
+                if (!matchesStc(baseline[i], i)) throw new IOException("STC 基线未完整安装");
+            }
         } finally {
-            deleteTree(staged);
+            clearStcStage(stage.toPath());
         }
     }
 
@@ -224,31 +278,148 @@ final class Payload {
         }
     }
 
+    private static final class ExternalPair {
+        final String text;
+        final IndexEntry oldManifest;
+        final IndexEntry oldBundle;
+        final IndexEntry newManifest;
+        final IndexEntry newBundle;
+
+        ExternalPair(String text, String[] manifest, String[] bundle) {
+            this.text = text;
+            oldManifest = pairEntry(manifest[1], manifest[2]);
+            oldBundle = pairEntry(bundle[1], bundle[2]);
+            newManifest = pairEntry(manifest[3], manifest[4]);
+            newBundle = pairEntry(bundle[3], bundle[4]);
+        }
+
+        boolean matchesBaseline(Map<String, IndexEntry> index) {
+            return sameEntry(oldManifest, index.get(PAIR_MANIFEST))
+                    && sameEntry(oldBundle, index.get(PAIR_BUNDLE));
+        }
+
+        boolean matchesLive(File dir) {
+            return matchesPairFile(dir, PAIR_MANIFEST, newManifest)
+                    && matchesPairFile(dir, PAIR_BUNDLE, newBundle);
+        }
+    }
+
+    private static boolean sameEntry(IndexEntry wanted, IndexEntry actual) {
+        return actual != null && wanted.size == actual.size && wanted.sha256.equals(actual.sha256);
+    }
+
+    private static IndexEntry pairEntry(String length, String digest) {
+        if (!length.matches("[0-9]{1,19}") || !digest.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("非法配对长度或摘要");
+        }
+        return new IndexEntry(Long.parseLong(length), digest);
+    }
+
+    private static ExternalPair readExternalPair(AssetManager am) {
+        try (InputStream in = am.open(EXTERNAL_PAIR_ASSET)) {
+            byte[] bytes = new byte[EXTERNAL_PAIR_MAX_BYTES + 1];
+            int size = 0;
+            while (size < bytes.length) {
+                int n = in.read(bytes, size, bytes.length - size);
+                if (n < 0) break;
+                if (n == 0) throw new IOException("无法读取外置配对描述");
+                size += n;
+            }
+            if (size > EXTERNAL_PAIR_MAX_BYTES) throw new IOException("外置配对描述超长");
+            for (int i = 0; i < size; i++) {
+                if (bytes[i] != '\n' && (bytes[i] < ' ' || bytes[i] > '~')) {
+                    throw new IOException("外置配对描述不是 ASCII 文本");
+                }
+            }
+            String text = new String(bytes, 0, size, StandardCharsets.US_ASCII);
+            String[] lines = text.split("\n", -1);
+            if (lines.length != 7 || !lines[6].isEmpty()
+                    || !lines[0].equals("external-pair-v1")
+                    || !lines[1].matches("version=[0-9]+")
+                    || !lines[2].matches("archive=res-android3060-extra-[A-Za-z0-9._-]+\\.tar")
+                    || !lines[3].matches("sha256=[0-9a-f]{64}")) {
+                throw new IOException("外置配对描述格式无效");
+            }
+            String archive = lines[2].substring("archive=".length());
+            if (archive.length() > 255 || archive.compareTo("res-android3060-extra-190307.tar") <= 0) {
+                throw new IOException("外置配对归档不是合法追加项");
+            }
+            String[] manifest = lines[4].split(" ", -1);
+            String[] bundle = lines[5].split(" ", -1);
+            if (manifest.length != 5 || !manifest[0].equals(PAIR_MANIFEST)
+                    || bundle.length != 5 || !bundle[0].equals(PAIR_BUNDLE)) {
+                throw new IOException("外置配对描述路径或字段无效");
+            }
+            return new ExternalPair(text, manifest, bundle);
+        } catch (FileNotFoundException absent) {
+            // 可选资产；旧 APK 使用原修复流程。
+            return null;
+        } catch (IOException | IllegalArgumentException e) {
+            AppLog.e("拒绝 APK 外置配对描述：" + e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static ExternalPair bindExternalPair(ExternalPair pair, Map<String, IndexEntry> index) {
+        if (pair == null) return null;
+        if (pair.matchesBaseline(index)) return pair;
+        AppLog.e("拒绝 APK 外置配对：基线与 APK 索引不符");
+        return null;
+    }
+
+    private static ExternalPair checkedExternalPair(AssetManager am) {
+        ExternalPair pair = readExternalPair(am);
+        if (pair == null) return null;
+        try {
+            return bindExternalPair(pair, readIndex(am));
+        } catch (IOException e) {
+            AppLog.e("无法授权 APK 外置配对：索引读取失败");
+            return null;
+        }
+    }
+
+    /** 只把通过 APK 索引绑定的原始文本交给下载器；不要求新资源已经安装。 */
+    static String trustedExternalPairDescriptor(Context ctx) {
+        ExternalPair pair = checkedExternalPair(ctx.getAssets());
+        return pair == null ? null : pair.text;
+    }
+
     static boolean ready(File dir) {
         return new File(dir, MARK).isFile() && okMark(dir).isFile();
     }
 
-    static void ensure(Context ctx, File dir) throws IOException {
+    static synchronized void ensure(Context ctx, File dir) throws IOException {
+        AssetManager am = ctx.getAssets();
+        Path markPath = okMark(dir).toPath();
+        boolean marked = Files.exists(markPath, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (marked && !Files.isRegularFile(markPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("解包完成标记不是普通文件");
+        }
+        // Upgrade and repair also make the immutable seeds available to the slot
+        // manager. These files are never the current player state.
+        BuiltinSeeds.install(dir, () -> am.open(ASSET));
         if (ready(dir)) {
-            // Startup requires this version-coupled set before Python can serve it.
-            // On failure let the startup caller stop; the next launch retries.
+            BuiltinSeeds.activateIfBlank(dir, true);
+            // Older launchers tolerate ensureCode failure and continue into the
+            // old runtime. Never let that runtime serve or rewrite a pending STC
+            // generation: a complete code installation must precede selection.
+            ensureCode(ctx, dir, false);
             ensureStc(ctx, dir);
             AppLog.i("服务端文件已就位，跳过解包");
             return;
         }
-        AssetManager am = ctx.getAssets();
-        InputStream raw;
-        try {
-            raw = am.open(ASSET);
-        } catch (IOException e) {
-            throw new IOException("APK 里没有 assets/" + ASSET + "，这个包不完整", e);
-        }
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new IOException("建不了目录 " + dir);
-        }
         AppLog.i("解包到 " + dir + "（首次启动，或上次解包未完成）");
-        unzip(raw, dir, true);
-        if (!okMark(dir).createNewFile()) {
+        // Extract only non-player entries. For a true first launch the three
+        // active files come exclusively from the verified new-account ZIP.
+        ExternalPair pair = checkedExternalPair(am);
+        boolean preservePair = pair != null && pair.matchesLive(dir);
+        try (InputStream raw = am.open(ASSET)) {
+            unzip(raw, dir, true, preservePair);
+        }
+        BuiltinSeeds.activateIfBlank(dir, marked);
+        // STC remains staged separately, including on old unmarked installs.
+        ensureStc(ctx, dir);
+        if (!okMark(dir).isFile() && !okMark(dir).createNewFile()) {
             throw new IOException("写不了解包完成标记 " + okMark(dir));
         }
         if (!ready(dir)) {
@@ -259,8 +430,8 @@ final class Payload {
     /**
      * 升级服务端 *.py 代码与 CODE_EXTRA 白名单文件，并自愈资源包，不碰其他数据文件。
      *
-     * 必须由 ServerService 在 ensure() 之后单独调用：ensure() 在 ready() 为真时
-     * 提前 return，老设备升级后走的正是那条路径，代码包不能被那个 return 挡掉。
+     * ServerService 在 ensure() 后调用本方法执行 CODE_EXTRA 自愈。已安装设备
+     * 的 ensure() 先确认代码部署成功，再允许 STC 恢复和启动服务。
      * 本方法幂等，可重复调用。
      *
      * 版本判定 = assets 里 server-code.zip 的 sha256 与 gfserver.code-ok 的内容比较。
@@ -273,10 +444,10 @@ final class Payload {
      * sha 是否变化，最后都会执行 repairExtrasIfNeeded()：按 APK 内
      * code-extra-index.json 校验 CODE_EXTRA，未显式保留且不一致/缺失的条目从
      * server-code.zip 原子重写，并清理旧名残留。
-     * 失败清理临时目录并抛 IOException；现有文件最多被覆盖一部分，不会出现
-     * 半截文件（Files.move 是同一卷内的原子 rename，不是边读边写目标文件）。
+     * 失败清理临时目录并抛 IOException；未完成的代码更新不能交给旧运行时。
+     * 文件以同卷原子 rename 发布，整批代码完成才写标记。
      */
-    static void ensureCode(Context ctx, File dir) throws IOException {
+    private static synchronized void ensureCode(Context ctx, File dir, boolean repairExtras) throws IOException {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IOException("建不了目录 " + dir);
         }
@@ -320,7 +491,9 @@ final class Payload {
                 } finally {
                     closeQuietly(raw);
                 }
-                int moved = movePy(tmp, tmp, dir);
+                ExternalPair pair = checkedExternalPair(am);
+                boolean preservePair = pair != null && pair.matchesLive(dir);
+                int moved = movePy(tmp, tmp, dir, preservePair);
                 writeMark(mark, sha);
                 AppLog.i("代码包已更新：" + moved + " 个文件（*.py + CODE_EXTRA），标记 "
                         + mark.getName());
@@ -333,9 +506,13 @@ final class Payload {
             }
             deleteTree(tmp);
         }
-        // 除显式保留的两项本地资源外，设备上的 CODE_EXTRA 必须与代码包一致，
-        // 旧资源卷残留的旧名文件也必须清理干净。
-        repairExtrasIfNeeded(ctx, dir);
+        // 未被 APK 授权成对保留、也未被手工保留的 CODE_EXTRA 按原索引自愈，
+        // 旧资源卷残留的旧名文件仍须清理。
+        if (repairExtras) repairExtrasIfNeeded(ctx, dir);
+    }
+
+    static void ensureCode(Context ctx, File dir) throws IOException {
+        ensureCode(ctx, dir, true);
     }
 
     /** 读取 APK 内 code-extra-index.json，校验并返回 CODE_EXTRA 的期望值表。 */
@@ -405,6 +582,20 @@ final class Payload {
         }
     }
 
+    private static boolean matchesPairFile(File dir, String rel, IndexEntry expect) {
+        try {
+            File file = new File(dir.getCanonicalFile(), rel);
+            if (!file.equals(file.getCanonicalFile()) || !Files.isRegularFile(file.toPath(),
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            return matches(dir, rel, expect);
+        } catch (IOException e) {
+            AppLog.e("无法校验外置配对条目：" + rel);
+            return false;
+        }
+    }
+
     private static boolean matches(File dir, String rel, IndexEntry expect) {
         if (!CODE_EXTRA.contains(rel) || rel.contains("..")) {
             return false;
@@ -446,7 +637,7 @@ final class Payload {
      * 2026-12-19：CODE_EXTRA 扩到 24 项（新增 certs/server.crt、certs/server.key），
      * 覆盖安装后旧证书会被这里按索引替换回代码包字节。
      */
-    static String repairExtrasIfNeeded(Context ctx, File dir) throws IOException {
+    static synchronized String repairExtrasIfNeeded(Context ctx, File dir) throws IOException {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IOException("建不了目录 " + dir);
         }
@@ -461,14 +652,20 @@ final class Payload {
         }
 
         List<String> bad = new ArrayList<>();
+        boolean preservePair = false;
         if (index != null) {
+            ExternalPair pair = bindExternalPair(readExternalPair(am), index);
+            preservePair = pair != null && pair.matchesLive(dir);
+            if (preservePair) AppLog.i("保留 APK 授权的外置资源配对");
             for (String rel : new TreeSet<>(CODE_EXTRA)) {
+                if (preservePair && isPairPath(rel)) continue;
                 if (!matches(dir, rel, index.get(rel))) {
                     bad.add(rel);
                 }
             }
             if (bad.isEmpty()) {
-                String msg = "资源包校验通过：" + CODE_EXTRA.size() + " 项与代码包一致";
+                String msg = preservePair ? "资源包校验通过：已保留 APK 授权的外置资源配对，其他项与代码包一致"
+                        : "资源包校验通过：" + CODE_EXTRA.size() + " 项与代码包一致";
                 AppLog.i(msg);
                 return msg;
             }
@@ -563,7 +760,7 @@ final class Payload {
      * 把 tmp 树里的 *.py 与 CODE_EXTRA 白名单文件搬到 dir 对应位置，返回搬动数。
      * 只认 *.py 与 CODE_EXTRA：.pyc、其他数据文件都留在 tmp 里，随后整个删掉。
      */
-    private static int movePy(File node, File root, File dir) throws IOException {
+    private static int movePy(File node, File root, File dir, boolean preservePair) throws IOException {
         File[] kids = node.listFiles();
         if (kids == null) {
             return 0;
@@ -572,7 +769,7 @@ final class Payload {
         int moved = 0;
         for (File f : kids) {
             if (f.isDirectory()) {
-                moved += movePy(f, root, dir);
+                moved += movePy(f, root, dir, preservePair);
                 continue;
             }
             String rel = f.getPath().substring(prefix.length());
@@ -580,7 +777,7 @@ final class Payload {
             if (!f.getName().endsWith(".py") && !CODE_EXTRA.contains(relNorm)) {
                 continue;
             }
-            if (keepLocal(dir, relNorm)) {
+            if ((preservePair && isPairPath(relNorm)) || keepLocal(dir, relNorm)) {
                 continue;
             }
             File out = new File(dir, rel);
@@ -676,7 +873,8 @@ final class Payload {
      * 把 zip 流解到 dir，返回解出的文件数。每个条目都做 canonicalPath 越界检查；
      * 只有全量 APK 载荷直解到正式目录时才保留本地热补丁。
      */
-    private static int unzip(InputStream in, File dir, boolean preserveLocalResources) throws IOException {
+    private static int unzip(InputStream in, File dir, boolean preserveLocalResources,
+                             boolean preservePair) throws IOException {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IOException("建不了目录 " + dir);
         }
@@ -694,7 +892,11 @@ final class Payload {
                 }
                 String rel = path.substring(base.length()).replace(File.separatorChar, '/');
                 String entryName = e.getName();
-                if (isKeepLocalMarkerPath(entryName) || isKeepLocalMarkerPath(rel)) {
+                if (isKeepLocalMarkerPath(entryName) || isKeepLocalMarkerPath(rel)
+                        || BuiltinSeeds.reserved(entryName) || BuiltinSeeds.reserved(rel)
+                        || isAccountSlotPath(entryName) || isAccountSlotPath(rel)
+                        || (preserveLocalResources && (BuiltinSeeds.playerState(entryName)
+                        || BuiltinSeeds.playerState(rel)))) {
                     continue;
                 }
                 if (e.isDirectory()) {
@@ -702,7 +904,10 @@ final class Payload {
                     out.mkdirs();
                     continue;
                 }
-                if (preserveLocalResources && keepLocal(dir, rel)) {
+                if (preserveLocalResources && ((preservePair && isPairPath(rel)) || keepLocal(dir, rel)
+                        || (rel.equals("data/events_state.json") && out.isFile())
+                        || java.util.Arrays.asList(STC_PATHS).contains(rel)
+                        || java.util.Arrays.asList(STC_BASELINE).contains(rel))) {
                     continue;
                 }
                 File parent = out.getParentFile();
@@ -728,7 +933,12 @@ final class Payload {
     }
 
     /** 代码包暂存和存档导入不启用本地资源保留。 */
+    private static boolean isAccountSlotPath(String path) {
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        return lower.equals(".account-slots") || lower.startsWith(".account-slots/");
+    }
+
     static int unzip(InputStream in, File dir) throws IOException {
-        return unzip(in, dir, false);
+        return unzip(in, dir, false, false);
     }
 }

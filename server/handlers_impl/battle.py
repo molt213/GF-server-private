@@ -1,6 +1,7 @@
 """handlers.py 战场基础域原文搬运（源：server/handlers.py「战斗（M5.5g）」19383-19621、「随机地格」19622-20617、「友军（mission_ally_spots）」20618-20974、「机场刷敌（summon_enemy1）」20975-21330、「妖精/其它战场技能」26094-26498；段内混入的生涯任务进度域代码 26501-26975 未搬，留在原处）。"""
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -704,17 +705,99 @@ _BATTLE_PERSON_FIELDS = ("team_id", "sangvis_team_id", "vehicle_with_user_id")
 
 def _spot_has_friendly_units(row):
     """点位行是否有己方单位（梯队 / 铁血 / 机甲 / 友军实例）。"""
-    for key in _BATTLE_PERSON_FIELDS:
-        if int(row.get(key) or 0):
-            return True
-    return bool(row.get("ally_instance_ids"))
+    return bool(_spot_person_fields(row) or row.get("ally_instance_ids"))
+
+
+def _spot_has_friendly_residents(row):
+    """行保留/血量投影用；同行小队并不因此取得占领权。"""
+    return _spot_has_friendly_units(row) or bool(row.get("squad_instance_ids"))
+
+
+def _spot_person_fields(row):
+    return [key for key in _BATTLE_PERSON_FIELDS if int(row.get(key) or 0) > 0]
+
+
+def _unit_spot_health(row):
+    units = _spot_person_fields(row)
+    health = row.get("unit_hp_percent")
+    if isinstance(health, dict):
+        return {key: health[key] for key in units if key in health}
+    if "resident_hp_projection" in row:
+        return {}
+    if (len(units) == 1 and not _spot_has_enemy_units(row)
+            and not row.get("ally_instance_ids") and not row.get("squad_instance_ids")):
+        return {units[0]: row.get("hp_percent") or 0.0}
+    return {}
+
+
+def _project_unit_spot_health(row, health, shared=None):
+    """保存己方单位的独立血量；没有敌人时可投影回原有共享字段。"""
+    units = _spot_person_fields(row)
+    health = {key: health[key] for key in units if key in health}
+    enemy = _spot_has_enemy_units(row)
+    residents = bool(units or row.get("ally_instance_ids") or row.get("squad_instance_ids"))
+    lost_projection = not residents and row.pop("resident_hp_projection", None) is not None
+    projection = row.get("resident_hp_projection")
+    mixed = (enemy or projection is not None or row.get("ally_instance_ids")
+             or row.get("squad_instance_ids") or len(units) > 1)
+    if health and mixed:
+        row["unit_hp_percent"] = health
+    else:
+        row.pop("unit_hp_percent", None)
+    if projection is not None:
+        row["hp_percent"] = projection
+    elif enemy and lost_projection:
+        row["hp_percent"] = row.get("enemy_hp_percent", 0.0)
+    elif not enemy:
+        if health and (not mixed or shared is None):
+            row["hp_percent"] = next(iter(health.values()))
+        elif shared is not None:
+            row["hp_percent"] = shared
+
+
+def _swap_spot_teams(src, dst):
+    src_hp, dst_hp = _unit_spot_health(src), _unit_spot_health(dst)
+    src_team_hp, dst_team_hp = src_hp.pop("team_id", None), dst_hp.pop("team_id", None)
+    if dst_team_hp is not None:
+        src_hp["team_id"] = dst_team_hp
+    if src_team_hp is not None:
+        dst_hp["team_id"] = src_team_hp
+    src["team_id"], dst["team_id"] = dst["team_id"], src["team_id"]
+    for row, health in ((src, src_hp), (dst, dst_hp)):
+        # 混编行的共享血量可能属于留守单位，不能拿换入梯队的血量覆盖它。
+        # 换入梯队仅携带已知的独立血量（上方）；不能从该投影反推。
+        has_resident = (any(key != "team_id" for key in _spot_person_fields(row))
+                        or row.get("ally_instance_ids") or row.get("squad_instance_ids"))
+        shared = row.get("hp_percent") if has_resident else 0.0
+        _project_unit_spot_health(row, health, shared=shared)
 
 
 def _merge_spot_row_into(dst, src):
     """把同点位的第二行并入 dst（队伍/敌/空行），列表键取并集。"""
+    resident_health = _unit_spot_health(dst)
+    incoming_health = _unit_spot_health(src)
+    enemy_src = dst if _spot_has_enemy_units(dst) else src if _spot_has_enemy_units(src) else None
+    if enemy_src is not None:
+        enemy_hp = enemy_src.get("enemy_hp_percent", 0.0)
+        enemy_shared = (enemy_hp if "resident_hp_projection" in enemy_src
+                        else enemy_src.get("hp_percent", enemy_hp))
+        if enemy_src is dst:
+            iid = state._int_or_zero(dst.get('enemy_instance_id'))
+            same_enemy = iid > 0 and iid == state._int_or_zero(src.get('enemy_instance_id'))
+            if same_enemy and not _valid_enemy_hp(enemy_hp):
+                backup = src.get('enemy_hp_percent')
+                if _valid_enemy_hp(backup):
+                    enemy_hp = backup
+                    if not _valid_enemy_hp(enemy_shared) and not _spot_has_friendly_residents(dst):
+                        enemy_shared = backup
+    friendly_shared = dst.get("hp_percent") if _spot_has_friendly_residents(dst) else src.get("hp_percent")
     for key in _BATTLE_PERSON_FIELDS:
-        if not int(dst.get(key) or 0) and int(src.get(key) or 0):
-            dst[key] = int(src.get(key) or 0)
+        resident = int(dst.get(key) or 0)
+        incoming = int(src.get(key) or 0)
+        if not resident and incoming:
+            dst[key] = incoming
+        elif resident != incoming:
+            incoming_health.pop(key, None)
     for key in ("ally_instance_ids", "squad_instance_ids"):
         cur = list(dst.get(key) or [])
         for x in src.get(key) or []:
@@ -726,17 +809,14 @@ def _merge_spot_row_into(dst, src):
                 "hostage_hp", "hostage_max_hp", "enemy_ai", "enemy_ai_para"):
         if not dst.get(key) and src.get(key):
             dst[key] = src[key]
-    # HP 系数取较大值（有敌队的一方为准）。
-    for key in ("enemy_hp_percent", "hp_percent"):
-        try:
-            dst[key] = max(float(dst.get(key) or 0.0),
-                           float(src.get(key) or 0.0))
-        except (TypeError, ValueError):
-            pass
     for key, v in src.items():
-        if key in dst or v in (None, "", 0, 0.0, False):
+        if key in ("unit_hp_percent", "enemy_hp_percent", "hp_percent") or key in dst or v in (None, "", 0, 0.0, False):
             continue
         dst[key] = v
+    if enemy_src is not None:
+        dst["enemy_hp_percent"] = enemy_hp
+        dst["hp_percent"] = dst.get("resident_hp_projection", enemy_shared)
+    _project_unit_spot_health(dst, {**incoming_health, **resident_health}, shared=friendly_shared)
     # belong：任一行是我方就取 1（最终归属由 _settle_spot_capture 落定）。
     if _spot_row_belong(src.get("belong")) == 1:
         dst["belong"] = 1
@@ -780,14 +860,7 @@ def _merge_spot_rows(rows):
 
 
 def _move_person_spot(rows, person_key, pid, frm, to):
-    """把 `person_key=pid` 的行从 frm 搬到 to；目标已有行时并入（不重复建行）。
-
-    计划 3.3：teamMove 把队伍字段并入目标点原有行（目标点是空行/敌行时尤为
-    关键，否则同点会出现两行 SpotAction），同时**在出发点留一条空行**：队伍
-    离开的点必须继续留在 spot_act_info 里，否则 `Mission/endTurn` 的
-    `_settle_spot_capture` 看不到它（回合结束不判该点归属），
-    `_all_enemy_cleared` 也会因为「该敌点没有行」永远返回 False。
-    """
+    """只移动 `person_key=pid`，尽量复用目标点位行，不移动原点的其它字段。"""
     pid = int(pid or 0)
     frm = int(frm or 0)
     to = int(to or 0)
@@ -807,82 +880,31 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         src["belong"] = _spot_row_belong(
             (_battle_belong() or {}).get(to, 0))
         return True
-    # 出发点空行的归属：沿用该行移动前的 belong；行上没有这个键才退回运行时
-    # 归属表，再取不到由 _spot_row_belong 归一为 3（中立）。必须在改 spot_id
-    # 之前取，否则拿到的是目标点的值。
-    raw_belong = src.get("belong")
-    if raw_belong in (None, ""):
-        raw_belong = (_battle_belong() or {}).get(frm, 3)
-    frm_belong = _spot_row_belong(raw_belong)
-    # 出发点空行：与 _fill_missing_spot_rows 的空点位行同构 —— 没有队伍、
-    # 只保留点位自身的信息（人质/随机地格/补给/seed 等）与**原本就在该点
-    # 的敌方字段**（敌我同点碰撞行：teamMove 只搬己方字段，敌实例/敌字段
-    # 留在出发点，不能随队伍一起搬到目标点）。这样客户端仍能画/点这一格，
-    # 而 _spot_has_friendly_units 不会把它当成有队伍，_capture_candidates
-    # 也不会把目标点误判为有守军（复核 2026-12-22）。
-    left = dict(src)
-    # 三类己方单位字段全清零（不只是 person_key）：`_spot_has_friendly_units`
-    # 对三个字段逐一判非 0，留一个都会让出发点空行被当成「有队伍」。
-    for key in _BATTLE_PERSON_FIELDS:
-        left[key] = 0
-    left["spot_id"] = frm
-    left["belong"] = frm_belong
-    # 敌方字段留在原点（普通队伍行上它们本就是 0/空，形状与旧版一致）。
-    left["enemy_team_id"] = src.get("enemy_team_id") or 0
-    left["enemy_instance_id"] = src.get("enemy_instance_id") or 0
-    left["boss_hp"] = src.get("boss_hp") or 0
-    left["enemy_hp_percent"] = src.get("enemy_hp_percent") or 0.0
-    left["enemy_ai"] = src.get("enemy_ai") or 0
-    left["enemy_ai_para"] = src.get("enemy_ai_para") or ""
-    # 混合行的副血量属于敌方；纯梯队行的副血量才随梯队移动。
-    source_enemy = _spot_has_enemy_units(src)
-    if not source_enemy:
-        left["hp_percent"] = 0.0
-    # 队伍随身走的实例列表也清掉，否则同一批 id 会同时挂在出发点和目标点两行，
-    # 且 _spot_has_friendly_units 会把空行当「有队伍」。
-    left["ally_instance_ids"] = []
-    left["squad_instance_ids"] = []
-    # 目标行只并入己方字段：先剥掉 src 上的敌方字段，避免把出发点的敌实例
-    # 跟着搬过去（旧实现 _merge_spot_row_into 的「敌队字段只补空」会复制）。
-    moved = dict(src)
-    moved["enemy_team_id"] = 0
-    moved["enemy_instance_id"] = 0
-    moved["boss_hp"] = 0
-    moved["enemy_hp_percent"] = 0.0
-    moved["enemy_ai"] = 0
-    moved["enemy_ai_para"] = ""
-    if source_enemy:
-        moved["hp_percent"] = 0.0
-    dst = None
-    for row in rows:
-        if row is src or int(row.get("spot_id") or 0) != to:
-            continue
-        if not int(row.get(person_key) or 0):
-            dst = row
-            break
-        if int(row.get(person_key) or 0) == pid:
-            dst = row
-            break
-    if dst is not None:
-        # 保留目标点原来的归属（3=中立 / 2=敌方），交给 _settle_spot_capture
-        # 判「非 1→1」；否则队伍行自带的 belong=1 会把占领变化吞掉。
-        prev = _spot_row_belong(dst.get("belong"))
-        moved["spot_id"] = to
-        if _spot_has_enemy_units(dst):
-            moved["hp_percent"] = 0.0
-        _merge_spot_row_into(dst, moved)
-        dst["belong"] = prev
-        # 出发点不留空位：用 left 原地替换 src（不删行）。
-        idx = next(i for i, r in enumerate(rows) if r is src)
-        rows[idx] = left
+    dst = next((r for r in rows if int(r.get("spot_id") or 0) == to
+                and int(r.get(person_key) or 0) == pid), None)
+    if dst is None:
+        dst = next((r for r in rows if int(r.get("spot_id") or 0) == to
+                    and not int(r.get(person_key) or 0)), None)
+    if dst is None:
+        # 同类型的其他队已占一行，或夜战目标尚无点位行：用目标点自己的数据。
+        dst = _ensure_spot_row(rows, {}, to)
+        dst["belong"] = _spot_row_belong((_battle_belong() or {}).get(to, 0))
+    source_health = _unit_spot_health(src)
+    dest_health = _unit_spot_health(dst)
+    tracked = person_key in source_health
+    moving_hp = source_health.pop(person_key, 0.0)
+    occupied = _spot_has_enemy_units(dst) or _spot_has_friendly_residents(dst)
+    if tracked:
+        dest_health[person_key] = moving_hp
     else:
-        # 目标点原本没有行：用运行时归属表（缺省按中立）作为旧值。
-        moved["spot_id"] = to
-        moved["belong"] = _spot_row_belong(
-            (_battle_belong() or {}).get(to, 0))
-        idx = next(i for i, r in enumerate(rows) if r is src)
-        rows[idx] = moved
-        rows.append(left)
+        dest_health.pop(person_key, None)
+    dst[person_key] = pid
+    src[person_key] = 0
+    _project_unit_spot_health(dst, dest_health, shared=dst.get("hp_percent") if occupied else 0.0)
+    src_shared = None if tracked else src.get("hp_percent")
+    if not _spot_has_friendly_residents(src) and (tracked or "hp_percent" in src):
+        src_shared = 0.0
+    _project_unit_spot_health(src, source_health, shared=src_shared)
     return True
 
 
@@ -936,22 +958,28 @@ def _capture_candidates(mid=None, rows=None):
         rows = _BATTLE.get("spot_act_info") or []
     if not rows:
         return []
-    _merge_spot_rows(rows)
-    out = []
+    bel = _battle_belong(write=False)
+    guarded = set()
     for row in rows:
         try:
             sid = int(row.get("spot_id") or 0)
         except (TypeError, ValueError):
             continue
-        if not sid or not _spot_has_friendly_units(row):
+        if sid and (_spot_has_enemy_units(row)
+                    or _spot_row_belong(row.get("belong")) in (99, 100)
+                    or _spot_row_belong(bel.get(sid)) in (99, 100)):
+            guarded.add(sid)
+    _merge_spot_rows(rows)
+    friendly = {}
+    for row in rows:
+        try:
+            sid = int(row.get("spot_id") or 0)
+        except (TypeError, ValueError):
             continue
-        if int(row.get("enemy_team_id") or 0):
-            continue
-        old = _spot_row_belong(row.get("belong"))
-        if old in (99, 100):
-            continue
-        out.append((sid, old, row))
-    return out
+        if sid and _spot_has_friendly_units(row):
+            old = _spot_row_belong(bel.get(sid, row.get("belong")))
+            friendly.setdefault(sid, (sid, old, row))
+    return [candidate for sid, candidate in friendly.items() if sid not in guarded]
 
 
 def _settle_spot_capture(mid=None, endpoint="", queue_pending=True):
@@ -986,12 +1014,18 @@ def _settle_spot_capture(mid=None, endpoint="", queue_pending=True):
         captured = []
         _BATTLE["captured_spots"] = captured
     changed = []
-    for sid, old, row in _capture_candidates(mid):
-        row["belong"] = 1
+    candidates = _capture_candidates(mid)
+    occupied = {sid for sid, _, _ in candidates}
+    for row in rows:
+        try:
+            sid = int(row.get("spot_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if sid in occupied:
+            row["belong"] = 1
+    for sid, old, _ in candidates:
         bel[sid] = 1
-        # 只认「行上原来的 belong 非 1」：部署时已在我方点上的队伍
-        # （win_spot_start_occupied 守点图）不能算战斗中的占领，否则
-        # startTurn 会立刻白送胜利。
+        # 只认权威点位实际由非己方变为己方；初始已蓝的守点不算占领。
         if old != 1:
             if sid not in captured:
                 captured.append(sid)
@@ -1259,13 +1293,7 @@ def _settle_surround(mid, endpoint=""):
                     # 合围易手点 = 直接归我方，敌方守军随点位一并消失。
                     # 字段集与 mission_battle_finish 的 enemy_died 分支同构；
                     # 不计入 enemy_kills（合围是包围占领，不是战斗歼灭）。
-                    row["enemy_team_id"] = 0
-                    row["enemy_instance_id"] = 0
-                    row["boss_hp"] = 0
-                    row["enemy_hp_percent"] = 0.0
-                    row["hp_percent"] = 0.0
-                    row["enemy_ai"] = 0
-                    row["enemy_ai_para"] = ""
+                    _clear_enemy_fields(row)
         print("[battle] surround settle mid=%s enemy=%s friendly=%s"
               % (mid, enemy_hit, friendly_hit), flush=True)
         _battle_settle_log("surround", mid, endpoint, hit, "-")
@@ -1457,6 +1485,14 @@ def _enemy_ai_for_instance(row, team):
     if ai or str(para or "").strip():
         return ai, para
     return _enemy_row_ai_values(row, team)
+
+
+def _valid_enemy_hp(value):
+    try:
+        hp = float(value)
+        return type(value) is not bool and hp > 0 and math.isfinite(hp)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _enemy_row_hp_percent(row):
@@ -1947,13 +1983,16 @@ def _clear_enemy_fields(row):
     """清空点位行的敌方字段（A2.1 清理集合）。"""
     if not isinstance(row, dict):
         return
+    health = _unit_spot_health(row)
+    had_enemy = _spot_has_enemy_units(row)
     row["enemy_team_id"] = 0
     row["enemy_instance_id"] = 0
     row["boss_hp"] = 0
     row["enemy_hp_percent"] = 0.0
-    row["hp_percent"] = 0.0
     row["enemy_ai"] = 0
     row["enemy_ai_para"] = ""
+    shared = (None if health else 0.0) if had_enemy else row.get("hp_percent", 0.0)
+    _project_unit_spot_health(row, health, shared=shared)
 
 
 def _ensure_enemy_spot_row(rows, mid, sid):
@@ -2164,7 +2203,21 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
             return _spot_row_belong(map_bel.get(sid_m))
         return 3
 
-    instances = sorted(runtime, key=lambda x: (int(x["iid"]), int(x["spot"])))
+    # 移动发生在占领合并之前。同点重复的敌方实例只行动一次，留守单位仍分行。
+    unique = {}
+    for inst in runtime:
+        key = (inst['spot'], inst['iid'], inst['team'])
+        first = unique.setdefault(key, inst)
+        if first is inst or first['row'] is inst['row']:
+            continue
+        dst, src = first['row'], inst['row']
+        backup = src.get('enemy_hp_percent')
+        if not _valid_enemy_hp(dst.get('enemy_hp_percent')) and _valid_enemy_hp(backup):
+            dst['enemy_hp_percent'] = backup
+            if not _valid_enemy_hp(dst.get('hp_percent')) and not _spot_has_friendly_residents(dst):
+                dst['hp_percent'] = backup
+        _clear_enemy_fields(src)
+    instances = sorted(unique.values(), key=lambda x: (int(x["iid"]), int(x["spot"])))
     # 101/201 待追 waypoint / 路线进度账本：只保留仍存活的敌实例
     # （被击破/旧局残留清掉）。
     patrol_goals = _enemy_patrol_goal_map()
@@ -2382,6 +2435,7 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
         src_copy = dict(row) if isinstance(row, dict) else {}
         _clear_enemy_fields(row)
         ehp = _enemy_row_hp_percent(src_copy)
+        target_health = _unit_spot_health(target_row)
         try:
             boss_hp = int(src_copy.get("boss_hp") or 0)
         except (TypeError, ValueError):
@@ -2390,6 +2444,15 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
         target_row["enemy_instance_id"] = iid
         target_row["boss_hp"] = boss_hp
         target_row["enemy_hp_percent"] = ehp
+        # 旧混编行的共享投影无从归属于具体单位；随点留存，敌血独立。
+        # 纯梯队已有可确认的独立血量，仍沿用敌血投影的既有口径。
+        units = _spot_person_fields(target_row)
+        if ("hp_percent" in target_row and "resident_hp_projection" not in target_row
+                and (len(units) > 1 or target_row.get("ally_instance_ids") or target_row.get("squad_instance_ids"))):
+            target_row["resident_hp_projection"] = target_row["hp_percent"]
+        enemy_shared = ehp if "resident_hp_projection" in src_copy else src_copy.get("hp_percent", ehp)
+        target_row["hp_percent"] = target_row.get("resident_hp_projection", enemy_shared)
+        _project_unit_spot_health(target_row, target_health)
         target_row["enemy_ai"] = int(raw_ai)
         target_row["enemy_ai_para"] = str(raw_para)
         inst["spot"] = target
@@ -3531,33 +3594,135 @@ def _night_spots(mid, spot_id=0):
     return night
 
 
-def _save_battle_state():
-    """战斗态落盘（含归属表）。失败只打日志——不该让战斗请求挂掉。"""
-    try:
-        _BATTLE_STATE_PATH.write_text(
-            json.dumps(_BATTLE, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001
-        print("[battle] save state failed: %s" % exc, flush=True)
+def _save_battle_state(*, strict=False):
+    """同目录暂存后原子替换；增援必须知道是否已经提交。"""
+    with state._lock:
+        pending = _BATTLE_STATE_PATH.with_suffix(_BATTLE_STATE_PATH.suffix + ".tmp")
+        try:
+            pending.write_text(json.dumps(_BATTLE, ensure_ascii=False, separators=(",", ":")),
+                               encoding="utf-8")
+            pending.replace(_BATTLE_STATE_PATH)
+        except (OSError, ValueError, TypeError) as exc:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError as cleanup:
+                print("[battle] save state temp cleanup failed: %s" % cleanup, flush=True)
+            if strict:
+                raise
+            print("[battle] save state failed: %s" % exc, flush=True)
 
 
-def _load_battle_state():
-    """服务端重启后恢复进行中的战斗（无记录 = 没有进行中的战斗）。"""
+def _restore_legacy_belong(mid, rows, saved):
+    """旧档缺归属表：地图为基底，旧蓝行只有占领账可证明曾实际转占。"""
+    belong = {int(sid): _spot_row_belong(value) for sid, value, *_ in _map_spots(mid)}
+    captured = set()
+    for key in ("captured_spots", "ally_captured_spots", "pending_spot_change"):
+        spots = saved.get(key)
+        if isinstance(spots, list):
+            for spot in spots:
+                if type(spot) is int or (isinstance(spot, str) and spot.isascii() and spot.isdecimal()):
+                    try:
+                        captured.add(int(spot))
+                    except ValueError:
+                        continue
+    observed = {}
+    priority = {1: 0, 3: 1, 2: 2, 99: 3, 100: 3}
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        try:
+            sid = int(row.get("spot_id") or 0)
+            value = int(row.get("belong"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        # 同点可能有一条驻军预涂的蓝行；不要覆盖同点明确的非蓝/特殊归属。
+        if not sid or value not in priority:
+            continue
+        # 地图明确隐藏/忽略的格子不接受部署行误涂的常规归属。
+        static = belong.get(sid)
+        if static in (99, 100):
+            continue
+        # 部署会把驻军所在行预涂为蓝；只有静态己属或已有占领证据时，
+        # 才把旧行的蓝色视作权威。明确的非蓝行仍可覆盖地图初值。
+        if value == 1 and static != 1 and sid not in captured:
+            continue
+        if priority[value] > priority.get(observed.get(sid), -1):
+            observed[sid] = value
+    belong.update(observed)
+    return belong
+
+
+def _load_battle_state(*, defer_l1=True):
+    """恢复战斗；L1 暂缺时，保留两盘并推迟核对败退与终局凭据。"""
+    was_deferred = getattr(_load_battle_state, 'l1_deferred', None)
     try:
         data = json.loads(_BATTLE_STATE_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        if was_deferred:
+            raise
+        _load_battle_state.move_log_source = None
         return
     except Exception as exc:  # noqa: BLE001
+        if was_deferred:
+            raise
+        _load_battle_state.move_log_source = None
         print("[battle] load state failed: %s" % exc, flush=True)
         return
     if not isinstance(data, dict):
+        if was_deferred:
+            raise ValueError('invalid deferred battle state')
+        _load_battle_state.move_log_source = None
         return
+    battle_identity = tuple(data.get(k) for k in ('uid', 'mission_id', 'seed', 'battle_started_ns'))
+    if was_deferred and battle_identity != was_deferred:
+        raise ValueError('deferred battle identity changed')
     if data.get("mission_id"):
+        try:
+            d = state.load()
+        except OSError as exc:
+            _load_battle_state.l1_deferred = battle_identity
+            if not defer_l1:
+                raise
+            print("[battle] restore deferred until L1 is readable: %s" % exc, flush=True)
+            return
+        if was_deferred and data.get('uid') and str(data['uid']) != str(state.ui(d).get('id') or ''):
+            raise ValueError('deferred battle does not belong to the active account')
+        paid = d.get('_battle_terminal_loss')
+        terminal = paid.get('terminal_defeat') if isinstance(paid, dict) else None
+        # 败场已提交但战斗盘仍是清场前的同局快照：恢复已结算态，不能复活该局。
+        if (isinstance(terminal, dict) and paid.get('kind') == 'lose'
+                and paid.get('uid') == data.get('uid') == str(state.ui(d).get('id') or '')
+                and paid.get('mission_id') == data.get('mission_id')
+                and terminal.get('seed') == (data.get('seed') or 1)
+                and terminal.get('started_ns') == (data.get('battle_started_ns') or 0)
+                and data.get('terminal_defeat') == terminal):
+            data = {'last_result': paid, 'uid': paid['uid']}
+        else:
+            # 弹粮与完整退场快照同一次换盘。只恢复同局同回合，不覆盖后续局面。
+            saved = d.get('battle_defeat_pending')
+            if (isinstance(saved, dict) and saved.get('defeat_pending') and
+                    all(saved.get(k) == data.get(k) for k in ('uid', 'mission_id', 'seed', 'battle_started_ns', 'turn'))):
+                data = saved
+    if data.get("mission_id"):
+        if not isinstance(data.get("belong"), dict):
+            data["belong"] = _restore_legacy_belong(data["mission_id"], data.get("spot_act_info"), data)
+        _load_battle_state.move_log_source = None
         _BATTLE.update(data)
+        if 'move_log' in data:
+            # 保留盘载轨迹的来源快照；增援只能隔离来源可核实的坏行。
+            from copy import deepcopy
+
+            moves = data['move_log']
+            _load_battle_state.move_log_source = (
+                tuple(data.get(k) for k in ('uid', 'mission_id', 'seed', 'battle_started_ns')),
+                moves, deepcopy(moves))
+        _load_battle_state.l1_deferred = None
         print("[battle] restored state: mission=%s turn=%s ap=%s spots=%d"
               % (data.get("mission_id"), data.get("turn"), data.get("ap"),
                  len(data.get("spot_act_info") or [])), flush=True)
         return
+    _load_battle_state.move_log_source = None
+    _load_battle_state.l1_deferred = None
     # 没有进行中的战斗：不恢复 deploy_mission_id（评审修复）。否则
     # Friend/teamGuns 会拿上一局的部署图取预设友军。
     _BATTLE.pop("deploy_mission_id", None)
@@ -3568,6 +3733,7 @@ def _load_battle_state():
     # 回放前再做一次类型归一（_normalize_mission_payload）。
     last = data.get("last_result")
     if isinstance(last, dict) and last.get("mission_id"):
+        _BATTLE["mission_id"] = 0
         _BATTLE["last_result"] = last
         _BATTLE["uid"] = data.get("uid") or ""
         print("[battle] restored last_result: mission=%s kind=%s"
@@ -3595,8 +3761,56 @@ _load_battle_state()
 RESUME_ENABLED = os.environ.get("GF_RESUME", "0") == "1"
 
 
-def _persist_battle():
-    """把战斗态落 L1 `mission_act_info`（**扁平记录**，不是 id->记录 的嵌套字典）。
+def _battle_mirror_id(row, key):
+    value = row.get(key)
+    if value is None or value == "":
+        return 0
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        return int(value)
+    raise ValueError("invalid mirror %s" % key)
+
+
+def _battle_mirror_rows(rows):
+    """Separate malformed rows without changing the battle or attributing them to a team."""
+    if not isinstance(rows, list):
+        raise ValueError("invalid mirror spot_act_info container")
+    valid, invalid = [], []
+    for index, row in enumerate(rows):
+        if isinstance(row, dict):
+            try:
+                if _battle_mirror_id(row, "spot_id") > 0:
+                    _battle_mirror_id(row, "team_id")
+                    valid.append(row)
+                    continue
+            except ValueError:
+                pass
+        invalid.append({"index": index, "row": row})
+    return valid, invalid
+
+
+def _battle_mirror_moves(moves):
+    """Partition move rows without mutating the history or discarding damaged data."""
+    if not isinstance(moves, list):
+        return [], [{'container': moves}]
+    valid, invalid = [], []
+    for index, row in enumerate(moves):
+        if isinstance(row, dict):
+            try:
+                if all(_battle_mirror_id(row, key) > 0 for key in ('team_id', 'to_spot_id', 'move_type')):
+                    valid.append(row)
+                    continue
+            except ValueError:
+                pass
+        invalid.append({'index': index, 'row': row})
+    return valid, invalid
+
+
+def _battle_l1_record(*, spot_rows=None, move_rows=None, diagnose=True):
+    """生成 L1 的 `mission_act_info`，不写文件。
+
+    把战斗态落 L1 `mission_act_info`（**扁平记录**，不是 id->记录 的嵌套字典）。
 
     真形态（2026-10-03 客户端日志实证，见 docs/M5.5_spotactions 续五）：
     登录时 `LoginController.<CheckAndRequestUpdate>b__82_0(JsonData)` 直接
@@ -3615,13 +3829,14 @@ def _persist_battle():
     mid = _BATTLE.get("mission_id")
     if not mid:
         return
+    rows = _battle_spot_act() if spot_rows is None else spot_rows
     rec = {
         "mission_id": str(mid),
         "spot_id": str(_BATTLE.get("spot_id") or 0),
         "seed": str(_BATTLE.get("seed") or 0),
         "turn": str(_BATTLE.get("turn") or 1),
         "ap": str(_BATTLE.get("ap") or 0),
-        "spot_act_info": _battle_spot_act(),
+        "spot_act_info": rows,
     }
     # team_instance_info：**装 JSON 的字符串**（与 mission_combination_info 同款）。
     # `ReadTeamGunHp`(0x295f8d0) 对它走 ToString() → Replace("\\","") →
@@ -3634,10 +3849,16 @@ def _persist_battle():
     # （GF.Battle.Gun::set_life，查不到枪打日志「未找到gun」），不负责队伍落位。
     # guns_life 给空字典 = 默认满血（血量真值本来就在 L1 的 gun 数据里）。
     teams = {}
-    for row in _battle_spot_act():
-        tid = int(row.get("team_id") or 0)
+    positions = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid mirror spot row")
+        tid = _battle_mirror_id(row, "team_id")
+        sid = _battle_mirror_id(row, "spot_id")
         if tid:
             teams[str(tid)] = {"guns_life": {}}
+            if sid:
+                positions.append((str(tid), sid))
     rec["team_instance_info"] = json.dumps(teams, separators=(",", ":"))
     # ally1_add：`ReadAllyDeployData`(0x2960508) 读取（ctor 0x295d544 **无条件**调用，
     # 传的是整个 mission_act_info）——**续战队伍落位的数据源**。值同样是
@@ -3645,14 +3866,8 @@ def _persist_battle():
     #   {"<team_id>": <spot_id>}   键 int.Parse、值 get_Int → 存 MissionAction[0x270]
     # 配套的 `target_moved_step`（LoadMoveStepData 0x295ee70，ctor 0x295d3fc 同样
     # 无条件调用）是移动轨迹回放，键同 int、值待解——先不发，落位先靠 ally1_add。
-    dep = {}
-    for row in _battle_spot_act():
-        tid = int(row.get("team_id") or 0)
-        sid = int(row.get("spot_id") or 0)
-        if tid and sid:
-            dep[str(tid)] = sid
-    if dep:
-        rec["ally1_add"] = json.dumps(dep, separators=(",", ":"))
+    if positions:
+        rec["ally1_add"] = json.dumps(dict(positions), separators=(",", ":"))
 
     # target_moved_step：LoadMoveStepData(0x295ee70) 在 ctor 0x295d3fc 里
     # **bool=1（get_String）** 读取 ⇒ 值必须是「装 JSON 的字符串」。
@@ -3664,33 +3879,40 @@ def _persist_battle():
     # RESUME_ENABLED 仍默认 0（续战落位闸门不可达，见上）。
     _RESUME_MOVE_TYPES = (2, 3, 4, 5, 6, 9, 302, 304)
     moves = {}
-    for m in _BATTLE.get("move_log") or []:
-        try:
-            tid = str(int(m.get("team_id") or 0))
-            typ = int(m.get("move_type") or 0)
-            to = str(int(m.get("to_spot_id") or 0))
-        except (TypeError, ValueError):
-            continue
-        if tid == "0" or to == "0" or typ not in _RESUME_MOVE_TYPES:
-            continue
-        moves.setdefault(to, {}).setdefault(str(typ), {})[tid] = 1
+    if move_rows is None:
+        move_rows, _ = _battle_mirror_moves(_BATTLE.get('move_log', []))
+    for m in move_rows:
+        typ = _battle_mirror_id(m, 'move_type')
+        if typ in _RESUME_MOVE_TYPES:
+            tid = str(_battle_mirror_id(m, 'team_id'))
+            to = str(_battle_mirror_id(m, 'to_spot_id'))
+            moves.setdefault(to, {}).setdefault(str(typ), {})[tid] = 1
     if moves:
         rec["target_moved_step"] = json.dumps(moves,
                                               separators=(",", ":"))
 
     if not RESUME_ENABLED:
         # 只留档到服务端日志，不下发（原因见 RESUME_ENABLED 注释）。
-        print("[resume] suppressed mission_act_info: mission=%s turn=%s ap=%s spots=%d rec=%s"
-              % (mid, rec["turn"], rec["ap"], len(_battle_spot_act()),
-                 json.dumps(rec, ensure_ascii=False, separators=(",", ":"))),
-              flush=True)
+        if diagnose:
+            print("[resume] suppressed mission_act_info: mission=%s turn=%s ap=%s spots=%d rec=%s"
+                  % (mid, rec["turn"], rec["ap"], len(rows),
+                     json.dumps(rec, ensure_ascii=False, separators=(",", ":"))),
+                  flush=True)
         rec = None
 
-    def apply(l1):
-        l1["mission_act_info"] = rec
+    return rec
 
-    state.mutate(apply, "battle: mission %s turn %s ap %s -> %s"
-                 % (mid, _BATTLE.get("turn"), _BATTLE.get("ap"),
+
+def _persist_battle(l1_mirror=True):
+    if not _BATTLE.get("mission_id"):
+        return
+    if not l1_mirror:
+        _save_battle_state(strict=True)
+        return
+    rec = _battle_l1_record()
+    state.mutate(lambda l1: l1.__setitem__("mission_act_info", rec),
+                 "battle: mission %s turn %s ap %s -> %s"
+                 % (_BATTLE["mission_id"], _BATTLE.get("turn"), _BATTLE.get("ap"),
                     "record" if rec else "null (GF_RESUME=0)"))
     _save_battle_state()
 
@@ -3710,8 +3932,9 @@ def _clear_stale_resume_on_startup():
     发生战斗事件/battleFinish 时才写 null，于是登录会显示「作战中」却点不进
     （续战关闭时这是空图死局）。启动时若没有恢复中的战斗，直接清成 null。
     """
-    if RESUME_ENABLED or int(_BATTLE.get("mission_id") or 0):
-        return
+    if (RESUME_ENABLED or int(_BATTLE.get("mission_id") or 0)
+            or getattr(_load_battle_state, 'l1_deferred', False)):
+        return  # 战斗盘已存在但仍待核对；即使 L1 此时恢复可读也不可清镜像。
     try:
         if state.load().get("mission_act_info") is not None:
             _clear_battle_l1(0)
@@ -4015,7 +4238,7 @@ def _fairy_hit_enemy(target_spots, ratio):
                 continue
             hp = float(row.get("enemy_hp_percent") or 1.0)
             row["enemy_hp_percent"] = round(max(0.0, hp * ratio), 4)
-            if "hp_percent" in row:
+            if "hp_percent" in row and "resident_hp_projection" not in row:
                 row["hp_percent"] = row["enemy_hp_percent"]
             hit = True
     return hit

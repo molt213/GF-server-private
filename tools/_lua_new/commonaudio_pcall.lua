@@ -5213,271 +5213,112 @@ print('[gf-battle] t0 instrument ok=' .. tostring(okGfBattleT0)
 	.. ' err=' .. tostring(okGfBattleT0 and '' or errGfBattleT0))
 
 -- >>> gf welcome dialog snippet begin
--- ===== gf-ui welcome dialog (v0.2.2 2c) =====
--- 进入 Home 场景时（HomeController.InitUIElements 后延迟 0.5s）按当前副官
--- GetVoiceDialogCode()/GetVoiceCode() + 登录语音事件类型（Data.GetAudioEventClass(1).enumName，
--- 缺省 'HELLO'）查 CommonAudioController.GetCharacterDialog，并调用
--- HomeController.UpdateDialogText(text, true) 显示对话框。
--- 所有外部调用 pcall 保护，失败留 [gf-ui] 诊断日志，不每帧重试。
--- 注（2026-12-23 复核记录）：AudioEventIDData 表实测只含 id 154–292（无
--- id=1），Data.GetAudioEventClass(1) 大概率返回 nil / 在 C# 侧记一条
--- "invalid arguments" 错误日志；此时 type_key 退化为 'HELLO'，与
--- NewCharacterVoice 表类型列 'HELLO' 口径一致（已用 NewCharacterVoice
--- 对照验证）。该退化路径为已知妥协，实机待验证。
+-- Track the native UpdateHomeAdjutant(bool playLogin) call (506: 0x2e4b960).
+-- Its welcome branches call PlayCharacterVoice with this adjutant's voice code;
+-- only a successful matching inner PlayCharacterVoiceHandle may supply text.
+-- No synthesized playback, event lookup by guessed ID, or delayed delivery.
+do
 pcall(function() xlua.private_accessible(CS.HomeController) end)
 pcall(function() xlua.private_accessible(CS.HomeAdjutantController) end)
-pcall(function() xlua.private_accessible(CS.Data) end)
 pcall(function() xlua.private_accessible(CS.CommonAudioController) end)
 pcall(function() xlua.private_accessible(CS.AdjutantInfo) end)
+pcall(function() xlua.private_accessible(CS.Data) end)
 
-local gf_welcome_seq = 0
-local gf_welcome_pending = false
-local gf_welcome_pending_at = 0
--- 防重复标记兜底超时（秒）：CommonController.Invoke 在目标 GameObject 未激活
--- 时直接返回不调度协程；若回调丢失，gf_welcome_pending 会永为 true 导致本次
--- 会话再也不用 InitUIElements 弹欢迎框。超过该秒数允许下次 Init 重排并留诊断。
--- 2026-12-23 复核：时间基准改 os.time()（墙钟秒）。Unity/xLua 的 os.clock 是
--- 进程 CPU 时间，App 空闲等待时几乎不推进，回调丢失时 5 秒超时可能永不触发。
-local GF_WELCOME_PENDING_TIMEOUT = 5
-
--- Data.GetHomeAdjutantInfo() 返回集合（List<AdjutantInfo>，原生脚本
--- homecontroller.lua.txt 写法为 CS.Data.GetHomeAdjutantInfo()[0]；IL2CPP
--- 0x21a6514 返回该 List）。不能把整个 List 当 AdjutantInfo 用：那样
--- adj:GetVoiceDialogCode() 必然 pcall 失败 → code=nil 直接跳过对话框。
-local function gf_welcome_first_adjutant(raw)
-	if raw == nil then
-		return nil
-	end
-	local ok0, first = pcall(function()
-		return raw[0]
-	end)
-	if ok0 and first ~= nil then
-		return first
-	end
-	local okg, first2 = pcall(function()
-		return raw:get_Item(0)
-	end)
-	if okg and first2 ~= nil then
-		return first2
-	end
-	-- 兼容直接返回单个 AdjutantInfo 的形态（没有索引但本身有方法）。
-	local okm, method = pcall(function()
-		return raw.GetVoiceDialogCode
-	end)
-	if okm and method ~= nil then
-		return raw
-	end
-	return nil
-end
-
-local function gf_welcome_adjutant(home)
-	local ok, raw = pcall(function()
-		return CS.Data.GetHomeAdjutantInfo()
-	end)
-	if ok and raw ~= nil then
-		local adj = gf_welcome_first_adjutant(raw)
-		if adj ~= nil then
-			return adj
-		end
-		print('[gf-ui] welcome dialog GetHomeAdjutantInfo unwrap nil')
-	end
-	local ok2, raw2 = pcall(function()
-		if home == nil then
-			return nil
-		end
-		local ac = home.adjutantController
-		if ac == nil then
-			return nil
-		end
-		return ac.adjutantInfo
-	end)
-	if ok2 and raw2 ~= nil then
-		local adj2 = gf_welcome_first_adjutant(raw2)
-		if adj2 ~= nil then
-			return adj2
-		end
-	end
-	print('[gf-ui] welcome dialog adjutant nil; Data.GetHomeAdjutantInfo ok='
-		.. tostring(ok) .. ' fallback ok=' .. tostring(ok2)
-		.. ' err=' .. tostring(ok and '' or raw))
-	return nil
-end
-
-local function gf_welcome_type_key()
-	local type_key = nil
-	local ok, ev = pcall(function()
-		return CS.Data.GetAudioEventClass(1)
-	end)
-	if ok and ev ~= nil then
-		local ok1, en = pcall(function() return ev.enumName end)
-		if ok1 and en ~= nil and tostring(en) ~= '' then
-			type_key = tostring(en)
-		end
-		if type_key == nil then
-			local ok2, an = pcall(function() return ev.audioName end)
-			if ok2 and an ~= nil and tostring(an) ~= '' then
-				type_key = tostring(an)
-			end
-		end
-	end
-	if type_key == nil or type_key == '' then
-		type_key = 'HELLO'
-	end
-	return type_key
-end
-
-local function gf_welcome_show(seq, home)
-	if seq ~= gf_welcome_seq then
-		return
-	end
-	if home == nil then
-		local okh, h = pcall(function()
-			return CS.UnityEngine.Object.FindObjectOfType(typeof(CS.HomeController))
-		end)
-		if okh then
-			home = h
-		end
-	end
-	if home == nil then
-		print('[gf-ui] welcome dialog skipped: HomeController nil')
-		return
-	end
-	local adj = gf_welcome_adjutant(home)
-	if adj == nil then
-		return
-	end
-	local code = nil
-	local okc, c = pcall(function() return adj:GetVoiceDialogCode() end)
-	if okc and c ~= nil and tostring(c) ~= '' then
-		code = tostring(c)
-	end
-	if code == nil then
-		local okc2, c2 = pcall(function() return adj:GetVoiceCode() end)
-		if okc2 and c2 ~= nil and tostring(c2) ~= '' then
-			code = tostring(c2)
-		end
-	end
-	if code == nil then
-		print('[gf-ui] welcome dialog skipped: empty voice code ('
-			.. tostring(okc) .. ')')
-		return
-	end
-	local type_key = gf_welcome_type_key()
-	local text = nil
-	local okd, dres = pcall(function()
-		local inst = nil
-		pcall(function() inst = CS.CommonAudioController.Instance end)
-		if inst == nil then
-			inst = CS.CommonAudioController.Instance
-		end
-		return inst:GetCharacterDialog(code, type_key)
-	end)
-	if not okd then
-		print('[gf-ui] welcome dialog GetCharacterDialog failed code=' .. code
-			.. ' typeKey=' .. type_key .. ' err=' .. tostring(dres))
-		return
-	end
-	text = dres
-	if text == nil or tostring(text) == '' then
-		local diag_ok, diag = pcall(function()
-			local inst = CS.CommonAudioController.Instance
-			if inst == nil then
-				return 'audioInstance=nil'
-			end
-			local map = inst.characterDialogs
-			if map == nil then
-				return 'characterDialogs=nil'
-			end
-			return 'characterDialogs=ok'
-		end)
-		print('[gf-ui] welcome dialog empty code=' .. code .. ' typeKey='
-			.. type_key .. ' text=' .. tostring(text) .. ' diag_ok='
-			.. tostring(diag_ok) .. ' diag=' .. tostring(diag))
-		return
-	end
-	text = tostring(text)
-	local okup, erru = pcall(function()
-		home:UpdateDialogText(text, true)
-	end)
-	if okup then
-		print('[gf-ui] welcome dialog shown code=' .. code .. ' typeKey='
-			.. type_key .. ' text=' .. text)
-	else
-		print('[gf-ui] welcome dialog UpdateDialogText failed code=' .. code
-			.. ' err=' .. tostring(erru))
-	end
-end
-
--- Home 已显示任何台词后，不再用延迟欢迎框覆盖（弱键不持有已卸载场景）。
 local gf_dialog_seen = setmetatable({}, { __mode = 'k' })
-local gf_pending_home
+local welcome
+
+local function normalize_voice(code)
+    if code ~= nil then return (string.gsub(code, 'ModMod', 'Mod')) end
+end
+
+local function capture_welcome(audio, character, voice, playback)
+    if not welcome or welcome.text or type(voice) ~= 'string' or voice == '' then return end
+    -- Native playback returns a positive ID; zero is the no-instance path and
+    -- the CRI invalid ID is UINT32_MAX. Neither is evidence of playback.
+    if type(playback) ~= 'number' or playback < 1 or playback >= 4294967295
+            or playback % 1 ~= 0 then return end
+    local adj = welcome.adjutant.adjutantInfo
+    if not adj or normalize_voice(adj:GetVoiceCode()) ~= character then return end
+    if voice ~= 'HELLO' then
+        local npc = CS.Data.GetNpcLoginVoiceType(adj.id)
+        if npc ~= voice then return end
+    end
+    welcome.played = true
+    local code = adj:GetVoiceDialogCode()
+    if not code or code == '' then code = character end
+    local text = audio:GetCharacterDialog(code, voice)
+    if text ~= nil and tostring(text) ~= '' then welcome.text = tostring(text) end
+end
+
+-- util.hotfix_ex does not reinstall its slot if the native call raises.
+local function welcome_hotfix(cls, method, callback)
+    local function wrapper(...)
+        xlua.hotfix(cls, method, nil)
+        local result = table.pack(pcall(callback, ...))
+        xlua.hotfix(cls, method, wrapper)
+        if not result[1] then error(result[2], 0) end
+        return table.unpack(result, 2, result.n)
+    end
+    xlua.hotfix(cls, method, wrapper)
+end
+
+local function gf_welcome_play(self, character, voice, ...)
+    character = normalize_voice(character) -- preserve the mounted base patch
+    local ret = table.pack(self:PlayCharacterVoiceHandle(character, voice, ...))
+    if welcome then
+        local ok, err = pcall(capture_welcome, self, character, voice, ret[1])
+        if not ok then print('[gf-ui] welcome playback capture failed: ' .. tostring(err)) end
+    end
+    return table.unpack(ret, 1, ret.n)
+end
+
 local function gf_dialog_update(self, text, ...)
-	local ret = self:UpdateDialogText(text, ...)
-	if text ~= nil and tostring(text) ~= '' then gf_dialog_seen[self] = true end
-	return ret
+    local ret = table.pack(self:UpdateDialogText(text, ...))
+    if welcome and welcome.home == self and text ~= nil and tostring(text) ~= '' then
+        welcome.native_line = true
+    end
+    return table.unpack(ret, 1, ret.n)
 end
-local function gf_init_ui_elements(self, ...)
-	local ret = self:InitUIElements(...)
-	if gf_dialog_seen[self] then return ret end
-	local now = os.time()
-	if gf_welcome_pending and gf_pending_home == self then
-		local age = (gf_welcome_pending_at > 0)
-			and (now - gf_welcome_pending_at) or 0
-		if gf_welcome_pending_at > 0
-				and age >= 0 and age < GF_WELCOME_PENDING_TIMEOUT then
-			return ret
-		end
-		print('[gf-ui] welcome dialog pending timeout/rearm age='
-			.. tostring(age) .. ' (callback lost?)')
-		gf_welcome_seq = gf_welcome_seq + 1
-		gf_welcome_pending = false
-		gf_welcome_pending_at = 0
-	end
-	local active = true
-	pcall(function()
-		if self ~= nil and self.gameObject ~= nil then
-			active = self.gameObject.activeInHierarchy
-		end
-	end)
-	if not active then
-		print('[gf-ui] welcome dialog deferred: HomeController inactive '
-			.. 'in InitUIElements')
-		return ret
-	end
-	gf_welcome_seq = gf_welcome_seq + 1
-	local seq = gf_welcome_seq
-	gf_welcome_pending = true
-	gf_pending_home = self
-	gf_welcome_pending_at = now
-	local function deliver()
-		if seq ~= gf_welcome_seq or gf_pending_home ~= self then return end
-		local ok, err = pcall(function()
-			if not gf_dialog_seen[self] and self.gameObject.activeInHierarchy then
-				gf_welcome_show(seq, self)
-			end
-		end)
-		if seq == gf_welcome_seq then
-			gf_welcome_pending = false
-			gf_pending_home = nil
-			gf_welcome_pending_at = 0
-		end
-		if not ok then print('[gf-ui] welcome callback failed: ' .. tostring(err)) end
-	end
-	local ok_inv, err_inv = pcall(function()
-		CS.CommonController.Invoke(deliver, 0.5, self)
-	end)
-	if not ok_inv then
-		print('[gf-ui] welcome dialog invoke failed: ' .. tostring(err_inv))
-		deliver()
-	end
-	return ret
+
+local function active_home(adjutant)
+    local home = CS.UnityEngine.Object.FindObjectOfType(typeof(CS.HomeController))
+    if home and home.gameObject.activeInHierarchy and home.adjutantController == adjutant then return home end
 end
+
+local function gf_update_home_adjutant(self, playLogin, ...)
+    local ok, home = false, nil
+    if playLogin == true then ok, home = pcall(active_home, self) end
+    local previous = welcome
+    local current
+    if ok and home and not gf_dialog_seen[home] then current = {adjutant = self, home = home} end
+    welcome = current
+    local ret = table.pack(pcall(function(...) return self:UpdateHomeAdjutant(playLogin, ...) end, ...))
+    welcome = previous
+    if not ret[1] then error(ret[2], 0) end
+    -- Only a line rendered by this native login call for its own Home can
+    -- suppress the fallback. An unrelated earlier Home prompt is not a welcome.
+    if current and current.played and current.native_line then
+        gf_dialog_seen[home] = true
+    elseif current and current.text then
+        local shown, err = pcall(function()
+            if active_home(self) ~= home or gf_dialog_seen[home] then return end
+            home:UpdateDialogText(current.text, true)
+            gf_dialog_seen[home] = true
+            print('[gf-ui] welcome dialog shown')
+        end)
+        if not shown then print('[gf-ui] welcome dialog failed: ' .. tostring(err)) end
+    end
+    return table.unpack(ret, 2, ret.n)
+end
+
 local gf_welcome_hook_ok, gf_welcome_hook_err = pcall(function()
-	util.hotfix_ex(CS.HomeController, 'UpdateDialogText', gf_dialog_update)
-	util.hotfix_ex(CS.HomeController, 'InitUIElements', gf_init_ui_elements)
+    welcome_hotfix(CS.HomeController, 'UpdateDialogText', gf_dialog_update)
+    welcome_hotfix(CS.CommonAudioController, 'PlayCharacterVoiceHandle', gf_welcome_play)
+    welcome_hotfix(CS.HomeAdjutantController, 'UpdateHomeAdjutant', gf_update_home_adjutant)
 end)
 print('[gf-ui] welcome dialog hook ok=' .. tostring(gf_welcome_hook_ok)
-	.. ' err=' .. tostring(gf_welcome_hook_err))
+    .. ' err=' .. tostring(gf_welcome_hook_err))
+end
 -- <<< gf welcome dialog snippet end
 
 -- >>> gf audio stale cleanup begin
@@ -5486,10 +5327,64 @@ do
     local names = [=[
 __GF_AUDIO_SEED_NAMES__
 ]=]
-    local tag = 'gf_audio_stale_cleanup_v022'
-    local removed, failed = 0, 0
+    -- 与 audio_seed_rows.json 的 fileName 同序，资源门逐项比对清单 sizeOriginal。
+    local sizes = {
+        45391712,1368160,1631136,10457376,3453792,3794912,2273568,10512832,2856800,3286048,2722048,2669376,2630144,2079072,2784064,3373504,3174912,2711840,3089600,2600064,
+        2782176,2969056,2875712,8733824,3367232,3394016,3252224,1650688,1622016,3447616,3387168,3315488,3315488,2462176,5803968,5803968,4175360,2920768,2231648,2155264,
+        1997728,4175328,4744736,2698816,2951616,52672,2909728,3855680,2733728,2930816,2857088,3052896,3192128,3683840,7062240,2936960,3821568,2806240,2968448,2426016,
+        360992,1180288,3009568,3764800,3106912,4020640,3047584,3093408,2149408,2149408,7575776,6099936,2513312,2894560,2420576,2869600,3241632,3317088,3441536,3296256,
+        3639392,3933248,3933248,5943072,3205536,6334528,6777152,3099936,2782176,3560416,3338016,2718816,2854304,2512640,3035776,2381248,2904768,1988832,2385120,3330016,
+        2403520,2666784,2008768,1042240,3672768,3186464,6392544,3474976,3594976,2785440,3543136,6447776,4846432,3131200,3697280,423744,3815264,3682272,3607232,4180800,
+        3964640,3448352,5293184,3740224,3422432,3350848,3136672,4158976,3549952,2826400,3583232,2675456,2919872,4333568,2896128,3301824,3162112,4130304,4130304,7019264,
+        2833408,2740672,2819104,2921792,2928224,2806592,3403520,3315584,865120,3219424,4048160,3907040,3888480,3783520,7757280,2784832,3942272,2816224,2889408,3582880,
+        3846752,3510592,7137920,3923392,3923392,3637504,3637504,3541184,3465312,9068096,731552,3295712,2611520,2664800,2950656,2441344,2967520,3413568,2825408,5572320,
+        3783872,2927360,2927360,2685184,3486528,2282816,2282816,2760288,2779968,3451072,3596000,4452032,3841888,2010016,2593216,3530944,3505088,3715840,3460000,3695392,
+        3707680,3750688,3437920,2422624,2557888,2590592,9021536,2319744,3161344,2058496,2266400,1635776,1872352,1329472,1767552,1767136,2650400,3881056,2732352,9105504,
+        2351776,2513600,4164032,1951392,3390240,3942784,2606240,2718112,2474208,2688224,2826368,3501472,3953440,3541184,3498112,3683712,6417376,7058464,6839680,3640704,
+        7087072,7305376,3612640,3504352,6937792,8561408,6181696,8997920,1972064,2835168,2029920,1593440,1699552,976352,3472224,3662016,2422048,2826464,8463776,2826752,
+        3529568,6595776,9575424,3952352,1573536,2473120,1340992,2834624,3080384,4088384,3241888,3079776,3558752,2882656,4803456,3157792,3802944,2879520,2456000,4006880,
+        3252576,3587424,2558304,3816576,3629728,3785216,3397152,1769248,1715456,1752224,1742016,1633536,1911872,2541920,3609536,2600608,3894848,3936160,3329312,3504352,
+        3504512,5702240,4235072,3900672,3196192,3824608,3824608,7479456,7479616,2003264,2209536,2209888,2019616,2363232,2468160,1425504,1295936,2870656,2826496,2742560,
+        2119968,2058848,4450272,7290016,3067168,5233504,6494112,3380896,4310304,2631968,3348736,4596736,5947616,5646560,4162304,6730784,3531552,5035008,1617792,5529856,
+        3488544,2277312,9297824,3843872,3491968,2650368,1798560,8194432,8194464,420928,621792,3586112,44488608,1394496,1579904,1162688,1719104,1721632,1229344,2036704,
+        1660512,1661152,1367520,1990880,1382368,1840544,2971328,10441952,1669600,1898240,1966208,1630752,1353728,3073472,1776320,1771776,2079776,2079776,1994592,1809216,
+        1783488,1760032,1885536,1495360,1710336,1404352,1199808,1137984,1950528,1292864,1434432,1487712,1479008,1294368,1363520,1484640,1244096,1298144,1394016,1431456,
+        1068736,1332768,1246688,1867328,1416672,1022240,1092672,1181344,1347744,1393632,1528416,1212224,1309696,2216544,2110656,201824,1310848,1709696,1495296,1409088,
+        1528832,1008896,2461024,2371296,1054400,962848,1236832,1139872,155648,1877216,1699488,1198144,1315040,997536,1511872,1317792,1557184,1317728,773856,1259296,
+        1531968,1297536,1653760,96864,1870432,2119680,1044640,1444256,1137024,1245728,1237184,676672,2653120,2122880,1711232,1459360,1244672,1818272,1164576,1431392,
+        1780448,1393536,1911488,1165408,206048,197088,1055424,1111520,789664,1365024,1416512,952448,679872,1030016,1521920,1842208,1030656,1381024,1512256,1670336,
+        1078336,1544288,2201600,1215968,1394112,1139616,1702080,1326784,1084448,1523264,1422368,1271616,1031488,1425792,1742016,60192,1308992,1936224,1643296,1154848,
+        1751424,1497728,1585760,1409408,2166560,1422592,1617664,1123616,1150912,1923424,2255360,1985760,2134752,820096,1159488,1795552,2024192,1981216,90464,1319360,
+        934144,1537472,1988384,1390368,1345024,1731360,1777472,2175648,1534624,1540032,1831808,1170720,670784,590880,978848,1338944,1177472,1217408,1363744,1448256,
+        2585792,2766240,1123840,1273408,1650464,1974400,1346240,1984608,1303424,1228864,1590848,1555488,1046528,1705984,1348480,1450528,1482496,2043104,1492992,1484352,
+        1130208,1953568,2052480,1422752,914304,1141568,1845376,1936064,100448,1222912,984384,1337376,1084576,964128,1661888,454112,1281216,1608384,452000,61824,
+        1149120,1448704,1172576,835744,1670464,1533888,88224,1787520,1436224,1207296,2041856,1152416,1275552,1683360,1113344,2570080,1129888,2296096,1545984,2333088,
+        1653024,2384352,1697152,638112,569344,933824,1459904,1382560,1402112,1651936,823232,1347040,2293280,1104512,1377696,1799072,2125056,1641120,1142944,1367744,
+        1489792,604992,1266848,1508128,1546176,1107520,2288800,1461120,1504544,1617920,1870880,1813056,986720,2054688,1641152,1572832,1656736,932928,1195744,1310080,
+        1380480,1174368,1231552,1827264,1405248,94912,1725344,1055200,2039808,1738816,1825184,1191520,1381984,1421024,1062784,1602176,3056480,1003264,1273344,1485696,
+        1049408,1946048,1220032,1357280,1215168,1072128,1178624,1487232,2390528,1630848,1585280,1559424,1244288,1197536,1556192,1213440,1070400,1521216,972768,1108480,
+        1213280,1187040,1983008,1262560,2242368,2493920,1250848,1813728,921280,1282976,2443680,1198240,1246144,1049088,830144,1408320,1336768,1547328,1397536,966112,
+        1908512,2124960,1628960,1453216,1494848,977920,1083168,1717856,1356160,1352416,1788288,1134560,2327200,1716320,2062848,1948576,1429568,1675168,1665760,2044224,
+        1163072,2370208,1235776,1843808,1496640,1461152,1724640,1299488,1660800,1006560,1305792,1409696,1375680,683712,1400736,1148608,2437312,1357664,1729024,1044544,
+        1687936,878016,1644928,923520,1318688,958688,2514528,1253344,1288384,1099040,1159616,1334528,1108224,1354016,1340416,2286656,2299072,2128544,1338368,1521792,
+        1311232,1042880,1892608,2971008,3262528,2789664,2808928,6371072,2890272,4628832,3515520,4266176,1078912,988832,1186752,1832960,1929472,1476544,1433952,1358912,
+        1703840,1610240,2096288,1565920,1175360,1177856,1372160,1296448,2549728,998848,2417408,1707392,1561504,1429920,1978816,1583456,1343936,1681024,1278528,1019520,
+        1474304,1272928,1351808,741536,1156448,1031584,990688,1278496,1405504,1674592,1347968,1197152,1379040,1280928,882720,1018336,1480352,2007680,1601152,1947712,
+        1597728,1130368,1362432,1484000,1568128,1646368,1188832,1173888,1482336,1487392,1435776,1258528,1289280,1674912,1815104,2019552,2093696,1677664,1623936,410752,
+        1777248,975424,1963776,1510464,1616736,41856,1469696,1640896,991552,1623584,1070624,2344832,1922816,1346496,1472256,2153504,1641536,1779936,1227456,2591936,
+        1206656,1450880,1929248,1677120,1366720,2171008,778848,1438592,1372320,1724256,1938080,1426080,1984864,1117600,1161408,1614944,1765920,1582624,1284704,1496832,
+        2398496,1006944,2165216,1291328,1215360,1493408,1530208,1579648,1416896,1775360,1007552,1561024,1626048,2112448,1719072,2013984,1243968,1488192,2095264,1747232,
+        1457952,1347392,983232,1119968,1398880,1683392,1409792,1076608,1507616,1226784,1305344,1386144,1406176,1676608,1970752,1460032,606112,1002560,1684512,2337344,
+        1692512,1751104,1292800,1033312,2050592,1395584,1304960,2022112,176480,1533376,1782368,1268736,1339328,1547136,1369824,1755040,2008480,1531424,1216416,1218272,
+        1536960,1198080,1198080,1003264,1005280,424256,1232032,1232032,1474976,1710880,2314208,1047712,1736576,2168128,2033568,1569760,2343904,1977408,1953120,1832992,
+        1633696,1252192,1172672,1219680,744320,667136,1115424,2325856,1436672,1436800,1849344,1412160,1478560,1861184,1277248,1557344,1977184,1225376,1142848,1707264,
+        1623456,903840,1493824,1413472,1602880,2373504,
+    }
+    -- 旧标记仅检查文件头，不能证明长度匹配。
+    local tag = 'gf_audio_stale_cleanup_v022_sized'
+    local removed, failed
     local zeros = string.rep('\0', 65536)
-    local function inspect(f)
+    local function inspect(f, expected)
         local size = assert(f:seek('end'))
         assert(f:seek('set', 0) == 0)
         local pos = 0
@@ -5497,7 +5392,10 @@ __GF_AUDIO_SEED_NAMES__
             local n = math.min(size - pos, pos == 0 and 4 or 65536)
             local block = assert(f:read(n))
             assert(#block == n)
-            if pos == 0 and (block == '@UTF' or block == 'CRID') then return false end
+            if pos == 0 and (block == '@UTF' or block == 'CRID') then
+                if size ~= expected then return nil end
+                return false
+            end
             -- Unknown nonzero content: neither a verified audio file nor a placeholder.
             if block ~= zeros and block ~= zeros:sub(1, n) then return nil end
             pos = pos + n
@@ -5506,10 +5404,10 @@ __GF_AUDIO_SEED_NAMES__
         assert(extra == nil and err == nil and f:seek('end') == size)
         return true
     end
-    local function scan(path)
+    local function scan(path, expected)
         local f, _, errno = io.open(path, 'rb')
-        if not f then return errno == 2 end -- Android ENOENT only
-        local ok, stale = pcall(inspect, f)
+        if not f then return errno == 2, false end -- ENOENT is not evidence of readiness
+        local ok, stale = pcall(inspect, f, expected)
         local closed = f:close()
         if not closed or not ok or stale == nil then return false end
         if stale then
@@ -5517,9 +5415,9 @@ __GF_AUDIO_SEED_NAMES__
             if not called or not deleted then return false end
             removed = removed + 1
         end
-        return true
+        return true, not stale
     end
-    local ok, result = pcall(function()
+    local function cleanup(at_compare)
         local root = CS.UnityEngine.Application.persistentDataPath
         assert(type(root) == 'string' and root:sub(1, 1) == '/')
         local marker = root .. '/' .. tag .. '.done'
@@ -5533,15 +5431,20 @@ __GF_AUDIO_SEED_NAMES__
             assert(errno == 2)
         end
         local dir = root .. '/Android/New/'
-        local count = 0
+        assert(CS.System.IO.Directory.Exists(dir))
+        local count, ready = 0, 0
         for name in names:gmatch('[^\r\n]+') do
             assert(name:match('%.acb$') or name:match('%.usm$'))
             assert(not name:find('[/\\]'))
             count = count + 1
-            local ran, success = pcall(scan, dir .. name .. '.bytes')
+            local ran, success, valid = pcall(scan, dir .. name .. '.bytes', sizes[count])
             if not ran or not success then failed = failed + 1 end
+            if ran and success and valid then ready = ready + 1 end
         end
         assert(count == 986 and failed == 0)
+        -- A missing entry or a removed placeholder may still arrive later.
+        -- Only stamp once every entry is recognized at native comparison time.
+        if not at_compare or ready ~= count then return 'retry' end
         -- Publish only after a successful write and close, never an empty marker.
         local tmp = marker .. '.tmp'
         local out = assert(io.open(tmp, 'w'))
@@ -5549,9 +5452,51 @@ __GF_AUDIO_SEED_NAMES__
         assert(out:close() and wrote and value)
         assert(os.rename(tmp, marker))
         return 'done'
-    end)
-    pcall(print, '[gf-audio] ' .. tag .. ' stale bytes removed=' .. removed
-        .. ' failed=' .. failed .. ' status=' .. (ok and result or 'retry'))
+    end
+    local complete = false
+    local function try_cleanup(at_compare)
+        if complete then return end
+        removed, failed = 0, 0
+        local ok, result = pcall(cleanup, at_compare)
+        complete = ok and (result == 'done' or result == 'cached')
+        pcall(print, '[gf-audio] ' .. tag .. ' stale bytes removed=' .. removed
+            .. ' failed=' .. failed .. ' status=' .. (ok and result or 'retry'))
+    end
+    try_cleanup()
+    if not complete then
+        -- Directory creation/config writes can precede cache visibility. Recheck at
+        -- the native comparison itself (including the asynchronous WWW path).
+        -- Keep the early cleanup opportunities; never delay or replace native checks.
+        pcall(function() xlua.private_accessible(CS.ResCenter) end)
+        local function hook(method, callback)
+            local function wrapper(...)
+                xlua.hotfix(CS.ResCenter, method, nil)
+                local ret = table.pack(pcall(callback, ...))
+                xlua.hotfix(CS.ResCenter, method, wrapper)
+                if not ret[1] then error(ret[2], 0) end
+                return table.unpack(ret, 2, ret.n)
+            end
+            local ok, err = pcall(xlua.hotfix, CS.ResCenter, method, wrapper)
+            if not ok then pcall(print, '[gf-audio] cleanup hook ' .. method .. ' failed: ' .. tostring(err)) end
+        end
+        hook('InsteadConfigData', function(self, ...)
+            local ret = table.pack(self:InsteadConfigData(...))
+            try_cleanup()
+            return table.unpack(ret, 1, ret.n)
+        end)
+        hook('CheckResConfigAgain', function(self, ...)
+            try_cleanup()
+            return self:CheckResConfigAgain(...)
+        end)
+        hook('CheckResData', function(self, ...)
+            try_cleanup()
+            return self:CheckResData(...)
+        end)
+        hook('CompareOldNewData', function(self, ...)
+            try_cleanup(true)
+            return self:CompareOldNewData(...)
+        end)
+    end
 end
 -- <<< gf audio stale cleanup end
 

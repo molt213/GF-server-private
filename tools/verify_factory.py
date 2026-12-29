@@ -11,8 +11,13 @@
 import copy
 import json
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "server")
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import handlers as h
 import state

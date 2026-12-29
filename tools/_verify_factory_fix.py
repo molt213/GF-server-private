@@ -12,9 +12,11 @@ import random
 import sys
 from pathlib import Path
 
-SERVER = Path(r"D:\claude\gf\gfserver\server")
-if str(SERVER) not in sys.path:
-    sys.path.insert(0, str(SERVER))
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from test_isolation import local_regular, require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import handlers  # noqa: E402
 import gfserver   # noqa: E402
@@ -164,9 +166,8 @@ want_pool = set(range(301, 379)) | set(range(1011, 1081))
 eq("奖池 = 301..378 ∪ 1011..1080（148 个）", set(handlers.DAILY_MAIL_POOL), want_pool)
 eq("奖池大小 = 148", len(handlers.DAILY_MAIL_POOL), 148)
 # 标题口径：语言表里 prize-1<7位id> 的文本必须是「格琳娜的每日答谢礼物」
-LABELS = Path(r"D:\claude\gf\gfport\port\unity\GFPort\Assets\Resources"
-              r"\gfdata\ui_labels.txt")
-if LABELS.exists():
+LABELS = Path(__file__).absolute().parents[1] / '.tmp/ui_labels.txt'
+if local_regular(LABELS.parents[1], LABELS, missing=True):
     titled = set()
     for line in LABELS.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.split("\t")

@@ -21,7 +21,7 @@
 
 运行：nohup python chess_gateway.py >> logs/chess_gateway.log 2>&1 &
 自测：python chess_gateway.py --selftest              # 离线：帧编解码 + 1 真人 + 3 AI 模拟局
-      python chess_gateway.py --selftest 127.0.0.1:19711   # 连一个跑着的网关走握手
+      python chess_gateway.py --live 127.0.0.1:19711       # 连指定网关走握手
 
 ------------------------------------------------------------------------------
 【2026-10-14 修「兵棋人机局棋子不可见」】（根因=17204 的 GunImage 恒 0）
@@ -134,8 +134,8 @@ def _bind_runtime():
     L1_FILE = state._runtime_path(os.path.join(BASE, "content", "player", "l1.json"))
 
 
-if __name__ != "__main__":
-    _bind_runtime()
+# Importing the module is inert: main() may be called by an embedding test.
+# A standalone server binds in main(); an embedded server binds in Gateway.
 
 # ---------------------------------------------------------------- 协议号
 P_C_VERIFY_SESSION = 6001
@@ -1133,7 +1133,8 @@ class ChessRoom:
     """
 
     def __init__(self, room_id, mission_id, tick=1.0, turn_timeout=8.0, max_rounds=10,
-                 seed=None, speed=1.0):
+                 seed=None, speed=1.0, settle=None):
+        self.settle = _quest_tick_local if settle is None else settle
         self.room_id = room_id
         self.mission_id = mission_id
         self.tick = tick
@@ -1662,18 +1663,21 @@ class ChessRoom:
         self.say("对局结束：winner=%s rank=%s" % (self.winner.uid if self.winner else "-", rank))
         # 任务进度（5189 chess「兵棋对局」）：账本在 L1 的 quest_progress，
         # 与 handlers._quest_tick 同一形状（day/week 两个周期 epoch + daily/
-        # weekly 两个 {type: n} 桶）。网关是**独立进程**，这里刻意不 import
-        # handlers —— 那会触发它的模块级副作用（_load_battle_state /
-        # _clear_stale_resume_on_startup 可能写 L1，与 gfserver 的战斗态打架）。
+        # weekly 两个 {type: n} 桶）。同进程模式通过创建房间时绑定的回调结算，
+        # 独立运行保持原本地记账，无需导入 handlers 或创建第二个服务实例。
         try:
-            _quest_tick_local("chess")
+            self.settle("chess")
         except Exception as e:  # noqa: BLE001
             log("任务进度 chess 记账失败：%r" % (e,))
 
 
 # ---------------------------------------------------------------- 网关
 class Gateway:
-    def __init__(self, tick=1.0, turn_timeout=8.0, max_rounds=5, seed=None, speed=1.0):
+    def __init__(self, tick=1.0, turn_timeout=8.0, max_rounds=5, seed=None, speed=1.0,
+                 bind_settlement=None):
+        if 'state' not in globals():
+            _bind_runtime()
+        self.bind_settlement = bind_settlement
         self.sessions = {}          # uid -> Session
         self.rooms = {}             # room_id -> ChessRoom
         self.next_room = 1001
@@ -1714,9 +1718,10 @@ class Gateway:
         """8010 建房 / 需要重开一局时：一律新建（旧房间留着不影响）。"""
         rid = self.next_room
         self.next_room += 1
+        settle = self.bind_settlement(sess.generation, _quest_tick_local) if self.bind_settlement else None
         room = ChessRoom(rid, mission_id or 1, tick=self.tick,
                          turn_timeout=self.turn_timeout, max_rounds=self.max_rounds,
-                         seed=self.seed, speed=self.speed)
+                         seed=self.seed, speed=self.speed, settle=settle)
         room.setup(sess.uid, human_name="", human_num=user_num)
         room.sessions[sess.uid] = sess
         self.rooms[rid] = room
@@ -1738,7 +1743,8 @@ class Gateway:
 class Session:
     """一条 socket 连接（大厅 + 对局共用同一条，实测日志：6001 → 8150 → 7230 同连接）。"""
 
-    def __init__(self, writer, peer, gw):
+    def __init__(self, writer, peer, gw, generation=None):
+        self.generation = generation
         self.writer = writer
         self.peer = peer
         self.gw = gw
@@ -1858,11 +1864,15 @@ class Session:
                 pass
 
 
-async def serve(host, port, gw):
+async def serve(host, port, gw, account_generation=None):
     async def on_conn(reader, writer):
+        generation = account_generation() if account_generation else None
+        if account_generation and generation is None:
+            writer.close()
+            return
         peer = writer.get_extra_info("peername")
         log("新连接 peer=%s" % (peer,))
-        await Session(writer, peer, gw).run(reader)
+        await Session(writer, peer, gw, generation=generation).run(reader)
 
     server = await asyncio.start_server(on_conn, host, port)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
@@ -2040,6 +2050,7 @@ def selftest_codec():
 
 def selftest_board():
     """棋盘模型：mission1 单环 52 点、52 步闭合、跳伞点可解析。"""
+    _enter_offline_test_copy()
     b = ChessBoard(1)
     assert len(b.spots) == 52, "mission1 点位数 %d" % len(b.spots)
     assert len(b.ring) == 52, "环长 %d" % len(b.ring)
@@ -2066,11 +2077,33 @@ def selftest_board():
     return ["mission1: 52 点 / 52 步闭环 / 8 跳伞点 / 4 Departure"]
 
 
+def _enter_offline_test_copy():
+    from pathlib import Path
+    expected = Path(BASE).parent
+    tools = str(expected / 'tools')
+    sys.path.insert(0, tools)
+    try:
+        from test_isolation import IsolationError, require_isolated_root
+        from test_copy_runtime import enter_copy, require_copy_module
+        root = require_isolated_root()
+        if root != expected:
+            raise IsolationError('chess selftest module is not from its guarded copy')
+    finally:
+        sys.path.remove(tools)
+    if 'state' in globals():
+        require_copy_module(root, 'state', state)
+    enter_copy(root)
+    if 'state' not in globals():
+        _bind_runtime()
+    return root
+
+
 def selftest_rules():
     """规则层直测（不走 socket）：绕圈计分 / 战斗伤害与击毁 / 终局排名。
 
     这些是「服务端自定规则」（侦察未定：得点口径、伤害口径），直测只保证自洽不崩。
     """
+    _enter_offline_test_copy()
     room = ChessRoom(9001, 1, tick=0, seed=7)
     room.setup(9900001, human_num=4)
     p, bot = room.players[0], room.players[1]
@@ -2098,7 +2131,13 @@ def selftest_rules():
     assert not target.alive and target.hp == 0, target.hp
     # 终局：先到 chess_goal_point 的人排名第 1
     p.score = room.goal_point
-    room.finish()
+    global _SELFTEST_MODE
+    prior = _SELFTEST_MODE
+    _SELFTEST_MODE = True
+    try:
+        room.finish()
+    finally:
+        _SELFTEST_MODE = prior
     assert room.finished and room.winner is p, (room.finished, room.winner)
     # 房间生命周期回归（实机 bug：房间被复用 → 旧 task 不复跑 → 第二局永远开不起来）
     gw = Gateway(tick=0.005, max_rounds=1, seed=1)
@@ -2127,6 +2166,7 @@ def selftest_team():
     4×8 个必须全局唯一；③ SkillChipId 必须在 5139 里（否则 FlightChessChip
     ..ctor(chipInfo=null) 抛 NRE）。
     """
+    _enter_offline_test_copy()
     global player_gun_ids   # 只为「持枪表读不到」的兜底用例临时替换（用完还原）
     room = ChessRoom(9002, 1, tick=0, seed=3)
     room.setup(9900001, human_num=4)
@@ -2189,7 +2229,21 @@ class _FakeTask:
 
 
 def selftest_game(rounds=3, verbose=True):
-    """离线整局：本地起网关 + 模拟客户端（1 真人 + 3 机器人）跑 N 轮不崩。"""
+    """副本离线整局：本地网关与模拟客户端（1 真人 + 3 机器人）。"""
+    _enter_offline_test_copy()
+    global _SELFTEST_MODE
+    prior = _SELFTEST_MODE
+    _SELFTEST_MODE = True
+    try:
+        return _play_offline_game(rounds, verbose)
+    finally:
+        _SELFTEST_MODE = prior
+
+
+def _play_offline_game(rounds, verbose):
+    _enter_offline_test_copy()
+    if not _SELFTEST_MODE:
+        raise RuntimeError('offline match must be run through selftest_game')
     import socket as _socket
 
     gw = Gateway(tick=0.005, turn_timeout=2.0, max_rounds=rounds, seed=20261013, speed=0.02)
@@ -2257,6 +2311,9 @@ def selftest_game(rounds=3, verbose=True):
 
 
 def _selftest_play_game(s, gw, verbose):
+    _enter_offline_test_copy()
+    if not _SELFTEST_MODE:
+        raise RuntimeError('offline client must be run through selftest_game')
     human_uid = 9900001
     s.sendall(encode_frame(P_C_VERIFY_SESSION,
                            bytes([0x08]) + pb_varint(human_uid) + bytes([0x12, 8]) + b"selftest"))
@@ -2416,30 +2473,36 @@ def main():
                     help="等待时长缩放（<1 加速；实机 1.0 按 5146 表）")
     ap.add_argument("--max-rounds", type=int, default=5,
                     help="回合上限（到顶就按名次结算 17201/17221；验收要求一局 <10 分钟）")
-    ap.add_argument("--selftest", nargs="?", const="", metavar="HOST:PORT",
-                    help="离线自测（不带参数=帧编解码+模拟局；带 HOST:PORT=连真网关握手）")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--selftest", nargs="?", const="", metavar="HOST:PORT",
+                      help="测试副本内离线自测（请勿传地址）")
+    mode.add_argument("--live", metavar="HOST:PORT", help="连接指定网关，测试握手、心跳及大厅联机")
     args = ap.parse_args()
     if args.selftest:
-        # Live handshake is an explicit network diagnostic, not an offline gate.
-        selftest_live(args.selftest)
+        ap.error('--selftest 不接受地址；请显式使用 --live HOST:PORT 进行在线诊断')
+    if args.live is not None:
+        selftest_live(args.live)
         return
     if args.selftest is not None:
+        root = _enter_offline_test_copy()
+        # Keep deterministic held-first ownership inside the disposable copy.
+        import tempfile
         from pathlib import Path
-        root = Path(BASE).parent
-        sys.path.insert(0, str(root / "tools"))
-        try:
-            from test_isolation import isolated_test
-            # Built-in synthetic ownership exercises the original held-first assertions.
-            fixture = {"gun_with_user_info": [{"gun_id": str(i)} for i in range(16, 24)]}
-            with isolated_test(root, seed=fixture):
-                _bind_runtime()
+        global L1_FILE
+        original = L1_FILE
+        fixture = {"gun_with_user_info": [{"gun_id": str(i)} for i in range(16, 24)]}
+        with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='chess_l1_') as work:
+            path = Path(work) / 'l1.json'
+            path.write_text(json.dumps(fixture), encoding='utf-8')
+            L1_FILE = str(path)
+            try:
                 _run_offline_selftest()
-        finally:
-            sys.path.pop(0)
+            finally:
+                L1_FILE = original
         return
     if __name__ == "__main__":
         sys.path.insert(0, BASE)  # also valid with Python -I
-        _bind_runtime()
+    _bind_runtime()
     log("启动 chess_gateway pid=%d py=%s tick=%s"
         % (os.getpid(), sys.version.split()[0], args.tick))
     gw = Gateway(tick=args.tick, turn_timeout=args.turn_timeout, max_rounds=args.max_rounds,
@@ -2451,8 +2514,7 @@ def main():
 
 
 def _run_offline_selftest():
-    global _SELFTEST_MODE
-    _SELFTEST_MODE = True
+    _enter_offline_test_copy()
     checks = selftest_codec()
     print("帧编解码自测通过：%d 项" % len(checks))
     for c in checks:

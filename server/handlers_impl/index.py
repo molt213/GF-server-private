@@ -5,11 +5,12 @@ import math
 import os
 import random
 import re
+from unicodedata import category as _unicode_category
 
 import state
 from .common import _rb_tick
 
-from .common import _gun_max_hp
+from .common import _formation_id, _gun_max_hp
 from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _client_mails, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _grant_prize, _new_gun_row, _gun_collect_add, _quest_period_ends, _quest_ensure_period, _quest_tick, _bj_day_start
 
 
@@ -176,8 +177,9 @@ def settle_rename_card_now():
     """没差异就不写盘（与其它 settle_*_now 同口径）。"""
     if not _rename_card_due(state.load()):
         return 0
-    return state.mutate(settle_rename_card,
-                        "settleRenameCard: 补发改名卡 item13×1")
+    changed, issued = state.mutate_if(_rename_card_due, settle_rename_card,
+                                      "settleRenameCard: 补发改名卡 item13×1")
+    return issued if changed else 0
 
 
 def _deduct_rename_card(d):
@@ -818,8 +820,14 @@ def _gun_row_type(row):
         return None
 
 
+def _gun_draw_rows(rows):
+    from .common import _GUN_BUILD_COLUMNS, _valid_5005_rows
+    return (r for r in _valid_5005_rows(rows, uint_columns=_GUN_BUILD_COLUMNS, draw=True)
+            if int(r[0]) < 9000 and not _is_additional_row(r))
+
+
 def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
-             costs=None, rate_target=None, *, tier_notes=None):
+             costs=None, rate_target=None, *, tier_notes=None, selected_5068=None):
     """按 GFTool 骨架滚一个人形（5005 表）。
 
     2026-11-16 逻辑重写（用户拍板，骨架取自 iop.js）：
@@ -840,9 +848,8 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
     r[49]=obtain_ids。
     """
     req = {"input_level": input_level, "build_heavy": build_heavy}
-    formula, lv, _special = _formula_of("gun", req, costs)
-    rows = [r for r in _stc_rows("5005")
-            if r and int(r[0]) < 9000 and not _is_additional_row(r)]
+    formula, lv, _special = _formula_of("gun", req, costs, selected_5068=selected_5068)
+    rows = list(_gun_draw_rows(_stc_rows("5005")))
     cmp_, ammo_, mre_, part_, total = _cost_quad(
         {"mp": mp, "ammo": ammo, "mre": mre, "part": part})
     heavy = bool(int(build_heavy or 0)) or formula["obtain"] == 2
@@ -995,6 +1002,11 @@ def develop_gun(uid, req):
                                         {"mp": mp, "ammo": ammo,
                                          "mre": mre, "part": part})
 
+    class _EmptyPool(Exception):
+        pass
+
+    tier_notes = []
+
     def apply(d):
         from .shop import _gun_busy_slots
         # 只限制新开工；旧档已付费的越界槽仍允许快建、领取。
@@ -1011,7 +1023,9 @@ def develop_gun(uid, req):
         gun_id = roll_gun(mp, ammo, mre, part,
                           input_level=lv, build_heavy=heavy,
                           costs={"mp": mp, "ammo": ammo,
-                                 "mre": mre, "part": part})
+                                 "mre": mre, "part": part}, tier_notes=tier_notes)
+        if not gun_id:
+            raise _EmptyPool
         from .factory import _start_gun_pending
         pending = _start_gun_pending(d)
         state.add_wallet(d, mp=-mp, ammo=-ammo, mre=-mre, part=-part)
@@ -1037,9 +1051,15 @@ def develop_gun(uid, req):
             _quest_tick(d, "special_develop_gun")
         return {"why": "", "row": row, "gun_id": gun_id, "act": act}
 
-    res = state.mutate(
-        apply, "Gun/developGun slot=%s mp=%d ammo=%d mre=%d part=%d"
-               % (slot, mp, ammo, mre, part))
+    try:
+        res = state.mutate(
+            apply, "Gun/developGun slot=%s mp=%d ammo=%d mre=%d part=%d"
+                   % (slot, mp, ammo, mre, part))
+    except _EmptyPool:
+        res = {'why': 'pool', 'gun_id': 0}
+    else:
+        for note in tier_notes:
+            state.log_note(note)
     if not isinstance(res, dict):
         res = {"why": "err", "gun_id": 0}
     gun_id = int(res.get("gun_id") or 0)
@@ -1589,7 +1609,7 @@ def _write_friend_profile(updates, note):
         fi.update(updates)
         return len(updates)
 
-    return state.mutate(apply, note)
+    return state.confirmed_mutate(apply, note)
 
 
 def _profile_medal_int(val):
@@ -1663,8 +1683,23 @@ def friend_set_dorm(uid, req):
         state.log_note("Friend/setDorm dorm_id=%s 非法，不落库"
                        % (_safe_log_repr(req.get("dorm_id")),))
         return []
-    _write_friend_profile({"dorm_id": str(val)},
-                          "Friend/setDorm dorm_id=%d" % val)
+    from .common import _seven_uint
+    from .social import DORM_ROOMS
+    with state._lock:
+        d = state.load()
+        ui = d.get("user_info")
+        if not isinstance(ui, dict):
+            return []
+        # 旧档省略上限时只允许基础房；显式坏值不能当作默认值。0 表示不指定展示房。
+        rooms = _seven_uint(ui.get("maxdorm", DORM_ROOMS), low=1, high=14)
+        if rooms is None or val > rooms:
+            return []
+        fi = d.get("user_friend_info")
+        if not isinstance(fi, dict):
+            fi = d["user_friend_info"] = {}
+        if fi.get("dorm_id") != str(val):
+            fi["dorm_id"] = str(val)
+            state.save(d, "Friend/setDorm dorm_id=%d" % val)
     return []
 
 
@@ -1722,7 +1757,7 @@ def _profile_team_rows(d, team_id, group_id):
     for g in gun_rows:
         if not isinstance(g, dict):
             continue
-        if str(g.get("team_id") or "0") != str(team_id):
+        if _formation_id(g.get("team_id")) != team_id:
             continue
         if _fi_int(g.get("gun_id"), 0) <= 0:
             continue
@@ -1772,7 +1807,7 @@ def _profile_sangvis_rows(d, team_id, group_id):
     pool = {str(s["id"]): s for s in _rows_of(d, "sangvis_with_user_info") if s.get("id")}
     rows, used_slots, used_ids = [], set(), set()
     for team in _rows_of(d, "sangvis_team_with_user_info"):
-        if _fi_int(team.get("team_id")) != team_id:
+        if _formation_id(team.get("team_id")) != team_id:
             continue
         members = team.get("info") or {}
         if not isinstance(members, dict):
@@ -1809,30 +1844,17 @@ def friend_set_team(uid, req):
     if not isinstance(req, dict):
         state.log_note("Friend/setTeam 非对象请求，不落库")
         return []
-    if "team_id" not in req and "group_id" not in req:
-        for key in ("team_info", "teams", "guns"):
-            raw = req.get(key)
-            if isinstance(raw, list) and all(isinstance(row, dict) for row in raw):
-                # 旧客户端入口；只规范化可展示字段，不照抄任意仓库字段。
-                def apply_legacy(d):
-                    me = _self_friend_uid(d)
-                    clean = [_team_info_row(_gun_row(row, user_id=me, group_id=1,
-                                                     idx=i, strict=True))
-                             for i, row in enumerate(raw)]
-                    fi = d.get("user_friend_info")
-                    if not isinstance(fi, dict):
-                        fi = d["user_friend_info"] = {}
-                    kept = [r for r in _rows_of(fi, "team_info")
-                            if _fi_int(r.get("group_id"), 1) != 1]
-                    fi["team_info"] = clean + kept
-                state.mutate(apply_legacy, "Friend/setTeam legacy")
-                return []
+    legacy_keys = ("team_info", "teams", "guns")
+    legacy = [req[k] for k in legacy_keys if k in req] if "team_id" not in req and "group_id" not in req else []
+    if legacy and (len(legacy) != 1 or not isinstance(legacy[0], list)
+                   or not 1 <= len(legacy[0]) <= 5 or not all(isinstance(r, dict) for r in legacy[0])):
+        return []
     # 显式坏展示位优先拒绝；只有展示位合法/省略时，坏 team_id 才保留旧 ACK。
     group_id = _profile_int_value(req, "group_id") if "group_id" in req else 1
     if group_id not in (1, 2):
         return _profile_error("请选择有效的梯队和展示位。")
     team_id = _profile_int_value(req, "team_id")
-    if team_id is None or team_id <= 0:
+    if not legacy and (team_id is None or team_id <= 0):
         state.log_note("Friend/setTeam team_id=%s 非法，不落库"
                        % (_safe_log_repr(req.get("team_id")),))
         return []
@@ -1880,6 +1902,31 @@ def friend_set_team(uid, req):
 
     with state._lock:
         d = state.load()
+        if legacy:
+            # 旧格式只选择真实梯队。忽略请求中的属性、位置和装备，实例与型号须一致。
+            inventory = _rows_of(d, "gun_with_user_info")
+            members = set()
+            for selected in legacy[0]:
+                instance = _profile_int_value(selected, "gun_with_user_id") if "gun_with_user_id" in selected else _profile_int_value(selected, "id")
+                model = _profile_int_value(selected, "gun_id") if "gun_id" in selected else None
+                if instance == 0 and model == 0:
+                    continue  # 旧全队列表可含空槽
+                if instance is None or instance <= 0 or instance in members:
+                    return []
+                matches = [g for g in inventory if _profile_int_value(g, "id") == instance]
+                if len(matches) != 1:
+                    return []
+                gun = matches[0]
+                actual_model = _profile_int_value(gun, "gun_id")
+                actual_team = _formation_id(gun.get("team_id"))
+                if (not actual_model or not actual_team or actual_model < 0 or actual_team < 0
+                        or ("gun_id" in selected and model != actual_model)
+                        or (team_id is not None and actual_team != team_id)):
+                    return []
+                team_id = actual_team
+                members.add(instance)
+            if not members:
+                return []
         rows = _profile_team_rows(d, team_id, group_id)
         sangvis = _profile_sangvis_rows(d, team_id, group_id)
         if sangvis is None:
@@ -1938,8 +1985,8 @@ def friend_set_medal(uid, req):
         raw = [raw]
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
-        except ValueError:
+            raw = json.loads(raw) if len(raw) <= 8192 else None
+        except (ValueError, RecursionError):
             raw = None
     if not isinstance(raw, (list, tuple)):
         state.log_note("Friend/setMedal medal_ids_arr=%s 非法，不落库"
@@ -3639,16 +3686,9 @@ def index_mod_name(uid, req):
     （沿用既有明文确认路由）。
     """
     if not isinstance(req, dict):
-        state.log_note("Index/modName 非对象请求，不落库")
         return []
-    name = req.get("new_name")
-    if not isinstance(name, str) or not name.strip():
-        state.log_note("Index/modName new_name=%s 非法，不落库"
-                       % (_safe_log_repr(name),))
-        return []
-    name = name.strip()
-    if not _utf8_writable(name):
-        state.log_note("Index/modName new_name 含孤立代理项/不可编码，不落库")
+    name = _normalize_user_name(req.get("new_name"))
+    if name is None:
         return []
     def apply(d):
         _deduct_rename_card(d)
@@ -3668,13 +3708,12 @@ def index_mod_name(uid, req):
         if _rename_card_count(d) < 1:
             reason = "改名卡不足。"
             return False
-        ui = d.get("user_info")
-        if isinstance(ui, dict) and name == ui.get("name"):
+        if name == _current_user_name(d):
             reason = "名称未变化。"
             return False
         return True
 
-    ok, _ = state.mutate_if(eligible, apply,
+    ok, _ = state.confirmed_mutate_if(eligible, apply,
                             "Index/modName（扣改名卡 item13×1）")
     if not ok:
         return _profile_error(reason)
@@ -3809,6 +3848,18 @@ def index_recover_bp(uid, req):
 BASE_RESOURCE_PERIOD = 180  # 四基础资源自然恢复周期：每 3 分钟 +3/+3/+3/+1
 
 
+def _base_resource_int(raw):
+    """Saved integer, or None when its value cannot safely drive a grant."""
+    if type(raw) not in (int, str, float):
+        return None
+    if isinstance(raw, float) and not raw.is_integer():
+        return None  # includes +/-inf, NaN and fractional JSON numbers
+    try:
+        return int(raw)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _base_resource_caps(u):
     """四基础资源自然恢复软上限：(等级 + 10) × 600。
 
@@ -3817,10 +3868,7 @@ def _base_resource_caps(u):
     误把尚未满的人力当成已超软上限。四项共用同一软上限；已在软上限之上
     的存货（如本档的弹药/口粮/零件）仍不自然增长，也不会被倒扣。
     """
-    try:
-        lv = max(1, int(u.get("lv") or 1))
-    except (TypeError, ValueError):
-        lv = 1
+    lv = max(1, _base_resource_int(u.get('lv')) or 1)
     cap = (lv + 10) * 600
     return cap, cap, cap, cap
 
@@ -3829,23 +3877,39 @@ def _base_resource_due(d, now=None):
     raw_u = d.get("user_info") if isinstance(d, dict) else None
     u = raw_u if isinstance(raw_u, dict) else {}
     ts = state.now() if now is None else int(now)
-    try:
-        base = int(u.get("last_recover_time") or 0)
-    except (TypeError, ValueError):
-        base = 0
+    base = _base_resource_int(u.get('last_recover_time')) or 0
     if base <= 0 or base > ts:
         return True
     return (ts - base) >= BASE_RESOURCE_PERIOD
 
 
+def _repair_base_resource_inputs(d):
+    """Use the surviving wallet mirror; with neither balance known, don't infer idle gains."""
+    u = state.ui(d)
+    ex = d.get('explore_info')
+    ex = ex if isinstance(ex, dict) else {}
+    if 'lv' in u and _base_resource_int(u['lv']) is None:
+        u['lv'] = '1'
+    unknown = set()
+    for key in state.WALLET_KEYS:
+        a = _base_resource_int(u.get(key))
+        b = _base_resource_int(ex.get(key))
+        if ((u.get(key) is not None and a is None)
+                or (ex.get(key) is not None and b is None)):
+            known = b if b is not None else a
+            if known is None:
+                unknown.add(key)
+            balance = str(known if known is not None else 0)
+            u[key] = state.explore_info(d)[key] = balance
+    return unknown
+
+
 def _settle_base_resources(d, now=None):
     """按 last_recover_time 每 180 秒自然恢复四基础资源（不超过软上限，不扣减已超上限资源）。"""
     u = state.ui(d)
+    unknown = _repair_base_resource_inputs(d)
     ts = state.now() if now is None else int(now)
-    try:
-        base = int(u.get("last_recover_time") or 0)
-    except (TypeError, ValueError):
-        base = 0
+    base = _base_resource_int(u.get('last_recover_time')) or 0
     if base <= 0 or base > ts:
         u["last_recover_time"] = str(ts)
         return 0, 0, 0, 0
@@ -3854,15 +3918,11 @@ def _settle_base_resources(d, now=None):
         return 0, 0, 0, 0
     caps = _base_resource_caps(u)
     rates = (3, 3, 3, 1)
-    keys = ("mp", "ammo", "mre", "part")
     deltas = []
     wallet = {}
-    for k, rate, cap in zip(keys, rates, caps):
-        try:
-            cur = int(u.get(k) or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        if cur < cap:
+    for k, rate, cap in zip(state.WALLET_KEYS, rates, caps):
+        cur = _base_resource_int(u.get(k)) or 0
+        if k not in unknown and cur < cap:
             add = min(cap - cur, ticks * rate)
         else:
             add = 0
@@ -3950,33 +4010,33 @@ def index_set_mail_lock(uid, req):
     return []
 
 
+def _normalize_user_name(raw):
+    """首次起名和大厅共用原始输入校验；控制字符不能先被 strip 吞掉。"""
+    if (not isinstance(raw, str) or any(_unicode_category(ch) == 'Cc' for ch in raw)
+            or not _utf8_writable(raw)):
+        return None
+    return raw.strip() or None
+
+
 def _valid_user_name(raw):
-    """Index/setUserName 基础合法性校验（CheckNameLegality 未反汇编）。
-
-    非空（去首尾空白后）、≤20 字符、不含控制字符；不合法回 None。
-    """
-    if not isinstance(raw, str):
-        return None
-    name = raw.strip()
-    if not name or len(name) > 20:
-        return None
-    for ch in name:
-        if ord(ch) < 32 or ord(ch) == 127:
-            return None
-    if not _utf8_writable(name):
-        return None
-    return name
+    """首次起名另保留离线长度限制；大厅不采用此长度限制。"""
+    name = _normalize_user_name(raw)
+    return name if name is not None and len(name) <= 20 else None
 
 
-def has_user_name(d):
-    """Treat a name in either legacy player record as an existing name."""
+def _current_user_name(d):
+    """账号资料优先；仅缺有效旧名时回退到好友资料。"""
     for key in ('user_info', 'user_friend_info'):
         row = d.get(key)
         if isinstance(row, dict):
             current = row.get('name')
             if isinstance(current, str) and current.strip():
-                return True
-    return False
+                return current.strip()
+    return None
+
+
+def has_user_name(d):
+    return _current_user_name(d) is not None
 
 
 @handler("Index/setUserName")
@@ -3995,13 +4055,9 @@ def index_set_user_name(uid, req):
       · 响应口径：客户端比较明文 '1' / 'error:9'（本轮任务说明已核实）。
     """
     if not isinstance(req, dict):
-        state.log_note("Index/setUserName 非对象请求，回 error:9")
         return {"__raw_text__": "error:9"}
-    raw = req.get("name")
-    name = _valid_user_name(raw)
+    name = _valid_user_name(req.get("name"))
     if name is None:
-        state.log_note("Index/setUserName name=%s 非法，回 error:9"
-                       % (_safe_log_repr(raw),))
         return {"__raw_text__": "error:9"}
 
     def apply(d):
@@ -4015,8 +4071,14 @@ def index_set_user_name(uid, req):
         fi["name"] = name
         return name
 
-    ok, _ = state.mutate_if(lambda d: not has_user_name(d), apply,
-                            "Index/setUserName name=%r" % name)
+    try:
+        ok, _ = state.confirmed_mutate_if(lambda d: not has_user_name(d), apply,
+                                "Index/setUserName name=%r" % name)
+    except FileNotFoundError as exc:
+        # L1 暂缺时不造新档；临时文件或变更日志故障仍交给错误处理。
+        if exc.filename != os.fspath(state.L1_FILE):
+            raise
+        ok = False
     return {"__raw_text__": "1" if ok else "error:9"}
 
 
@@ -4024,15 +4086,16 @@ def index_set_user_name(uid, req):
 def index_seven_attendance(uid, req):
     """七日补给仅对有效活动跟踪登录并补齐 type=14 邮件。"""
     from .battle_settle import _settle_seven_login_now
-    _settle_seven_login_now()
-    data = l1()
-    rec = data.get("user_record")
-    if not isinstance(rec, dict):
-        rec = {}
-    if not _attendance_has_seven_activity(data, rec):
-        # 旧档曾用 seven_* 存月签，只投影跨月归一，不在查询入口写入月签。
-        rec = dict(rec)
-        settle_attendance_month({"user_record": rec})
+    with state._lock:
+        _settle_seven_login_now()
+        data = state.load()  # 不用 mtime 缓存读刚刚提交的收据。
+        rec = data.get("user_record")
+        if not isinstance(rec, dict):
+            rec = {}
+        if not _attendance_has_seven_activity(data, rec):
+            # 旧档曾用 seven_* 存月签，只投影跨月归一，不在查询入口写入月签。
+            rec = dict(rec)
+            settle_attendance_month({"user_record": rec})
     days = str(rec.get("seven_attendance_days") or "")
     return {"seven_attendance_info": [],
             "seven_attendance_days": days,
@@ -4142,9 +4205,11 @@ def index_update(uid, req):
 
 def _first_squad_roster(d):
     """仅在普通 1-1 已胜、1-2 尚未胜的教学阶段同步编队所需的真实库存。"""
-    wins = {str(r.get("mission_id")) for r in d.get("mission_with_user_info") or []
+    raw = d.get("mission_with_user_info")
+    rows = raw.values() if isinstance(raw, dict) else raw if isinstance(raw, list) else ()
+    wins = {str(r.get("mission_id")) for r in rows
             if isinstance(r, dict) and str(r.get("mission_id")) in ("5", "6")
-            and int(r.get("win_counter") or 0) > 0}
+            and _career_int(r.get("win_counter")) > 0}
     if wins != {"5"}:
         return {}
     return {"gf_guide_roster": d.get("gun_with_user_info") or [],
@@ -4205,7 +4270,7 @@ def home(uid, req):
     u = d.get("user_info")
     if not isinstance(u, dict):
         u = {}
-    return {
+    response = {
         "recover_mp": base_res[0], "recover_ammo": base_res[1],
         "recover_mre": base_res[2], "recover_part": base_res[3],
         "gem": int(u.get("gem", 0)),
@@ -4251,6 +4316,10 @@ def home(uid, req):
         "auto_mission_act_info": d.get("auto_mission_act_info", []),
         "push_message_list": [],
     }
+    from .shop import take_monthly_card2_delivery_now
+    for key, amount in take_monthly_card2_delivery_now().items():
+        response["recover_" + key] += amount
+    return response
 
 
 def _attendance_period(now=None):
@@ -4318,7 +4387,17 @@ def _grant_attendance(d, row):
     pid = _attendance_reward_int(row.get("prize_id"))
     if pid:
         source = _prize_all_row(pid)
-        if not source or "bp_pay" not in source or "item_ids" not in source:
+        if not isinstance(source, dict):
+            raise ValueError("incomplete attendance prize %d" % pid)
+        # 月签的整包奖励必须同时有协议付费点数和完整道具列。
+        # 通用奖包允许忽略坏列，但月签不能半发后消耗当日领取资格。
+        points = source.get("bp_pay")
+        items = source.get("item_ids")
+        if (not re.fullmatch(r"[1-9][0-9]{0,9}", str(points))
+                or int(points) > 2147483647 or not isinstance(items, str)
+                or not re.fullmatch(r"[1-9][0-9]{0,9}-[1-9][0-9]{0,9}"
+                                    r"(?:[,|][1-9][0-9]{0,9}-[1-9][0-9]{0,9})*", items)
+                or any(max(pair) > 2147483647 for pair in _item_chunks(items))):
             raise ValueError("incomplete attendance prize %d" % pid)
         got = _grant_prize(d, pid)
         if not got or any(isinstance(entry, dict) and "prize_missing" in entry for entry in got):
@@ -4408,9 +4487,9 @@ def _attendance_month(ts):
 
 
 def _attendance_has_seven_activity(d, rec):
-    # 仅字面活动起点或独立补给账是活动证据；旧月签锚点不是。
-    return (_attendance_safe_int(rec.get("seven_start_time"), 0) > 0
-            or isinstance(d.get("seven_login_supply"), dict))
+    from .common import _seven_activity
+    # 活动身份与补给结算共用服务器范围；旧月签锚点不是活动证据。
+    return _seven_activity(rec) is not None or isinstance(d.get("seven_login_supply"), dict)
 
 
 def _attendance_month_ctx(now=None):
@@ -4477,19 +4556,26 @@ def _attendance_month_update(rec, now=None):
         day_start, _date_no, month_start = _attendance_month_ctx(now)
     except (TypeError, ValueError, OverflowError):
         return None
-    period = _attendance_safe_int(rec.get("seven_period_start"), 0)
-    if period == month_start:
+    period = _attendance_stored_number(rec, "seven_period_start")
+    count, _, claimed, _ = _attendance_claim_evidence(rec, day_start)
+    if claimed >= month_start:
+        # 锚点也参与旧 C+1 的解释；不能写入新锚点而把已认可的 N 重解释为 N-1。
+        if (0 < period < month_start and count == 1
+                and _attendance_stored_number(rec, "attendance_claim_day") == claimed):
+            return month_start, False  # 首格不受 C+1 影响，替换已有旧锚点。
         return None
-    claim_day = _attendance_safe_int(rec.get("attendance_claim_day"), 0)
-    # 发奖只记录北京时间的日界。可信的当月领取日优先于残留月锚点。
-    if month_start <= claim_day <= day_start and (day_start - claim_day) % 86400 == 0:
-        return month_start, False
-    if 0 < period < month_start or 0 < claim_day < month_start:
-        # 旧月归属已确认：日进度碰巧已回到 1 也不能继续下发旧领取串。
-        return month_start, True
-    t1 = _attendance_safe_int(rec.get("attendance_type1_day"), 0)
-    if t1 > 1 and (period != 0 or claim_day < month_start):
-        # 客户端以 type1_day > row.day 判已签；上月的 32 不能留到次月。
+    if period == month_start:
+        return (month_start, True) if claimed else None
+    explicit = _attendance_stored_number(rec, "attendance_claim_day")
+    old_anchor = (0 < period < month_start and _bj_day_start(period) == period
+                  and _attendance_date(period).day == 1)
+    if old_anchor and month_start <= explicit <= day_start:
+        # 最早旧档只记领取日；仅当补回 C+1 锚点即能验证当月证据时旧值可迁移。
+        projected = dict(rec, seven_period_start=str(month_start))
+        if _attendance_claim_evidence(projected, day_start)[2] == explicit:
+            return month_start, False
+    if claimed or old_anchor or (0 < explicit < month_start and _bj_day_start(explicit) == explicit):
+        # 归属确属旧月才清除；没有时标的高游标本身不足以证明归属。
         return month_start, True
     return None
 
@@ -4538,46 +4624,51 @@ def settle_attendance_month_now():
                             "settleAttendanceMonth: 跨月签到进度归一")
 
 
-def _attendance_progress(rec, day_start, ym):
-    """返回本月已领数 N、下次可签时间 T 和今日是否可领。只读，异常时保留证据。"""
-    def number(key):
-        value = rec.get(key)
-        if value is None or value == "":
-            return 0
-        # 服务器时间不受客户端 Int32 限制；只对下发的时间做投影。
-        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
-            value = int(value)
-        return value if type(value) is int and 0 <= value <= 253402271999 else -1
+def _attendance_stored_number(rec, key):
+    value = rec.get(key)
+    if value is None or value == "":
+        return 0
+    # 服务器时间不受客户端 Int32 限制；只对下发的时间做投影。
+    from .common import _seven_uint
+    number = _seven_uint(value, high=253402271999)
+    return -1 if number is None else number
 
-    count = number("attendance_type1_day")
-    claimed = number("attendance_claim_day")
-    next_time = number("attendance_type1_time")
+
+def _attendance_claim_evidence(rec, day_start):
+    """登录迁移、投影和领取共用的 (N, T, 可信领取日, 领取月)。"""
+    count, claimed, next_time = (_attendance_stored_number(rec, key) for key in
+                                 ("attendance_type1_day", "attendance_claim_day", "attendance_type1_time"))
     marker = rec.get("attendance_claim_ym")
-    if count in (0, 1) and claimed == next_time == 0 and marker in (None, ""):
-        return 0, 0, True
-
     # 旧档 T 是次日零点。先减一天再判月份，否则上月最后一次领取会占用本月第一格。
     if claimed == 0 and next_time > 86400:
         claimed = next_time - 86400
-    blocked = max(0, count), max(0, next_time), False
+    blocked = max(0, count), max(0, next_time), 0, None
     if (count <= 0 or not 0 < claimed <= day_start or _bj_day_start(claimed) != claimed
             or next_time not in (0, claimed + 86400)):
         return blocked
     previous = _attendance_date(claimed)
     previous_ym = previous.strftime("%Y-%m")
     # 已验证的领取日 + 对应月首日锚点 + 未带新账月份，才识别为旧 C+1。
-    # 断签旧档的 C 可以小于日历日；不能要求 C+1 恰等于日历日+1。
     legacy_month_start = claimed - (previous.day - 1) * 86400
-    if (marker in (None, "") and number("seven_period_start") == legacy_month_start
+    if (marker in (None, "") and _attendance_stored_number(rec, "seven_period_start") == legacy_month_start
             and 2 <= count <= previous.day + 1):
         count -= 1
-    # 按领取月份验证 N，不能先按本月天数截断上月的 31，也不能清除不可信的旧月记录。
     if count > previous.day or marker not in (None, "", previous_ym):
         return blocked
-    next_time = claimed + 86400
-    if previous_ym != ym:
-        return 0, next_time, True
-    return count, next_time, claimed < day_start
+    return count, claimed + 86400, claimed, previous_ym
+
+
+def _attendance_progress(rec, day_start, ym):
+    """返回本月已领数 N、下次可签时间 T 和今日是否可领。只读，异常时保留证据。"""
+    count, next_time, claimed, previous_ym = _attendance_claim_evidence(rec, day_start)
+    if claimed:
+        return (count, next_time, claimed < day_start) if previous_ym == ym else (0, next_time, True)
+    if (count in (0, 1) and all(_attendance_stored_number(rec, key) == 0 for key in
+                                 ("attendance_claim_day", "attendance_type1_time"))
+            and _attendance_stored_number(rec, "attendance_type1_day") in (0, 1)
+            and rec.get("attendance_claim_ym") in (None, "")):
+        return 0, 0, True
+    return count, next_time, False
 
 
 def _attendance_display_day(count, days, next_time, end):
@@ -4599,15 +4690,33 @@ def prepare_attendance_login(text):
     day_start = _bj_day_start(state.now())
     first, last = _attendance_month(day_start)
     count, next_time, _ = _attendance_progress(rec, day_start, first.strftime("%Y-%m"))
-    cursor = _attendance_display_day(count, last.day, next_time, int(last.timestamp()))
-    for key, value in (("attendance_type1_day", cursor), ("attendance_type1_time", next_time)):
-        value = _attendance_wire_time(value) if key == "attendance_type1_time" else value
+    cursor, wire_time = _attendance_wire_progress(count, last.day, next_time, int(last.timestamp()))
+    # 506 登录仍以 Int32 读取已经下线的 type2 时间，不能透传服务端原值。
+    type2 = rec.get("attendance_type2_time")
+    try:
+        type2_time = _attendance_wire_time(int(type2))
+    except (TypeError, ValueError, OverflowError):
+        type2_time = 0
+    from .common import _seven_uint
+    # 分别校验两个键：禁用/不完整的活动也不能透传坏类型。只保留旧档的数字字符串形态。
+    for key, high in (("seven_type", 2147483647), ("seven_start_time", 253402271999)):
+        raw = rec.get(key)
+        value = _attendance_wire_time(_seven_uint(raw, high=high) or 0)
+        rec[key] = str(value) if isinstance(raw, str) and _seven_uint(raw, high=high) is not None else value
+    for key, value in (("attendance_type1_day", cursor), ("attendance_type1_time", wire_time),
+                       ("attendance_type2_time", type2_time)):
         rec[key] = value if type(rec.get(key)) is int else str(value)
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def _attendance_wire_time(value):
     return min(max(0, value), (1 << 31) - 1)
+
+
+def _attendance_wire_progress(count, days, next_time, end):
+    # 旧端用实际收到的 T 判断跨月。截断后条件不成立时用 D+1 表示全勾。
+    wire_time = _attendance_wire_time(next_time)
+    return _attendance_display_day(count, days, wire_time, end), wire_time
 
 
 @handler("Index/attendance")
@@ -4621,6 +4730,7 @@ def attendance(uid, req):
     Data::NeedsAttendance 用它判"当天是否还需要弹签到窗"，所以当天只弹一次。
     活动签到（type2）按用户要求下线，回空列表。"""
     from .battle_settle import _settle_seven_login_now
+    from .common import _seven_activity
 
     class _Unchanged(Exception):
         pass
@@ -4647,8 +4757,8 @@ def attendance(uid, req):
                        attendance_claim_ym=ym, attendance_type1_time=str(next_time),
                        attendance_type2_time=str(next_time))
             d["user_record"] = rec
-        cursor = _attendance_display_day(count, len(rows), next_time, int(last.timestamp()))
-        snap = (signed, cursor, _attendance_wire_time(next_time), rows, dict(rec), has_seven)
+        cursor, wire_time = _attendance_wire_progress(count, len(rows), next_time, int(last.timestamp()))
+        snap = (signed, cursor, wire_time, rows, dict(rec), has_seven)
         if not signed:
             raise _Unchanged(snap)  # 无领取，不触发 state.mutate 的无条件保存。
         return snap
@@ -4668,9 +4778,11 @@ def attendance(uid, req):
     if signed:
         state.log_note("Index/attendance granted day=%d" % signed)
     seven_type = _attendance_whitelist_int(rec_now.get("seven_type"), 3)
-    seven_start_time = _attendance_whitelist_int(
-        rec_now.get("seven_start_time" if has_seven else "seven_period_start"),
-        _attendance_whitelist_int(rec_now.get("seven_start_time"), 1641484800))
+    activity = _seven_activity(rec_now)
+    seven_start_time = (_attendance_wire_time(activity[1]) if activity else
+                        _attendance_whitelist_int(
+                            rec_now.get("seven_start_time" if has_seven else "seven_period_start"),
+                            _attendance_whitelist_int(rec_now.get("seven_start_time"), 1641484800)))
     seven_attendance_days = str(rec_now.get("seven_attendance_days") or "")
     seven_spend_point, spend_point_bad = _attendance_spend_point(rec_now)
     if spend_point_bad:
@@ -4733,10 +4845,17 @@ def fetter_org_info(uid, req):
 
 def prepare_battlepass_login(text):
     """只改登录副本。506 先后从背包和协议读同一物品，均需当期总值。"""
+    from .shop import _BP_CLOSED_PT, _BP_OPENING, _BP_TEMP_BASE, _BP_SELECTED_LIVE, _MONTHCARD_HELD
+
     d = json.loads(text)
-    # Index/index 最后一个登录响应钩子。仅移除 L1 副本中的服务端生涯账。
+    # Index/index 最后一个登录响应钩子。只从响应副本移除内部账。
     d.pop("_career_quests", None)
+    d.pop("_main_quest_mail_paid", None)
+    d.pop("_mail_attachment_pending", None)
     view = d["battlepass_pt_item"] = _bp_pt_view(d)
+    for key in (_BP_TEMP_BASE, _BP_CLOSED_PT, _BP_OPENING, _BP_SELECTED_LIVE, _MONTHCARD_HELD,
+                'battle_defeat_pending', '_battle_terminal_loss', '_bp_wallet_revision'):
+        d.pop(key, None)
     amount = view["10606"]
     items = d.get("item_with_user_info")
     if isinstance(items, list):

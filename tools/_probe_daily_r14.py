@@ -1,24 +1,18 @@
-"""本地探针：用确定性会话 sign 向本机服务端发灰度业务请求并解码响应。
-
-目标固定为 127.0.0.1:80（本机本地移植），不接受 host 参数；
-路径限定在白名单端点内，避免任意目标。
-用法：
-  python -I tools/_probe_daily_r14.py test/dailyMapRouteList '{}'
+"""R14 在线诊断：仅用于设备内服务端经 adb forward 映射的回环端口。
+禁止对宿主服务端使用；没有默认目标。
+用法：python -B -X utf8 -I tools/_probe_daily_r14.py --live HOST:PORT <path> [body]
 """
 import http.client
-import json
 import sys
 import urllib.parse
+from pathlib import Path
 
-sys.path.insert(0, r"D:\claude\gf\gfserver\server")
-import gfserver  # noqa: E402  （uid/openid/sign 的唯一事实源）
-import gfcrypto  # noqa: E402
+ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+from test_live_probe import parse_live_probe
 
-HOST = "127.0.0.1"
-PORT = 80
-UID = gfserver.account_uid()          # 跟随当前存档 uid
-OPENID = "loc_openid_" + UID
-SIGN = gfserver.sign_for(OPENID)
 ALLOWED = {
     "test/dailyMapRouteList",
     "Daily/index",
@@ -27,15 +21,19 @@ ALLOWED = {
 
 
 def main():
-    path = sys.argv[1]
-    if path not in ALLOWED:
-        raise SystemExit("path not allowed: %r" % path)
-    body = sys.argv[2] if len(sys.argv) > 2 else "{}"
-    enc = gfcrypto.encode_bytes(body.encode("utf-8"), SIGN)
+    root = require_isolated_root(ROOT)
+    host, port, path, body = parse_live_probe(sys.argv[1:], ALLOWED)
+    enter_copy(root)
+    import gfserver
+    import gfcrypto
+
+    uid = gfserver.account_uid()
+    sign = gfserver.sign_for("loc_openid_" + uid)
+    enc = gfcrypto.encode_bytes(body.encode("utf-8"), sign)
     data = urllib.parse.urlencode({
-        "uid": UID, "outdatacode": enc, "req_id": "179300000000099",
+        "uid": uid, "outdatacode": enc, "req_id": "179300000000099",
     })
-    conn = http.client.HTTPConnection(HOST, PORT, timeout=30)
+    conn = http.client.HTTPConnection(host, port, timeout=30)
     conn.request("POST", "/index.php/1000" + path, body=data,
                  headers={"Content-Type": "application/x-www-form-urlencoded"})
     resp = conn.getresponse()
@@ -44,7 +42,7 @@ def main():
     text = raw.decode("utf-8", "replace")
     if text.startswith("#"):
         text = text[1:]
-    plain = gfcrypto.decode(text, SIGN)
+    plain = gfcrypto.decode(text, sign)
     print(plain.decode("utf-8", "replace")[:4000])
 
 

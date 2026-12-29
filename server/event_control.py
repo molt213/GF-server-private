@@ -4,8 +4,8 @@ Manages:
   1. STC-backed events (5074 mission_event, 5233 normal_activity,
      5123 event_prize_level, 5043 theater_event, 5187 battlepass_reward,
      and catchdata.dat: carnival_info, bingo_info, game_config_info).
-     Preserves an untouched backup at data/cdn/stc_package.orig.zip and
-     bumps data/cdn/stc_version.json whenever stc_package.zip changes.
+     Reads the immutable STC baseline and publishes activity generations under
+     data/.event-stc; the APK/legacy ZIP, version and configuration are not rewritten.
   2. Runtime-only overlays (Index/index event_info buffs, returnback,
      first-mission unlock stubs) without mutating l1.json on disk.
 """
@@ -14,14 +14,16 @@ import gzip
 import hashlib
 import json
 import os
-import shutil
 import struct
 import threading
 import time
 import zipfile
+from contextlib import contextmanager
 from functools import lru_cache
+from pathlib import Path
 
 import state as _player_state
+from event_stc_store import Store, VERSION
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
@@ -34,7 +36,6 @@ STC_ORIG_ZIP = os.path.join(CDN_DIR, "stc_package.orig.zip")
 STC_VERSION_FILE = os.path.join(CDN_DIR, "stc_version.json")
 STC_ORIG_VERSION_FILE = os.path.join(CDN_DIR, "stc_version.orig.json")
 
-DEFAULT_DATA_VERSION = "b2e71f94c05d8a3f6d9c4a8e1f7b3d50"
 CATCHDATA_KEY = b"c88d016d261eb80ce4d6e41a510d4048"
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
@@ -97,21 +98,20 @@ def mission_campaigns():
     groups = {k: dict(a, entries=[a["first_mission"]])
               for k, a in catalog()["campaigns"].items()}
     members = {c: k for k, a in groups.items() for c in a["campaigns"]}
-    path = STC_ORIG_ZIP if os.path.isfile(STC_ORIG_ZIP) else STC_ZIP
-    if os.path.isfile(path):
-        with zipfile.ZipFile(path) as archive:
-            rows = decode_stc(archive.read("5074.stc"))[2]
-        for row in rows:
-            camps = [int(c) for c in _stc_str(row[2]).split(",") if c]
-            entries = [int(m) for m in _stc_str(row[7]).split(",") if m]
-            if not camps or not entries:
-                continue
-            key = members.get(camps[0])
-            if key is None and row[1] == 2 and all(c < 0 for c in camps):
-                groups[camps[0]] = dict(campaigns=camps, entries=entries, orig_type=2)
-            elif key is not None and entries[0] == groups[key]["first_mission"]:
-                # 同一目录组的次级战役仍需 5016 钥匙（如 -79 下的 -40405）。
-                groups[key]["entries"] = entries
+    _, path = _baseline()
+    with zipfile.ZipFile(path) as archive:
+        rows = decode_stc(archive.read("5074.stc"))[2]
+    for row in rows:
+        camps = [int(c) for c in _stc_str(row[2]).split(",") if c]
+        entries = [int(m) for m in _stc_str(row[7]).split(",") if m]
+        if not camps or not entries:
+            continue
+        key = members.get(camps[0])
+        if key is None and row[1] == 2 and all(c < 0 for c in camps):
+            groups[camps[0]] = dict(campaigns=camps, entries=entries, orig_type=2)
+        elif key is not None and entries[0] == groups[key]["first_mission"]:
+            # 同一目录组的次级战役仍需 5016 钥匙（如 -79 下的 -40405）。
+            groups[key]["entries"] = entries
     return groups
 
 
@@ -255,6 +255,14 @@ def validate_state(raw):
 
 
 def load_state():
+    with _lock:
+        active = Store(DATA_DIR).resolve()
+        if active is not None:
+            return active[0]["state"]
+        return _legacy_generation()[0]
+
+
+def _load_legacy_state():
     global _state_cache
     with _lock:
         try:
@@ -411,18 +419,120 @@ def _active_window(now=None):
     return _bj_str(ts - 86400), _bj_str(ts + 30 * 86400), _bj_str(ts + 37 * 86400)
 
 
-def _ensure_orig_stc():
-    if os.path.isfile(STC_ORIG_ZIP) and os.path.getsize(STC_ORIG_ZIP) > 0:
-        return
-    if not os.path.isfile(STC_ZIP):
-        raise FileNotFoundError("stc_package.zip not found: %s" % STC_ZIP)
-    tmp = STC_ORIG_ZIP + ".tmp"
-    shutil.copyfile(STC_ZIP, tmp)
-    os.replace(tmp, STC_ORIG_ZIP)
-    if os.path.isfile(STC_VERSION_FILE) and not os.path.isfile(STC_ORIG_VERSION_FILE):
-        vtmp = STC_ORIG_VERSION_FILE + ".tmp"
-        shutil.copyfile(STC_VERSION_FILE, vtmp)
-        os.replace(vtmp, STC_ORIG_VERSION_FILE)
+LEGACY_NOTICE = "旧活动配置已保留，当前使用基线，需确认后重新应用。"
+
+
+def _stamp(path):
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _baseline_version(zip_path, version_path, zip_stamp, version_stamp):
+    """Static release pairs use updated_at. A generated record has no state seal."""
+    try:
+        version = json.loads(version_path.read_bytes())
+        key = version["data_version"]
+        if ("updated" in version or not version.get("updated_at") or
+                not isinstance(key, str) or not VERSION.fullmatch(key) or
+                version.get("zip_size", zip_stamp[2]) != zip_stamp[2]):
+            return None
+        sha = hashlib.sha256()
+        # Historical static releases also used MD5 as a protocol cache token.
+        legacy = hashlib.md5(usedforsecurity=False)
+        with zip_path.open("rb") as f:
+            for block in iter(lambda: f.read(262144), b""):
+                sha.update(block)
+                legacy.update(block)
+        if key in (sha.hexdigest()[:32], legacy.hexdigest()):
+            if _stamp(zip_path) == zip_stamp and _stamp(version_path) == version_stamp:
+                return key
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _baseline():
+    # Prefer Android's verified immutable APK baseline when available. The
+    # canonical host files are also valid if they prove to be a static pair.
+    for zip_file, version_file in ((STC_ORIG_ZIP, STC_ORIG_VERSION_FILE), (STC_ZIP, STC_VERSION_FILE)):
+        path, version_path = Path(zip_file), Path(version_file)
+        try:
+            key = _baseline_version(path, version_path, _stamp(path), _stamp(version_path))
+        except FileNotFoundError:
+            continue
+        if key is not None:
+            return key, path
+    raise OSError("未发现可校验的 STC 基线；旧活动文件未改动")
+
+
+def _legacy_generation():
+    version, path = _baseline()
+    return default_state(), version, path
+
+
+def _legacy_notice():
+    if os.path.lexists(STATE_FILE):
+        return LEGACY_NOTICE
+    if not (os.path.lexists(STC_ZIP) or os.path.lexists(STC_VERSION_FILE)):
+        return None
+    path, version_path = Path(STC_ZIP), Path(STC_VERSION_FILE)
+    try:
+        if _baseline_version(path, version_path, _stamp(path), _stamp(version_path)):
+            return None
+    except FileNotFoundError:
+        pass
+    return LEGACY_NOTICE
+
+
+def generation_state():
+    """Read admin settings, version and any migration notice in one snapshot."""
+    with _lock:
+        active = Store(DATA_DIR).resolve()
+        if active is not None:
+            record, _ = active
+            return record["state"], record["version"], None
+        settings, version, _ = _legacy_generation()
+        return settings, version, _legacy_notice()
+
+
+def data_version():
+    with _lock:
+        active = Store(DATA_DIR).resolve()
+        return active[0]["version"] if active is not None else _baseline()[0]
+
+
+def legacy_draft():
+    """Uncommitted legacy settings are offered only as a draft for explicit Apply."""
+    with _lock:
+        if Store(DATA_DIR).resolve() is None and _legacy_notice():
+            return _load_legacy_state()
+    return None
+
+
+@contextmanager
+def open_stc_zip(version=None):
+    """Pin the exact generation while opening; immutable bytes may stream unlocked."""
+    with _lock:
+        store = Store(DATA_DIR)
+        active = store.resolve(version)
+        if active is not None:
+            record, path = active
+            key = record["version"]
+        elif version is None or not store.head.exists():
+            _, key, path = _legacy_generation()
+            if version is not None and key != version:
+                raise FileNotFoundError("unknown STC version")
+        else:
+            raise FileNotFoundError("unknown STC version")
+        stream = path.open("rb")
+        try:
+            identity = os.fstat(stream.fileno())
+        except BaseException:
+            stream.close()
+            raise
+    with stream:
+        yield key, stream, identity
 
 
 def _patch_5074_5233(st, blob5074, blob5233, start_s, end_s):
@@ -714,23 +824,15 @@ def _patch_5180(blob, prize_blob, now=None):
     return encode_stc(tid, types, rows) if changed else None
 
 
-def _write_stc_version(ver):
-    tmp = STC_VERSION_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"data_version": ver, "updated": int(time.time())}, f)
-    os.replace(tmp, STC_VERSION_FILE)
-
-
-def rebuild_stc(st, now=None):
-    """Rebuild data/cdn/stc_package.zip from stc_package.orig.zip and bump version.
+def _build_stc(st, source, target, now=None):
+    """Build a staged STC; the generation store alone can publish it.
 
     5180 到期清理每次重建都执行，不随活动开关变化。
     """
     with _lock:
-        _ensure_orig_stc()
         start_s, end_s, close_s = _active_window(now)
         replacements = {}
-        with zipfile.ZipFile(STC_ORIG_ZIP, "r") as zin:
+        with zipfile.ZipFile(source, "r") as zin:
             b80 = _patch_5180(zin.read("5180.stc"), zin.read("5079.stc"), now)
             if b80 is not None:
                 replacements["5180.stc"] = b80
@@ -760,42 +862,49 @@ def rebuild_stc(st, now=None):
             if bcd is not None:
                 replacements["catchdata.dat"] = bcd
 
-            tmp = STC_ZIP + ".tmp"
-            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED,
+            with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=1) as zout:
                 for info in zin.infolist():
                     if info.filename in replacements:
                         zout.writestr(info.filename, replacements[info.filename])
                     else:
                         zout.writestr(info, zin.read(info.filename))
-            os.replace(tmp, STC_ZIP)
 
-        h = hashlib.md5()
-        with open(STC_ZIP, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                h.update(chunk)
-        ver = h.hexdigest()
-        _write_stc_version(ver)
-        return ver
+
+def rebuild_stc(st, now=None):
+    return save_state(st, now=now, force=True)["data_version"]
 
 
 def save_state(raw, rebuild=True, now=None, force=False):
-    """Validate, atomically save events_state.json, and rebuild STC if needed."""
-    global _state_cache
+    """Build without touching live files; publish settings and ZIP in one commit."""
     with _lock:
-        old = load_state()
         new = validate_state(raw)
-        stc_changed = (_stc_signature(old) != _stc_signature(new))
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(new, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_FILE)
-        _state_cache = (os.path.getmtime(STATE_FILE), new)
-        ver = None
-        if rebuild and (force or stc_changed or (not is_stc_default(new) and not os.path.isfile(STC_ORIG_ZIP))):
-            ver = rebuild_stc(new, now=now)
-        return {"state": new, "stc_rebuilt": ver is not None, "data_version": ver}
+        store = Store(DATA_DIR)
+        active = store.resolve()
+        if active is None:
+            old, key, source = _legacy_generation()
+            previous = None
+        else:
+            previous, source = active
+            old, key = previous["state"], previous["version"]
+        stc_changed = _stc_signature(old) != _stc_signature(new)
+        if stc_changed and not rebuild:
+            raise ValueError("STC-backed settings cannot change without rebuilding the ZIP")
+        built = rebuild and (force or stc_changed)
+        if built:
+            _, baseline = _baseline()
+            stage = store.start()
+            _build_stc(new, baseline, stage, now)
+            # A first commit preserves the baseline as its explicit predecessor.
+            # Keep the legacy notice until the user's requested generation commits.
+            if previous is None:
+                previous = store.snapshot(source, old, version=key)
+            record = store.commit(stage, new, previous=previous)
+        else:
+            if previous is None:
+                previous = store.snapshot(source, old, version=key)
+            record = store.commit(source, new, version=key, previous=previous)
+        return {"state": new, "stc_rebuilt": built, "data_version": record["version"] if built else None}
 
 
 def reset_all(rebuild=True):
@@ -1029,9 +1138,30 @@ def patch_l1_for_response(l1_text, now=None):
     # 1. Buffs overlay on event_info
     if has_buffs or shop_rows:
         ev = d.get("event_info")
-        if not isinstance(ev, dict):
+        if isinstance(ev, list):
+            # 旧档按活动行列表保存；登录覆盖层按活动 ID 合并，而非清空旧行。
+            rows, ev = ev, {}
+            deferred = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("id") or "")
+                if key and key not in ev:
+                    ev[key] = row
+                else:
+                    deferred.append(row)
+            # Non-unique IDs cannot all be dictionary keys. Keep those rows
+            # intact under unused container keys (the protocol ID stays intact).
+            extra = 1
+            for row in deferred:
+                while str(extra) in ev:
+                    extra += 1
+                ev[str(extra)] = row
+        elif not isinstance(ev, dict):
             ev = {}
-            d["event_info"] = ev
+        d["event_info"] = ev
+        used_ids = set(ev) | {str(row.get("id")) for row in ev.values()
+                              if isinstance(row, dict)}
     if has_buffs:
         cat_buffs = catalog()["buffs"]
         synth_id = 990001
@@ -1053,8 +1183,11 @@ def patch_l1_for_response(l1_text, now=None):
                     if cond:
                         row["condition"] = cond
                 else:
+                    while str(synth_id) in used_ids:
+                        synth_id += 1
                     sid = str(synth_id)
                     synth_id += 1
+                    used_ids.add(sid)
                     ev[sid] = {
                         "id": sid,
                         "code": code,
@@ -1078,10 +1211,11 @@ def patch_l1_for_response(l1_text, now=None):
                 row["start_time"] = win_start
                 row["end_time"] = win_end
             else:
-                while str(dg_seq) in ev:
+                while str(dg_seq) in used_ids:
                     dg_seq += 1
                 sid = str(dg_seq)
                 dg_seq += 1
+                used_ids.add(sid)
                 ev[sid] = {
                     "id": sid,
                     "code": "dailyGiftbag",

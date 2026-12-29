@@ -23,8 +23,7 @@
 或标记与源上卷集不一致都不算已装，接着完成/重拉，避免把解压到一半的设备误判
 成已装而永久缺文件。v0.2.0 及更早（无标记）按 android3060 第一层 *.ab 数量判定。
 force_base 强制重新下载基础卷。
-增量包本身若已就位（EXTRA_PACKS 的 need 判据全部满足），也不重复下载，
-直接返回「基础资源与增量资源包均已就位，无需下载」。
+增量包按清单文件名与摘要记录完整落地；旧版图标判据只用于兼容无记录的 190307 旧包。
 
 增量包是外置下载内容（新增资源包一律不进服务端 APK），解压到服务端根目录时
 必须走 extra_member_allowed() 白名单：只允许 data/cdn/、data/theme_icons/ 与
@@ -44,12 +43,9 @@ tarfile.extract（该接口在旧版本有路径穿越问题）。
   * SHA256SUMS.txt 来自远端、属于不可信输入，其中的文件名只允许纯文件名；
     归档成员同样只允许落在目标目录内部。
 
-两条例外，都不削弱防 SSRF 的意图：
-  * host 直接写 IP 字面量时照原规则判定 —— 手写内网地址没有借口；
-  * host 是域名、解析结果落在**代理 fake-ip 池**时放行。那是代理软件 TUN 模式
-    接管 DNS 的标记（真连接由 VPN 层按 SNI 还原），本地根本看不到真实地址；
-    死守本地解析只会在开着代理的用户身上误杀（`github.com -> 198.18.3.226`）。
-    该段没有任何真实主机，未装代理时不可路由，不构成 SSRF 通路。
+直连和 HTTP 代理均使用已校验的数字地址（代理用 CONNECT），不把域名交给
+代理重新解析；TLS/SNI 和 HTTP Host 仍使用源主机名。包括 fake-ip 在内的
+非公网解析结果一律拒绝。--allow-local 只允许受控首跳直连本机回环。
 
 用法：
     python -I tools/fetch_resources.py \\
@@ -66,14 +62,18 @@ tarfile.extract（该接口在旧版本有路径穿越问题）。
 
 import argparse
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
+import stat
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -86,6 +86,15 @@ DEFAULT_PREFIX = "res-android3060-part-"
 # 190307 增量覆盖包（443 张图片、4 份目录 JSON、15 个 AB、190307 清单）：
 # 归档成员以 data/ 开头，解压到服务端根目录（dest = <root>/data/cdn/android3060）。
 EXTRA_PREFIX = "res-android3060-extra-"
+_LEGACY_EXTRA = EXTRA_PREFIX + "190307.tar"
+_LEGACY_EXTRA_SHA256 = "2b7ec1cf67a8d248d7a599b98e1e7e20f416ea23a6bba15167aa037276edb5e1"
+_EXTRA_STATE = ".gf-extra-state"
+_EXTRA_STATE_LIMIT = 1 << 20
+_EXTRA_SHA = re.compile(r"[0-9a-f]{64}")
+_PAIR_PATHS = (
+    "data/cdn/ResConfigLocal",
+    "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
+)
 PROGRESS_NAME = "progress.json"
 
 # 代理留空时的自动探测候选（只认 HTTP 代理；SOCKS 端口在候选里但验证不过即跳过）。
@@ -118,19 +127,9 @@ _EXTRA_JSON_ALLOW = frozenset((
 _EXTRA_DENY_SUFFIX = (".py", ".pyc", ".pyo", ".so", ".dex", ".jar", ".apk",
                       ".sh", ".php", ".jsp")
 
-# 代理软件 TUN 模式下的 fake-ip 池：域名被回一个假地址，真实连接由 VPN 层
-# 按 TLS SNI 还原。Clash / mihomo 默认 198.18.0.1/16 + fdfe:dcba:9876::/126，
-# Surge 用 198.18.0.0/15，这里取并集。这段地址在本机没有真实主机
-# （没装代理时直接不可路由），所以放行它不构成 SSRF 通路。
-FAKE_IP_NETS = (
-    ipaddress.ip_network("198.18.0.0/15"),
-    ipaddress.ip_network("fdfe:dcba:9876::/48"),
-)
-
-# 显式列出不该访问的网段。不用 ip.is_private / is_loopback 那一组属性：
-# 它们的语义随 Python 版本漂移（3.11 把 100.64.0.0/10 算 private，3.13 起
-# 改成 False），而手机里嵌的是 3.11、宿主是 3.14 —— 同一份安全判定不能
-# 在两端给出不同答案。表按 IANA special-purpose registry 列。
+# 显式列出不该访问的地址段，避免 Android Python 3.11 与宿主版本
+# 对特殊用途地址的属性语义不同。IPv6 还须在公网单播地址块内。
+PUBLIC_IPV6 = ipaddress.ip_network("2000::/3")
 BLOCKED_NETS = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -140,27 +139,24 @@ BLOCKED_NETS = (
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.0.0.0/24"),
     ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.88.99.0/24"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("198.51.100.0/24"),
     ipaddress.ip_network("203.0.113.0/24"),
     ipaddress.ip_network("224.0.0.0/4"),
     ipaddress.ip_network("240.0.0.0/4"),
-    ipaddress.ip_network("::/128"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("::ffff:0:0/96"),
-    ipaddress.ip_network("64:ff9b::/96"),
-    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("2001::/23"),
     ipaddress.ip_network("2001:db8::/32"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-    ipaddress.ip_network("ff00::/8"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("3fff::/20"),
 )
 
 
 def is_public(ip):
-    """能不能当公网目标。fake-ip 不在此列（调用方先一步特判放行）。"""
-    return not any(ip in net for net in BLOCKED_NETS)
+    """能不能当公网目标；不接受特殊用途地址或 IPv6 转换前缀。"""
+    return ((ip.version == 4 or ip in PUBLIC_IPV6)
+            and not any(ip in net for net in BLOCKED_NETS))
 
 # 网络被掐断时 SSL read 不一定报错（表现为永久阻塞），所以每卷都带断点续传，
 # 单卷最多重试 RETRIES 轮；READ_TIMEOUT 是单次 socket 读的静默上限。
@@ -312,75 +308,58 @@ def fetch_text_retry(url, allow_local, proxy=None, log=print,
 # ---------------------------------------------------------------- URL 安全校验
 
 def validate_url(url, allow_local=False, via_proxy=False):
-    """只放行公网 http(s)。不合规抛 ValueError。
-
-    via_proxy 为真表示这次请求走显式 HTTP 代理，目标域名由代理端解析，
-    本地 DNS 结果说明不了任何事，所以跳过本地判定（写死的 IP 字面量照旧拦）。
-    """
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except ValueError as exc:
-        raise ValueError("源地址格式不合法，请检查 URL 是否有多余括号或空格") from exc
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("只允许 http/https，收到：%s" % url)
-    host = parsed.hostname
-    if not host:
-        raise ValueError("URL 没有主机名：%s" % url)
-    if allow_local and host in ("127.0.0.1", "localhost", "::1"):
-        return url
-
-    literal = _as_ip(host)
-    if literal is not None:
-        _reject_private(literal, host, text=host, literal=True)
-        return url
-    if via_proxy:
-        return url
-
-    infos = socket.getaddrinfo(host, None)
-    parsed_addrs = []
-    for info in infos:
-        addr = info[4][0]
-        ip = _as_ip(addr)
-        if ip is None:
-            continue
-        if is_fake_ip(ip):
-            # 出现 fake-ip 就说明本地 DNS 被代理接管了，同一次解析的其余
-            # 结果同样不可信；真假交给代理端判断。
-            return url
-        parsed_addrs.append((ip, addr))
-    for ip, addr in parsed_addrs:
-        _reject_private(ip, host, text="%s -> %s" % (host, addr))
+    """校验 http(s) 目标；代理模式也必须验证本地解析结果。"""
+    _resolve_target(url, allow_local and not via_proxy)
     return url
 
 
 def _as_ip(text):
     try:
-        return ipaddress.ip_address(text.split("%")[0])
+        return ipaddress.ip_address(text) if "%" not in text else None
     except ValueError:
         return None
 
 
-def _reject_private(ip, host, text=None, literal=False):
-    if is_public(ip):
-        return
-    detail = text or "%s -> %s" % (host, ip)
-    if literal and is_fake_ip(ip):
-        raise ValueError(
-            "拒绝环回/私有/保留地址：%s\n"
-            "  这是代理软件（Clash / Surge / 加速器）的 fake-ip 段，"
-            "不能直接当服务器地址用。\n"
-            "  请把源地址写成域名（如 https://github.com/...），"
-            "让代理自己还原真实地址。" % detail)
-    raise ValueError(
-        "拒绝环回/私有/保留地址：%s\n"
-        "  如果你开着代理 / 加速器，是它的 fake-ip 把域名指到了假地址。\n"
-        "  两个办法：把代理地址填进长按菜单的「代理」一项；"
-        "或者在代理里把 %s 设为真实解析（fake-ip-filter）。" % (detail, host))
-
-
-def is_fake_ip(ip):
-    """是不是代理软件 TUN 模式的 fake-ip 应答地址。"""
-    return any(ip in net for net in FAKE_IP_NETS)
+def _resolve_target(url, allow_local=False):
+    """返回 (主机名, 端口, 校验后的数字地址)，供本跳实际连接使用。"""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError as exc:
+        raise ValueError("源地址格式不合法，请检查 URL 是否有多余括号或空格") from exc
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("只允许 http/https 下载地址")
+    if not host or parsed.username is not None or port == 0:
+        raise ValueError("源地址主机名、端口或用户信息不合法")
+    port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+    literal = _as_ip(host)
+    if allow_local and host in ("127.0.0.1", "localhost", "::1"):
+        # localhost 不走 DNS；受控例外绝不能连接第三方返回的地址。
+        return host, port, (literal or ipaddress.ip_address("127.0.0.1"),)
+    if literal is not None:
+        ips = (literal,)
+    else:
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise ValueError("源地址主机名不合法") from exc
+        name = host.removesuffix(".")
+        if name == "localhost" or name.endswith(".localhost"):
+            raise ValueError("拒绝 localhost 下载地址")
+        if not re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", name):
+            raise ValueError("源地址主机名不合法")
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError("源主机无法解析，请检查网络或 DNS") from exc
+        ips = tuple(dict.fromkeys(_as_ip(info[4][0]) for info in infos))
+        if not ips or None in ips:
+            raise ValueError("源主机无法解析到可验证地址")
+    for ip in ips:
+        if not is_public(ip):
+            raise ValueError("拒绝环回/私有/保留地址：%s -> %s。"
+                             "若使用 fake-ip，请配置该域名采用真实 DNS 解析。" % (host, ip))
+    return host, port, ips
 
 
 def normalize_proxy(proxy):
@@ -409,100 +388,52 @@ def normalize_proxy(proxy):
         raise ValueError("代理端口需为 1-65535 的整数，请检查代理地址") from exc
     if not host or not port:
         raise ValueError("代理需要 host:port，收到：%s" % proxy)
-    return "http://%s:%d" % (host, port)
+    return "http://%s:%d" % (_bracket_host(host), port)
 
 
-# ---------------------------------------------------------------- 自动探测本地 HTTP 代理
-#
-# 服务端里的 urllib 显式走 ProxyHandler，不读系统代理。手机开了系统 VPN
-# （tun 模式）直连即可生效；其余情况（Clash 等本地 HTTP 端口，或 MuMu 连宿主机
-# 10.0.2.2）需要探测本机/宿主机上常见的 HTTP 代理端口。只支持 http 代理；
-# 探测只连本地候选端口，不改变 validate_url / allow_local 的目标安全检查。
+def _bracket_host(host):
+    return "[%s]" % host if ":" in host else host
 
-def _proxy_target(test_url):
-    """解析 test_url，返回 (scheme, host, port)；不合法返回 None。"""
-    text = "" if test_url is None else str(test_url)
-    if not text or "\r" in text or "\n" in text:
-        return None
+
+# ---------------------------------------------------------------- 公网目标传输与代理探测
+
+def _open_proxy_tunnel(proxy_peer, ip, port, timeout):
+    # CONNECT 的请求行和 Host 均为数字地址。仅传原始域名再本地预查，
+    # 不能约束代理的 DNS；absolute-form GET 的 Host 也可能被代理用于选路。
+    sock = socket.create_connection(proxy_peer, timeout)
     try:
-        parsed = urllib.parse.urlparse(text)
-        scheme = (parsed.scheme or "").lower()
-        host = parsed.hostname
-        if scheme not in ("http", "https") or not host:
-            return None
-        port = parsed.port or (443 if scheme == "https" else 80)
-    except ValueError:
-        return None
-    if not port or not (0 < int(port) <= 65535):
-        return None
-    return scheme, host, int(port)
+        authority = "%s:%d" % (_bracket_host(str(ip)), port)
+        sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n"
+                      % (authority, authority)).encode("ascii"))
+        with http.client.HTTPResponse(sock, method="CONNECT") as response:
+            response.begin()
+            if response.status != 200:
+                raise OSError("HTTP 代理拒绝公网 IP CONNECT（%d）" % response.status)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
 
 
-def _proxy_status_line(sock, limit=1024):
-    """从已连接的 socket 读响应第一行（最多 limit 字节）。"""
-    data = b""
-    while b"\n" not in data and len(data) < limit:
-        chunk = sock.recv(256)
-        if not chunk:
-            break
-        data += chunk
-    if b"\n" in data:
-        data = data.split(b"\n", 1)[0]
-    return data.decode("latin-1", "replace").strip()
+def _probe_proxy(host, port, target, timeout):
+    try:
+        _, target_port, ips = target
+        port = int(port)
+        if not 0 < port <= 65535:
+            return False
+        _connect_target(ips, target_port, (str(host), port), timeout).close()
+        return True
+    except Exception:  # noqa: BLE001 - 探测失败一律按不可用处理
+        return False
 
 
 def probe_http_proxy(host, port, test_url, timeout=0.8):
-    """探测 host:port 是否是能转发的本地 HTTP 代理。
-
-    https 目标发 CONNECT 并只接受 200；http 目标发 absolute-form GET，收到任意
-    合法 HTTP 状态行即可（目标是否 404 不重要，代理能回应就说明通道可用）。
-    任何异常（连接失败/超时/非 HTTP 响应）都返回 False；不抛出。
-    """
-    sock = None
+    """仅探测能否 CONNECT 至已验证的公网 IP；不发送业务请求。"""
     try:
-        port = int(port)
-        if not (0 < port <= 65535):
-            return False
-        target = _proxy_target(test_url)
-        if target is None:
-            return False
-        scheme, target_host, target_port = target
-        sock = socket.create_connection((str(host), port), timeout=timeout)
-        sock.settimeout(timeout)
-        host_display = target_host
-        if ":" in host_display and not host_display.startswith("["):
-            host_display = "[%s]" % host_display
-        if scheme == "https":
-            authority = "%s:%d" % (host_display, target_port)
-            request = ("CONNECT %s HTTP/1.1\r\nHost: %s\r\n"
-                       "Connection: close\r\n\r\n" % (authority, authority))
-            sock.sendall(request.encode("ascii", "replace"))
-            line = _proxy_status_line(sock)
-            parts = line.split()
-            return (len(parts) >= 2 and parts[0].startswith("HTTP/")
-                    and parts[1] == "200")
-        host_header = host_display
-        if target_port != 80:
-            host_header = "%s:%d" % (host_display, target_port)
-        request = ("GET %s HTTP/1.1\r\nHost: %s\r\n"
-                   "Connection: close\r\n\r\n"
-                   % (str(test_url), host_header))
-        sock.sendall(request.encode("ascii", "replace"))
-        line = _proxy_status_line(sock)
-        parts = line.split()
-        if len(parts) < 2 or not parts[0].startswith("HTTP/"):
-            return False
-        code = parts[1]
-        return (len(code) == 3 and code.isdigit()
-                and 100 <= int(code) <= 599)
-    except Exception:  # noqa: BLE001 - 探测失败一律按不可用处理
+        target = _resolve_target(test_url)
+    except (TypeError, ValueError):
         return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:  # noqa: BLE001
-                pass
+    return _probe_proxy(host, port, target, timeout)
 
 
 def detect_local_http_proxy(test_url, hosts=None, ports=None, timeout=0.8,
@@ -515,6 +446,10 @@ def detect_local_http_proxy(test_url, hosts=None, ports=None, timeout=0.8,
     hosts = tuple(hosts)
     ports = tuple(ports)
     try:
+        target = _resolve_target(test_url)
+    except (TypeError, ValueError):
+        return None
+    try:
         if log is not None:
             log("正在自动检测本地 HTTP 代理（%d 个主机 × %d 个端口）…"
                 % (len(hosts), len(ports)))
@@ -522,8 +457,8 @@ def detect_local_http_proxy(test_url, hosts=None, ports=None, timeout=0.8,
         pass
     for host in hosts:
         for port in ports:
-            if probe_http_proxy(host, port, test_url, timeout):
-                return "http://%s:%d" % (host, int(port))
+            if _probe_proxy(host, port, target, timeout):
+                return "http://%s:%d" % (_bracket_host(str(host)), int(port))
     return None
 
 
@@ -595,7 +530,7 @@ def auto_select_proxy(proxy="", test_url="", allow_local=False, log=print,
 def safe_name(name):
     """校验纯文件名（SHA256SUMS 里的一行）。"""
     if (not name or name in (".", "..") or "/" in name or "\\" in name
-            or _keep_marker_part(name)):
+            or _resource_marker_part(name)):
         raise ValueError("非法文件名：%r" % name)
     return name
 
@@ -617,30 +552,95 @@ def safe_under(root, rel):
     return target
 
 
-class SafeRedirect(urllib.request.HTTPRedirectHandler):
-    """GitHub Releases 会 302 到 objects.githubusercontent.com，每一跳都要复验。"""
+def _connect_target(ips, port, proxy_peer, timeout):
+    last_error = None
+    for ip in ips:
+        try:
+            if proxy_peer is not None:
+                return _open_proxy_tunnel(proxy_peer, ip, port, timeout)
+            sock = socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET,
+                                 socket.SOCK_STREAM)
+            try:
+                sock.settimeout(timeout)
+                sock.connect((str(ip), port))
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        except OSError as exc:
+            last_error = exc
+    raise last_error
 
-    def __init__(self, allow_local, via_proxy=False):
-        self.allow_local = allow_local
-        self.via_proxy = via_proxy
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """HTTP(S) 重定向交给固定地址的传输层重新校验，禁止切换到其它协议。"""
+
+    def __init__(self, forbid_tls_downgrade=False):
+        self.forbid_tls_downgrade = forbid_tls_downgrade
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_url(newurl, self.allow_local, self.via_proxy)
+        scheme = urllib.parse.urlsplit(newurl).scheme
+        if scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(newurl, code, "只允许重定向至 http/https", headers, fp)
+        if self.forbid_tls_downgrade and req.type == "https" and scheme == "http":
+            raise urllib.error.HTTPError(newurl, code, "不允许从 HTTPS 重定向到 HTTP", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def open_url(url, allow_local=False, proxy=None, headers=None, timeout=None):
-    via_proxy = bool(proxy)
-    validate_url(url, allow_local, via_proxy)
-    handlers = [SafeRedirect(allow_local, via_proxy)]
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler(
-            {"http": proxy, "https": proxy}))
-    opener = urllib.request.build_opener(*handlers)
+class _PinnedTransport(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def __init__(self, initial_request, allow_local, proxy_peer):
+        super().__init__()
+        self.local_request = initial_request if allow_local and proxy_peer is None else None
+        self.proxy_peer = proxy_peer
+
+    def _open(self, req, secure):
+        host, port, ips = _resolve_target(req.full_url, req is self.local_request)
+        authority = _bracket_host(host)
+        if port != (443 if secure else 80):
+            authority += ":%d" % port
+        req.remove_header("Host")
+        req.add_unredirected_header("Host", authority)
+
+        def connection(_authority, timeout):
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+
+            def connect():
+                conn.sock = _connect_target(ips, port, self.proxy_peer, timeout)
+                if secure:
+                    context = ssl.create_default_context()
+                    conn.sock = context.wrap_socket(conn.sock, server_hostname=host)
+
+            conn.connect = connect
+            return conn
+
+        return self.do_open(connection, req)
+
+    def http_open(self, req):
+        return self._open(req, False)
+
+    def https_open(self, req):
+        return self._open(req, True)
+
+
+def open_url(url, allow_local=False, proxy=None, headers=None, timeout=None, *,
+             forbid_tls_downgrade=False):
     hdrs = {"User-Agent": "gfserver-fetch/1"}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
+    try:
+        req = urllib.request.Request(url, headers=hdrs)
+    except ValueError as exc:
+        raise ValueError("源地址格式不合法，请检查 URL") from exc
+    if req.type not in ("http", "https"):
+        raise ValueError("只允许 http/https 下载地址")
+    proxy_peer = None
+    if proxy:
+        channel = urllib.parse.urlsplit(normalize_proxy(proxy))
+        proxy_peer = channel.hostname, channel.port
+    # 禁用系统代理和 NO_PROXY；显式通道不可被环境变量改成直连。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         SafeRedirect(forbid_tls_downgrade),
+                                         _PinnedTransport(req, allow_local, proxy_peer))
     return opener.open(req, timeout=READ_TIMEOUT if timeout is None else timeout)
 
 
@@ -674,7 +674,21 @@ def stream_to(url, fh, allow_local, label, log, proxy=None,
     if start > 0:
         headers["Range"] = "bytes=%d-" % start
     with open_url(url, allow_local, proxy, headers) as resp:
-        if start > 0 and resp.getcode() != 206:
+        end = None
+        if resp.getcode() == 206:
+            raw = resp.headers.get('Content-Range', '')
+            match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', raw.strip(), re.I)
+            if not match or (hasattr(resp.headers, 'get_all') and len(resp.headers.get_all('Content-Range')) != 1):
+                raise ValueError('Content-Range 缺失或格式错误')
+            first, end, size = map(int, match.groups())
+            length = resp.headers.get('Content-Length')
+            if (first != start or not first <= end < size or (expect_total and size != expect_total)
+                    or (length is not None and int(length) != end - first + 1)):
+                raise ValueError('Content-Range 与断点或分卷长度不符')
+            expect_total = size
+        elif resp.getcode() != 200:
+            raise ValueError('下载状态异常：HTTP %s' % resp.getcode())
+        elif start > 0:
             log("  %s 服务端不支持 Range（HTTP %s），从头重下"
                 % (label, resp.getcode()))
             fh.seek(0)
@@ -688,7 +702,11 @@ def stream_to(url, fh, allow_local, label, log, proxy=None,
         while True:
             chunk = resp.read(CHUNK)
             if not chunk:
+                if end is not None and done != end + 1:
+                    raise ValueError('Content-Range 对应的响应体不完整')
                 break
+            if end is not None and done + len(chunk) > end + 1:
+                raise ValueError('响应体超出 Content-Range')
             fh.write(chunk)
             done += len(chunk)
             if total:
@@ -834,7 +852,8 @@ def extra_member_allowed(name):
     归一化后允许：
       * data/cdn/ 或 data/theme_icons/ 之下（含 "data"、"data/cdn" 这类目录成员）；
       * 4 份只读目录 JSON。
-    任何以脚本/可执行后缀结尾的成员一律拒绝（大小写不敏感）。
+    任何以脚本/可执行后缀结尾的成员一律拒绝（大小写不敏感），
+    基础卷完成标记及其 .tmp（含 Windows 别名写法）也一律拒绝。
     """
     rel = str(name).replace("\\", "/")
     if rel.startswith("/"):
@@ -846,6 +865,8 @@ def extra_member_allowed(name):
     if any(p in ("", ".", "..") for p in parts):
         return False
     rel = "/".join(parts)
+    if _is_base_marker_path(rel):
+        return False
     low = rel.lower()
     if low.endswith(_EXTRA_DENY_SUFFIX):
         return False
@@ -867,6 +888,12 @@ def _keep_marker_part(part):
     return part.split(":", 1)[0].rstrip(" .").casefold() == _KEEP_LOCAL_MARK
 
 
+def _resource_marker_part(part):
+    name = part.split(":", 1)[0].rstrip(" .").casefold()
+    return (_keep_marker_part(part) or name == _EXTRA_STATE
+            or name.startswith(_EXTRA_STATE + "."))
+
+
 def _nonempty_file(path):
     return path.is_file() and path.stat().st_size > 0
 
@@ -880,7 +907,8 @@ def _local_resources_to_keep(root):
     ) if _nonempty_file(path))
 
 
-def extract_into(tar, dest_root, log, allow=None, protected=None):
+def extract_into(tar, dest_root, log, allow=None, protected=None, cache=None,
+                 *, inspect_member=None, skip=()):
     """逐个成员校验后手写落地；跳过链接与设备节点。
 
     allow 为 None 时保持原有行为（基础卷）；传入谓词时逐个成员先过白名单，
@@ -889,17 +917,20 @@ def extract_into(tar, dest_root, log, allow=None, protected=None):
     """
     dest_input = Path(dest_root)
     dest_abs = dest_input.resolve()
-    if any(_keep_marker_part(p) for p in (*dest_input.parts, *dest_abs.parts)):
-        raise FetchError('资源目标不能是本地资源保留标记或其子目录')
+    if any(_resource_marker_part(p) for p in (*dest_input.parts, *dest_abs.parts)):
+        raise FetchError('资源目标不能是本地资源保留标记、增量安装状态或其子目录')
     if protected is None:
         root = dest_abs if allow is not None else server_root_of(dest_abs)
         protected = _local_resources_to_keep(root)
     count = 0
     total = 0
     for member in tar:
-        # 基础卷没有根白名单；两类归档均不得落地手动标记或同名子树。
-        if any(_keep_marker_part(p) for p in member.name.replace("\\", "/").split("/")):
-            raise FetchError("归档不得包含本地资源保留标记：%s" % member.name)
+        # 基础卷也不得落地本地保留标记或下载器状态。
+        if any(_resource_marker_part(p) for p in member.name.replace("\\", "/").split("/")):
+            raise FetchError("归档不得包含本地资源保留标记或增量安装状态：%s" % member.name)
+        # 增量包解到 server_root，不得覆盖或占用基础卷完成标记及其 .tmp。
+        if _is_base_marker_path(member.name):
+            raise FetchError("归档不得包含基础卷完成标记或其临时文件：%s" % member.name)
         if allow is not None and not allow(member.name):
             label = getattr(tar, "name", "") or ""
             head = ("增量包 %s 含不允许的文件" % label) if label else "增量包含不允许的文件"
@@ -912,8 +943,21 @@ def extract_into(tar, dest_root, log, allow=None, protected=None):
         except ValueError as exc:
             raise FetchError("归档成员路径非法：%s（%s）"
                              % (member.name, exc)) from exc
-        if any(_keep_marker_part(p) for p in target.relative_to(dest_abs).parts):
-            raise FetchError("归档成员指向本地资源保留标记：%s" % member.name)
+        if any(_resource_marker_part(p) for p in target.relative_to(dest_abs).parts):
+            raise FetchError("归档成员指向本地资源保留标记或增量安装状态：%s" % member.name)
+        if _is_base_marker_path(target.relative_to(dest_abs)):
+            raise FetchError("归档成员指向基础卷完成标记或其临时文件：%s" % member.name)
+        if cache is not None and target.is_relative_to(cache):
+            raise FetchError("归档成员不得指向当前分卷缓存：%s" % member.name)
+        if inspect_member is not None:
+            inspect_member(tar, member, target)
+            continue
+        if skip:
+            key = _pair_target_key(target)
+            # 子成员也不能借 mkdir 把尚未落地的配对文件变成目录。
+            if any(key[:len(p)] == p or (not member.isdir() and p[:len(key)] == key)
+                   for p in skip):
+                continue
         if target in protected and _nonempty_file(target):
             log("保留本地热补丁：" + target.name)
             continue
@@ -975,6 +1019,25 @@ def base_ok_mark(dest_path):
     return dest_path.parent / (dest_path.name + BASE_OK_SUFFIX)
 
 
+def _base_marker_rel_parts():
+    """相对 server_root 的完成标记与 .tmp 分量（按 Windows 折叠规则归一）。"""
+    name = "android3060" + BASE_OK_SUFFIX
+    return tuple(
+        tuple(p.split(":", 1)[0].rstrip(" .").casefold()
+              for p in ("data", "cdn", name + suffix))
+        for suffix in ("", ".tmp")
+    )
+
+
+def _is_base_marker_path(path):
+    """路径是否指向基础卷完成标记/其 .tmp（含其下子路径与 Windows 别名）。"""
+    parts = tuple(p.split(":", 1)[0].rstrip(" .").casefold()
+                  for p in str(path).replace("\\", "/").split("/")
+                  if p not in ("", "."))
+    return any(len(parts) >= len(marker) and parts[:len(marker)] == marker
+               for marker in _base_marker_rel_parts())
+
+
 def base_volume_id(base_names, sums):
     """基础卷集的指纹文本（每行 "<sha256>  <卷名>"，行尾带换行）。"""
     lines = []
@@ -1020,7 +1083,8 @@ def base_installed(dest_path, work, base_names, sums, force_base=False, log=prin
       mark     完成标记存在且与源上的卷集一致；
       stale    完成标记存在但卷集变了（源上基础卷更新），要重拉；
       count    老设备（v0.2.0 及更早，无标记）按 .ab 数量判定已装。
-    读标记/扫目录遇到 OSError 一律按「不存在」处理，不抛异常。
+    读标记遇到 OSError 或非 UTF-8/损坏内容（UnicodeError）按「不存在」处理并
+    回退数量判定；扫目录遇到 OSError 也不抛异常。
     """
     if force_base:
         return False, "force"
@@ -1031,7 +1095,7 @@ def base_installed(dest_path, work, base_names, sums, force_base=False, log=prin
     mark = base_ok_mark(dest_path)
     try:
         text = mark.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         text = None
     if text is not None:
         if text == base_volume_id(base_names, sums):
@@ -1095,8 +1159,8 @@ def _download_volumes(names, sums, base, work, allow_local, proxy_url, log, tag=
             expect = sums[name]
             part_path = safe_under(work, name)
             tmp_path = safe_under(work, name + ".part")
-            if any(_keep_marker_part(p) for p in (*part_path.parts, *tmp_path.parts)):
-                raise ValueError('分卷目标指向本地资源保留标记')
+            if any(_resource_marker_part(p) for p in (*part_path.parts, *tmp_path.parts)):
+                raise ValueError('分卷目标指向本地资源保留标记或增量安装状态')
 
             if part_path.is_file() and sha256_file(part_path) == expect:
                 log("  %s 已存在且校验通过，跳过" % label)
@@ -1131,12 +1195,30 @@ def _download_volumes(names, sums, base, work, allow_local, proxy_url, log, tag=
     return local_parts
 
 
-def _extract_volumes(parts, dest_root, log, allow=None, protected=None):
+def _extract_volumes(parts, dest_root, log, allow=None, protected=None, *, skip=()):
     """把分卷按序拼成只读流，流式解压到 dest_root。返回 (文件数, 字节数)。"""
     report_progress("extract", "解压中", 0, 0)
     reader = ConcatReader(str(p) for p in parts)
     with tarfile.open(fileobj=io.BufferedReader(reader), mode="r|") as tf:
-        return extract_into(tf, dest_root, log, allow=allow, protected=protected)
+        return extract_into(tf, dest_root, log, allow=allow, protected=protected, skip=skip)
+
+
+def _extract_extra(part, root, log, protected, work, *, skip=(), inspect_member=None):
+    # tarfile 会把成员之后的坏头或过早 EOF 当作正常迭代结束；完成记录需要真结束块。
+    try:
+        report_progress("extract", "解压中", 0, 0)
+        with part.open("rb") as raw, tarfile.open(fileobj=raw, mode="r|") as tf:
+            result = extract_into(tf, root, log, allow=extra_member_allowed,
+                                  protected=protected, cache=work, skip=skip,
+                                  inspect_member=inspect_member)
+            raw.seek(tf.offset)
+            end = b"\0" * (2 * tarfile.BLOCKSIZE)
+            if raw.read(len(end)) != end:
+                raise FetchError("增量包不完整，缺少有效结束块：%s" % part.name)
+            return result
+    except (tarfile.TarError, OSError) as exc:
+        raise FetchError("增量包未完整解压：%s，请检查归档、磁盘空间或权限后重试。"
+                         % part.name) from exc
 
 
 def server_root_of(dest_path):
@@ -1202,6 +1284,231 @@ def extra_pack_missing(server_root):
     return missing
 
 
+def _read_extra_state(mark):
+    """只信本地普通文件里的成功记录；旧包迁移观察值不是成功记录。"""
+    try:
+        info = mark.lstat()
+    except FileNotFoundError:
+        return {}, None
+    except OSError as exc:
+        raise FetchError("无法读取增量安装状态，请检查磁盘权限。") from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise FetchError("增量安装状态不是普通文件，已停止解压。")
+    try:
+        with mark.open("rb") as src:
+            data = src.read(_EXTRA_STATE_LIMIT + 1)
+        if len(data) <= _EXTRA_STATE_LIMIT:
+            state = json.loads(data)
+            installed = state["installed"]
+            observed = state["legacy_seen"]
+            if (isinstance(installed, dict)
+                    and all(_extra_identity(name, sha) for name, sha in installed.items())
+                    and (observed is None or (isinstance(observed, str)
+                         and (observed == "" or _EXTRA_SHA.fullmatch(observed))))):
+                return installed, observed
+    except OSError as exc:
+        raise FetchError("无法读取增量安装状态，请检查磁盘权限。") from exc
+    except (ValueError, TypeError, KeyError, RecursionError):
+        pass
+    # 损坏的记录不是「从未安装」：不要用旧图标掩盖可能未完成的解包。
+    return {}, ""
+
+
+def _write_extra_state(mark, installed, observed):
+    data = json.dumps({"installed": installed, "legacy_seen": observed},
+                      sort_keys=True, separators=(",", ":")).encode("ascii")
+    if len(data) > _EXTRA_STATE_LIMIT:
+        raise FetchError("增量安装状态超出大小上限，已停止拉取。")
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=mark.parent, prefix=mark.name + ".",
+                                         delete=False) as out:
+            tmp = Path(out.name)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, mark)
+        tmp = None
+    except OSError as exc:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                exc.add_note("增量安装状态临时文件清理失败：%s" % cleanup_exc)
+        raise FetchError("无法写入增量安装状态，请检查磁盘空间/权限后重试。") from exc
+
+
+def _extra_identity(name, sha):
+    try:
+        safe_name(name)
+    except ValueError:
+        return False
+    # Windows 下也必须是单一文件名，不能借 NTFS 数据流或尾部折叠混淆记录。
+    return (name.startswith(EXTRA_PREFIX) and ":" not in name and not name.endswith((".", " "))
+            and isinstance(sha, str) and _EXTRA_SHA.fullmatch(sha) is not None)
+
+
+def _select_extra(names, sums, installed, observed, server_root, work, restore):
+    for name in names:
+        if not _extra_identity(name, sums[name]):
+            raise FetchError("增量包的文件名或 SHA256 摘要无效：%s" % name)
+
+    legacy_ready = (_LEGACY_EXTRA in names and not restore
+                    and not extra_pack_missing(server_root))
+    # 图标齐全只支持迁移已知原版；旧版可能记下过任意摘要，观察值不能证明安装成功。
+    # 空字符串表示不再用图标兜底（已接管或状态损坏）。
+    migrated = (legacy_ready and _LEGACY_EXTRA not in installed
+                and sums[_LEGACY_EXTRA] == _LEGACY_EXTRA_SHA256
+                and observed in (None, _LEGACY_EXTRA_SHA256)
+                and not any(os.path.lexists(work / (_LEGACY_EXTRA + suffix))
+                            for suffix in ("", ".part")))
+    if migrated:
+        observed = _LEGACY_EXTRA_SHA256
+
+    selected = []
+    replay = restore
+    for name in names:
+        if name == _LEGACY_EXTRA and migrated:
+            continue
+        # 较早归档有变化时，重放其后的归档，保持后解的仍能覆盖先解的。
+        replay = (replay or installed.get(name) != sums[name]
+                  or (name == _LEGACY_EXTRA and not legacy_ready))
+        if replay:
+            selected.append(name)
+    return selected, observed
+
+
+def _parse_pair_descriptor(text):
+    # 只接收管理台已用 APK 索引校验过的原文；不从网络或设备文件取得描述。
+    error = "APK 外置配对描述格式无效"
+    if not isinstance(text, str) or len(text) > 1024 or not text.isascii():
+        raise FetchError(error)
+    lines = text.split("\n")
+    if (len(lines) != 7 or lines[6] or lines[0] != "external-pair-v1"
+            or not re.fullmatch(r"version=[0-9]+", lines[1])
+            or not re.fullmatch(r"archive=res-android3060-extra-[A-Za-z0-9][A-Za-z0-9._-]*\.tar", lines[2])
+            or not re.fullmatch(r"sha256=[0-9a-f]{64}", lines[3])):
+        raise FetchError(error)
+    name = lines[2][len("archive="):]
+    if len(name) > 255 or name <= _LEGACY_EXTRA:
+        raise FetchError("APK 外置配对归档不是合法追加项")
+    entries = {}
+    for rel, line in zip(_PAIR_PATHS, lines[4:6], strict=True):
+        row = line.split(" ")
+        if len(row) != 5 or row[0] != rel:
+            raise FetchError(error)
+        for length, digest in (row[1:3], row[3:5]):
+            if (not re.fullmatch(r"[0-9]{1,19}", length) or int(length) >= 1 << 63
+                    or not _EXTRA_SHA.fullmatch(digest)):
+                raise FetchError(error)
+        entries[rel] = (int(row[3]), row[4])
+    return name, lines[3][len("sha256="):], entries
+
+
+class _PairPullLog:
+    """随本次调用传递授权；保留 run 的旧位置参数和实际下载控制流。"""
+    def __init__(self, pair, log):
+        self.pair = pair
+        self.log = log
+
+    def __call__(self, line):
+        self.log(line)
+
+
+def run_with_trusted_pair(base_url, dest, allow_local, keep_parts,
+                          prefix, proxy, force_base, descriptor, log=print):
+    pair = _parse_pair_descriptor(descriptor)
+    return run(base_url, dest, allow_local, keep_parts, prefix, proxy, force_base,
+               _PairPullLog(pair, log))
+
+
+def _pair_target_key(path):
+    # Windows 归档路径可能用尾部点/空格、大小写或 ADS 斜指同一文件。
+    if os.name == "nt":
+        return tuple(p.split(":", 1)[0].rstrip(" .").casefold() for p in path.parts)
+    return path.parts
+
+
+def _ordinary_pair_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _pair_targets(root, work, entries):
+    targets = {}
+    for rel in entries:
+        target = root / rel
+        if not target.is_relative_to(root) or target.is_relative_to(work):
+            raise FetchError("外置配对目标路径非法")
+        for parent in (*reversed(target.parents), target):
+            if not parent.is_relative_to(root):
+                continue
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise FetchError("无法检查外置配对的目标路径") from exc
+            if parent == target:
+                valid = _ordinary_pair_file(info)
+            else:
+                valid = (stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0)
+                         & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            if not valid:
+                raise FetchError("外置配对目标不是普通文件路径")
+        targets[rel] = target
+    return targets
+
+
+def _pair_matches(root, work, entries):
+    for rel, path in _pair_targets(root, work, entries).items():
+        length, digest = entries[rel]
+        try:
+            if path.stat().st_size != length or sha256_file(path) != digest:
+                return False
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise FetchError("无法校验外置配对落地文件") from exc
+    return True
+
+
+def _check_pair_archive(part, root, work, pair, log):
+    name, digest, entries = pair
+    try:
+        if part != work / name or not _ordinary_pair_file(part.lstat()) or sha256_file(part) != digest:
+            raise FetchError("下载的外置配对归档与 APK 授权不符")
+    except OSError as exc:
+        raise FetchError("无法校验下载的外置配对归档") from exc
+
+    targets = {_pair_target_key(path): rel for rel, path in _pair_targets(root, work, entries).items()}
+    seen = set()
+
+    def inspect_member(tf, member, target):
+        key = _pair_target_key(target)
+        rel = targets.get(key)
+        if rel is None:
+            if any(key[:len(p)] == p or (not member.isdir() and p[:len(key)] == key) for p in targets):
+                raise FetchError("外置配对归档含冲突的目录成员")
+            return
+        length, expected = entries[rel]
+        if member.name != rel or rel in seen or not member.isfile() or member.size != length:
+            raise FetchError("外置配对归档成员不匹配或重复")
+        with tf.extractfile(member) as src:
+            actual = hashlib.sha256()
+            for chunk in iter(lambda: src.read(CHUNK), b""):
+                actual.update(chunk)
+        if actual.hexdigest() != expected:
+            raise FetchError("外置配对归档成员摘要不符")
+        seen.add(rel)
+
+    # 在任何真实资源写入前，用同一成员检查/结束块逻辑完整预检。
+    _extract_extra(part, root, log, (), work, inspect_member=inspect_member)
+    if seen != entries.keys():
+        raise FetchError("外置配对归档缺少核准的成员")
+
+
 def _cleanup_work(work):
     """删除进度文件（progress.json / .tmp）后再删空的 .dl 缓存目录。
 
@@ -1246,19 +1553,17 @@ def _purge_cached_volumes(work):
 def run(base_url, dest, allow_local=False, keep_parts=False,
         prefix=DEFAULT_PREFIX, proxy="", force_base=False, log=print):
     """给 Java / 命令行共用的入口。返回一句话结果；失败抛 FetchError。"""
+    pair = log.pair if isinstance(log, _PairPullLog) else None
     base = str(base_url).rstrip("/")
     test_url = "%s/%s" % (base, SUMS_NAME)
     if proxy is None or not str(proxy).strip():
-        # 源地址本身不合法（畸形 URL/非 http(s)/私有 IP 字面量）要立刻失败，
-        # 不能白白扫一遍本地代理端口；DNS 暂时失败则不阻断（代理端可代解析）。
+        # 目标不合法或无法验证时，不扫描本地代理端口。
         try:
             validate_url(test_url, allow_local, False)
         except ValueError as exc:
             if _has_cjk(str(exc)):
                 raise FetchError("拉取失败：%s" % exc) from exc
             raise FetchError(explain_fetch_error(exc, "拉取资源", log=log)) from exc
-        except OSError:
-            pass
     try:
         proxy_url, proxy_mode = auto_select_proxy(
             proxy, test_url, allow_local=allow_local, log=log)
@@ -1271,12 +1576,16 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
                  if proxy_mode == "auto" and proxy_url else "")
     dest_input = Path(str(dest))
     dest_path = dest_input.resolve()
-    if any(_keep_marker_part(p) for p in (*dest_input.parts, *dest_path.parts)):
-        raise FetchError('资源目标不能是本地资源保留标记或其子目录')
+    if any(_resource_marker_part(p) for p in (*dest_input.parts, *dest_path.parts)):
+        raise FetchError('资源目标不能是本地资源保留标记、增量安装状态或其子目录')
     dest_path.mkdir(parents=True, exist_ok=True)
     work = (dest_path.parent / (dest_path.name + '.dl')).resolve()
-    if any(_keep_marker_part(p) for p in work.parts):
-        raise FetchError('分卷缓存不能指向本地资源保留标记')
+    server_root = server_root_of(dest_path)
+    if pair and (dest_path != server_root / "data/cdn/android3060"
+                 or work != dest_path.with_name(dest_path.name + ".dl")):
+        raise FetchError("外置配对要求使用标准资源目录及分卷缓存")
+    if any(_resource_marker_part(p) for p in work.parts):
+        raise FetchError('分卷缓存不能指向本地资源保留标记或增量安装状态')
     work.mkdir(parents=True, exist_ok=True)
     _PROGRESS_PATH[0] = work / PROGRESS_NAME
     report_progress("sums", "取 SHA256SUMS.txt")
@@ -1305,7 +1614,19 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
     # 本次的基础卷集（是否跳过都要先留一份：写完成标记时 base_names 可能已被清空）
     base_set = list(base_names)
 
-    server_root = server_root_of(dest_path)
+    pair_name = pair[0] if pair else None
+    pair_skip = ()
+    if pair:
+        # 普通增量仍按清单处理，但配对归档不能以别名降级为普通增量或基础卷。
+        if pair_name in sums and sums[pair_name] != pair[1]:
+            raise FetchError("源上的外置配对归档摘要与 APK 授权不符")
+        base_names = [n for n in base_names if not n.casefold().startswith(EXTRA_PREFIX)
+                      and sums[n] != pair[1]]
+        base_set = list(base_names)
+        extra_names = [n for n in extra_names if n == pair_name or (
+            n.casefold() != pair_name.casefold() and sums[n] != pair[1])]
+        pair_skip = frozenset(_pair_target_key(path) for path in
+                              _pair_targets(server_root, work, pair[2]).values())
 
     # 老设备已装基础资源：0.4GB 增量不值得再下 11GB 基础卷。判定见 base_installed
     # （完成标记 / 缓存残留 / .ab 数量），不能只看数量——解压到一半的设备必须继续。
@@ -1319,15 +1640,6 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
             base_names = []
             skipped_base = True
 
-    # 已装基础资源且增量包已经就位：重复下载 0.4GB 没有意义，直接返回。
-    if skipped_base and extra_names and not extra_pack_missing(server_root):
-        log("      增量包已在设备上，无需重复下载")
-        report_progress("done", "完成", 0, 0, {"files": 0})
-        # 早退分支也要清掉上次中断残留的分卷/.part，再删进度文件与空目录
-        _purge_cached_volumes(work)
-        _cleanup_work(work)
-        return "完成：基础资源与增量资源包均已就位，无需下载" + auto_note
-
     # 源上没有增量行（例如旧的 SHA256SUMS 只有 6 个基础卷）而基础资源已装：
     # 资源其实齐全，不能报「没有可下载的分卷」。
     if skipped_base and not extra_names:
@@ -1339,23 +1651,74 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
 
     if not base_names and not extra_names:
         raise FetchError("没有可下载的分卷（前缀 %s / %s）" % (prefix, EXTRA_PREFIX))
+    extra_mark = dest_path / _EXTRA_STATE
+    installed, legacy_seen = _read_extra_state(extra_mark)
+    pair_ready = pair is not None and _pair_matches(server_root, work, pair[2])
+    # 配对与普通增量共用有序重放；账本命中不能跳过配对落地校验。
+    recorded = installed
+    if pair_name in installed and not pair_ready:
+        recorded = installed.copy()
+        del recorded[pair_name]
+    extra_names, observed = _select_extra(extra_names, sums, recorded, legacy_seen,
+                                          server_root, work, force_base or bool(base_names))
+    if pair is None and observed != legacy_seen:
+        _write_extra_state(extra_mark, installed, observed)
+
+    if not base_names and not extra_names:
+        log("      增量包已在设备上，无需重复下载")
+        report_progress("done", "完成", 0, 0, {"files": 0})
+        if not keep_parts:
+            _purge_cached_volumes(work)
+            _cleanup_work(work)
+        summary = ("完成：基础资源与增量资源包均已就位，无需下载" if skipped_base
+                   else "完成：增量资源包已就位，无需下载")
+        return summary + auto_note
+
     log("      基础卷 %d 个，增量包 %d 个" % (len(base_names), len(extra_names)))
 
     log("[2/4] 逐卷下载并校验")
+    protected = _local_resources_to_keep(server_root)
+    if pair_name in extra_names:
+        pinned_local = {rel: entry for rel, entry in pair[2].items()
+                        if server_root / rel in protected}
+        if not _pair_matches(server_root, work, pinned_local):
+            raise FetchError("已保留的本地热补丁与外置配对不符，未覆盖本地文件")
+        for suffix in ("", ".part"):
+            try:
+                info = (work / (pair_name + suffix)).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise FetchError("无法检查外置配对的分卷缓存") from exc
+            if not _ordinary_pair_file(info):
+                raise FetchError("外置配对的分卷缓存不是普通文件")
     base_parts = _download_volumes(base_names, sums, base, work,
                                    allow_local, proxy_url, log)
     extra_parts = _download_volumes(extra_names, sums, base, work,
                                     allow_local, proxy_url, log)
+    if pair_name in extra_names:
+        _check_pair_archive(extra_parts[extra_names.index(pair_name)],
+                            server_root, work, pair, log)
+
+    # 在改写目标前使将被覆盖的旧记录失效；中断后即使源恢复旧摘要也会重试。
+    first_extra = extra_names[0] if extra_names else None
+    retained = {} if base_parts else {
+        n: sha for n, sha in installed.items() if first_extra is None or n < first_extra}
+    if _LEGACY_EXTRA in extra_names or (base_parts and observed is not None):
+        legacy_seen = ""
+    else:
+        legacy_seen = observed
+    if retained != installed or legacy_seen != observed:
+        _write_extra_state(extra_mark, retained, legacy_seen)
 
     count = 0
     total = 0
 
     log("[3/4] 流式解压")
-    # 同一次拉取只保留解包前已有的非空文件；前一卷刚写入的文件仍可被后续增量更新。
-    protected = _local_resources_to_keep(server_root)
     if base_parts:
         log("      基础卷 -> %s" % dest_path)
-        base_count, base_total = _extract_volumes(base_parts, dest_path, log, protected=protected)
+        base_count, base_total = _extract_volumes(base_parts, dest_path, log,
+                                                protected=protected, skip=pair_skip)
         log("      基础卷落地 %d 个文件，%.3f GB"
             % (base_count, base_total / 1073741824.0))
         # 基础卷全部解压成功之后才写完成标记（失败/中断不留标记，下次继续）。
@@ -1386,13 +1749,17 @@ def run(base_url, dest, allow_local=False, keep_parts=False,
         # 按文件名升序依次解压，后解的自然覆盖先解的（新的覆盖旧的）。
         extra_count = 0
         extra_total = 0
-        for one in extra_parts:
-            c, b = _extract_volumes([one], server_root, log,
-                                    allow=extra_member_allowed, protected=protected)
+        for name, one in zip(extra_names, extra_parts, strict=True):
+            skip = () if name == pair_name and not pair_ready else pair_skip
+            c, b = _extract_extra(one, server_root, log, protected, work, skip=skip)
+            if name == pair_name and not _pair_matches(server_root, work, pair[2]):
+                raise FetchError("外置配对落地后的长度或摘要不符，未登记为已安装")
+            retained[name] = sums[name]
             log("      %s 落地 %d 个文件，%.3f GB"
-                % (Path(one).name, c, b / 1073741824.0))
+                % (name, c, b / 1073741824.0))
             extra_count += c
             extra_total += b
+        _write_extra_state(extra_mark, retained, legacy_seen)
         log("      增量包合计落地 %d 个文件，%.3f GB"
             % (extra_count, extra_total / 1073741824.0))
         count += extra_count

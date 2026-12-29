@@ -81,12 +81,19 @@ def load():
         return json.loads(L1_FILE.read_text(encoding="utf-8"))
 
 
+class CommittedAuditError(OSError):
+    """L1 已替换成功，只有变更日志的追加失败；不得重放这次事务。"""
+
+
 def save(d, note=""):
     with _lock:
         L1_TMP.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
         L1_TMP.replace(L1_FILE)
-        with L1_LOG.open("a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), note))
+        try:
+            with L1_LOG.open("a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), note))
+        except OSError as exc:
+            raise CommittedAuditError(str(exc)) from exc
 
 
 def mutate(fn, note=""):
@@ -102,20 +109,62 @@ def mutate_if(validate, fn, note=""):
     """Validate and apply on the same locked snapshot; rejected checks never write.
 
     validate must be read-only. Returns (accepted, result), without inferring
-    whether to save from the application function's return value.
+    whether to save from the application function's return value. On an audit-only
+    failure, CommittedAuditError.result carries the same accepted result.
     """
     class Rejected(Exception):
         pass
 
+    completed = False
+    result = None
+
     def apply(d):
+        nonlocal completed, result
         if not validate(d):
             raise Rejected
-        return fn(d)
+        result = fn(d)
+        completed = True
+        return result
 
     try:
         return True, mutate(apply, note)
     except Rejected:
         return False, None
+    except CommittedAuditError as exc:
+        if completed:
+            # The callback finished on the locked snapshot that was replaced.
+            # Preserve its result without rereading or retrying the transaction.
+            exc.result = (True, result)
+        raise
+
+
+def report_post_commit(note, exc):
+    try:
+        print('!! %s 已提交，日志写入失败：%s' % (note, exc), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # 诊断流也不可用时不推翻已换盘的结果。
+
+
+def confirmed_mutate_if(validate, fn, note):
+    """仅用于 L1 换盘即成交的入口；保留提交前异常和业务拒绝。"""
+    try:
+        return mutate_if(validate, fn, note)
+    except CommittedAuditError as exc:
+        if not hasattr(exc, 'result'):
+            raise
+        report_post_commit(note, exc)
+        return exc.result
+
+
+def confirmed_mutate(fn, note):
+    return confirmed_mutate_if(lambda d: True, fn, note)[1]
+
+
+def post_commit_note(note):
+    try:
+        log_note(note)
+    except OSError as exc:
+        report_post_commit('补充记录', exc)
 
 
 def log_note(note):
@@ -305,9 +354,7 @@ def add_item(d, item_id, num, *, source="item_ids"):
         if delta > 0 and source == "item_ids":
             from handlers_impl import shop
             # 同协议视图使用 GF_BP_NOW；快照不能包含即将发放的积分。
-            period = shop._bp_current_id()
-            if period is not None:
-                shop._bp_ensure_row(d, period, current=period)
+            shop._bp_prepare_point_grant(d, delta)
         battlepass_points(d, merge=True)
     for it in items:
         if not isinstance(it, dict):

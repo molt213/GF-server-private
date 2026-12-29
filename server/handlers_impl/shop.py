@@ -6,7 +6,10 @@ import os
 import random
 import re
 import struct
+import sys
 import time
+from contextvars import ContextVar
+from functools import wraps
 
 import state
 from .common import _rb_tick
@@ -19,7 +22,7 @@ from .common import (
     _item_num, _grant_prize, _prize_all_row, _package_has_content,
     _scale_prize_package, _bj_day_start, sync_battlepass_pt_item,
     _pkg_vehicle_component_ids, _pkg_has_multi_pool, _package_has_grantable_content,
-    _positive_package_id, _prize_for_grant, _grant_prize_assets,
+    _positive_package_id, _prize_for_grant, _grant_prize_assets, _request_uint,
 )
 
 
@@ -428,8 +431,10 @@ def mall_static_tables(uid, req):
     """
     # 月卡每日权益：商城静态表请求时若到期即幂等结算（必须在任何只读
     # 响应构造之前；无到期不写盘）。登录链另有 settle_monthly_cards_now。
-    settle_monthly_cards_now()
-    u = _shop_ui(l1(), "Mall/staticTables")
+    with state._lock:
+        settle_monthly_cards_now()
+        player = state.load()
+    u = _shop_ui(player, "Mall/staticTables")
     if os.path.exists(MALL_SAMPLE_FILE):
         # 诊断开关：直接回放实抓的官方响应（samples.json 的 Mall/staticTables），
         # 用来区分「我们的数据不对」和「客户端渲染层坏了」。文件删掉即恢复。
@@ -481,7 +486,7 @@ def mall_static_tables(uid, req):
         "pointmall_quota": {},
         "pointmall_type23_quota": [],
         # 前线协议 pt：当期口径（_bp_pt_view），与 Battlepass/index 同步。
-        "battlepass_pt_item": _bp_pt_view(l1()),
+        "battlepass_pt_item": _bp_pt_view(player),
         "mall_score": {},
         "monthlycard1_end_time": u.get("monthlycard1_end_time", "0"),
         "monthlycard2_end_time": u.get("monthlycard2_end_time", "0"),
@@ -542,6 +547,9 @@ _MONTHCARD_DAILY = {
     "2": {"mp": 500, "ammo": 500, "mre": 500, "part": 300},
     "3": {},
 }
+# 入账与客户端交付是两件事。商城列表不消费资源增量，保留尚未交付的天数。
+_MONTHCARD2_PENDING = "_monthlycard2_pending_days"
+_MONTHCARD2_BASE_PENDING = "_monthlycard2_base_pending"
 
 
 def _mc_int(row, key):
@@ -568,11 +576,30 @@ def _shop_ui(d, why=""):
     return {}
 
 
+_MONTHCARD_HELD = '_monthlycard_held_days'
+
+
+def _monthly_capacity(d, n):
+    """整份权益有空间才交付；同时检查客户端会读取的两份余额。"""
+    u = _shop_ui(d, 'monthly capacity')
+    ex = d.get('explore_info')
+    capacity = 2147483647
+    for key, amount in _MONTHCARD_DAILY[n].items():
+        balance = _mc_int(u, key)
+        if n == '2' and isinstance(ex, dict):
+            balance = max(balance, _mc_int(ex, key))
+        capacity = min(capacity, (2147483647 - balance) // amount)
+    return max(0, capacity)
+
+
 def _monthly_cards_due(d, now=None):
     """是否有到期未结算的月卡当日权益（只读检查，供 *_now 无差异不写盘）。"""
     now = int(state.now() if now is None else now)
     today = _bj_day_start(now)
     u = _shop_ui(d, "_monthly_cards_due")
+    held = d.get(_MONTHCARD_HELD)
+    if isinstance(held, dict) and any(_mc_int(held, n) > 0 and _monthly_capacity(d, n) for n in ('1', '2')):
+        return True
     for n in ("1", "2", "3"):
         end = _mc_int(u, "monthlycard%s_end_time" % n)
         if end <= now:
@@ -593,27 +620,57 @@ def settle_monthly_cards(d, now=None):
     N=3 无资源可发，只推进 recover 记账（自律次数上限由 train 按 end_time 判）。
     返回本次实际结算明细列表（供日志/购买回包把权益并入 prize Package）。
     """
+    from .index import _base_resource_due, _repair_base_resource_inputs, _settle_base_resources
+
     now = int(state.now() if now is None else now)
     today = _bj_day_start(now)
     u = state.ui(d)
+    # 购买已续期、或其他入口已持有效卡时，先在这一份状态上补自然恢复，
+    # 避免月卡把钱包提前抬过软上限。两笔增量分开记，交付时一起消费。
+    end = _mc_int(u, "monthlycard2_end_time")
+    last = _mc_int(u, "last_monthlycard2_recover_time")
+    held = d.get(_MONTHCARD_HELD)
+    if not isinstance(held, dict):
+        held = {}
+    if (end > now and (last <= 0 or _bj_day_start(last) < today)) or _mc_int(held, '2') > 0:
+        if _base_resource_due(d, now):
+            amounts = _settle_base_resources(d, now)
+            if any(amounts):
+                pending = _monthly_card2_base_pending(d)
+                d[_MONTHCARD2_BASE_PENDING] = {
+                    k: pending.get(k, 0) + amount
+                    for k, amount in zip(state.WALLET_KEYS, amounts)}
+        else:
+            # A monthly increment still needs a finite wallet before the next tick.
+            _repair_base_resource_inputs(d)
     granted = []
     for n in ("1", "2", "3"):
         end = _mc_int(u, "monthlycard%s_end_time" % n)
-        if end <= now:
-            continue
         last = _mc_int(u, "last_monthlycard%s_recover_time" % n)
-        if last > 0 and _bj_day_start(last) >= today:
+        due = end > now and (last <= 0 or _bj_day_start(last) < today)
+        if due:
+            u["last_monthlycard%s_recover_time" % n] = str(today)
+        days = int(due) + max(0, _mc_int(held, n))
+        if not days:
             continue
-        benefit = dict(_MONTHCARD_DAILY.get(n) or {})
-        rec = {"monthlycard": n}
-        if benefit:
-            if n == "2":
-                state.add_wallet(d, **benefit)
-            else:
-                state.add_res(d, **benefit)
-            rec.update(benefit)
-        u["last_monthlycard%s_recover_time" % n] = str(today)
-        granted.append(rec)
+        count = min(days, _monthly_capacity(d, n))
+        if count < days:
+            held[n] = days - count
+        else:
+            held.pop(n, None)
+        if not count:
+            continue
+        benefit = {k: v * count for k, v in _MONTHCARD_DAILY[n].items()}
+        if n == '2':
+            state.add_wallet(d, **benefit)
+            d[_MONTHCARD2_PENDING] = _monthly_card2_pending_days(d) + count
+        elif benefit:
+            state.add_res(d, **benefit)
+        granted.append(dict(benefit, monthlycard=n))
+    if held:
+        d[_MONTHCARD_HELD] = held
+    else:
+        d.pop(_MONTHCARD_HELD, None)
     return granted
 
 
@@ -622,18 +679,51 @@ def settle_monthly_cards_now():
 
     返回本次结算的月卡张数（0 = 无需结算）。
     """
-    now = state.now()
-    # 无权益待发时，商城读取不进入写事务；预检通过仍在锁内重查以防重复发放。
-    if not _monthly_cards_due(l1(), now):
-        return 0
-    ok, res = state.mutate_if(lambda d: _monthly_cards_due(d, now),
-                              lambda d: settle_monthly_cards(d, now),
-                              "settleMonthlyCards: 月卡每日权益")
+    with state._lock:
+        now = state.now()
+        # 用锁内的实际存档预检，不读 mtime 缓存；无待发权益不进入写事务。
+        if not _monthly_cards_due(state.load(), now):
+            return 0
+        ok, res = state.mutate_if(lambda d: _monthly_cards_due(d, now),
+                                  lambda d: settle_monthly_cards(d, now),
+                                  "settleMonthlyCards: 月卡每日权益")
     n = len(res) if ok else 0
     if n:
         state.log_note("settleMonthlyCards: 结算 %d 张月卡 -> %s"
                        % (n, json.dumps(res, ensure_ascii=False)))
     return n
+
+
+def _monthly_card2_pending_days(d):
+    try:
+        return max(0, int(d.get(_MONTHCARD2_PENDING) or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _monthly_card2_base_pending(d):
+    pending = d.get(_MONTHCARD2_BASE_PENDING)
+    if not isinstance(pending, dict):
+        return {}
+    return {k: amount for k in state.WALLET_KEYS
+            if (amount := _request_uint(pending, (k,), low=1)) is not None}
+
+
+def _take_monthly_card2_delivery(d):
+    days = _monthly_card2_pending_days(d)
+    base = _monthly_card2_base_pending(d)
+    d.pop(_MONTHCARD2_PENDING, None)
+    d.pop(_MONTHCARD2_BASE_PENDING, None)
+    return {k: days * amount + base.get(k, 0)
+            for k, amount in _MONTHCARD_DAILY["2"].items() if days or k in base}
+
+
+def take_monthly_card2_delivery_now():
+    """首页按增量消费；登录用完整钱包取代增量，购买用 Package。"""
+    ok, result = state.mutate_if(
+        lambda d: _MONTHCARD2_PENDING in d or _MONTHCARD2_BASE_PENDING in d,
+        _take_monthly_card2_delivery, "月卡2已结算物资交付")
+    return result if ok else {}
 
 
 def _pkg_merge_full(dst, src):
@@ -670,14 +760,9 @@ def _mall_buy_response(pkg, guns=()):
 
 def _grant_good_with_guns(d, good, num):
     """锁内取本单真实新增人形，补给 3060 回调，不重复发奖或发送旧实例。"""
-    raw = d.get("gun_with_user_info")
-    rows = raw.values() if isinstance(raw, dict) else raw if isinstance(raw, list) else ()
-    existing = {str(row.get("id")) for row in rows if isinstance(row, dict)}
     pkg = _grant_good(d, good, num)
-    raw = d.get("gun_with_user_info")
-    guns = [{"id": row["id"], "gun_id": row["gun_id"]}
-            for row in raw if isinstance(row, dict) and "id" in row and "gun_id" in row
-            and str(row["id"]) not in existing] if isinstance(raw, list) else []
+    guns = [{"id": str(row["gun_with_user_id"]), "gun_id": str(row["gun_id"])}
+            for row in pkg.get('guns', [])]
     return pkg, guns
 
 
@@ -768,11 +853,68 @@ def _mall_good_package(good, num):
     return pkg, selection_pool
 
 
+class _InvalidPackageInventory(ValueError):
+    """The instance map cannot be normalized without losing old rows."""
+
+
+def _normalize_package_inventory(d, pkg):
+    for field, key in (("equip_ids", "equip_with_user_info"),
+                       ("fairy_ids", "fairy_with_user_info")):
+        if not pkg.get(field) or key not in d:
+            continue
+        source = d[key]
+        if isinstance(source, dict):
+            entries = source.items()
+        elif isinstance(source, list):
+            entries = ((None, row) for row in source)
+        else:
+            raise _InvalidPackageInventory("invalid inventory: " + key)
+        by_id = {}
+        for prior_key, row in entries:
+            ident = (_request_uint(row, ("id",), low=1, high=2147483646)
+                     if isinstance(row, dict) else None)
+            if (ident is None or str(ident) in by_id or
+                    (prior_key is not None and _request_uint({"id": prior_key}, ("id",)) != ident)):
+                raise _InvalidPackageInventory("invalid or conflicting instance in " + key)
+            by_id[str(ident)] = row
+        d[key] = by_id
+
+
+def _mall_report_audit(label, exc):
+    # Report independently of the L1 audit file that just failed.
+    try:
+        print('!! %s 审计追加失败：%s' % (label, exc), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed diagnostic stream cannot invalidate a completed purchase.
+
+
+def _mall_post_commit_note(note):
+    try:
+        state.log_note(note)
+    except OSError as exc:
+        _mall_report_audit('商城补充日志（已提交）', exc)
+
+
+def _mall_mutate(valid, apply, label):
+    try:
+        return state.mutate_if(valid, apply, label)
+    except _InvalidPackageInventory:
+        return False, None
+    except state.CommittedAuditError as exc:
+        if not hasattr(exc, 'result'):
+            raise
+        _mall_report_audit(label + '（已提交）', exc)
+        return exc.result
+
+
 def _grant_good(d, good, num):
     """发放商城奖包和月卡当日权益；空包不触发其它库存的同步。"""
     pkg, _ = _mall_good_package(good, num)
+    _normalize_package_inventory(d, pkg)
     if _package_has_grantable_content(pkg):
+        before = _package_instance_ids(d)
         _grant_package(d, pkg)
+        _project_package_instances(d, pkg, before)
     # 月卡：先写到期末期（直接赋值），再结算当日权益（同一 mutate 内原子）。
     mc = _MONTHCARD_IDS.get(str(good.get("id")))
     if mc:
@@ -782,14 +924,14 @@ def _grant_good(d, good, num):
         now = int(state.now())
         new_end = max(cur, now) + _MONTHCARD_DAYS * 86400
         u[key] = str(new_end)
-        for g in settle_monthly_cards(d, now):
-            for k in ("gem", "mp", "ammo", "mre", "part"):
-                try:
-                    v = int(g.get(k) or 0)
-                except (TypeError, ValueError):
-                    v = 0
-                if v:
-                    pkg[k] = int(pkg.get(k) or 0) + v
+        for benefit in settle_monthly_cards(d, now):
+            if "gem" in benefit:
+                pkg["gem"] = int(pkg.get("gem") or 0) + benefit["gem"]
+        if mc == '2':
+            # 卡2购买 Package 交付已入账但未发送的物资（含前置自然恢复）；
+            # 后续首页只交付新恢复，不再叠加这笔增量。其他月卡不消费它。
+            for k, amount in _take_monthly_card2_delivery(d).items():
+                pkg[k] = int(pkg.get(k) or 0) + amount
     return pkg
 
 
@@ -858,15 +1000,15 @@ def mall_gem_to_giftbag(uid, req):
                 state.add_item(d, cost_item_id, -cost_total)
             return _grant_good_with_guns(d, good, num)
 
-        bought, result = state.mutate_if(
+        bought, result = _mall_mutate(
             lambda d: cost_total <= 0 or _item_num(d, cost_item_id) >= cost_total,
             apply_token, "Mall/gemToGiftbag token id=%s num=%d item=%d-%d"
             % (mid, num, cost_item_id, cost_total))
         if not bought:
             return {"status": 0}
         pkg, guns = result
-        state.log_note("Mall/gemToGiftbag token id=%s -> %s"
-                       % (mid, json.dumps(pkg, ensure_ascii=False)))
+        _mall_post_commit_note("Mall/gemToGiftbag token id=%s -> %s"
+                               % (mid, json.dumps(pkg, ensure_ascii=False)))
         return _mall_buy_response(pkg, guns)
 
     price = int(good.get("gemprice") or 0) * num
@@ -878,13 +1020,13 @@ def mall_gem_to_giftbag(uid, req):
             state.add_res(d, gem=-price)
         return _grant_good_with_guns(d, good, num)
 
-    bought, result = state.mutate_if(lambda d: _mall_gem_balance(d) >= price, apply,
-                                    "Mall/gemToGiftbag id=%s num=%d price=%d" % (mid, num, price))
+    bought, result = _mall_mutate(lambda d: _mall_gem_balance(d) >= price, apply,
+                                 "Mall/gemToGiftbag id=%s num=%d price=%d" % (mid, num, price))
     if not bought:
         return {"status": 0}
     pkg, guns = result
-    state.log_note("Mall/gemToGiftbag id=%s -> %s"
-                   % (mid, json.dumps(pkg, ensure_ascii=False)))
+    _mall_post_commit_note("Mall/gemToGiftbag id=%s -> %s"
+                           % (mid, json.dumps(pkg, ensure_ascii=False)))
     # 2026-12-21 契约更正：客户端 RequestBuyGoodHandle 拿到 status==1 后读
     # 可选 prize 数组，逐元素 Package.GetPackage(prize[i], 'Mall') 做本地
     # 入账/展示/特效，再本地扣钻。只回 status 会让服务端已发奖、客户端不更新
@@ -964,14 +1106,14 @@ def mall_gem_to_item(uid, req):
                 state.add_item(d, cost_item_id, -cost_total)
             return _grant_good(d, good, num)
 
-        bought, pkg = state.mutate_if(
+        bought, pkg = _mall_mutate(
             lambda d: cost_total <= 0 or _item_num(d, cost_item_id) >= cost_total,
             apply_token, "Mall/gemToItem token id=%s num=%d item=%d-%d"
             % (mid, num, cost_item_id, cost_total))
         if not bought:
             return {"status": 0}
-        state.log_note("Mall/gemToItem token id=%s -> %s"
-                       % (mid, json.dumps(pkg, ensure_ascii=False)))
+        _mall_post_commit_note("Mall/gemToItem token id=%s -> %s"
+                               % (mid, json.dumps(pkg, ensure_ascii=False)))
         return _mall_buy_response(pkg)
 
     price = int(good.get("gemprice") or 0) * num
@@ -983,12 +1125,12 @@ def mall_gem_to_item(uid, req):
             state.add_res(d, gem=-price)
         return _grant_good(d, good, num)
 
-    bought, pkg = state.mutate_if(lambda d: _mall_gem_balance(d) >= price, apply,
-                                 "Mall/gemToItem id=%s num=%d price=%d" % (mid, num, price))
+    bought, pkg = _mall_mutate(lambda d: _mall_gem_balance(d) >= price, apply,
+                              "Mall/gemToItem id=%s num=%d price=%d" % (mid, num, price))
     if not bought:
         return {"status": 0}
-    state.log_note("Mall/gemToItem id=%s -> %s"
-                   % (mid, json.dumps(pkg, ensure_ascii=False)))
+    _mall_post_commit_note("Mall/gemToItem id=%s -> %s"
+                           % (mid, json.dumps(pkg, ensure_ascii=False)))
     return _mall_buy_response(pkg)
 
 
@@ -1071,12 +1213,12 @@ def mall_gem_to_max(uid, req):
             _refresh_dorm_meta(d)
         return cur, u[field], cost
 
-    bought, result = state.mutate_if(validate, apply,
-                                     "Mall/gemToMax type=%d num=%d" % (ctype, num))
+    bought, result = _mall_mutate(validate, apply,
+                                  "Mall/gemToMax type=%d num=%d" % (ctype, num))
     if not bought:
         return decision
     cur, new_val, cost = result
-    state.log_note("Mall/gemToMax type=%d num=%d %s %d->%s (cost=%d x%d)"
+    _mall_post_commit_note("Mall/gemToMax type=%d num=%d %s %d->%s (cost=%d x%d)"
                    % (ctype, num, field, cur, new_val, cost, num))
     # 明文 ack：客户端 CheckONE 只认 "[]"（见 docstring），成功不能带别的键
     return []
@@ -1124,12 +1266,12 @@ def mall_gem_to_resource(uid, req):
             state.add_res(d, gem=-price)
         return _grant_good(d, good, num)
 
-    bought, pkg = state.mutate_if(lambda d: _mall_gem_balance(d) >= price, apply,
-                                 "Mall/gemToResource id=%s num=%d price=%d" % (mid, num, price))
+    bought, pkg = _mall_mutate(lambda d: _mall_gem_balance(d) >= price, apply,
+                              "Mall/gemToResource id=%s num=%d price=%d" % (mid, num, price))
     if not bought:
         return {"status": 0}
-    state.log_note("Mall/gemToResource id=%s -> %s"
-                   % (mid, json.dumps(pkg, ensure_ascii=False)))
+    _mall_post_commit_note("Mall/gemToResource id=%s -> %s"
+                           % (mid, json.dumps(pkg, ensure_ascii=False)))
     return _mall_buy_response(pkg)
 
 
@@ -1369,12 +1511,12 @@ def mall_buy_vehicle_skin(uid, req):
             state.add_res(d, gem=-price)
         return _grant_good(d, good, num)
 
-    got = state.mutate(apply, "Mall/buyVehicleSkin id=%s num=%d price=%d"
-                              % (mid, num, price))
+    _, got = _mall_mutate(lambda d: _mall_gem_balance(d) >= price, apply,
+                          "Mall/buyVehicleSkin id=%s num=%d price=%d" % (mid, num, price))
     if got is None:
         return {"status": 0}
-    state.log_note("Mall/buyVehicleSkin id=%s -> %s"
-                   % (mid, json.dumps(got, ensure_ascii=False)))
+    _mall_post_commit_note("Mall/buyVehicleSkin id=%s -> %s"
+                           % (mid, json.dumps(got, ensure_ascii=False)))
     return {"status": 1}
 
 
@@ -1439,6 +1581,7 @@ _QUICK_BUY_RATE = {"mp": 8.33, "ammo": 8.33, "mre": 8.33, "part": 2.77}
 # 客户端宝石成本是整数（int32）；超过该上限的"成本"只可能是坏请求/攻击，
 # 直接拒绝而不是交给 float32 pack 抛 OverflowError（复核 4）。
 _QUICK_BUY_COST_MAX = 2_147_483_647
+_QUICK_BUY_RAW_DIGITS_MAX = 4300  # Python 十进制转换默认上限（含前导零）
 
 
 def _f32(value):
@@ -1472,15 +1615,16 @@ def _parse_quick_buy_cost(value):
         s = value.strip()
         if not re.match(r"^[+-]?[0-9]+$", s):
             return None
-        # 先限位数再 int()：Python 3.11+ 对超过 4300 位的整数字符串直接抛
-        # ValueError（HTTP 500），这里按 int32 上限的十进制长度提前拒绝。
         digits = s.lstrip("+-")
-        if len(digits) > len(str(_QUICK_BUY_COST_MAX)):
+        # 保留原数字串的转换上限；int32 的位数约束只数有效位，不数前导零。
+        if len(digits) > _QUICK_BUY_RAW_DIGITS_MAX:
             return None
-        try:
-            cost = int(s)
-        except ValueError:
+        significant = digits.lstrip("0")
+        if len(significant) > len(str(_QUICK_BUY_COST_MAX)):
             return None
+        cost = int(significant or "0")
+        if s.startswith("-"):
+            cost = -cost
     elif isinstance(value, float):
         if not math.isfinite(value) or not value.is_integer():
             return None
@@ -1512,12 +1656,13 @@ def mall_quick_buy_resource(uid, req):
     缺 resource 或全零仍是旧版空操作，不扣钻不发资源。余额不足退回网关的
     明文错误提示，不能触发成功回调。
     """
-    if not isinstance(req, dict) or "resource" not in req:
-        state.log_note("Mall/quickBuyResource 缺 resource，仅留痕 req=%r"
-                       % (str(req)[:200],))
+    invalid = {"_quick_buy_error": "invalid-gems"}
+    if not isinstance(req, dict):
+        return invalid
+    if "resource" not in req:
+        _mall_post_commit_note("Mall/quickBuyResource 缺 resource，仅留痕")
         return []
     resource = req.get("resource")
-    invalid = {"_quick_buy_error": "invalid-gems"}
     if isinstance(resource, str):
         try:
             resource = json.loads(resource)
@@ -1528,38 +1673,33 @@ def mall_quick_buy_resource(uid, req):
     costs = {}
     for key, raw in resource.items():
         k = str(key)
-        if k not in _QUICK_BUY_RATE:
-            if not isinstance(raw, bool) and raw in (0, "0", None, ""):
-                continue
-        else:
-            cost = _parse_quick_buy_cost(raw)
-            if cost is not None:
-                if cost > 0:
-                    costs[k] = cost
-                continue
+        cost = _parse_quick_buy_cost(raw)
+        if cost == 0:
+            continue
+        if cost is not None and k in _QUICK_BUY_RATE:
+            costs[k] = cost
+            continue
         # 拒单只留运行诊断，不改 L1 或事务日志，也不记录客户端原始值。
         logging.getLogger(__name__).debug("Mall/quickBuyResource 非法宝石成本")
         return invalid
     if not costs:
-        state.log_note("Mall/quickBuyResource resource 全 0，仅留痕 req=%r"
-                       % (str(req)[:200],))
+        _mall_post_commit_note("Mall/quickBuyResource resource 全 0，仅留痕")
         return []
     limit = _QUICK_BUY_COST_MAX
     total = sum(costs.values())
     grants = {k: _quick_buy_resource_amount(cost, _QUICK_BUY_RATE[k])
               for k, cost in costs.items()}
-    if total > limit or any(not 0 < amount <= limit for amount in grants.values()):
-        return {"__raw_text__": "error:1|请求参数错误。\n"}
-
     error = invalid
 
     def validate(d):
         nonlocal error
+        if total > limit or any(not 0 < amount <= limit for amount in grants.values()):
+            return False
         gems = _mall_gem_balance(d)
+        if gems > limit:
+            return False
         if gems < total:
             error = {"_quick_buy_error": "no-gems"}
-            return False
-        if gems > limit:
             return False
         raw_u, raw_ex = d.get("user_info"), d.get("explore_info")
         u = raw_u if isinstance(raw_u, dict) else {}
@@ -1576,13 +1716,13 @@ def mall_quick_buy_resource(uid, req):
         state.add_wallet(d, **grants)
         return str(state.ui(d).get("gem") or 0)
 
-    accepted, left = state.mutate_if(
+    accepted, left = _mall_mutate(
         validate, apply,
         "Mall/quickBuyResource costs=%s total=%d grants=%s" % (costs, total, grants))
     if not accepted:
         return error
-    state.log_note("Mall/quickBuyResource costs=%s 实发=%s 剩余gem=%s"
-                   % (costs, grants, left))
+    _mall_post_commit_note("Mall/quickBuyResource costs=%s 实发=%s 剩余gem=%s"
+                           % (costs, grants, left))
     return []
 
 
@@ -2826,20 +2966,38 @@ FORMULA_5068_HEAVY_TOTAL = 5000   # dt=1 最大 2100、dt=2 最小 11000 的分�
 _FORMULA_5068_WARNED = [False]    # 解析失败只记一次日志，避免刷屏
 
 
-def _formula_5068_rows():
-    """5068 全部行（只读压缩包；缺表/解析失败回 []）。"""
-    return [r for r in _stc_zip_rows("5068") if isinstance(r, dict)]
+def _formula_5068_rows(on_bad_cost=None):
+    """逐行校验并归一 5068；配置与抽池均不得读取未经校验的表行。"""
+    from .common import _seven_uint, _stc_zip_rows
+    for row in _stc_zip_rows("5068"):
+        if not isinstance(row, dict):
+            continue
+        develop_type = _seven_uint(row.get("develop_type"), low=1, high=6)
+        if develop_type not in (1, 2, 3, 4, 6):
+            continue
+        gun = develop_type in (1, 2)
+        costs = {k: _seven_uint(row.get(k), low=int(gun)) for k in state.WALLET_KEYS}
+        invalid = [k for k, v in costs.items() if v is None]
+        if invalid:
+            if on_bad_cost is not None:
+                on_bad_cost(row, invalid)
+            continue
+        ident = _seven_uint(row.get("id"), low=1)
+        if ident is None:
+            continue
+        checked = dict(row, **costs, id=ident, develop_type=develop_type)
+        if gun:
+            gtype = _seven_uint(row.get("type"), low=1, high=6)
+            preview = row.get("preview")
+            if gtype is None or (preview not in (None, "") and not _formula_5068_gun_ids(row)):
+                continue
+            checked["type"] = gtype
+        yield checked
 
 
 def _formula_5068_quad(row):
-    """5068 行的资源四元组 (mp, ammo, mre, part)。"""
-    out = []
-    for k in ("mp", "ammo", "mre", "part"):
-        try:
-            out.append(int(row.get(k) or 0))
-        except (TypeError, ValueError):
-            out.append(0)
-    return tuple(out)
+    """已校验的资源四元组 (mp, ammo, mre, part)。"""
+    return tuple(row[k] for k in state.WALLET_KEYS)
 
 
 def _formula_5068_match(kind, costs, build_heavy=0):
@@ -2855,11 +3013,11 @@ def _formula_5068_match(kind, costs, build_heavy=0):
         return None
     if not isinstance(costs, dict):
         return None
-    try:
-        quad = tuple(int(costs.get(k) or 0) for k in ("mp", "ammo", "mre", "part"))
-    except (TypeError, ValueError):
+    from .common import _seven_uint
+    quad = tuple(_seven_uint(costs.get(k, 0)) for k in state.WALLET_KEYS)
+    if None in quad:
         return None
-    rows = _formula_5068_rows()
+    rows = list(_formula_5068_rows())
     if not rows:
         if not _FORMULA_5068_WARNED[0]:
             _FORMULA_5068_WARNED[0] = True
@@ -2869,21 +3027,19 @@ def _formula_5068_match(kind, costs, build_heavy=0):
         dtypes = (1, 2)
     else:
         dtypes = (3, 4)
-    cand = [r for r in rows
-            if int(r.get("develop_type") or 0) in dtypes]
+    cand = [r for r in rows if r["develop_type"] in dtypes]
     exact = [r for r in cand if _formula_5068_quad(r) == quad]
     if exact:
         if kind == "gun":
             want = 2 if (build_heavy or sum(quad) >= FORMULA_5068_HEAVY_TOTAL) else 1
-            exact = [r for r in exact
-                     if int(r.get("develop_type") or 0) == want]
+            exact = [r for r in exact if r["develop_type"] == want]
             return exact[0] if exact else None
         return exact[0]
     if kind != "gun":
         return None
     total = sum(quad)
     want = 2 if (build_heavy or total >= FORMULA_5068_HEAVY_TOTAL) else 1
-    pool = [r for r in cand if int(r.get("develop_type") or 0) == want]
+    pool = [r for r in cand if r["develop_type"] == want]
     if not pool:
         return None
     best = min(pool, key=lambda r: abs(sum(_formula_5068_quad(r)) - total))
@@ -2899,13 +3055,17 @@ def _formula_5068_gun_ids(row):
     实测 preview 才是枪 id 池（content 是 recommended_formula-* 文案 key）；
     re2 研究里"content 是枪 id"与表数据不符，这里按实测字段读。
     """
+    from .common import _seven_uint
     out = []
     for part in str((row or {}).get("preview") or "").split("|"):
-        _gtype, _sep, rest = part.partition(":")
+        gtype, sep, rest = part.partition(":")
+        if not sep or _seven_uint(gtype.strip(), low=1, high=6) is None:
+            continue
         for chunk in rest.split(","):
-            gid = chunk.strip().split("-")[0]
-            if gid.isdigit() and int(gid) > 0:
-                out.append(int(gid))
+            ident, sep, marker = chunk.strip().partition("-")
+            gid = _seven_uint(ident, low=1)
+            if sep and gid is not None and _seven_uint(marker) is not None:
+                out.append(gid)
     return out
 
 
@@ -2940,7 +3100,7 @@ def _formula_5068_equip_pool(row):
     return weights
 
 
-def _formula_of(kind, req=None, costs=None):
+def _formula_of(kind, req=None, costs=None, *, selected_5068=None):
     """按请求选制造公式 → (公式 dict, input_level, special_input)。
 
     选池规则（ask G10 的硬性口径）：
@@ -2985,8 +3145,8 @@ def _formula_of(kind, req=None, costs=None):
     formula = dict(DEVELOP_FORMULAS[key])
     # 5068 命中时把行挂在 formula["stc_5068"] 上（返回的是副本，不污染
     # DEVELOP_FORMULAS）；roll_gun/roll_equip_id 据此改用 preview 池。
-    if FORMULA_5068_ENABLED and isinstance(costs, dict):
-        row = _formula_5068_match(kind, costs, 1 if heavy else 0)
+    if selected_5068 is not None or (FORMULA_5068_ENABLED and isinstance(costs, dict)):
+        row = selected_5068 if selected_5068 is not None else _formula_5068_match(kind, costs, 1 if heavy else 0)
         if row is not None:
             formula["stc_5068"] = row
             formula["id"] = int(row.get("id") or formula["id"])
@@ -3048,11 +3208,8 @@ def _fairy_table_row(fairy_id):
 def _develop_duration(kind, ident):
     """出货时长（客户端倒计时的事实来源，统一从静态表取）。"""
     if kind == "gun":
-        r = _stc_5005_row(ident)
-        try:
-            return int(r[11])
-        except (TypeError, IndexError, ValueError):
-            return 0
+        r = _stc_5005_row(ident, uint_columns=(11,))
+        return int(r[11]) if r else 0
     if kind == "equip":
         for r in _stc_rows("5038"):
             if str(r[0]) == str(ident):
@@ -3209,15 +3366,16 @@ def _develop_collectible(d, kind, slot):
     acts = _act_rows_of(d, kind)
     row = dict(acts).get(str(slot))
     if kind == 'gun':
+        from .common import _GUN_BUILD_COLUMNS
         pending = d.get('_build_pending') or {}
         ids = [_develop_ident(kind, a) for s, a in acts if s == str(slot)]
         keys = _gun_pending_keys(d, str(slot))
         ids.extend(_develop_uint(pending[k]) for k in keys)
         if (len(keys) > 1 or not _develop_uint(slot) or not ids or not ids[0] or len(set(ids)) != 1
-                or not _stc_5005_row(ids[0])
+                or not _stc_5005_row(ids[0], uint_columns=_GUN_BUILD_COLUMNS)
                 or sum(s == str(slot) for s, _ in acts) > 1
                 or (row is not None and _develop_uint(row.get('start_time')) is None)):
-            state.log_note('Gun/develop 槽位、产物或计时无效，保留槽位 slot=%s' % slot)
+            logging.getLogger(__name__).debug('Gun/develop 槽位、产物或计时无效，保留槽位 slot=%s', slot)
             return False, 'invalid'
     if row is None:
         # pending 里有、act 没有：官方存档/老数据缺 act 行，无从判断时长 →
@@ -3919,13 +4077,15 @@ def battlepass_index(uid, req):
     历史等级回显的重建（见 _bp_pkg_store），属于非官方 L1 字段；响应里
     剔除它们（行浅拷贝后删除，不修改 L1 / l1() 缓存），避免把随领取
     增长的 Package JSON 串原样下发客户端。"""
-    cur = _bp_current_id()
-    if cur is not None and _bp_find_row(l1(), cur) is None:
-        state.mutate(lambda d: _bp_ensure_row(d, cur),
-                     "Battlepass/index ensure bp=%s" % cur)
-    d = l1()
-    return {"battlepass_with_user": _bp_rows_view(d),
-            "battlepass_pt_item": _bp_pt_view(d)}
+    @_bp_pin
+    def snapshot():
+        ensure_battlepass_row_now()
+        d = state.load()
+        return {"battlepass_with_user": _bp_rows_view(d),
+                "battlepass_pt_item": _bp_pt_view(d)}
+
+    with state._lock:
+        return snapshot()
 
 
 def battlepass_rewards():
@@ -3996,6 +4156,56 @@ def _bp_test_now():
 
 
 _BP_OFF = object()
+_BP_SNAPSHOT = ContextVar('battlepass_snapshot', default=None)
+
+
+def _bp_pin(fn):
+    """Use one override, reward table and clock from admission through application."""
+    @wraps(fn)
+    def pinned(*args, **kwargs):
+        if _BP_SNAPSHOT.get() is not None:
+            return fn(*args, **kwargs)
+        token = _BP_SNAPSHOT.set((_bp_override(), battlepass_rewards(), _bp_test_now()))
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _BP_SNAPSHOT.reset(token)
+    return pinned
+
+
+def _bp_context_fresh():
+    """Under the L1 lock, reject requests that queued across a BP change."""
+    snapshot = _BP_SNAPSHOT.get()
+    if snapshot is None:
+        return True
+    override, rewards, ts = snapshot
+    live = battlepass_rewards()
+    return (_bp_override() == override and live is rewards
+            and (override == 'off' or _bp_scheduled_id(ts) == _bp_scheduled_id(_bp_test_now())))
+
+
+def _bp_reward_table():
+    snapshot = _BP_SNAPSHOT.get()
+    return snapshot[1] if snapshot is not None else battlepass_rewards()
+
+
+def _bp_override():
+    try:
+        import event_control
+        return event_control.battlepass_override()
+    except (OSError, ValueError):
+        return None
+
+
+def _bp_override_value():
+    snapshot = _BP_SNAPSHOT.get()
+    return snapshot[0] if snapshot is not None else _bp_override()
+
+
+def _bp_temporarily_selected(bp):
+    override = _bp_override_value()
+    # 手选期成为自然期时也要正常结转，不能让前一期继续分享新增积分。
+    return type(override) is int and str(override) == str(bp) and str(bp) != _bp_scheduled_id()
 
 
 def _bp_current_id(now=None, *, disabled=None):
@@ -4006,19 +4216,21 @@ def _bp_current_id(now=None, *, disabled=None):
     调用方保持旧行为（按请求里的 battlepass_id 找行）。配置最后一期
     结束后一直返回最后一期（滚动到新配置为止）。
     """
-    try:
-        import event_control
-        ov = event_control.battlepass_override()
-        if ov == "off":
-            return disabled
-        if isinstance(ov, int):
-            return str(ov)
-    except Exception:
-        pass
+    ov = _bp_override_value()
+    if ov == "off":
+        return disabled
+    if type(ov) is int:
+        return str(ov)
+    return _bp_scheduled_id(now)
+
+
+def _bp_scheduled_id(now=None):
+    """自然期号，不考虑管理台手选。"""
     if now is None:
-        now = _bp_test_now()
+        snapshot = _BP_SNAPSHOT.get()
+        now = snapshot[2] if snapshot is not None else _bp_test_now()
     rows = []
-    for r in battlepass_rewards().values():
+    for r in _bp_reward_table().values():
         rid = str(r.get("id"))
         if rid:
             rows.append({"id": rid, "s": _bp_epoch(r.get("start")),
@@ -4133,14 +4345,149 @@ def _bp_pt_sync_due(d):
     return str(pt.get("10606")) != str(total)
 
 
+def _bp_saved_base(d, bp):
+    return _request_uint(_bp_pt_base_map(d), (str(bp),))
+
+
+_BP_TEMP_BASE = "_battlepass_pt_temporary_base"
+_BP_CLOSED_PT = "_battlepass_pt_closed"
+_BP_OPENING = "_battlepass_pt_opening"
+_BP_SELECTED_LIVE = '_battlepass_selected_live'
+
+
+def _bp_observe_live(d, bp):
+    # 只凭当时在自然期内见过的手选余额补截止点，不拿事后的库存倒推。
+    if (type(_bp_override_value()) is int and str(bp) == _bp_scheduled_id()
+            and _bp_saved_base(d, bp) is not None and _bp_find_row(d, bp) is not None):
+        return [str(bp), _bp_global_pt(d), _bp_saved_base(d, bp)]
+
+
+def _bp_closed_points(d, bp, natural):
+    """只读计算旧期积分；查看、领奖和入账使用相同的结转证据。"""
+    saved = d.get(_BP_CLOSED_PT)
+    if isinstance(saved, dict) and (points := _request_uint(saved, (str(bp),))) is not None:
+        return points
+    row = _bp_find_row(d, bp)
+    pid = _request_uint({'id': bp}, ('id',), low=1)
+    current = _request_uint({'id': natural}, ('id',), low=1)
+    if row is None or pid is None or current is None or pid >= current:
+        return None
+    # A legacy hand-picked row already tracks earned points by its temporary basis.
+    if _bp_temporary_base(d, bp) is not None:
+        return None
+    base = _bp_saved_base(d, bp)
+    total = _bp_global_pt(d)
+    if base is not None:
+        openings = []
+        opening_map = d.get(_BP_OPENING)
+        if not isinstance(opening_map, dict):
+            opening_map = {}
+        table = _bp_reward_table()
+        period_start = _bp_epoch((table.get(str(bp)) or {}).get('start'))
+        for other in _bp_rows_read(d):
+            oid = _request_uint(other, ('battlepass_id',), low=1)
+            if oid is None or not pid < oid <= current or _bp_temporary_base(d, oid) is not None:
+                continue
+            boundary = _request_uint(opening_map, (str(oid),))
+            if boundary is None:
+                boundary = _bp_saved_base(d, oid)
+            start = _bp_epoch((table.get(str(oid)) or {}).get('start'))
+            if boundary is not None and base <= boundary <= total and start > period_start > 0:
+                openings.append((start, boundary))
+        if openings:
+            return min(openings)[1] - base
+        observed = d.get(_BP_SELECTED_LIVE)
+        if observed == [str(bp), total, base]:
+            return max(0, total - base)
+        if base <= total and _bp_find_row(d, natural) is None:
+            # 自然期尚未建行时，唯一仍有效的前期才可用实时余额结转。
+            # 观察余额冲突、已有后期账本或临时期有独立积分时，不用总库存回推。
+            natural_start = _bp_epoch((table.get(str(natural)) or {}).get('start'))
+            predecessors = list(_bp_rollover_predecessors(d, natural, None))
+            known_periods = [r.get('battlepass_id') for r in _bp_rows_read(d)
+                             if _bp_temporary_base(d, r.get('battlepass_id')) is None]
+            known_periods.extend(_bp_pt_base_map(d))
+            known_periods.extend(opening_map)
+            if isinstance(saved, dict):
+                known_periods.extend(saved)
+            observed_id = (_request_uint({'id': observed[0]}, ('id',), low=1)
+                           if isinstance(observed, list) and len(observed) == 3 else None)
+            if (natural_start > period_start > 0
+                    and len(predecessors) == 1 and predecessors[0] is row
+                    and (observed_id is None or observed_id < pid)
+                    and not any((_request_uint({'id': other}, ('id',), low=1) or 0) > pid
+                                for other in known_periods)
+                    and all(_bp_temporary_base(d, other) == total for other in _bp_temporary_bases(d))):
+                return total - base
+    # No reliable cutoff: never turn the global inventory into historical eligibility.
+    return 0
+
+
+def _bp_store_closed_points(d, bp, points):
+    frozen = d.get(_BP_CLOSED_PT)
+    if not isinstance(frozen, dict):
+        frozen = d[_BP_CLOSED_PT] = {}
+    frozen[str(bp)] = str(points)
+
+
+def _bp_repairable_expiry(d, bp, row):
+    """Recognize the old local out-of-order rollover, not an ordinary historical row."""
+    if row is None or str(row.get('is_expired')) != '1' or _bp_temporarily_selected(bp):
+        return False
+    if _bp_override_value() is not None or str(bp) != _bp_scheduled_id():
+        return False
+    pid = _request_uint({'id': bp}, ('id',), low=1)
+    row_id = _request_uint(row, ('id',), low=1, high=state.ITEM_ROW_ID_MAX)
+    base = _bp_saved_base(d, bp)
+    if pid is None or row_id is None or base is None or _bp_temporary_base(d, bp) is not None:
+        return False
+    table = _bp_reward_table()
+    period_start = _bp_epoch((table.get(str(bp)) or {}).get('start'))
+    total = _bp_global_pt(d)
+    suspect = False
+    for other in _bp_rows_read(d):
+        oid = _request_uint(other, ('battlepass_id',), low=1)
+        opening = _bp_saved_base(d, oid)
+        if oid is None or opening is None:
+            continue
+        if oid > pid:  # A known later natural period prevents reopening on clock rewind.
+            return False
+        oid_row = _request_uint(other, ('id',), low=5000001, high=state.ITEM_ROW_ID_MAX)
+        started = _bp_epoch((table.get(str(oid)) or {}).get('start'))
+        if (oid < pid and oid_row is not None and oid_row > row_id and 0 < started < period_start
+                and str(other.get('start_time')) == str(started) and base <= opening <= total
+                and str(other.get('is_expired')) == '0' and _bp_temporary_base(d, oid) is None):
+            suspect = True
+    return suspect
+
+
+def _bp_temporary_bases(d):
+    value = d.get(_BP_TEMP_BASE)
+    return value if isinstance(value, dict) else {}
+
+
+def _bp_temporary_base(d, bp):
+    return _request_uint(_bp_temporary_bases(d), (str(bp),))
+
+
 def _bp_row_base_due(d, cur):
     if cur is None:
         return False
     row = _bp_find_row(d, cur)
-    return row is None or (str(row.get("is_expired")) != "1"
-                           and str(cur) not in _bp_pt_base_map(d))
+    if row is None:
+        return True
+    if str(row.get('is_expired')) == '1' and not _bp_temporarily_selected(cur):
+        return _bp_repairable_expiry(d, cur, row)
+    if _bp_saved_base(d, cur) is not None:
+        observed = _bp_observe_live(d, cur)
+        return observed is not None and observed != d.get(_BP_SELECTED_LIVE)
+    if not _bp_temporarily_selected(cur):
+        return True
+    return (_bp_temporary_base(d, cur) is None
+            and _bp_closed_points(d, cur, _bp_scheduled_id()) is None)
 
 
+@_bp_pin
 def ensure_battlepass_row_now():
     """登录/首页/商城静态表入口：换期后缺当期行时建行并快照 pt 基数。
 
@@ -4153,16 +4500,17 @@ def ensure_battlepass_row_now():
 
     def validate(d):
         nonlocal cur
+        if not _bp_context_fresh():
+            return False
         cur = _bp_current_id()
         return _bp_row_base_due(d, cur)
 
-    if not _bp_row_base_due(l1(), _bp_current_id()):
-        return 0
     changed, _ = state.mutate_if(validate, lambda d: _bp_ensure_row(d, cur, current=cur),
                                  "settleBattlepass: 建当期行或补基数")
     return int(changed)
 
 
+@_bp_pin
 def settle_battlepass_pt_now():
     """登录结算：确保当期行存在 + 把兼容键 battlepass_pt_item["10606"]
     同步为 item 10606 总量。
@@ -4175,12 +4523,11 @@ def settle_battlepass_pt_now():
 
     def validate(d):
         nonlocal cur
+        if not _bp_context_fresh():
+            return False
         cur = _bp_current_id()
         return (_bp_row_base_due(d, cur) or _bp_pt_sync_due(d)
                 or bool(cur is not None and _bp_unlocked_missing_boxes(d, cur)))
-
-    if not validate(l1()):
-        return 0
 
     def apply(x):
         if cur is not None:
@@ -4220,7 +4567,7 @@ def _bp_unlocked_missing_boxes(d, bp):
     row = _bp_find_row(d, bp)
     if row is None or str(row.get("extra_bonus")) != "1":
         return []
-    boxes = _bp_unlock_boxes(battlepass_rewards().get(str(bp)) or {})
+    boxes = _bp_unlock_boxes(_bp_reward_table().get(str(bp)) or {})
     return [box_id for box_id in boxes if _item_num(d, box_id) <= 0]
 
 
@@ -4238,24 +4585,114 @@ def _bp_repair_unlocked_boxes(d, bp):
 _BP_CURRENT_UNSET = object()
 
 
-def _bp_existing_base(d, bp, row):
-    """只有另一个尚标有效的旧期行才能证明既有余额需要换期。"""
-    current = _max_cost_int(bp, 0)
-    if current > 0 and any(
-            r is not row and str(r.get("is_expired")) == "0"
-            and 0 < _max_cost_int(r.get("battlepass_id"), 0) < current
-            for r in _bp_rows_read(d)):
+def _bp_rollover_predecessors(d, bp, row):
+    """只有另一个期号合法、且明确标为有效的早期行才是换期证据。"""
+    current = _request_uint({"id": bp}, ("id",), low=1)
+    if current is None:
+        return
+    for other in _bp_rows_read(d):
+        previous = _request_uint(other, ("battlepass_id",), low=1)
+        if (other is not row and previous is not None and previous < current
+                and str(other.get("is_expired")) == "0"
+                and _bp_temporary_base(d, other.get("battlepass_id")) is None):
+            yield other
+
+
+def _bp_initial_base(d, bp, predecessors, now=None):
+    if predecessors:
         return _bp_global_pt(d)
+    if _bp_temporarily_selected(bp):
+        # 有些导入档已含未来期行但没有基数，也不能凭这行继承旧期库存。
+        scheduled = _bp_scheduled_id(now)
+        natural = _request_uint({"id": scheduled}, ("id",), low=1)
+        selected = _request_uint({"id": bp}, ("id",), low=1)
+        if natural is not None and selected is not None and selected > natural:
+            return _bp_global_pt(d)
     return 0
 
 
-def _bp_initialize_existing_base(d, bp, row):
-    base = _bp_existing_base(d, bp, row)
-    _bp_pt_base_map(d, create=True)[str(bp)] = str(base)
-    for other in _bp_rows_read(d):
-        if (other is not row and str(other.get("is_expired")) == "0"
-                and 0 < _max_cost_int(other.get("battlepass_id"), 0) < _max_cost_int(bp, 0)):
-            other["is_expired"] = "1"
+def _bp_existing_base(d, bp, row):
+    return _bp_initial_base(d, bp, next(_bp_rollover_predecessors(d, bp, row), None))
+
+
+def _bp_initialize_base(d, bp, base, predecessors):
+    bp = str(bp)
+    if _bp_temporarily_selected(bp):
+        temporary = d.setdefault(_BP_TEMP_BASE, {})
+        if not isinstance(temporary, dict):
+            temporary = d[_BP_TEMP_BASE] = {}
+        temporary[bp] = str(base)
+        return
+
+    # 已手选的期只承接实际归属本期的点数，换期照常关闭旧期。
+    temporary = _bp_temporary_bases(d)
+    saved = _bp_temporary_base(d, bp)
+    bases = _bp_pt_base_map(d, create=True)
+    bases[bp] = str(base if saved is None else saved)
+    opening = d.get(_BP_OPENING)
+    if not isinstance(opening, dict):
+        opening = d[_BP_OPENING] = {}
+    opening[bp] = str(_bp_global_pt(d))
+    if bp in temporary:
+        temporary.pop(bp)
+        if not temporary:
+            d.pop(_BP_TEMP_BASE)
+    for other in predecessors:
+        prior = str(other.get('battlepass_id'))
+        prior_base = _bp_saved_base(d, prior)
+        # This transaction observes the actual cutoff, unlike a legacy import.
+        frozen = d.get(_BP_CLOSED_PT)
+        if not isinstance(frozen, dict) or _request_uint(frozen, (prior,)) is None:
+            if prior_base is not None:
+                points = max(0, _bp_global_pt(d) - prior_base)
+            else:
+                # A lone legacy period used the global inventory; if an earlier
+                # row exists, a missing basis cannot prove that allocation.
+                prior_id = _request_uint(other, ('battlepass_id',), low=1)
+                earlier = any(0 < (_request_uint(r, ('battlepass_id',), low=1) or 0) < prior_id
+                              for r in _bp_rows_read(d))
+                points = 0 if earlier else _bp_global_pt(d)
+            _bp_store_closed_points(d, prior, points)
+        other["is_expired"] = "1"
+
+
+@_bp_pin
+def _bp_prepare_point_grant(d, amount):
+    period = _bp_current_id()
+    if period is not None:
+        _bp_ensure_row(d, period, current=period)
+        _bp_attribute_awarded_points(d, period, amount)
+
+
+def _bp_attribute_awarded_points(d, period, amount):
+    """全局物品仍累加一次；暂时挂起的期不分享本期发放。"""
+    active = str(period)
+    observed = _bp_observe_live(d, active)
+    if observed is not None:
+        observed[1] += amount
+        d[_BP_SELECTED_LIVE] = observed
+    if _bp_temporarily_selected(active):
+        # Natural and closed seasons each only receive their own increments.
+        natural = _bp_scheduled_id()
+        row = _bp_find_row(d, natural) if natural is not None and natural != active else None
+        closed = _bp_closed_points(d, active, natural)
+        if closed is not None:
+            _bp_store_closed_points(d, active, closed + amount)
+            if row is None:
+                # Establish the natural cutoff before a historical credit can
+                # enter the global stock. The pinned override still owns it.
+                row = _bp_ensure_row(d, natural, current=natural)
+        if row is not None and not _bp_request_expired(d, natural, current=natural):
+            base = _bp_saved_base(d, natural)
+            if (base is None and _bp_temporary_base(d, natural) is None
+                    and next(_bp_rollover_predecessors(d, natural, row), None) is None):
+                base = 0
+            if base is not None:
+                _bp_pt_base_map(d, create=True)[natural] = str(base + amount)
+    temporary = _bp_temporary_bases(d)
+    for bp in temporary:
+        if bp != active and (base := _bp_temporary_base(d, bp)) is not None:
+            temporary[bp] = str(base + amount)
 
 
 def _bp_ensure_row(d, bp_id, now=None, *, current=_BP_CURRENT_UNSET):
@@ -4277,13 +4714,19 @@ def _bp_ensure_row(d, bp_id, now=None, *, current=_BP_CURRENT_UNSET):
     row = _bp_find_row(d, bp_id)
     cur = _bp_current_id(now) if current is _BP_CURRENT_UNSET else current
     if row is not None:
-        if (str(cur) == str(bp_id) and str(row.get("is_expired")) != "1"
-                and str(bp_id) not in _bp_pt_base_map(d)):
-            _bp_initialize_existing_base(d, bp_id, row)
+        if str(cur) == str(bp_id) and _bp_row_base_due(d, cur):
+            if str(row.get('is_expired')) == '1' and not _bp_temporarily_selected(bp_id):
+                row['is_expired'] = '0'  # due only with trusted repair evidence
+            elif _bp_saved_base(d, bp_id) is None:
+                predecessors = list(_bp_rollover_predecessors(d, bp_id, row))
+                _bp_initialize_base(d, bp_id, _bp_initial_base(d, bp_id, predecessors, now), predecessors)
+            observed = _bp_observe_live(d, bp_id)
+            if observed is not None:
+                d[_BP_SELECTED_LIVE] = observed
         return row
     if cur is None or str(cur) != str(bp_id):
         return None
-    cfg = battlepass_rewards().get(str(bp_id)) or {}
+    cfg = _bp_reward_table().get(str(bp_id)) or {}
     rows = _bp_rows_writable(d)
     raw_ui = d.get("user_info") if isinstance(d, dict) else None
     if isinstance(raw_ui, dict):
@@ -4304,15 +4747,15 @@ def _bp_ensure_row(d, bp_id, now=None, *, current=_BP_CURRENT_UNSET):
         "start_time": str(_bp_epoch(cfg.get("start")) or 0),
     }
     rows.append(row)
-    _bp_pt_base_map(d, create=True)[str(bp_id)] = str(_bp_global_pt(d))
-    for r in rows:
-        if (isinstance(r, dict) and r is not row
-                and str(r.get("is_expired")) != "1"):
-            r["is_expired"] = "1"
+    others = list(_bp_rollover_predecessors(d, bp_id, row))
+    _bp_initialize_base(d, bp_id, _bp_global_pt(d), others)
+    observed = _bp_observe_live(d, bp_id)
+    if observed is not None:
+        d[_BP_SELECTED_LIVE] = observed
     return row
 
 
-def _bp_current_pt(d):
+def _bp_current_pt(d, *, current=_BP_CURRENT_UNSET):
     """当期 pt：全局累计 item 10606 数量 − 当期建行基数（换期从 0 起，旧行不动）。
 
     单一真源 = item_with_user_info 10606（见 _bp_global_pt）。当期行还没建
@@ -4321,7 +4764,7 @@ def _bp_current_pt(d):
     快照的基数 = 当时全局值，因此 ensure 前后都是 0，不会跳变。
     """
     pt = _bp_global_pt(d)
-    cur = _bp_current_id(disabled=_BP_OFF)
+    cur = _bp_current_id(disabled=_BP_OFF) if current is _BP_CURRENT_UNSET else current
     if cur is _BP_OFF:
         return 0
     if cur is None:
@@ -4329,11 +4772,15 @@ def _bp_current_pt(d):
     row = _bp_find_row(d, cur)
     if row is None:
         return 0
-    base_map = _bp_pt_base_map(d)
-    try:
-        base = int(base_map[str(cur)] or 0) if str(cur) in base_map else _bp_existing_base(d, cur, row)
-    except (TypeError, ValueError, OverflowError):
-        base = 0
+    if _bp_temporarily_selected(cur):
+        closed = _bp_closed_points(d, cur, _bp_scheduled_id())
+        if closed is not None:
+            return closed
+    base = _bp_saved_base(d, cur)
+    if base is None:
+        base = _bp_temporary_base(d, cur)
+    if base is None:
+        base = _bp_existing_base(d, cur, row)
     return max(0, pt - base)
 
 
@@ -4408,23 +4855,29 @@ def patch_battlepass_pt_login_text(text):
         return text
 
 
-def _bp_level(d):
+def _bp_level(d, *, current=_BP_CURRENT_UNSET):
     """当前协议等级：当期 pt ÷ battlepass_lvup_exp(30) + 1，上限 45。
 
     与客户端同口径（实机：720 → 等级 25、经验 00/30；见 game_config_info 的
     battlepass_lvup_exp / battlepass_lv_upperlimit）。pt 为**当期**口径
     （_bp_current_pt：换期建行时快照基数，新期从 0 重新起算）。
     """
-    return min(_bp_current_pt(d) // 30 + 1, 45)
+    return min(_bp_current_pt(d, current=current) // 30 + 1, 45)
 
 
 def bp_price():
-    """钻石解锁价（content/battlepass.json，mtime 热加载；缺文件回 30）。"""
+    """钻石解锁价（实时读取 content/battlepass.json；无有效配置回 30）。"""
     try:
         with open(BP_PRICE_FILE, encoding="utf-8") as f:
-            return int(json.load(f).get("price_gem") or 30)
+            config = json.load(f)
+        raw = config.get("price_gem") if isinstance(config, dict) else None
+        if type(raw) in (int, str):
+            price = int(raw)
+            if 0 < price <= 2147483644:  # leave room for the wire confirmation parameter
+                return price
     except (OSError, ValueError):
-        return 30
+        pass
+    return 30
 
 
 def _has_bp_marker(d):
@@ -4468,7 +4921,8 @@ def _bp_request_expired(d, bp, *, current=_BP_CURRENT_UNSET):
     if cur is _BP_OFF or (cur is not None and str(cur) != str(bp)):
         return True
     row = _bp_find_row(d, bp)
-    return row is not None and str(row.get("is_expired")) == "1"
+    return (row is not None and str(row.get("is_expired")) == "1"
+            and not _bp_temporarily_selected(bp) and not _bp_repairable_expiry(d, bp, row))
 
 
 def _bp_accept_row(d, bp, current):
@@ -4605,6 +5059,7 @@ def _bp_claim_levels(d, row, kind, rewards, lv):
 
 
 @handler("Battlepass/getAllBonus")
+@_bp_pin
 def battlepass_all_bonus(uid, req):
     """一键领取协议奖励（客户端 GetAllPrize → RequestGetAllBonus）。
 
@@ -4624,19 +5079,21 @@ def battlepass_all_bonus(uid, req):
     bp = str(req.get("battlepass_id") or "")
     if not bp:
         bp = str(_bp_current_id() or "")
-    cfg = battlepass_rewards().get(bp) or {}
+    cfg = _bp_reward_table().get(bp) or {}
     free = _level_map(cfg.get("free"))
     paid = _level_map(cfg.get("paid"))
     current = None
 
     def validate(d):
         nonlocal current
+        if not _bp_context_fresh():
+            return False
         current = _bp_current_id(disabled=_BP_OFF)
         return _bp_accept_row(d, bp, current)
 
     def apply(d):
         row = _bp_ensure_row(d, bp, current=current)
-        lv = _bp_level(d)
+        lv = _bp_level(d, current=current)
         free_bonus = _bp_claim_levels(d, row, "free", free, lv)
         paid_bonus = {}
         if str(row.get("extra_bonus")) == "1":
@@ -4646,7 +5103,7 @@ def battlepass_all_bonus(uid, req):
         return free_bonus, paid_bonus
 
     try:
-        accepted, res = state.mutate_if(validate, apply, "Battlepass/getAllBonus id=%s" % bp)
+        accepted, res = state.confirmed_mutate_if(validate, apply, "Battlepass/getAllBonus id=%s" % bp)
     except _BpNoGrant:
         accepted, res = True, ({}, {})
     if not accepted:
@@ -4661,6 +5118,7 @@ def battlepass_all_bonus(uid, req):
 
 
 @handler("Battlepass/getBonus")
+@_bp_pin
 def battlepass_get_bonus(uid, req):
     """单级领取 / 本地移植购买通道（客户端 RequestGetBonus → Battlepass/getBonus）。
 
@@ -4673,12 +5131,18 @@ def battlepass_get_bonus(uid, req):
       （如 45 期=140089/140090），只解锁不代领。服务端按当期行 extra_bonus
       判权益，客户端按当期道具和响应同步。成功始终回空 bonus、当期期号与
       unlock_items；param=1 另外提供 gf_bp（锁内确认的余额及本次是否首购）。
+      param=3+报价确认下单，锁内拒绝已过时的报价。
+      battlepass_id=-1、param=目标期号为只读报价；旧服务端拒绝负期号，不会扣款。
       换期后当期行缺失 → 自动建行再买（_bp_ensure_row）。
     - type=1/2（官方口径：1=免费轨 2=付费轨，param=等级）：单级领取，幂等。
       首次领取保留非空数组 ["等级:奖包id"]，GetPackage 会对附加 JSON 取 [0]。
     请求不带期号时兜底当期（_bp_current_id）；当期行缺失 → 自动建行。
     钻石不够 / 无此协议行 → {"status": 0}。
     """
+    quote_request = (isinstance(req, dict) and str(req.get("battlepass_id")) == "-1"
+                     and str(req.get("type")) == "99")
+    if quote_request:
+        req = {**req, "battlepass_id": req.get("param")}
     if not _bp_valid_request(req):
         return {"status": 0}
     bp = str(req.get("battlepass_id") or "")
@@ -4686,7 +5150,7 @@ def battlepass_get_bonus(uid, req):
         bp = str(_bp_current_id() or "")
     btype = int(req.get("type", 0))
     param = int(req.get("param", 0))
-    cfg = battlepass_rewards().get(bp) or {}
+    cfg = _bp_reward_table().get(bp) or {}
     d0 = None
     if btype in (1, 2, 99):
         # 只读期号/过期校验（不改档、不写 changes.log）：非当期或已过期
@@ -4696,12 +5160,23 @@ def battlepass_get_bonus(uid, req):
             return {"status": 0}
 
     if btype == 99:
+        bp_value = int(bp) if bp.isdigit() else bp
+        if quote_request:
+            current = _bp_current_id(disabled=_BP_OFF)
+            if not _bp_accept_row(d0, bp, current):
+                return {"status": 0}
+            return {"status": 1, "bonus": {}, "unlock_items": [], "battlepass_id": bp_value,
+                    "gf_bp_quote": {"battlepass_id": bp_value, "price_gem": bp_price()}}
+        quoted = param - 3 if param >= 3 else None
         unlock_boxes = _bp_unlock_boxes(cfg)
 
-        def reply(gem, purchased):
-            bp_value = int(bp) if bp.isdigit() else bp
+        def reply(gem, purchased, snapshot=None):
             out = {"bonus": {}, "unlock_items": list(unlock_boxes), "battlepass_id": bp_value}
-            if param == 1:
+            if quoted is not None:
+                revision = _mc_int(d0 if snapshot is None else snapshot, '_bp_wallet_revision')
+                if revision > 0:
+                    out['gf_wallet_revision'] = revision
+            if param == 1 or quoted is not None:
                 out["gf_bp"] = {"battlepass_id": bp_value, "gem": gem,
                                 "purchased": int(purchased)}
             return out
@@ -4717,29 +5192,42 @@ def battlepass_get_bonus(uid, req):
             # 防止旧档（HEAD type=99 只写 extra_bonus+140085）永远回空箱。
             # 无缺失时不发起 mutate，避免重复购买产生无意义写盘/日志。
             if _bp_unlocked_missing_boxes(d0, bp):
+                missing = []
+
                 def can_repair(d):
                     row = _bp_find_row(d, bp)
-                    return (not _bp_request_expired(d, bp) and row is not None
-                            and str(row.get("extra_bonus")) == "1")
+                    if (not _bp_context_fresh() or _bp_request_expired(d, bp) or row is None
+                            or str(row.get('extra_bonus')) != '1'):
+                        return False
+                    missing[:] = [box_id for box_id in unlock_boxes if _item_num(d, box_id) <= 0]
+                    if not missing:
+                        raise _BpNoGrant(reply(_mall_gem_balance(d), False, d))
+                    return True
 
                 def repair(d):
-                    _bp_repair_unlocked_boxes(d, bp)
-                    return _mall_gem_balance(d)
+                    for box_id in missing:
+                        state.add_item(d, box_id, 1)
+                    return reply(_mall_gem_balance(d), False, d)
 
-                accepted, gem = state.mutate_if(
-                    can_repair, repair,
-                    "Battlepass/getBonus repair id=%s boxes=%s" % (bp, unlock_boxes))
+                try:
+                    accepted, repaired = state.confirmed_mutate_if(
+                        can_repair, repair,
+                        "Battlepass/getBonus repair id=%s boxes=%s" % (bp, unlock_boxes))
+                except _BpNoGrant as exc:
+                    return exc.args[0]
                 if not accepted:
                     return {"status": 0}
-                return reply(gem, False)
+                return repaired
             return reply(_mall_gem_balance(d0), False)
-        if _mall_gem_balance(d0) < bp_price():
+        if quoted is None and _mall_gem_balance(d0) < bp_price():
             return {"status": 0}
 
-        current, price = None, 0
+        current, price, stale = None, 0, False
 
         def validate(d):
-            nonlocal current, price
+            nonlocal current, price, stale
+            if not _bp_context_fresh():
+                return False
             current = _bp_current_id(disabled=_BP_OFF)
             if not _bp_accept_row(d, bp, current):
                 return False
@@ -4747,7 +5235,8 @@ def battlepass_get_bonus(uid, req):
             if row is not None and str(row.get("extra_bonus")) == "1":
                 return True
             price = bp_price()
-            return _mall_gem_balance(d) >= price
+            stale = quoted is not None and quoted != price
+            return not stale and _mall_gem_balance(d) >= price
 
         def apply(d):
             row = _bp_ensure_row(d, bp, current=current)
@@ -4764,14 +5253,18 @@ def battlepass_get_bonus(uid, req):
                 # 并发：锁外看到未解锁，锁内已被另一请求置 1 → 不再扣钻，
                 # 仅补缺失（已有 boxes 不重复发）。
                 if not _bp_repair_unlocked_boxes(d, bp):
-                    raise _BpNoGrant(reply(_mall_gem_balance(d), False))
-            return reply(_mall_gem_balance(d), purchased)
+                    raise _BpNoGrant(reply(_mall_gem_balance(d), False, d))
+            if purchased:
+                d['_bp_wallet_revision'] = _mc_int(d, '_bp_wallet_revision') + 1
+            return reply(_mall_gem_balance(d), purchased, d)
 
         try:
-            accepted, out = state.mutate_if(
+            accepted, out = state.confirmed_mutate_if(
                 validate, apply, "Battlepass/getBonus buy id=%s boxes=%s" % (bp, unlock_boxes))
         except _BpNoGrant as exc:
             return exc.args[0]
+        if stale:
+            return {"status": 0, "gf_bp_quote": {"battlepass_id": bp_value, "price_gem": price}}
         return out if accepted else {"status": 0}
 
     if btype in (1, 2):
@@ -4796,6 +5289,8 @@ def battlepass_get_bonus(uid, req):
 
         def validate(d):
             nonlocal current, locked_paid
+            if not _bp_context_fresh():
+                return False
             current = _bp_current_id(disabled=_BP_OFF)
             if not _bp_accept_row(d, bp, current):
                 return False
@@ -4805,11 +5300,11 @@ def battlepass_get_bonus(uid, req):
 
         def apply(d):
             row = _bp_ensure_row(d, bp, current=current)
-            if not _bp_claim_levels(d, row, kind, {param: tmap[param]}, _bp_level(d)):
+            if not _bp_claim_levels(d, row, kind, {param: tmap[param]}, _bp_level(d, current=current)):
                 raise _BpNoGrant
 
         try:
-            accepted, _ = state.mutate_if(validate, apply, "Battlepass/getBonus id=%s t=%d p=%d"
+            accepted, _ = state.confirmed_mutate_if(validate, apply, "Battlepass/getBonus id=%s t=%d p=%d"
                                           % (bp, btype, param))
         except _BpNoGrant:
             return {"bonus": {}}
@@ -4948,12 +5443,12 @@ def _selection_entries(obj, offers=None):
     return out
 
 
-def _selected_package(row, sel, required):
-    """选择按 5079 原列落账。1500240/1500270 同一池可选融合单位或 512×800。"""
+def _selected_package(row, sel, required, *, repeat_single=False):
+    """先校验 5079 原列和份数；单选礼盒既支持逐箱指定，也支持每箱同选一项。"""
     if not isinstance(sel, dict) or not sel:
         raise ValueError("missing selection")
-    pkg = _package(sangvis="", vehicle_component="")
     total = 0
+    selected = []
     aliases = {"gun_ids": "gun_id", "vehicle_component_ids": "vehicle_component",
                "vehicle_component_id": "vehicle_component", "component_ids": "vehicle_component",
                "vehicle_ids": "vehicle_component"}
@@ -4975,18 +5470,24 @@ def _selected_package(row, sel, required):
             total += n
             if total > required:
                 raise ValueError("too many selections")
-            if field in ("item_ids", "gift"):
-                chunk = "%d-%d" % (key_id, _positive_count(offers[key_id]) * n)
-                pkg[field] = (pkg[field] + "," + chunk).strip(",")
-            elif field in ("gun_id", "equip_ids"):
-                pkg[field].extend([key_id] * n)
-            elif field == "fairy_ids":
-                pkg[field].extend(["%d-%s" % (key_id, offers[key_id])] * n)
-            else:
-                sep = ";" if field == "vehicle_component" else ","
-                pkg[field] = sep.join(filter(None, [pkg[field]] + [str(key_id)] * n))
-    if total != required:
+            selected.append((field, key_id, offers[key_id], n))
+    if total != required and not (repeat_single and total == 1):
         raise ValueError("selection count does not match box count")
+
+    pkg = _package(sangvis="", vehicle_component="")
+    for field, key_id, amount, n in selected:
+        if repeat_single and total == 1:
+            n = required
+        if field in ("item_ids", "gift"):
+            chunk = "%d-%d" % (key_id, _positive_count(amount) * n)
+            pkg[field] = (pkg[field] + "," + chunk).strip(",")
+        elif field in ("gun_id", "equip_ids"):
+            pkg[field].extend([key_id] * n)
+        elif field == "fairy_ids":
+            pkg[field].extend(["%d-%s" % (key_id, amount)] * n)
+        else:
+            sep = ";" if field == "vehicle_component" else ","
+            pkg[field] = sep.join(filter(None, [pkg[field]] + [str(key_id)] * n))
     return pkg
 
 
@@ -5166,7 +5667,8 @@ def _present_package(d, box_id, box, n, sel):
         row = _prize_all_row(pid)
         if not isinstance(row, dict) or any(k not in row for k in _PKG_KEYS):
             raise ValueError("missing choice pool")
-        pkg = _selected_package(row, sel, n * (multi if kind == 4 else 1))
+        pkg = _selected_package(row, sel, n * (multi if kind == 4 else 1),
+                                repeat_single=kind == 1)
     elif kind == 2:
         pkg = _random_present(d, box_id, drop_id, n, sel)
     elif kind == 3 and not sel:
@@ -5200,25 +5702,37 @@ def _present_package(d, box_id, box, n, sel):
     return pkg
 
 
-def _grant_present(d, pkg):
-    """发奖后仅将本批新行投影为 506 Package.GetPackage 读取的对象，保留 L1 原行。"""
-    start = len(d.get("gun_with_user_info") or [])
-    old_fairies = set(d.get("fairy_with_user_info") or {}) if pkg["fairy_ids"] else None
-    _grant_prize_assets(d, pkg)
+def _package_asset_rows(d, key):
+    rows = d.get(key)
+    if isinstance(rows, dict):
+        rows = rows.values()
+    elif not isinstance(rows, list):
+        return ()
+    return (r for r in rows if isinstance(r, dict) and 'id' in r)
 
-    # 人形和妖精由 GetPackage 直接读专用实例键，不能用登录行的 id 代替。
-    if pkg["gun_id"]:
+
+def _package_instance_ids(d):
+    keys = ('gun_with_user_info', 'fairy_with_user_info')
+    return {k: {str(r['id']) for r in _package_asset_rows(d, k)} for k in keys}
+
+
+def _project_package_instances(d, pkg, before):
+    """仅将本批新行投影为 506 Package.GetPackage 对象，不改 L1 原行。"""
+    def added(key):
+        return (r for r in _package_asset_rows(d, key) if str(r['id']) not in before[key])
+
+    if pkg.get('gun_id'):
         gun_fields = ("gun_id", "gun_level", "gun_exp", "number", "skill1",
                       "life", "pow", "hit", "dodge", "rate")
         pkg["guns"] = [
             {"gun_with_user_id": int(r["id"]), **{k: int(r[k]) for k in gun_fields}}
-            for r in d["gun_with_user_info"][start:]]
-    if old_fairies is not None:
+            for r in added('gun_with_user_info')]
+    if pkg.get('fairy_ids'):
         pkg["fairys"] = [
             {"fairy_with_user_id": int(r["id"]), "fairy_id": int(r["fairy_id"]),
              "passive_skill": int(r["passive_skill"] or 0), "fairy_exp": int(r["fairy_exp"]),
              "quality_exp": int(r["quality_exp"])}
-            for i, r in d["fairy_with_user_info"].items() if i not in old_fairies]
+            for r in added('fairy_with_user_info')]
 
     # 其余三类逐行进构造函数。装备的 gun_with_user_id 是穿戴者，实例键仍是 id。
     if pkg.get("equips"):
@@ -5229,6 +5743,12 @@ def _grant_present(d, pkg):
         pkg["equips"] = [
             {**{k: int(r[k]) for k in equip_fields}, "is_locked": bool(int(r["is_locked"]))}
             for r in pkg["equips"]]
+
+
+def _grant_present(d, pkg):
+    before = _package_instance_ids(d)
+    _grant_prize_assets(d, pkg)
+    _project_package_instances(d, pkg, before)
     if pkg.get("sangvis_list"):
         unit_fields = ("id", "sangvis_id", "sangvis_exp", "sangvis_advance",
                        "sangvis_resolution", "sangvis_shape_n", "can_click", "favor", "life",
@@ -5277,6 +5797,7 @@ def giftbox_open(uid, req):
             raise RejectPresent
         try:
             pkg = _present_package(d, box_id, box, n, sel)
+            _normalize_package_inventory(d, pkg)
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise RejectPresent from exc
 

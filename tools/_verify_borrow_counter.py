@@ -8,11 +8,14 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(r"D:\claude\gf\gfserver")
-L1 = ROOT / "server" / "content" / "player" / "l1.json"
-BAK = ROOT / "server" / "content" / "player" / "_l1_before_borrow_test.json"
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
 
-sys.path.insert(0, str(ROOT / "server"))
+ROOT = require_isolated_root()
+enter_copy(ROOT)
+L1 = ROOT / "server" / "content" / "player" / "l1.json"
+BAK = ROOT / ".tmp" / "_l1_before_borrow_test.json"
 
 shutil.copyfile(L1, BAK)
 

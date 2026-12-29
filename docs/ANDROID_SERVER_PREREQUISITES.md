@@ -328,7 +328,7 @@ PORT_HTTPS = 443             # :275
 | `/gasha/` | `serve_cdn_file` | 宿舍采购横幅/海报 |
 | `/comic/` | `serve_comic` | `data/cdn/comic/<chapter>/<page>.jpg`（10 章 × 4 页） |
 | `/android3060/` | `serve_android_file` | 资源包（含 `%20` 解码） |
-| `/data/stc_*.zip` | `serve_cdn_file("/stc_package.zip")` | 任意 data_version 都回同一份当前包 |
+| `/data/stc_*.zip` | `serve_stc_zip` | 仅下发与客户端缓存键匹配且已校验的表包；未知键返回 404 |
 | Host = `gf-cn.oss-cn-beijing.aliyuncs.com` | `serve_oss` | OSS 配置（`ResConfigLocal` 等） |
 | `a=newserverList & c=game` | `serve_serverlist` | 服务器列表（transit） |
 | `/passport/` | `serve_passport` | MicaSDK 假登录 |

@@ -42,7 +42,11 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-TOOLS_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = Path(__file__).absolute().parent
+sys.path.insert(0, str(TOOLS_DIR))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
 GF_DIR = TOOLS_DIR.parent                      # .../gfserver
 SERVER_DIR = GF_DIR / "server"
 HANDLERS_PY = SERVER_DIR / "handlers.py"
@@ -167,6 +171,8 @@ def _bind_handler_value(name, new_value):
 
 def load_handlers():
     """导入 handlers，并确保所有落盘入口都已打桩。"""
+    root = require_isolated_root(GF_DIR)
+    enter_copy(root)
     global H, STATE
     # 验收的是“默认值”，先清掉可能被外部环境改写的开关。
     for key in (
@@ -4917,8 +4923,10 @@ def main(argv=None):
             print("%d\t%s" % (item_id, TITLES[item_id]))
         return 0
 
-    before = hash_snapshot()
     try:
+        root = require_isolated_root(GF_DIR)
+        enter_copy(root)
+        before = hash_snapshot()
         load_handlers()
     except Exception:  # noqa: BLE001
         traceback.print_exc()

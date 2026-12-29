@@ -1,26 +1,19 @@
-"""G6b local probe: authenticated request to the local gfserver (127.0.0.1:80).
-
-Only whitelisted mission/daily endpoints; no host parameter. Mirrors the
-sign/encryption used by the real client and by tools/_probe_daily_r14.py.
-
-Usage:
-  python -I tools/_g6b_probe.py Mission/startMission '<json>'
+"""G6b 在线诊断：仅用于设备内服务端经 adb forward 映射的回环端口。
+禁止对宿主服务端使用；没有默认目标。
+用法：python -B -X utf8 -I tools/_g6b_probe.py --live HOST:PORT <path> [body]
 """
 import http.client
-import json
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
-sys.path.insert(0, r"D:\claude\gf\gfserver\server")
-import gfserver  # noqa: E402  （uid/openid/sign 的唯一事实源）
-import gfcrypto  # noqa: E402
+ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+from test_live_probe import parse_live_probe
 
-HOST = "127.0.0.1"
-PORT = 80
-UID = gfserver.account_uid()          # 跟随当前存档 uid
-OPENID = "loc_openid_" + UID
-SIGN = gfserver.sign_for(OPENID)
 ALLOWED = {
     "Mission/startMission",
     "Mission/battleFinish",
@@ -33,17 +26,21 @@ ALLOWED = {
 
 
 def main():
-    path = sys.argv[1]
-    if path not in ALLOWED:
-        raise SystemExit("path not allowed: %r" % path)
-    body = sys.argv[2] if len(sys.argv) > 2 else "{}"
-    enc = gfcrypto.encode_bytes(body.encode("utf-8"), SIGN)
+    root = require_isolated_root(ROOT)
+    host, port, path, body = parse_live_probe(sys.argv[1:], ALLOWED)
+    enter_copy(root)
+    import gfserver
+    import gfcrypto
+
+    uid = gfserver.account_uid()
+    sign = gfserver.sign_for("loc_openid_" + uid)
+    enc = gfcrypto.encode_bytes(body.encode("utf-8"), sign)
     data = urllib.parse.urlencode({
-        "uid": UID, "outdatacode": enc,
+        "uid": uid, "outdatacode": enc,
         "req_id": "%d00001" % int(time.time()),
     })
     print("URL", "/index.php/1000" + path, "body", len(data), flush=True)
-    conn = http.client.HTTPConnection(HOST, PORT, timeout=60)
+    conn = http.client.HTTPConnection(host, port, timeout=60)
     conn.request("POST", "/index.php/1000" + path, body=data,
                  headers={"Content-Type": "application/x-www-form-urlencoded",
                           "Connection": "close"})
@@ -54,7 +51,7 @@ def main():
     text = raw.decode("utf-8", "replace")
     if text.startswith("#"):
         text = text[1:]
-    plain = gfcrypto.decode(text, SIGN)
+    plain = gfcrypto.decode(text, sign)
     print(plain.decode("utf-8", "replace"))
 
 

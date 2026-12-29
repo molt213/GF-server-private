@@ -18,6 +18,9 @@ Usage:
   python tools/trim_manifest.py --from-dir --emit bundle > server/data/cdn/ResConfigLocal.trimmed
   python tools/trim_manifest.py --only characternpcgrig,assetshader --emit raw > /tmp/x.raw
   python tools/trim_manifest.py --selftest        # rebuild unchanged, compare
+
+The standalone CLI requires its own manifest, not supplied by the offline
+copy. The offline regression imports the parser/serializer, not this CLI.
 """
 import argparse
 import hashlib
@@ -537,8 +540,11 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
 
-    with open(a.manifest, "rb") as f:
-        raw = f.read()
+    try:
+        with open(a.manifest, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        ap.exit(1, '输入缺失，未运行：需提供 --manifest；离线门禁只导入解析器，不运行此 CLI。\n')
     head, sc, lists, enc, tail_off = parse(raw)
     if a.res_vison:
         sc["resVison"] = a.res_vison

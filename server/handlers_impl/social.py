@@ -179,15 +179,11 @@ def _dorm_score_rows(rows, room):
 
 
 def _dorm_room_count(d):
-    """普通宿舍间数 = int(user_info.maxdorm)（可随 gemToMax 买到 14）。
-
-    读不到/非法回 DORM_ROOMS（10）兜底；至少 1 间。
-    """
-    try:
-        n = int((state.ui(d)).get("maxdorm") or 0)
-    except (TypeError, ValueError):
-        n = 0
-    return max(1, n) if n else DORM_ROOMS
+    """读旧档时，缺失或坏容量仅展示基础 10 间，不授予 setDorm 写权限。"""
+    from .common import _seven_uint
+    ui = d.get("user_info")
+    rooms = _seven_uint(ui.get("maxdorm"), low=1, high=14) if isinstance(ui, dict) else None
+    return DORM_ROOMS if rooms is None else rooms
 
 
 def _refresh_dorm_meta(d):
@@ -2801,7 +2797,20 @@ def _friend_visit_payload(d, fuid, req):
         fr = _self_friend_record(d)
     else:
         fr = _friend_by_uid(fuid) or {}
-    room = _req_dorm_room(req) or "1"
+    # 指定房间用于切房；首次参观未指定时打开对方设置的展示房。
+    rooms = _dorm_room_count(d) if self_visit else _fi_int(fr.get("max_dorm"), 10)
+    if self_visit:
+        from .common import _seven_uint
+        requested = req.get("dorm_id")
+        if requested in (None, ""):
+            requested = req.get("dormId")
+        selected = _seven_uint(requested, low=1)
+        room = str(selected if selected <= rooms else 1) if selected is not None else None
+    else:
+        room = _req_dorm_room(req)
+    if room is None:
+        shown = _fi_int(fr.get("dorm_id"), 0)
+        room = str(shown) if 1 <= shown <= rooms else "1"
     st = _friend_state_read()
     rec = (st.get("friends") or {}).get(str(fuid)) or {}
     # 客户端语义（运行时反汇编 DormUIController::RefreshFriendUI
@@ -2814,7 +2823,7 @@ def _friend_visit_payload(d, fuid, req):
     praise_num = 0 if self_visit else _fi_int(
         (st.get("praise_counts") or {}).get(str(fuid)), 0)
     if self_visit:
-        max_dorm = _dorm_room_count(d)
+        max_dorm = rooms
         layout = _dorm_furniture_rows(d, room)
         build_coin_flag = _bc_collectible(d, room)
     else:

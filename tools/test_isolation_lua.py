@@ -5,13 +5,25 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
+import tempfile
 
-from test_isolation import ROOT, _components, _invalid
+ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from test_isolation import IsolationError, plain_path, require_isolated_root
+
+
+class LuaRuntimeUnavailable(IsolationError):
+    pass
+
+
+def _invalid(reason):
+    raise IsolationError(reason)
 
 PANDOC = Path('E:/zcode会话/.zcode/preinstalled-tools/production/bin/pandoc.exe')
 RUNNER = 'tools/_isolua/runner.lua'
 CASES = {
-    'passbuy': (('tools/test_passbuy_response.lua', 'tools/_lua_new/passbuypassbox.lua'), 'LUA_TEST_OK 10 cases'),
+    'passbuy': (('tools/test_passbuy_response.lua', 'tools/_lua_new/passbuypassbox.lua'), 'LUA_TEST_OK 11 cases'),
     'combat': (('tools/test_combat_settlement.lua', 'tools/_cdn_lua/CommonCombatSettlementController.lua.lua'),
                'SETTLEMENT_LUA_OK 14 cases'),
     'audio': (('tools/test_audio_cleanup.lua',), '19 Lua cases: retry, publish, cached, misplaced magic OK'),
@@ -20,15 +32,15 @@ CASES = {
 
 
 def _regular(path):
-    _components(path, lambda: _invalid('Lua path is linked or redirected'))
-    if not stat.S_ISREG(path.lstat().st_mode):
+    if not stat.S_ISREG(plain_path(path).st_mode):
         _invalid('Lua input is not a regular file')
     return path
 
 
 def _read(rel):
     path = ROOT / rel
-    if '..' in Path(rel).parts or not path.is_relative_to(ROOT / 'tools'):
+    if Path(rel).anchor or '..' in Path(rel).parts or not any(
+            path.is_relative_to(ROOT / name) for name in ('tools', '.tmp')):
         _invalid('Lua source outside whitelist')
     with _regular(path).open('rb') as fh:
         data = fh.read(1048577)
@@ -37,12 +49,12 @@ def _read(rel):
     return data
 
 
-def _launch(scope, args, *, input_bytes=None):
+def _launch(work, args, *, input_bytes=None):
     env = {k: v for k, v in os.environ.items() if k.upper() in ('SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR')}
-    env.update(APPDATA=str(scope.work), LOCALAPPDATA=str(scope.work), USERPROFILE=str(scope.work),
-               HOME=str(scope.work), PATH=str(PANDOC.parent))
-    cp = scope.launch([str(PANDOC), *args], subprocess.run, cwd=ROOT, env=env, shell=False,
-                      input=input_bytes, capture_output=True, timeout=35)
+    env.update(APPDATA=str(work), LOCALAPPDATA=str(work), USERPROFILE=str(work),
+               HOME=str(work), PATH=str(PANDOC.parent))
+    cp = subprocess.run([str(PANDOC), *args], cwd=ROOT, env=env, shell=False,
+                        input=input_bytes, capture_output=True, timeout=35)
     if len(cp.stdout) + len(cp.stderr) >= 8192:
         _invalid('Lua runtime output exceeded budget')
     if cp.returncode != 0:
@@ -50,13 +62,16 @@ def _launch(scope, args, *, input_bytes=None):
     return cp.stdout.decode('utf-8')
 
 
-def _preflight(scope):
-    _regular(PANDOC)
-    text = _launch(scope, ['--version'])
-    if 'pandoc 3.13' not in text.splitlines() or 'Scripting engine: Lua 5.4' not in text:
-        _invalid('unexpected Pandoc/Lua runtime version')
-    if _launch(scope, ['lua', '-e', 'print(_VERSION)']).splitlines() != ['Lua 5.4']:
-        _invalid('unexpected Lua interpreter')
+def _preflight(work):
+    try:
+        _regular(PANDOC)
+        text = _launch(work, ['--version'])
+        if 'pandoc 3.13' not in text.splitlines() or 'Scripting engine: Lua 5.4' not in text:
+            _invalid('unexpected Pandoc/Lua runtime version')
+        if _launch(work, ['lua', '-e', 'print(_VERSION)']).splitlines() != ['Lua 5.4']:
+            _invalid('unexpected Lua interpreter')
+    except (OSError, IsolationError, subprocess.TimeoutExpired) as exc:
+        raise LuaRuntimeUnavailable(str(exc)) from exc
 
 
 def _audio():
@@ -74,13 +89,21 @@ def _audio():
 def _frame(data):
     if isinstance(data, str):
         data = data.encode('utf-8')
-    return str(len(data)).encode('ascii') + b'\n' + data
+    # Windows CRT stdin is text mode (CRLF and Ctrl-Z handling). Keep frame
+    # contents byte-exact by sending ASCII hex; decode inside the trusted prelude.
+    return data.hex().encode('ascii') + b'\n'
 
 
-def run(scope, modes):
-    _preflight(scope)
+def run(modes):
+    root = require_isolated_root(ROOT)
+    with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='isolua_') as tmp:
+        _run(Path(tmp), modes)
+
+
+def _run(work, modes):
+    _preflight(work)
     _regular(ROOT / RUNNER)
-    forbidden = scope.work / 'fake-production' / 'l1.json'
+    forbidden = work / 'fake-production' / 'l1.json'
     forbidden.parent.mkdir(exist_ok=False)
     sentinels = [forbidden, *(forbidden.with_name(name) for name in
                   ('l1.json.tmp', 'l1.changes.log', 'battle_state.json'))]
@@ -102,10 +125,21 @@ def run(scope, modes):
             for path, content in files.items():
                 data += _frame(path) + _frame(content)
             data += _frame(_audio() if mode == 'audio' else b'') + _frame(str(forbidden))
-            out = _launch(scope, ['lua', RUNNER], input_bytes=data)
+            out = _launch(work, ['lua', RUNNER], input_bytes=data)
             if out.splitlines().count(summary) != 1:
                 _invalid('Lua behavioral summary missing: ' + mode)
             print(out.rstrip('\r\n'))
     finally:
         if snapshot() != before:
             _invalid('synthetic Lua sentinel changed')
+
+
+def main():
+    require_isolated_root(ROOT)
+    if sys.argv[1:] != ['--suite']:
+        raise SystemExit('usage: test_isolation_lua.py --suite')
+    run(('negative', 'passbuy', 'combat', 'audio'))
+
+
+if __name__ == '__main__':
+    main()

@@ -26,16 +26,18 @@
      fileHash/fileHashs/crc/sizeOriginal/sizeCompress，resVison 递增 1；
      用 trim_manifest.parse/serialize，serialize 长度必须与基底 tail_off
      完全相等，否则中止；备份 ResConfigLocal.pre_v022_luapatch.bak）；
-  3) 自检：重新加载 bundle 解密断言目标脚本文本、未改 TextAsset 字节不变、
-     清单条目与实际 sha1_dashed/大小一致。
+  3) 序列化自检后用 _bak_android 中的事务标记和滚动回滚对保护两次替换；
+     成对读回验证通过才解除标记。进程中断后用 --recover-pair 恢复上一完整代；
+     make_assets.py 拒绝读取有待恢复事务或摘要不符的候选。
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import pathlib
-import shutil
 import sys
+import tempfile
 
 import UnityPy
 
@@ -48,6 +50,7 @@ SHELL = CDN / "ResConfigLocal"
 BACKUP_DIR = CDN / "_bak_android"
 KEY = b"lvbb3zfc3faa8mq1rx0r0gl61b4338fa"
 ENTRY_NAME = "asset_textlpatch"
+PAIR_PENDING = "active-lua-pair.pending"
 
 sys.path.insert(0, BASE)
 import trim_manifest as tm  # noqa: E402
@@ -60,7 +63,8 @@ TARGETS = [
         "source": "tools/_lua_new/passbuypassbox.lua",
         "markers": ("RefreshListUI", "RefreshGetAllBtnStatus", "unlock_items",
                     "FindObjectsOfTypeAll", "FindObjectsOfType(typeof(CS.PassOrderController))",
-                    "RequestGetBonus(bpId, 99, 0, nil)",
+                    "RequestGetBonus(-1, 99, bpId, nil)",
+                    "RequestGetBonus(bpId, 99, 3 + quote.price, nil)",
                     "apply_failed_marker", "PASS_ITEM_BP_ID"),
         "forbidden": ("CS.UnityEngine.PlayerPrefs", "Object:FindObjectOfType"),
     },
@@ -88,10 +92,9 @@ TARGETS = [
         "section_end": "-- <<< gf audio stale cleanup end",
         "base_markers": ("PlayCharacterVoiceHandle", "OnClickButton"),
         "markers": ("GetCharacterDialog", "UpdateDialogText", "HELLO",
-                    "GetAudioEventClass", "InitUIElements",
-                    "gf_welcome_first_adjutant", "raw[0]",
-                    "GF_WELCOME_PENDING_TIMEOUT", "gf_welcome_pending_at",
-                    "activeInHierarchy", "pending timeout/rearm"),
+                    "UpdateHomeAdjutant", "PlayCharacterVoiceHandle",
+                    "activeInHierarchy", "capture_welcome",
+                    "InsteadConfigData", "CheckResConfigAgain", "CheckResData"),
         "forbidden": (),
     },
 ]
@@ -104,6 +107,120 @@ PATCHLIST_3060_NEEDLE = ("table.insert(patch3060, "
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
+
+
+def atomic_publish(path, data, *, staging_dir=None):
+    # Stage on the same volume, inside the excluded backup directory for pairs.
+    # A killed process may leave a .part there, but it cannot enter the APK.
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=staging_dir or path.parent, prefix=path.name + '.',
+                                         suffix='.part', delete=False) as fh:
+            staged = pathlib.Path(fh.name)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(staged, path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
+@contextmanager
+def pair_writer(backup_dir):
+    # One writer/recovery at a time; the OS releases this lock on process death.
+    # Do not unlink the lock file: a waiter may already have it open.
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    with (backup_dir / 'active-lua-pair.lock').open('a+b') as fh:
+        fh.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def verify_pair(bundle_name, bundle_data, manifest_data):
+    """Validate the exact bytes the packager will consume, not mutable paths."""
+    raw = find_resdata(UnityPy.load(manifest_data)).get_raw_data()
+    head, sc, lists, enc, tail = tm.parse(raw)
+    _, row = find_manifest_entry(lists)
+    digest = sha1_dashed_bytes(bundle_data)
+    if (row['hashString'] + ENTRY_NAME + '.ab' != bundle_name
+            or row['resname'] + '.ab' != bundle_name
+            or row['fileHash'] != digest or row['fileHashs'] != [digest]
+            or row['crc'] != 0 or row['sizeOriginal'] != len(bundle_data)
+            or row['sizeCompress'] != len(bundle_data)):
+        raise ValueError('活跃 Lua 包与清单不属于同一代')
+    if (not 0 < tail < len(raw) or len(lists['bytes']) != 986
+            or tm.serialize(head, sc, lists, enc) != raw[:tail]):
+        raise ValueError('活跃 Lua 清单尾部、986 项音频或往返序列化检查失败')
+    return sc['resVison']
+
+
+def read_candidate_pair(bundle, manifest, backup_dir):
+    pending = backup_dir / PAIR_PENDING
+    if os.path.lexists(pending):
+        raise ValueError('Lua 包/清单事务未完成；禁止生成候选，请先运行 patch_active_lua.py --recover-pair')
+    bundle_data, manifest_data = bundle.read_bytes(), manifest.read_bytes()
+    if os.path.lexists(pending):
+        raise ValueError('读取中发现 Lua 包/清单事务；禁止生成候选')
+    verify_pair(bundle.name, bundle_data, manifest_data)
+    return bundle_data, manifest_data
+
+
+def pair_sha256(pair):
+    return [sha256_hex(data) for data in pair]
+
+
+def recover_pair(bundle, manifest, backup_dir):
+    pending = backup_dir / PAIR_PENDING
+    if not os.path.lexists(pending):
+        return False
+    saved = tuple((backup_dir / name).read_bytes() for name in ('pair-old.ab', 'pair-old.manifest'))
+    if pair_sha256(saved) != json.loads(pending.read_bytes())['old_sha256']:
+        raise ValueError('Lua 事务的回滚副本摘要不符，保留阻断标记')
+    verify_pair(bundle.name, *saved)
+    for path, data in zip((bundle, manifest), saved):
+        atomic_publish(path, data, staging_dir=backup_dir)
+    restored = bundle.read_bytes(), manifest.read_bytes()
+    if pair_sha256(restored) != pair_sha256(saved):
+        raise ValueError('Lua 事务回滚读回不符，保留阻断标记')
+    verify_pair(bundle.name, *restored)
+    finish_pair(backup_dir)
+    return True
+
+
+def finish_pair(backup_dir):
+    # This is the commit point. Keep the bounded rolling backups so a failure
+    # cleaning them cannot make a committed operation report failure. The next
+    # writer replaces them before marking its transaction pending.
+    (backup_dir / PAIR_PENDING).unlink()
+
+
+def publish_pair(bundle, manifest, backup_dir, before, after):
+    """Caller holds the writer lock. Recoverable write-ahead marker + read-back."""
+    if pair_sha256(read_candidate_pair(bundle, manifest, backup_dir)) != pair_sha256(before):
+        raise ValueError('打包过程中 Lua 基底已变化，拒绝覆盖')
+    verify_pair(bundle.name, *after)
+    for name, data in zip(('pair-old.ab', 'pair-old.manifest'), before):
+        atomic_publish(backup_dir / name, data)
+    atomic_publish(backup_dir / PAIR_PENDING,
+                   json.dumps({'old_sha256': pair_sha256(before)}).encode('ascii'))
+    try:
+        for path, data in zip((bundle, manifest), after):
+            atomic_publish(path, data, staging_dir=backup_dir)
+        actual = bundle.read_bytes(), manifest.read_bytes()
+        if pair_sha256(actual) != pair_sha256(after):
+            raise ValueError('Lua 事务读回摘要不符')
+        verify_pair(bundle.name, *actual)
+    except BaseException:
+        recover_pair(bundle, manifest, backup_dir)
+        raise
+    finish_pair(backup_dir)
+    return actual
 
 
 def xor_stream(b):
@@ -311,15 +428,27 @@ def load_source(rel_or_abs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dry", action="store_true")
     ap.add_argument("--target", action="append",
                     help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置三项 TARGETS+自动生成 PatchList 目标")
-    ap.add_argument("--skip-manifest", action="store_true",
-                    help="只改 bundle 不刷清单（调试用）")
+    action = ap.add_mutually_exclusive_group()
+    action.add_argument("--recover-pair", action="store_true", help="恢复中断事务的上一完整代")
+    action.add_argument("--dry", action="store_true", help="预览而不写入")
     a = ap.parse_args()
+    if a.recover_pair:
+        if a.target:
+            ap.error('--recover-pair 不可与 --target 同用')
+        with pair_writer(BACKUP_DIR):
+            log('已恢复上一完整代' if recover_pair(ACTIVE_BUNDLE, SHELL, BACKUP_DIR)
+                else '没有未完成的 Lua 包/清单事务')
+    elif a.dry:
+        patch_bundle(a)
+    else:
+        with pair_writer(BACKUP_DIR):
+            patch_bundle(a)
 
-    if not ACTIVE_BUNDLE.is_file():
-        raise SystemExit("活跃 Lua bundle 不存在: %s" % ACTIVE_BUNDLE)
+
+def patch_bundle(a):
+    before = read_candidate_pair(ACTIVE_BUNDLE, SHELL, BACKUP_DIR)
     targets = parse_targets(a)
     for t in targets:
         t["container"] = t["container"].lower()
@@ -355,12 +484,12 @@ def main():
             if mk.encode("utf-8") not in t["new_plain"]:
                 raise SystemExit("源文件 %s 缺少预期标记 %r" % (t["source"], mk))
 
-    size_before = ACTIVE_BUNDLE.stat().st_size
-    sha256_before = sha256_hex(ACTIVE_BUNDLE.read_bytes())
+    size_before = len(before[0])
+    sha256_before = sha256_hex(before[0])
     log("活跃 Lua bundle %s (%d B, sha256=%s)"
         % (ACTIVE_BUNDLE.name, size_before, sha256_before))
 
-    env = UnityPy.load(str(ACTIVE_BUNDLE))
+    env = UnityPy.load(before[0])
     cont = find_container_map(env)
     by_pid = {}
     for o in env.objects:
@@ -465,89 +594,41 @@ def main():
         % (size_before, new_size, new_sha1))
 
     # ---------- 清单：先在内存里更新并做 serialize 长度预检 ----------
-    manifest_written = None
-    if not a.skip_manifest:
-        menv = UnityPy.load(str(SHELL))
-        mtarget = find_resdata(menv)
-        mraw = mtarget.get_raw_data()
-        head, sc, lists, enc, tail_off = tm.parse(mraw)
-        lst, hit = find_manifest_entry(lists)
-        expect_hash = ACTIVE_BUNDLE.name[:-len(ENTRY_NAME + ".ab")]
-        if str(hit.get("hashString") or "") != expect_hash:
-            raise SystemExit("清单条目 hashString=%r 与活跃包名不匹配（期望 %r）"
-                             % (hit.get("hashString"), expect_hash))
-        if str(hit.get("resname") or "") + ".ab" != ACTIVE_BUNDLE.name:
-            raise SystemExit("清单条目 resname=%r 与活跃包名不匹配"
-                             % hit.get("resname"))
-        old_file_hash = hit.get("fileHash")
-        old_size_manifest = hit.get("sizeOriginal")
-        old_vison = sc["resVison"]
-        hit["fileHash"] = new_sha1
-        hit["fileHashs"] = [new_sha1]
-        hit["crc"] = 0
-        hit["sizeOriginal"] = new_size
-        hit["sizeCompress"] = new_size
-        sc["resVison"] = str(int(sc["resVison"]) + 1)
-        log("清单条目 %s[%s]：fileHash %s -> %s, size %s -> %d, resVison %s -> %s"
-            % (ENTRY_NAME, lst, old_file_hash, new_sha1, old_size_manifest,
-               new_size, old_vison, sc["resVison"]))
-        model = tm.serialize(head, sc, lists, enc)
-        delta = len(model) - tail_off
-        log("  serialize model len=%d base tail_off=%d delta=%d"
-            % (len(model), tail_off, delta))
-        if delta != 0:
-            raise SystemExit("serialize 长度与基底 tail_off 不等（delta=%d），"
-                             "拒绝写盘（会导致清单结构损坏）" % delta)
-        if tail_off <= 0 or len(mraw) - tail_off <= 0:
-            raise SystemExit("基底 tail 区异常（tail_off=%d, raw=%d），拒绝写盘"
-                             % (tail_off, len(mraw)))
-        new_mraw = model + mraw[tail_off:]
-        mtarget.set_raw_data(new_mraw)
-        new_manifest_data = menv.file.save(packer="lz4")
-        manifest_written = {
-            "entry_list": lst,
-            "old_fileHash": old_file_hash,
-            "new_fileHash": new_sha1,
-            "old_sizeOriginal": old_size_manifest,
-            "new_sizeOriginal": new_size,
-            "new_sizeCompress": new_size,
-            "old_resVison": old_vison,
-            "new_resVison": sc["resVison"],
-            "old_tail_len": len(mraw) - tail_off,
-            "new_raw_len": len(new_mraw),
-        }
-
-    # ---------- 写盘（先备份一次） ----------
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    bak = BACKUP_DIR / (ACTIVE_BUNDLE.name + ".pre_v022_luapatch.bak")
-    if not bak.exists():
-        shutil.copyfile(ACTIVE_BUNDLE, bak)
-        log("备份 %s" % bak)
-    ACTIVE_BUNDLE.write_bytes(new_data)
-    log("bundle 已写：%d B" % ACTIVE_BUNDLE.stat().st_size)
-
-    if manifest_written is not None:
-        mbak = CDN / "ResConfigLocal.pre_v022_luapatch.bak"
-        if not mbak.exists():
-            shutil.copyfile(SHELL, mbak)
-            log("备份 %s" % mbak)
-        SHELL.write_bytes(new_manifest_data)
-        log("清单已写：resVison=%s" % manifest_written["new_resVison"])
-
-    # ---------- 自检：重读 bundle/清单 ----------
-    check_env = UnityPy.load(str(ACTIVE_BUNDLE))
+    menv = UnityPy.load(before[1])
+    mtarget = find_resdata(menv)
+    mraw = mtarget.get_raw_data()
+    head, sc, lists, enc, tail_off = tm.parse(mraw)
+    lst, hit = find_manifest_entry(lists)
+    old_file_hash = hit['fileHash']
+    old_size_manifest = hit['sizeOriginal']
+    old_vison = sc['resVison']
+    hit.update(fileHash=new_sha1, fileHashs=[new_sha1], crc=0,
+               sizeOriginal=new_size, sizeCompress=new_size)
+    sc['resVison'] = str(int(old_vison) + 1)
+    model = tm.serialize(head, sc, lists, enc)
+    if len(model) != tail_off:
+        raise SystemExit('serialize 长度不等于基底 tail_off，拒绝写盘')
+    new_mraw = model + mraw[tail_off:]
+    mtarget.set_raw_data(new_mraw)
+    new_manifest_data = menv.file.save(packer='lz4')
+    # 自检序列化后的实际字节，失败时不触碰现有候选。
+    if find_resdata(UnityPy.load(new_manifest_data)).get_raw_data() != new_mraw:
+        raise SystemExit('自检失败：清单序列化读回（含尾部）不符')
+    check_env = UnityPy.load(new_data)
     cont2 = find_container_map(check_env)
     by_pid2 = {o.path_id: o for o in check_env.objects if o.type.name == "TextAsset"}
     snap_after = snapshot_text_assets(check_env)
+    if cont2 != cont:
+        raise SystemExit('自检失败：容器映射变化')
     if len(snap_after) != len(snap_before):
         raise SystemExit("自检失败：TextAsset 数量变化 %d -> %d"
                          % (len(snap_before), len(snap_after)))
     changed_pids = set()
-    for pid, before in snap_before.items():
+    for pid, old_asset in snap_before.items():
         after = snap_after.get(pid)
         if after is None:
             raise SystemExit("自检失败：path_id %d 丢失" % pid)
-        if after != before:
+        if after != old_asset:
             changed_pids.add(pid)
     expected_changed = {e["path_id"] for e in patched if e["changed"]}
     if changed_pids != expected_changed:
@@ -580,42 +661,39 @@ def main():
         log("自检 PatchList.lua 条目 3010/PassBuyPassBoxController 与 "
             "3020/CommonCombatSettlementController 仍在（patch3060 已挂载）")
 
-    if manifest_written is not None:
-        chk = UnityPy.load(str(SHELL))
-        ct = find_resdata(chk)
-        craw = ct.get_raw_data()
-        chead, csc, clists, cenc, ctail = tm.parse(craw)
-        _, chit = find_manifest_entry(clists)
-        real_fh = sha1_dashed_file(str(ACTIVE_BUNDLE))
-        real_size = ACTIVE_BUNDLE.stat().st_size
-        if str(chit.get("fileHash")) != real_fh:
-            raise SystemExit("自检失败：清单 fileHash=%r != 实际 %s"
-                             % (chit.get("fileHash"), real_fh))
-        if chit.get("fileHashs") != [real_fh]:
-            raise SystemExit("自检失败：清单 fileHashs=%r != [%s]"
-                             % (chit.get("fileHashs"), real_fh))
-        if int(chit.get("sizeOriginal") or -1) != real_size \
-                or int(chit.get("sizeCompress") or -1) != real_size:
-            raise SystemExit("自检失败：清单 size=%r/%r != 实际 %d"
-                             % (chit.get("sizeOriginal"), chit.get("sizeCompress"),
-                                real_size))
-        if int(chit.get("crc") or 0) != 0:
-            raise SystemExit("自检失败：清单 crc 非 0：%r" % chit.get("crc"))
-        if csc.get("resVison") != manifest_written["new_resVison"]:
-            raise SystemExit("自检失败：清单 resVison=%r 与写入值不符"
-                             % csc.get("resVison"))
-        if len(craw) - ctail <= 0:
-            raise SystemExit("自检失败：清单 tail 区长度异常")
-        log("自检清单 OK：fileHash=%s size=%d resVison=%s"
-            % (real_fh, real_size, csc.get("resVison")))
-
+    # Retain the existing first-run backups as well as the rolling recovery pair.
+    for backup, data in zip((BACKUP_DIR / (ACTIVE_BUNDLE.name + '.pre_v022_luapatch.bak'),
+                             CDN / 'ResConfigLocal.pre_v022_luapatch.bak'), before):
+        if not backup.exists():
+            atomic_publish(backup, data, staging_dir=BACKUP_DIR)
+            log('备份 %s' % backup)
+    actual_bundle, actual_manifest = publish_pair(ACTIVE_BUNDLE, SHELL, BACKUP_DIR,
+                                                  before, (new_data, new_manifest_data))
+    real_fh = sha1_dashed_bytes(actual_bundle)
+    actual_raw = find_resdata(UnityPy.load(actual_manifest)).get_raw_data()
+    _, actual_sc, _, _, _ = tm.parse(actual_raw)
+    log('成对提交自检 OK：fileHash=%s size=%d resVison=%s'
+        % (real_fh, len(actual_bundle), actual_sc['resVison']))
+    manifest_written = {
+        'entry_list': lst,
+        'old_fileHash': old_file_hash,
+        'new_fileHash': real_fh,
+        'old_sizeOriginal': old_size_manifest,
+        'new_sizeOriginal': len(actual_bundle),
+        'new_sizeCompress': len(actual_bundle),
+        'old_resVison': old_vison,
+        'new_resVison': actual_sc['resVison'],
+        'old_tail_len': len(mraw) - tail_off,
+        'new_raw_len': len(actual_raw),
+        'new_sha256': sha256_hex(actual_manifest),
+    }
     out = {
         "bundle": ACTIVE_BUNDLE.name,
         "size_before": size_before,
-        "size_after": ACTIVE_BUNDLE.stat().st_size,
+        "size_after": len(actual_bundle),
         "sha256_before": sha256_before,
-        "sha256_after": sha256_hex(ACTIVE_BUNDLE.read_bytes()),
-        "fileHash_after": sha1_dashed_file(str(ACTIVE_BUNDLE)),
+        "sha256_after": sha256_hex(actual_bundle),
+        "fileHash_after": real_fh,
         "patched": patched,
         "manifest": manifest_written,
     }

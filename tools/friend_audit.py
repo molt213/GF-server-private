@@ -33,11 +33,13 @@
 import copy
 import json
 import sys
+from pathlib import Path
 
-ROOT = r"D:\claude\gf\gfserver"
-SERVER = ROOT + r"\server"
-if SERVER not in sys.path:
-    sys.path.insert(0, SERVER)
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import state          # noqa: E402
 import handlers as H  # noqa: E402

@@ -5,12 +5,12 @@
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190324：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
+  * 清单 190330：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
   * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 8 个受审 bundle 的 15 个 exact/resname AB 文件 + 2 个证书（本地与 APK 内 sha256/size）；
   * make_assets / Payload.java CODE_EXTRA 精确一致（24 项）与过滤/脱敏规则；
-  * 干净 APK：certs 白名单 + launcher GF_CERT/GF_KEY 契约、mail.json 模板、
+  * 干净 APK：certs 白名单 + launcher GF_CERT/GF_KEY 契约、两档内置种子、
     全条目敏感串扫描、source assets 与 APK 内嵌资产同源、server-code 代码新鲜度；
   * 递归私钥块扫描：整个 APK 顶层条目 + 所有内嵌 zip 容器（server.zip /
     server-code.zip / app.imy 及其嵌套 zip）逐成员扫描 PEM 私钥标记，
@@ -32,6 +32,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -40,10 +41,14 @@ import threading
 import urllib.error
 import zipfile
 import zlib
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# The build driver invokes this entry without -B. In particular, loading the
+# pure audio helpers must not create server/__pycache__ on the host.
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).absolute().parent.parent
 TOOLS = ROOT / "tools"
 SERVER = ROOT / "server"
 CDN_DIR = SERVER / "data" / "cdn"
@@ -62,6 +67,7 @@ ASSETS_DIR = ROOT / "android-server" / "app" / "src" / "main" / "assets"
 APK = (ROOT / "android-server" / "app" / "build" / "outputs" / "apk"
        / "debug" / "app-debug.apk")
 APK_COPY = ROOT / ".tmp" / "relfix" / "app-debug.apk"
+V022_APK_COPY = ROOT / ".tmp" / "v022-candidate" / "app-debug.apk"
 ADMIN_ACTIVITY_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
                        / "com" / "gfserver" / "phone" / "AdminActivity.java")
 SERVER_SERVICE_JAVA = (ROOT / "android-server" / "app" / "src" / "main" / "java"
@@ -79,9 +85,11 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import trim_manifest as TM  # noqa: E402
 from repo_test_temp import repo_test_temp  # noqa: E402
-from test_isolation import active_scope, isolated_test  # noqa: E402
+from test_copy_runtime import enter_copy, require_copy_module  # noqa: E402
+from test_isolation import linked, plain_path, require_isolated_root  # noqa: E402
+from make_test_isolation import snapshot  # noqa: E402
 
-EXPECTED_VISON = "190324"
+EXPECTED_VISON = "190330"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
@@ -115,8 +123,8 @@ EXPECTED_ENTRIES = {
     },
     "asset_textlpatch": {
         "hashString": "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
-        "fileHash": "DB-28-99-F7-30-4E-81-1C-C5-1D-85-E4-36-36-F2-E7-F3-D4-EE-D9",
-        "sizeCompress": 1283433,
+        "fileHash": "0E-E3-8F-51-38-41-EC-1B-9A-4D-24-08-AE-C4-5D-66-2F-8C-3C-F3",
+        "sizeCompress": 1294708,
         "resname": "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
     },
     "asset_texttable": {
@@ -189,13 +197,23 @@ CLEAN_CERTS = {
     "certs/server.crt",
     "certs/server.key",
 }
-CLEAN_PLAYER_FILES = {
-    "content/player/l1.json",
-    "content/player/products.json",
-    "content/player/mail.json",
+CLEAN_PLAYER_FILES = {"content/player/products.json"}
+BUILTIN_SEED_PREFIX = ".builtin-seeds/"
+BUILTIN_SEED_EXPECTED = {
+    BUILTIN_SEED_PREFIX + "new.seed.zip": (
+        187659, "6e03a5b95815cb9ae25717762aa579bc9523f830c10bef6e878e3bfb74ce5d11", 30),
+    BUILTIN_SEED_PREFIX + "legacy.seed.zip": (
+        2052599, "1dbed584dc533842c11670a5f2a4d99ea6757ab17b443e9772ad4496a919f404", 0),
+}
+SEED_L1, SEED_MAIL, SEED_FRIENDS = (
+    "content/player/l1.json", "content/player/mail.json", "data/friends.json")
+BUILTIN_SEED_MEMBERS = {SEED_L1, SEED_MAIL, SEED_FRIENDS}
+PRIVATE_SLOT_COMPONENTS = {
+    ".account-slots", ".active-account", ".seed-installing", ".seed-stage",
+    "backup", "backup_uploads", "saves", "import.tmp", "_bak_android",
 }
 BANNED_SERVER_ZIP_PATHS = {
-    "data/friends.json",
+    *BUILTIN_SEED_MEMBERS,
     "data/battle_state.json",
     "data/career_claim_ledger.json",
     "data/daily_quest_state.json",
@@ -329,6 +347,146 @@ def _find_zip_entry_banned(zf, needles=BANNED_BYTES):
     return None
 
 
+def check_active_lua_pair_publication():
+    """Interrupt a real pair replacement; the asset build must fail closed."""
+    from contextlib import redirect_stdout
+    from unittest.mock import patch as mock
+    import patch_active_lua as pack
+
+    assets = load_make_assets()
+    old = pack.read_candidate_pair(pack.ACTIVE_BUNDLE, pack.SHELL, pack.BACKUP_DIR)
+    with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as td:
+        src = Path(td) / 'server'
+        seed_root = Path(td) / 'seeds'
+        seed_root.mkdir()
+        fixture_seeds = {
+            'new.seed.zip': (397, '24e914f271804c8d3913cb758cfe189519e056eef616d48a76674d5e23e13422'),
+            'legacy.seed.zip': (400, 'fef7e3709cd94cf9e62e562e5499456ad8f8fb0df4ae95a87095478f483b63f3'),
+        }
+        fixture_bytes = {}
+        for name in fixture_seeds:
+            with zipfile.ZipFile(seed_root / name, 'x') as z:
+                state = json.dumps({'fixture': name.split('.')[0]}, separators=(',', ':')).encode('utf-8')
+                for member, data in ((SEED_L1, state), (SEED_MAIL, b'[]'), (SEED_FRIENDS, b'[]')):
+                    info = zipfile.ZipInfo(member)
+                    info.create_system = 0  # Match the pinned ZIP bytes on every host.
+                    z.writestr(info, data)
+            fixture_bytes[BUILTIN_SEED_PREFIX + name] = (seed_root / name).read_bytes()
+        cdn = src / 'data/cdn'
+        bundle = cdn / 'android3060' / pack.ACTIVE_BUNDLE.name
+        manifest, backup = cdn / 'ResConfigLocal', cdn / '_bak_android'
+        bundle.parent.mkdir(parents=True)
+        bundle.write_bytes(old[0])
+        manifest.write_bytes(old[1])
+        real_write, real_source = pack.atomic_publish, pack.load_source
+        old_version = pack.verify_pair(bundle.name, *old)
+
+        class Interrupted(BaseException):
+            pass
+
+        def changed_source(rel):
+            path, data = real_source(rel)
+            if rel == pack.TARGETS[0]['source']:
+                data += b'\n-- isolated publication fixture\n'
+            return path, data
+
+        interrupted = False
+
+        def interrupt(path, data, **kwargs):
+            nonlocal interrupted
+            if path == manifest or (interrupted and path == bundle):
+                interrupted = True
+                raise Interrupted('before replacing manifest or rolling back bundle')
+            real_write(path, data, **kwargs)
+
+        def rejected(call, expected):
+            try:
+                call()
+            except ValueError as exc:
+                if str(exc) != expected:
+                    raise
+            else:
+                raise AssertionError('生成候选时错误接受未提交或不匹配的 Lua 包/清单')
+
+        args = type('PatchArgs', (), {'dry': False, 'target': None})()
+        out_dir = Path(td) / 'blocked-output'
+        with mock.multiple(pack, ACTIVE_BUNDLE=bundle, SHELL=manifest, CDN=cdn,
+                           BACKUP_DIR=backup, load_source=changed_source), \
+                mock.multiple(assets, SRC=str(src), ASSETS=str(out_dir), ASSETS_ROOT=str(out_dir),
+                              OUT=str(out_dir / 'server.zip'), CODE_OUT=str(out_dir / 'server-code.zip'),
+                              INDEX_OUT=str(out_dir / 'code-extra-index.json'),
+                              SEED_ROOT=seed_root, SEEDS=fixture_seeds), \
+                mock.object(pack, 'log'), redirect_stdout(io.StringIO()):
+            if assets.capture_builtin_seeds() != fixture_bytes:
+                raise AssertionError('未能读回两份合成内置种子')
+            if list(assets.capture_active_lua_pair().values()) != list(old):
+                raise AssertionError('旧完整代无法读回')
+            with pack.pair_writer(backup), mock.object(pack, 'atomic_publish', interrupt):
+                try:
+                    pack.patch_bundle(args)
+                except Interrupted:
+                    pass
+                else:
+                    raise AssertionError('未注入替换中断')
+            if not (backup / pack.PAIR_PENDING).is_file() or manifest.read_bytes() != old[1]:
+                raise AssertionError('未保留待恢复事务')
+            rejected(assets.main, 'Lua 包/清单事务未完成；禁止生成候选，'
+                     '请先运行 patch_active_lua.py --recover-pair')
+            if out_dir.exists():
+                raise AssertionError('未提交事务已经生成候选输出')
+            # Confirm that a mismatch is refused independently of the marker.
+            pending = backup / pack.PAIR_PENDING
+            parked = pending.with_suffix('.parked')
+            pending.rename(parked)
+            try:
+                rejected(assets.capture_active_lua_pair, '活跃 Lua 包与清单不属于同一代')
+            finally:
+                parked.rename(pending)
+            with pack.pair_writer(backup):
+                if not pack.recover_pair(bundle, manifest, backup):
+                    raise AssertionError('无法恢复上一完整代')
+                if list(assets.capture_active_lua_pair().values()) != list(old):
+                    raise AssertionError('回滚后不等于上一完整代')
+
+                fail_once = True
+
+                def fail_manifest_once(path, data, **kwargs):
+                    nonlocal fail_once
+                    if path == manifest and fail_once:
+                        fail_once = False
+                        raise OSError('fixture: manifest replacement failed')
+                    real_write(path, data, **kwargs)
+
+                with mock.object(pack, 'atomic_publish', fail_manifest_once):
+                    try:
+                        pack.patch_bundle(args)
+                    except OSError as exc:
+                        if str(exc) != 'fixture: manifest replacement failed':
+                            raise
+                    else:
+                        raise AssertionError('替换失败没有报告给调用者')
+                if tuple(assets.capture_active_lua_pair().values()) != old:
+                    raise AssertionError('单次替换失败没有自动恢复旧对')
+                pack.patch_bundle(args)
+            captured = assets.capture_active_lua_pair()
+            new = tuple(captured.values())
+            if new[0] == old[0] or int(pack.verify_pair(bundle.name, *new)) != int(old_version) + 1:
+                raise AssertionError('同名新代没有成功生成或未递增版本')
+            # A subsequent update cannot change either ZIP's captured resources.
+            bundle.write_bytes(old[0])
+            manifest.write_bytes(old[1])
+            for accept, name in ((assets.want, 'server.zip'), (assets.code_want, 'server-code.zip')):
+                dest = Path(td) / name
+                assets.build_zip(accept, str(dest), name, captured=captured)
+                with zipfile.ZipFile(dest) as z:
+                    if set(z.namelist()) != {key for key in captured if accept(key)}:
+                        raise AssertionError('候选 ZIP 资源白名单变化')
+                    for key in z.namelist():
+                        if z.read(key) != captured[key]:
+                            raise AssertionError('候选 ZIP 没有使用同一代捕获字节')
+    return '替换失败自动回滚；回滚再中断时阻断生成并可恢复；旧对、新对均能读回；两个 ZIP 使用同一代'
+
+
 def check_audio_cleanup_bundle(*, section_output=None):
     import patch_active_lua as patch
     bundle = patch.ACTIVE_BUNDLE
@@ -348,7 +506,10 @@ def check_audio_cleanup_bundle(*, section_output=None):
     asset = next(o for o in assets if o.path_id == pid).read()
     text = patch.plain_from_raw(bytes(patch.read_text_raw(asset))).decode('utf-8')
     _, cleanup = text.split('-- >>> gf audio stale cleanup begin')
-    for token in ('gf_audio_stale_cleanup_v022', '@UTF', 'CRID', 'io.open(', "if pos == 0 and (block == '@UTF' or block == 'CRID') then return false end",
+    for token in ('gf_audio_stale_cleanup_v022_sized', '@UTF', 'CRID', 'io.open(',
+                  "if pos == 0 and (block == '@UTF' or block == 'CRID') then\n"
+                  '                if size ~= expected then return nil end\n                return false\n            end',
+                  "pcall(scan, dir .. name .. '.bytes', sizes[count])", 'pcall(inspect, f, expected)',
                   'pcall(os.remove, path)', 'block ~= zeros', 'assert(#block == n)',
                   'not called or not deleted', 'failed == 0', '/Android/New/',
                   "dir .. name .. '.bytes'", 'Battle.acb', 'P90.acb', 'Agent_buhuo.usm'):
@@ -360,6 +521,12 @@ def check_audio_cleanup_bundle(*, section_output=None):
             or set(names) != {r['fileName'] for r in seed}
             or not all(re.fullmatch(r'[\w &()-]+\.(acb|usm)', n) for n in names)):
         raise AssertionError('音频迁移静态名单不符')
+    sizes = re.search(r'local sizes = \{([0-9,\s]+)\}', cleanup)[1]
+    lengths = [int(n) for n in sizes.strip().rstrip(',').split(',')]
+    expected_sizes = {r['fileName']: r['sizeOriginal'] for r in seed}
+    if (len(lengths) != len(names) or dict(zip(names, lengths)) != expected_sizes
+            or expected_sizes != {r['fileName']: r['sizeOriginal'] for r in lists['bytes']}):
+        raise AssertionError('音频迁移长度与种子或活跃清单不一致')
     template = (TOOLS / '_lua_new/commonaudio_pcall.lua').read_text('utf-8')
     section = template.split('-- >>> gf audio stale cleanup begin')[1]
     expected = section.replace('__GF_AUDIO_SEED_NAMES__', '\n'.join(r['fileName'] for r in seed))
@@ -411,7 +578,6 @@ def check_audio_cleanup_model():
         except OSError:
             return 'retry'
 
-    (ROOT / '.tmp').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as td:
         target = Path(td) / 'Battle.acb.bytes'
         bare = Path(td) / 'Battle.acb'
@@ -849,27 +1015,31 @@ _GFSERVER_MOD = None
 
 
 def load_gfserver_module():
-    """按路径导入 server/gfserver.py（不启动服务，仅取 Handler 真实代码）。"""
+    """导入副本的真实 Handler，不启动服务。"""
+    root = require_isolated_root(ROOT)
+    enter_copy(root)
     global _GFSERVER_MOD
-    active_scope()  # importing gfserver transitively runs battle startup
     if _GFSERVER_MOD is None:
-        _GFSERVER_MOD = importlib.import_module("gfserver")
+        module = importlib.import_module('gfserver')
+        require_copy_module(root, 'gfserver', module)
+        _GFSERVER_MOD = module
+    else:
+        require_copy_module(root, 'gfserver', _GFSERVER_MOD)
     return _GFSERVER_MOD
 
 
 class _StubHandler:
     """最小 Handler 替身：只提供 _send/_serve_local_file 需要的槽位。
 
-    2026-12-21：Handler 引入 Keep-Alive 后，_send/_serve_local_file 会读
-    self.headers.get(...) 并调用 _keep_alive_now/_send_connection_headers。
-    真实 BaseHTTPRequestHandler.headers 是请求头映射；替身用空 dict 模拟
-    请求头，发送出去的响应头另记在 sent_headers。
+    使用与 BaseHTTPRequestHandler 相同的 HTTPMessage 表示空请求头，
+    保留 Keep-Alive 所需的 get() 和 Range 所需的 get_all() 语义。
+    发送出去的响应头另记在 sent_headers。
     """
 
     def __init__(self):
         self.wfile = io.BytesIO()
         self.code = None
-        self.headers = {}
+        self.headers = HTTPMessage()
         self.sent_headers = []
         self.request_version = "HTTP/1.1"
         self.close_connection = False
@@ -887,9 +1057,7 @@ class _StubHandler:
         pass
 
 
-def _install_stub_methods(stub):
-    mod = load_gfserver_module()
-    h = mod.Handler
+def _install_stub_methods(stub, h):
     stub._send = h._send.__get__(stub, type(stub))
     stub._keep_alive_now = h._keep_alive_now.__get__(stub, type(stub))
     stub._send_connection_headers = h._send_connection_headers.__get__(
@@ -904,11 +1072,16 @@ class _GfGlobals:
     """保存/恢复 gfserver 的全局索引状态，避免污染其它检查。"""
 
     NAMES = ("ANDROID_DIR", "_ANDROID_FILES", "_ANDROID_KEYS", "_ANDROID_STAMP",
-             "_AUDIO_INDEX", "_DEDUP_ALIAS", "_CONTENT_KEYS")
+             "_AUDIO_INDEX", "_DEDUP_ALIAS", "_CONTENT_KEYS", "REQUEST_LOG")
+
+    def __init__(self, scratch):
+        self.scratch = Path(scratch)
 
     def __enter__(self):
         self.mod = load_gfserver_module()
         self.saved = {n: getattr(self.mod, n) for n in self.NAMES}
+        # Exercise real logging too, but never append to the host request log.
+        self.mod.REQUEST_LOG = str(self.scratch / 'requests.log')
         return self.mod
 
     def __exit__(self, *exc):
@@ -951,7 +1124,7 @@ def check_audio_dat_concurrent_requests():
     with tempfile.TemporaryDirectory() as td:
         bare = _safe_child(td, resname)
         bare.write_bytes((ANDROID3060 / resname).read_bytes())
-        with _GfGlobals() as g:
+        with _GfGlobals(td) as g:
             g.ANDROID_DIR = td
             g._ANDROID_FILES.clear()
             g._ANDROID_FILES[resname] = str(bare)
@@ -960,8 +1133,10 @@ def check_audio_dat_concurrent_requests():
             results = []
             lock = threading.Lock()
 
-            def worker():
-                stub = _install_stub_methods(_StubHandler())
+            # Guard and bind on this thread before workers create/rename .part files.
+            stubs = [_install_stub_methods(_StubHandler(), g.Handler) for _ in range(8)]
+
+            def worker(stub):
                 try:
                     stub._serve_audio_dat(name)
                     body = stub.wfile.getvalue()
@@ -972,7 +1147,7 @@ def check_audio_dat_concurrent_requests():
                     with lock:
                         results.append(("EXC", repr(exc), ""))
 
-            threads = [threading.Thread(target=worker) for _ in range(8)]
+            threads = [threading.Thread(target=worker, args=(stub,)) for stub in stubs]
             for t in threads:
                 t.start()
             for t in threads:
@@ -1009,14 +1184,14 @@ def check_audio_dat_dedup_alias_fallback():
     with tempfile.TemporaryDirectory() as td:
         keeper_path = _safe_child(td, keeper)
         keeper_path.write_bytes((ANDROID3060 / resname).read_bytes())
-        with _GfGlobals() as g:
+        with _GfGlobals(td) as g:
             g.ANDROID_DIR = td
             g._ANDROID_FILES.clear()
             g._ANDROID_FILES[keeper] = str(keeper_path)
             g._DEDUP_ALIAS = {resname: keeper}     # 裸 resname 已删
             g._AUDIO_INDEX = {resname: (fn, size_orig, row["fileHash"],
                                         dat_sha, dat_size)}
-            stub = _install_stub_methods(_StubHandler())
+            stub = _install_stub_methods(_StubHandler(), g.Handler)
             handled, _ = stub._serve_audio_dat(name)
             body = stub.wfile.getvalue()
         if not handled:
@@ -1038,12 +1213,12 @@ def check_audio_dat_missing_index_404():
     stale = b"OLD-RECIPE-WRONG-DAT" * 10       # 200 字节，绝不该被下发
     with tempfile.TemporaryDirectory() as td:
         _safe_child(td, name).write_bytes(stale)
-        with _GfGlobals() as g:
+        with _GfGlobals(td) as g:
             g.ANDROID_DIR = td
             g._ANDROID_STAMP = None
             g._ANDROID_FILES.clear()
             g._AUDIO_INDEX = {}                 # 模拟 audio_index 导入失败
-            stub = _install_stub_methods(_StubHandler())
+            stub = _install_stub_methods(_StubHandler(), g.Handler)
             stub._serve_android_file("/android3060/" + name)
             body = stub.wfile.getvalue()
         if stub.code == 200:
@@ -1099,13 +1274,19 @@ def check_make_assets_filters():
     other = "data/cdn/android3060/其他.ab"
     if ma.code_want(other):
         problems.append("code_want(%s) 应 False" % other)
-    for rel in PRIVATE_SOURCE_PATHS:
-        if ma.want(rel):
-            problems.append("want(%s) 应 False（私密/违规证书）" % rel)
-    for rel in ("content/player/l1.json", "content/player/products.json",
-                "content/player/mail.json"):
-        if not ma.want(rel):
-            problems.append("want(%s) 应 True" % rel)
+    fixtures = {"content/player/synthetic.py", ".account-slots/new/synthetic.py",
+                "nested/.ACCOUNT-SLOTS/legacy/synthetic.py", "backup/synthetic.py",
+                "data/backup_uploads/synthetic.py", "import.tmp/synthetic.py",
+                ".seed-stage/synthetic.py", ".active-account", ".seed-installing",
+                "nested/.builtin-seeds/synthetic.py", "nested/synthetic.gfsave.zip"}
+    for rel in sorted(set(PRIVATE_SOURCE_PATHS) | fixtures | BUILTIN_SEED_EXPECTED.keys()):
+        if ma.want(rel) or ma.code_want(rel):
+            problems.append("两个包均应拒绝源路径 %s（私密/运行时/种子/违规证书）" % rel)
+    if set(ma.CLEAN_PLAYER_FILES) != CLEAN_PLAYER_FILES:
+        problems.append("make_assets 玩家白名单应仅包含 products.json")
+    for rel in CLEAN_PLAYER_FILES:
+        if not ma.want(rel) or ma.code_want(rel):
+            problems.append("%s 只能进入 server.zip" % rel)
     # 2026-12-19 覆盖安装自愈：两份 leaf 证书也必须进代码包（否则旧设备
     # 覆盖安装后仍是旧 server.crt，客户端「无法获取服务器列表」）。
     for rel in ("certs/server.crt", "certs/server.key"):
@@ -1556,17 +1737,47 @@ def check_server_zip_no_android3060():
     return "无 data/cdn/android3060/ 条目"
 
 
+def _release_path_parts(name):
+    return name.replace("\\", "/").rstrip("/").casefold().split("/")
+
+
+def _is_builtin_seed_path(parts):
+    return (".builtin-seeds" in parts or parts[-1].endswith(".seed.zip"))
+
+
+def _is_private_payload_path(parts):
+    name = parts[-1]
+    return (bool(PRIVATE_SLOT_COMPONENTS.intersection(parts))
+            or "/".join(parts) in BANNED_SERVER_ZIP_PATHS
+            or name.endswith((".bak", ".orig", ".gfsave.zip"))
+            or any(mark in name for mark in (".bak_", ".pre_", "_bak", ".changes.log")))
+
+
+def _check_payload_private_paths(z, *, full):
+    player, seeds = [], []
+    for entry in z.infolist():
+        parts = _release_path_parts(entry.filename)
+        if any(part in ("", ".", "..") or ":" in part for part in parts):
+            raise AssertionError("载荷包含非法条目路径")
+        if _is_private_payload_path(parts):
+            raise AssertionError("载荷包含活动档、私密状态或备份")
+        if parts[:2] == ["content", "player"]:
+            player.append(entry.filename)
+        if _is_builtin_seed_path(parts):
+            seeds.append(entry.filename)
+    expected_player = CLEAN_PLAYER_FILES if full else set()
+    expected_seeds = BUILTIN_SEED_EXPECTED if full else {}
+    if sorted(player) != sorted(expected_player):
+        raise AssertionError("顶层 content/player 条目不符合载荷白名单")
+    if sorted(seeds) != sorted(expected_seeds):
+        raise AssertionError("内置种子载荷路径、数量或归属错误")
+
+
 def check_server_zip_no_private_files():
-    with _open_asset_zip("assets/server.zip") as z:
-        names = set(z.namelist())
-        present = sorted(BANNED_SERVER_ZIP_PATHS & names)
-        if present:
-            raise AssertionError("server.zip 含禁止/私密文件：%s" % present)
-        player = sorted(n for n in names if n.startswith("content/player/"))
-        if player != sorted(CLEAN_PLAYER_FILES):
-            raise AssertionError("server.zip content/player 条目期望 %s，实际 %s"
-                                 % (sorted(CLEAN_PLAYER_FILES), player))
-    return "无 friends/存档状态/备份；content/player 仅 l1/products/mail"
+    for name, full in (("server.zip", True), ("server-code.zip", False)):
+        with _open_asset_zip("assets/" + name) as z:
+            _check_payload_private_paths(z, full=full)
+    return "两个包均无活动档、运行时槽或备份；完整包顶层 player 仅 products，种子各一次"
 
 
 def check_server_zip_certs_and_launcher():
@@ -1630,20 +1841,58 @@ def check_server_zip_certs_and_launcher():
     return "certs 仅 server.crt/server.key；CA 签发 leaf SAN 含 127.0.0.1；无 molt_ca.key/pem"
 
 
+def _check_builtin_seed_pair(z):
+    owners = set()
+    for rel, (size, digest, mail_count) in BUILTIN_SEED_EXPECTED.items():
+        if z.namelist().count(rel) != 1 or z.getinfo(rel).file_size != size:
+            raise AssertionError("内置种子数量或长度不符合发布固定值")
+        with z.open(rel) as fh:
+            data = fh.read(size + 1)
+        if len(data) != size or sha256_bytes(data) != digest:
+            raise AssertionError("内置种子摘要不符合发布固定值")
+        with zipfile.ZipFile(io.BytesIO(data)) as seed:
+            members = seed.infolist()
+            if (len(members) != len(BUILTIN_SEED_MEMBERS)
+                    or {m.filename for m in members} != BUILTIN_SEED_MEMBERS
+                    or sum(m.file_size for m in members) > 8 * 1024 * 1024):
+                raise AssertionError("内置种子 ZIP 成员或大小不符")
+            try:
+                state, mail, friends = (json.loads(seed.read(name))
+                                        for name in (SEED_L1, SEED_MAIL, SEED_FRIENDS))
+            except (UnicodeError, ValueError, zipfile.BadZipFile):
+                raise AssertionError("内置种子内的数据不是有效 JSON 或 CRC 失败") from None
+        if friends != [] or not isinstance(state, dict) or state.get('friend_with_user_info') != []:
+            raise AssertionError("内置种子含好友关系或玩家状态格式不符")
+        profile = state.get('user_info')
+        guns, missions = state.get('gun_with_user_info'), state.get('mission_with_user_info')
+        if not isinstance(profile, dict) or not isinstance(guns, list) or not isinstance(missions, list):
+            raise AssertionError("内置种子玩家状态缺少必需结构")
+        owner = profile.get('id')
+        if not isinstance(owner, str) or not owner or owner in owners or state.get('_mail_attachment_pending'):
+            raise AssertionError("内置种子帐号不独立或含待收附件状态")
+        owners.add(owner)
+        new = rel == BUILTIN_SEED_PREFIX + 'new.seed.zip'
+        wins = [row.get('win_counter') if isinstance(row, dict) else None for row in missions]
+        if (not missions or not all(isinstance(w, str) and w.isascii() and w.isdecimal() for w in wins)
+                or len(guns) != (3 if new else 361)
+                or sum(int(w) > 0 for w in wins) != (0 if new else 1732)
+                or (new and (profile.get('lv'), profile.get('experience')) != ('1', '0'))
+                or (not new and profile.get('sign') != '')):
+            raise AssertionError("内置新号初始进度或旧示例进度不符")
+        if (not isinstance(mail, list) or len(mail) != mail_count
+                or any(not isinstance(row, dict) or row.get('code') != ''
+                       or row.get('if_read') != '0' or row.get('if_received') != '0'
+                       or type(row.get('if_locked')) is not int or row['if_locked'] != 0
+                       or (row.get('user_id'), row.get('type')) not in ((owner, '14'), ('0', '6'))
+                       for row in mail)
+                or (new and sum(row['user_id'] == owner for row in mail) != 1)):
+            raise AssertionError("内置种子邮件数量、归属或初始状态不符")
+
+
 def check_server_zip_mail_template():
     with _open_asset_zip("assets/server.zip") as z:
-        names = set(z.namelist())
-        if "content/player/mail.json" not in names:
-            raise AssertionError("server.zip 缺少 content/player/mail.json")
-        data = z.read("content/player/mail.json")
-        try:
-            obj = json.loads(data.decode("utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            raise AssertionError("server.zip mail.json 非合法 JSON：%s" % exc)
-        if not isinstance(obj, list):
-            raise AssertionError("mail.json 期望 JSON 数组，实际 %s"
-                                 % type(obj).__name__)
-    return "mail.json 存在且为合法 JSON 数组（len=%d）" % len(obj)
+        _check_builtin_seed_pair(z)
+    return "两档长度、SHA256 与 ZIP 三成员固定；新号 30 封 code 清空，旧号 0 封，好友皆空"
 
 
 def check_server_zip_social_py():
@@ -1657,17 +1906,14 @@ def check_clean_data_reproducible():
     ma = load_make_assets()
     problems = []
     with _open_asset_zip("assets/server.zip") as z:
+        _check_payload_private_paths(z, full=True)
         names = set(z.namelist())
-        for rel in ("content/player/l1.json", "samples/samples.json",
-                    "content/player/mail.json"):
-            if rel not in names:
-                problems.append("server.zip 缺少 %s" % rel)
-                continue
-            src = (SERVER / rel).read_bytes()
-            want = ma.clean_bytes(rel, src)
-            if z.read(rel) != want:
-                problems.append("%s 与 make_assets.clean_bytes(仓库源) 不一致" % rel)
-        # server.zip 里的 *.py 也必须是脱敏后的当前源码。
+        rel = "samples/samples.json"
+        if rel not in names:
+            problems.append("server.zip 缺少 %s" % rel)
+        elif z.read(rel) != ma.clean_bytes(rel, (SERVER / rel).read_bytes()):
+            problems.append("%s 与 make_assets.clean_bytes(仓库源) 不一致" % rel)
+        # server.zip 里的 *.py 也必须是脱敏后的当前源码；不从活动档取输入。
         py_names = [n for n in names if n.endswith(".py")]
         for rel in py_names:
             src_path = SERVER / rel
@@ -1679,7 +1925,7 @@ def check_clean_data_reproducible():
                 problems.append("server.zip py 陈旧/未脱敏：%s" % rel)
     if problems:
         raise AssertionError("；".join(problems[:8]))
-    return "l1.json/samples.json/mail.json 与全部 .py 均为仓库源经当前规则脱敏产物"
+    return "samples/samples.json 与包内全部 .py 均可由当前源码脱敏复现；未读取活动档"
 
 
 def check_server_zip_no_banned_strings():
@@ -1760,12 +2006,18 @@ def check_code_zip_py_freshness():
         zip_py = {n for n in names if n.endswith(".py")}
         repo_py = set()
         for root, dirs, files in os.walk(str(SERVER)):
-            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            dirs[:] = [d for d in dirs if d != "__pycache__"
+                       and d.casefold() not in PRIVATE_SLOT_COMPONENTS
+                       and d.casefold() != '.builtin-seeds']
             for f in files:
                 if not f.endswith(".py"):
                     continue
                 rel = os.path.relpath(os.path.join(root, f), str(SERVER))
-                repo_py.add(rel.replace(os.sep, "/"))
+                rel = rel.replace(os.sep, '/')
+                parts = _release_path_parts(rel)
+                if (parts[:2] != ["content", "player"] and not _is_private_payload_path(parts)
+                        and not _is_builtin_seed_path(parts)):
+                    repo_py.add(rel)
         whitelisted = sorted(repo_py & set(PY_WHITELIST_ABSENT))
         expected_py = repo_py - set(PY_WHITELIST_ABSENT)
         missing = sorted(expected_py - zip_py)
@@ -2126,17 +2378,26 @@ def check_apk_freshness():
         newest_path.name, len(py_sources))
 
 
-def check_apk_copy_consistent():
+def check_apk_copy_consistent(*, candidate_v022=False):
     if not APK.is_file():
         raise AssertionError("APK 不存在：%s" % APK)
-    if not APK_COPY.is_file():
+    apk_copy = V022_APK_COPY if candidate_v022 else APK_COPY
+    rel = apk_copy.relative_to(ROOT).as_posix()
+    if candidate_v022:
+        try:
+            info = plain_path(apk_copy)
+        except FileNotFoundError as exc:
+            raise AssertionError("候选 APK 副本不存在：%s" % rel) from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise AssertionError("候选 APK 副本不是普通文件：%s" % rel)
+    elif not apk_copy.is_file():
         return "异地副本不存在，仅校验构建产物"
     h1 = sha256_file(APK)
-    h2 = sha256_file(APK_COPY)
+    h2 = sha256_file(apk_copy)
     if h1 != h2:
         raise AssertionError(
-            ".tmp/relfix/app-debug.apk 与构建产物不一致：%s != %s" % (h2, h1))
-    return "APK 与 .tmp/relfix/app-debug.apk sha256 一致 (%s...)" % h1[:16]
+            "%s 与构建产物不一致：%s != %s" % (rel, h2, h1))
+    return "APK 与 %s sha256 一致 (%s...)" % (rel, h1[:16])
 
 
 def check_build_clean_apk_contract():
@@ -2546,12 +2807,11 @@ def check_fetch_error_messages_clean():
 
             mod.download_part = _boom
             try:
-                mod._download_volumes(
-                    ["res-android3060-part-aa"],
-                    {"res-android3060-part-aa": "a" * 64},
-                    "http://127.0.0.1:9/x",
-                    Path(tempfile.gettempdir()) / "gf_fetch_dummy_work",
-                    True, None, logs.append)
+                with tempfile.TemporaryDirectory() as td:
+                    mod._download_volumes(
+                        ["res-android3060-part-aa"],
+                        {"res-android3060-part-aa": "a" * 64},
+                        "http://127.0.0.1:9/x", Path(td), True, None, logs.append)
             except mod.FetchError as exc:
                 msg = str(exc)
                 if not _has_cjk(msg) or "invalid literal" in msg:
@@ -2841,7 +3101,9 @@ def check_fetch_extract_and_cleanup():
 
 
 CHECKS = [
-    ("清单 resVison==190324", check_manifest_vison),
+    # Fixed isolation registry label; the check itself uses EXPECTED_VISON above.
+    ("清单 resVison==190327", check_manifest_vison),
+    ("活跃 Lua 包/清单候选事务恢复与阻断", check_active_lua_pair_publication),
     ("音频升级 Lua 白名单及清单", check_audio_cleanup_bundle),
     ("音频升级清理模型", check_audio_cleanup_model),
     ("清单 resUrl 为本地回环", check_manifest_url),
@@ -2922,23 +3184,103 @@ CHECKS = [
 ]
 
 
+HANDLER_CHECKS = frozenset({
+    '音频 .dat 并发请求全部成功',
+    '音频 .dat 去重别名回退',
+    '音频 .dat 索引缺失 404 不喂旧字节',
+})
+
+
+def _scratch_inventory(root):
+    scratch = root / '.tmp'
+    if not stat.S_ISDIR(plain_path(scratch).st_mode):
+        raise AssertionError('宿主 .tmp 必须为普通目录')
+    result = {}
+    for entry in scratch.iterdir():
+        info = entry.lstat()  # Only describe the top-level entry; never enter existing scratch trees.
+        result[entry.name] = (info.st_mode, info.st_dev, info.st_ino, info.st_nlink,
+                              info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                              getattr(info, 'st_file_attributes', 0))
+    return result
+
+
+def _android_cdn_inventory(root):
+    """Metadata only: the original artifact checks read this CDN volume."""
+    volume = root / 'server/data/cdn/android3060'
+    info = plain_path(volume)
+    if not stat.S_ISDIR(info.st_mode):
+        raise AssertionError('宿主 android3060 必须为普通目录')
+    result = {volume.relative_to(root).as_posix(): (info.st_size, info.st_mtime_ns)}
+    pending = [volume]
+    while pending:
+        for entry in pending.pop().iterdir():
+            info = entry.lstat()
+            if linked(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise AssertionError(f'宿主 CDN 含重定向或非常规条目：{entry.relative_to(root)}')
+            result[entry.relative_to(root).as_posix()] = (info.st_size, info.st_mtime_ns)
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(entry)
+    return result
+
+
+def _run_host_checks(*, candidate_v022=False):
+    if not os.path.lexists(ROOT / '.git') or os.path.lexists(ROOT / '.isolation-copy.json'):
+        raise AssertionError('宿主产物门仅在真实仓库运行；测试副本请用 --handler-checks')
+    scratch_before = _scratch_inventory(ROOT)
+    cdn_before = _android_cdn_inventory(ROOT)
+    before = snapshot(include_paths=True, all_regular_bytes=True, root=ROOT)
+    cached_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        with repo_test_temp(ROOT):
+            checks = [(name, fn) for name, fn in CHECKS if name not in HANDLER_CHECKS]
+            if candidate_v022:
+                # 保留原检查登记；仅本次宿主验收的副本一致性检查绑定候选包。
+                checks = [(name, lambda: check_apk_copy_consistent(candidate_v022=True))
+                          if fn is check_apk_copy_consistent else (name, fn)
+                          for name, fn in checks]
+            result = _run_checks(checks)
+    finally:
+        sys.dont_write_bytecode = cached_bytecode
+        scratch_after = _scratch_inventory(ROOT)
+        cdn_after = _android_cdn_inventory(ROOT)
+        after = snapshot(include_paths=True, all_regular_bytes=True, root=ROOT)
+        changed = {'.tmp/' + name for name in scratch_before.keys() | scratch_after.keys()
+                   if scratch_before.get(name) != scratch_after.get(name)}
+        changed.update(path for path in cdn_before.keys() | cdn_after.keys()
+                       if cdn_before.get(path) != cdn_after.get(path))
+        for label in ('paths', 'skipped_paths', 'all_regular_sha256'):
+            left, right = before[label], after[label]
+            changed.update(path for path in left.keys() | right.keys() if left.get(path) != right.get(path))
+        if changed or before != after:
+            raise AssertionError('宿主产物门改变了生产数据或既有临时条目：' + ', '.join(sorted(changed)))
+    return result
+
+
 def main():
     if sys.argv[1:] == ['--isolation-smoke']:
-        # This synthetic verifier deliberately never enters official packaging
-        # or source/asset reproduction checks (which read their real inputs).
+        # This smoke deliberately never enters the host packaging checks.
+        root = require_isolated_root(ROOT)
+        enter_copy(root)
         detail = _isolated_audio_check(check_isolated_server_import)
         print(detail)
         return 0
+    if sys.argv[1:] == ['--handler-checks']:
+        root = require_isolated_root(ROOT)
+        enter_copy(root)
+        return _run_checks([(name, fn) for name, fn in CHECKS if name in HANDLER_CHECKS])
+    if sys.argv[1:] == ['--candidate-v022']:
+        return _run_host_checks(candidate_v022=True)
     if sys.argv[1:]:
-        raise SystemExit('usage: verify_resource_manifest.py [--isolation-smoke]')
-    with repo_test_temp(ROOT):
-        return _run_checks()
+        raise SystemExit('usage: verify_resource_manifest.py '
+                         '[--isolation-smoke | --handler-checks | --candidate-v022]')
+    return _run_host_checks()
 
 
 def check_isolated_server_import():
-    scope = active_scope()
+    root = require_isolated_root(ROOT)
     server = load_gfserver_module()
-    if Path(server.L1_FILE) != scope.l1 or len(server.handlers.HANDLERS) < 518:
+    if Path(server.L1_FILE) != root / 'server/content/player/l1.json' or len(server.handlers.HANDLERS) < 518:
         raise AssertionError('resource verifier did not bind synthetic L1 before full route import')
     if not server.load_l1_text():
         raise AssertionError('resource verifier could not read isolated L1')
@@ -2948,16 +3290,15 @@ def check_isolated_server_import():
 def _isolated_audio_check(fn):
     global _GFSERVER_MOD
     try:
-        with isolated_test(ROOT):
-            return fn()
+        return fn()
     finally:
         _GFSERVER_MOD = None
 
 
-def _run_checks():
+def _run_checks(checks):
     passed = 0
     failed = 0
-    for name, fn in CHECKS:
+    for name, fn in checks:
         try:
             detail = fn()
             print("PASS %s%s" % (name, (" | " + detail) if detail else ""))

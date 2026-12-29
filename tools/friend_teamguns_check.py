@@ -3,7 +3,7 @@
 用法（任意 CWD）:
     python tools/friend_teamguns_check.py
 
-对照 D:/claude/gf/.tmp/teamguns_raw.json（2026-11-05 官方 PC 客户端内存抓包）
+对照测试副本的 .tmp/teamguns_raw.json（须单独提供既有脱敏测试输入）
 与当前 handlers.friend_team_guns 的回包。以下任一条件不满足即退出码 1：
   1. 纯铁血好友（抓包枪行 0、sangvis 行 >0）的下发枪行必须为 0；
      38 个「group1 无真实枪行」好友的下发 group1 枪行也必须为 0。
@@ -19,14 +19,10 @@ import os
 import sys
 from collections import Counter
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVER = os.path.join(ROOT, "server")
-if SERVER not in sys.path:
-    sys.path.insert(0, SERVER)
-
-import handlers as H  # noqa: E402
-
-RAW = os.path.join(os.path.dirname(ROOT), ".tmp", "teamguns_raw.json")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_isolation import local_regular, require_isolated_root
+from test_copy_runtime import enter_copy
+from test_copy_inputs import HANDOFF
 PASSES = []
 FAILS = []
 
@@ -51,6 +47,14 @@ def sang_key(r):
 
 
 def main():
+    root = require_isolated_root()
+    rel, requirement = HANDOFF['tools/friend_teamguns_check.py']
+    RAW = root / rel
+    if local_regular(root, RAW, missing=True) is None:
+        print(f'输入缺失，未运行：{rel}（{requirement}）')
+        return 1
+    enter_copy(root)
+    import handlers as H
     with io.open(RAW, encoding="utf-8") as f:
         raw = json.load(f)
     gw = raw["gun_with_friend"]

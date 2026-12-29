@@ -23,6 +23,7 @@
 每项打印 PASS/FAIL，退出码非 0 表示有失败。
 """
 import hashlib
+import html
 import importlib.util
 import json
 import re
@@ -30,6 +31,7 @@ import socket
 import ssl
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 from pathlib import Path
 
@@ -67,11 +69,13 @@ def _read(path):
 
 # ------------------------------------------------------------------ 源码契约
 
-def check_gradle_version():
-    text = _read(GRADLE)
-    if not re.search(r"\bversionCode\s+4\b", text):
+def check_gradle_version(gradle_path=None):
+    from gen_latest_json import read_version
+
+    code, name = read_version(gradle_path or GRADLE)
+    if code != 4:
         raise AssertionError("build.gradle versionCode 不是 4")
-    if not re.search(r'\bversionName\s+"0\.2\.2"', text):
+    if name != '0.2.2':
         raise AssertionError('build.gradle versionName 不是 "0.2.2"')
     return "versionCode 4 / versionName 0.2.2"
 
@@ -463,15 +467,18 @@ class AlertDialog {
     static class Builder {
         static boolean failAtConstruct, failAtShow;
         static int constructed, shown;
+        static String shownMessage;
+        private String message;
         Builder(Object activity) {
             if (failAtConstruct) throw new RuntimeException("construct failed");
             constructed++;
         }
         Builder setTitle(String s) { return this; }
-        Builder setMessage(String s) { return this; }
+        Builder setMessage(String s) { message = s; return this; }
         Builder setPositiveButton(String s, Object l) { return this; }
         AlertDialog show() {
             if (failAtShow) throw new RuntimeException("show failed");
+            shownMessage = message;
             shown++;
             return new AlertDialog();
         }
@@ -539,6 +546,8 @@ public class FirstLaunchCheck {
               "成功 show 后仅写一次标记");
         check(AlertDialog.Builder.shown == 1 && AlertDialog.Builder.constructed == 2,
               "成功时应展示一次");
+        check("''' + FIRST_LAUNCH_NOTICE_TEXT + r'''".equals(AlertDialog.Builder.shownMessage),
+              "notice-message-mismatch: show() 的最终正文不等于免费声明");
         check(AppLog.errors == 2, "成功不应记录错误");
         new MainActivity(store).launch();
         check(AlertDialog.Builder.shown == 1 && AlertDialog.Builder.constructed == 2,
@@ -595,7 +604,9 @@ def check_app_first_launch_notice_and_project_link():
         else:
             raise AssertionError('首启声明门禁误认注释中的调用')
     _run_first_launch_behavior(source)
+    notice = '.setMessage("' + FIRST_LAUNCH_NOTICE_TEXT + '")'
     for old, new, message in (
+            (notice, notice + '.setMessage("wrong")', 'notice-message-mismatch'),
             ('showFirstLaunchNoticeIfNeeded();', 'if (false) showFirstLaunchNoticeIfNeeded();',
              'notice-not-shown'),
             ('startActivity(i);', 'startActivity(new Intent());',
@@ -798,8 +809,81 @@ LICENSE_SECTIONS = (
 )
 
 
-def check_noncommercial_license():
+# The unheaded scope/footer below the thematic break is part of the published
+# layout, not a place to silently discard arbitrary additional license terms.
+_README_LICENSE_FOOTER = (
+    '---',
+    '改游戏里的资源、商品、日志：**管理台** 顶部五个页签（商城 / 资源 / 存档 / 日志 / 玩家）。',
+    '技术文档见 [docs/DEV.md](docs/DEV.md)。',
+)
+
+
+# README 的教程区不另列授权条款；所有这类文字都在下方可精确校验的许可段。
+# 这是文档准入规则，不试图把任意自然语言判定为法律许可。
+_README_LICENSE_TERMS = re.compile(
+    r'授权|许可(?:协议|条款|证|使用|再分发)|另行许可|商业|商用|营利|牟利|'
+    r'(?:有偿|付费|自由)(?:销售|分发|转售)|'
+    r'\blicen[cs](?:e[sd]?|ing)\b|\b(?:non[ -]?)?commercial\b|'
+    r'\b(?:mit|apache|bsd|[al]?gpl|polyform|unlicense|cc0)\b', re.I | re.ASCII)
+
+
+def _check_readme_license_prefix(lines):
+    # 检查可见链接文本而不是链接目标，并把跨行、强调、实体写法归一化。
+    text = unicodedata.normalize('NFKC', html.unescape('\n'.join(lines)))
+    text = re.sub(r'\]\([^\n)]*\)', ']', text)
+    text = re.sub(r'[*_`~\\\u200b-\u200d\ufeff]', '', text)
+    text = re.sub(r'(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])', '', text)
+    if _README_LICENSE_TERMS.search(text):
+        raise AssertionError('README.md 许可协议标题前含额外或冲突内容')
+
+
+def _readme_license_section(readme):
+    """Use a narrow Markdown contract: a visible final H2 and two prose paragraphs."""
+    lines = readme.split('\n')
+    fence = None
+    start = None
+    prefix = []
+    for index, line in enumerate(lines):
+        # Reject raw HTML block starts as well as comments, declarations and
+        # containers that can hide later Markdown across paragraph boundaries.
+        # A placeholder in inline code (e.g. the save file's <uid>) is not a block.
+        if re.search(r'<[!?]|</?(?:pre|script|style|textarea|div|details|template|'
+                     r'xmp|plaintext)(?=[ \t/>]|$)|^[ \t]*</?[a-z][a-z0-9-]*(?=[ \t/>]|$)',
+                     line, re.I):
+            raise AssertionError('README.md 许可协议段不能依赖 HTML 渲染')
+        match = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
+        if fence:
+            if match and match[1].startswith(fence) and not match[2].strip(' \t'):
+                fence = None
+            continue
+        if match and (match[1][0] == '~' or '`' not in match[2]):
+            if line.startswith(' '):
+                raise AssertionError('README.md 许可协议段之前的围栏必须从行首开始')
+            fence = match[1]
+            continue
+        if re.fullmatch(r'##[ \t]+许可协议(?:[ \t]+#+)?[ \t]*', line):
+            if start is not None or (index and lines[index - 1].strip(' \t')):
+                raise AssertionError('README.md 许可协议段必须是唯一独立的二级标题')
+            start = index + 1
+        elif start is None:
+            # 带容器标记的引用和列表也可以显示授权文字，不能跳过。
+            prefix.append(line)
+    if start is None:
+        raise AssertionError('README.md 未找到许可协议段')
+    _check_readme_license_prefix(prefix)
+
+    # Keep the original section lines, including fences, block quotes and
+    # indents: dropping them could make invisible prose seem authoritative.
+    body = '\n'.join(lines[start:]).strip('\n')
+    if re.search(r'^(?: {4}| {0,3}\t)', body, re.M):
+        raise AssertionError('README.md 许可协议段不能使用缩进代码块')
+    paragraphs = re.split(r'\n[ \t]*\n(?:[ \t]*\n)*', body)
+    return tuple(part.replace('\n', ' ').strip(' \t') for part in paragraphs)
+
+
+def check_noncommercial_license(*, readme_path=None):
     """根目录 LICENSE 为非商业许可（完整原文），README 明确标注且不含「私服」。"""
+    readme_path = ROOT_README if readme_path is None else readme_path
     lic = _read(ROOT_LICENSE)
     for needle in ("PolyForm Noncommercial License 1.0.0",
                    "Noncommercial Purposes"):
@@ -823,7 +907,7 @@ def check_noncommercial_license():
     for heading in LICENSE_SECTIONS:
         if heading not in lic_norm:
             raise AssertionError("LICENSE 缺少完整原文段落：%r" % heading)
-    readme = _read(ROOT_README)
+    readme = _read(readme_path)
     if "PolyForm" not in readme:
         raise AssertionError("README.md 未说明 PolyForm 许可")
     if "LICENSE" not in readme:
@@ -831,23 +915,26 @@ def check_noncommercial_license():
     if not any(k in readme for k in ("非商业", "非商用", "Noncommercial",
                                      "noncommercial")):
         raise AssertionError("README.md 未说明仅限非商业/非商用用途")
-    # 复核 9：不只校验许可名词，还要锁住「授权范围仅限原创代码/工具/文档」
-    # 与「游戏素材/第三方组件不在许可范围」两句，防止被删后语义漂移。
-    for needle in ("服务端代码、工具与脚本、文档", "仅限非商业用途"):
-        if needle not in readme:
-            raise AssertionError(
-                "README.md 许可协议缺少原创代码/工具/文档的授权范围说明：%r"
-                % needle)
-    for needle in ("美术、音频、文本、商标等素材与第三方组件",
-                   "不在本许可协议范围内"):
-        if needle not in readme:
-            raise AssertionError(
-                "README.md 许可协议缺少「游戏素材/第三方组件不在许可范围」说明：%r"
-                % needle)
+    paragraphs = _readme_license_section(readme)
+    # Match the whole first visible paragraph, allowing line wraps and ./LICENSE.
+    grant = re.fullmatch(
+        r'本仓库中[ \t]*由本项目作者原创的[ \t]*服务端代码、工具与脚本、文档[ \t]*按[ \t]*'
+        r'\[PolyForm Noncommercial License 1\.0\.0\]\(([^\s)]+)\)[ \t]*'
+        r'授权（仅限非商业用途）。', paragraphs[0])
+    if not grant:
+        raise AssertionError('README.md 许可协议段缺少有效的原创范围与非商业授权说明')
+    if grant[1] not in ('LICENSE', './LICENSE') or (ROOT / grant[1]).resolve() != ROOT / 'LICENSE':
+        raise AssertionError('README.md 许可链接必须指向根 LICENSE')
+    exclusion = ('《少女前线》游戏相关的美术、音频、文本、商标等素材与第三方组件的权利归原权利人所有，'
+                 '不在本许可协议范围内。')
+    if len(paragraphs) < 2 or paragraphs[1].replace(' ', '').replace('\t', '') != exclusion:
+        raise AssertionError('README.md 许可协议段缺少游戏素材与第三方组件排除说明')
+    if paragraphs[2:] not in ((), _README_LICENSE_FOOTER):
+        raise AssertionError('README.md 许可协议段含额外或冲突内容')
     # 禁用词覆盖 README / LICENSE / CHANGELOG / RELEASE-NOTES（口径统一
     # 「本地移植」）；四份文件都必须存在且任一出现「私服」即 FAIL。
     for label, path in (
-            ("README.md", ROOT_README),
+            ("README.md", readme_path),
             ("LICENSE", ROOT_LICENSE),
             ("CHANGELOG.md", ROOT / "CHANGELOG.md"),
             ("docs/RELEASE-NOTES-v0.2.2.md",
@@ -1196,27 +1283,14 @@ def check_normalize_base():
         len(ok_cases), len(bad_cases), len(proxy_bypass_cases))
 
 
+def _load_update_transport_fixture():
+    return _load_module("gf_self_update_transport", ROOT / "tests" / "self_update_transport.py")
+
+
 def check_redirect_guard():
-    """更新器的重定向处理器必须逐跳按公网校验（不能走 via_proxy 放宽）。"""
-    mod = load_self_update()
-    text = _read(SELF_UPDATE_PY)
-    if "class PublicOnlyRedirect" not in text:
-        raise AssertionError("缺少更新器专用重定向处理器")
-    if "validate_public_url(newurl)" not in text:
-        raise AssertionError("重定向请求未逐跳复验")
-    if not re.search(r"def open_public_url", text):
-        raise AssertionError("缺少 open_public_url")
-    if re.search(r"FR\.open_url\(", text):
-        raise AssertionError("更新器仍在用 FR.open_url（via_proxy 会放宽域名判定）")
-    handler = mod.PublicOnlyRedirect()
-    for bad in ("http://127.0.0.1/x", "http://localhost:10080/x",
-                "http://printer.local/x", "file:///etc/passwd"):
-        try:
-            handler.redirect_request(None, None, 302, "Found", {}, bad)
-        except ValueError:
-            continue
-        raise AssertionError("重定向到非法目标未被拒：%r" % bad)
-    return "PublicOnlyRedirect 逐跳校验，内网/非 http(s) 重定向一律拒绝"
+    """走真实更新器入口，断言非法首跳或重定向在连接前被拒。"""
+    _load_update_transport_fixture().check_rejected_hops(load_self_update())
+    return "直连/指定代理逐跳公网校验；拒绝内网、非 HTTP(S)、TLS 降级与代理切换"
 
 
 def check_decide_update():
@@ -1579,9 +1653,7 @@ def check_download_contract():
         raise AssertionError("网络重试轮数不是 3")
     if "url = base + \"/\" + APK_NAME" not in text:
         raise AssertionError("APK 不是从 base 固定文件名下载")
-    # 下载路径必须用 open_public_url（FR.open_url 在代理下会放宽域名判定）
-    if re.search(r"FR\.open_url\(", text):
-        raise AssertionError("下载仍在用 FR.open_url")
+    # 保留更新器统一入口；实际连接桩覆盖清单与 APK 两条调用链。
     if "open_public_url(apk_url_" not in text:
         raise AssertionError("下载未用 open_public_url 校验目标")
     if "json.loads" in text.split("def download", 1)[1] and "latest" in \
@@ -1591,7 +1663,8 @@ def check_download_contract():
         raise AssertionError("校验失败后未从头重下一次")
     if not re.search(r'part_path\.unlink\(missing_ok=True\)', text):
         raise AssertionError("校验失败未删除坏包")
-    return "Range 续传、非 206 截断、3 轮重试、校验失败重下、固定文件名"
+    _load_update_transport_fixture().check_connections(load_self_update(), ROOT / '.tmp')
+    return "Range 续传、非 206 截断、3 轮重试、校验失败重下、固定文件名；清单/APK 多跳固定连接"
 
 
 # ------------------------------------------------------------------ 发布元数据
@@ -1776,8 +1849,135 @@ def check_apk_freshness():
         len(required), newest_path.name)
 
 
+def check_readme_license_negative_cases(*, temp_root=None):
+    """README 许可条款不能隐藏、断链、缺项或夹带另一项授权。"""
+    readme = _read(ROOT_README)
+    heading = '## 许可协议\n'
+    end = '不在本许可协议范围内。\n'
+    with tempfile.TemporaryDirectory(dir=temp_root or ROOT / '.tmp') as temp:
+        fixture = Path(temp) / 'README.md'
+        for label, variant, diagnostic in (
+            ('删原创限定', readme.replace('由本项目作者原创的', '', 1)
+             + '\n与许可无关的例子：由本项目作者原创的。\n', '原创范围'),
+            ('断链+无关关键词', readme.replace('](LICENSE)', '](docs/LICENSE)', 1)
+             + '\n无关链接：[LICENSE](LICENSE)。\n', '根 LICENSE'),
+            ('正文用代码块伪装', readme.replace('## 许可协议\n', '```md\n## 许可协议\n', 1)
+             .replace('不在本许可协议范围内。\n', '不在本许可协议范围内。\n```\n', 1), '许可协议段'),
+            ('反义排除说明', readme.replace('，不在本许可协议范围内。',
+                                           '，并非不在本许可协议范围内。', 1), '排除说明'),
+            ('HTML 预格式区', readme.replace(heading, heading + '\n<pre>\n', 1)
+             .replace(end, end + '\n</pre>\n', 1), 'HTML 渲染'),
+            ('HTML 隐藏区', readme.replace(heading, heading + '\n<div hidden>\n', 1)
+             .replace(end, end + '\n</div>\n', 1), 'HTML 渲染'),
+            ('附加商业授权', readme.replace(end, end + '\n另行允许本项目原创代码用于商业用途。\n', 1),
+             '额外或冲突内容'),
+            ('前置独立商业授权', '## 独立授权\n\n另行允许本项目原创代码用于商业用途。\n\n'
+             + readme, '许可协议标题前含额外或冲突内容'),
+        ):
+            if variant == readme:
+                raise AssertionError('README 负例没有生效：' + label)
+            fixture.write_text(variant, encoding='utf-8')
+            try:
+                check_noncommercial_license(readme_path=fixture)
+            except AssertionError as exc:
+                if diagnostic not in str(exc):
+                    raise
+                continue
+            raise AssertionError('README 许可门错误放行：' + label)
+    return '八项：拒绝删原创限定、断链、代码块伪装、反义排除、HTML 预格式区/隐藏区及前/后置商业授权'
+
+
+def _check_local_release(fixture, actual):
+    """离线运行默认发布检查：同尺寸的错误内容也必须被拒绝。"""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+    import verify_release_assets as release
+
+    bodies = {name: name.encode() for name in release.REQUIRED_THREE}
+    bodies[actual['apk']] = fixture.read_bytes()
+    bodies['latest.json'] = json.dumps(actual).encode()
+    bodies['SHA256SUMS.txt'] = ''.join(
+        '%s  %s\n' % (hashlib.sha256(data).hexdigest(), name) for name, data in bodies.items()).encode()
+    assets = [dict(id=name, name=name, size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest())
+              for name, data in bodies.items()]
+    local = {name: [fixture.parent / name] for name in release.REQUIRED_THREE}
+    for name, paths in local.items():
+        if paths[0] != fixture:
+            paths[0].write_bytes(bodies[name])
+    with patch.multiple(release, LOCAL_SOURCES=local,
+                        _gh_api_json=lambda endpoint: dict(tag_name='v0.2.2', assets=assets),
+                        _gh_api_bytes=lambda repo, ident: bodies[ident],
+                        _gh_api_download=lambda repo, ident, dest: dest.write(bodies[ident])):
+        for expected in (0, 1):
+            if expected:
+                local['GFSaveExport.exe'][0].write_bytes(b'X' * len(bodies['GFSaveExport.exe']))
+            with redirect_stdout(StringIO()) as output:
+                status = release.main(['--tag', 'v0.2.2'])
+            message = output.getvalue()
+            if (status != expected or ('%d PASS, %d FAIL' % (6 - expected, expected)) not in message
+                    or expected and '本地 GFSaveExport.exe SHA-256 与 Release 资产不一致' not in message):
+                raise AssertionError(message)
+
+
+def check_release_version_negative_cases(*, apk_path=None, temp_root=None):
+    """Reject stale comments, duplicate live declarations and APK/latest mismatches."""
+    from zipfile import ZipFile
+
+    from gen_latest_json import build_manifest, read_version
+    from verify_release_assets import check_latest_apk
+
+    def reject(call, diagnostic):
+        try:
+            call()
+        except (ValueError, AssertionError) as exc:
+            if diagnostic not in str(exc):
+                raise
+            return
+        raise AssertionError('版本门错误放行，应报告：' + diagnostic)
+
+    with tempfile.TemporaryDirectory(dir=temp_root or ROOT / '.tmp') as temp:
+        gradle = Path(temp) / 'build.gradle'
+        original = _read(GRADLE)
+        later = original.replace('versionCode 4', 'versionCode 5', 1).replace(
+            'versionName "0.2.2"', 'versionName "0.2.3"', 1)
+        gradle.write_text('// versionCode 4\n/* versionName "0.2.2" */\n' + later, encoding='utf-8')
+        if read_version(gradle) != (5, '0.2.3'):
+            raise AssertionError('注释内的旧版本覆盖了实际版本')
+        reject(lambda: check_gradle_version(gradle), '不是 4')
+        for field, duplicate in (('versionCode 4', 'versionCode 5'),
+                                 ('versionName "0.2.2"', 'versionName "0.2.3"')):
+            changed = original.replace(field, field + '\n        ' + duplicate, 1)
+            if changed == original:
+                raise AssertionError('重复版本声明反例没有生效：' + field)
+            gradle.write_text(changed, encoding='utf-8')
+            reject(lambda: check_gradle_version(gradle), '唯一')
+
+        # Keep exactly the candidate's compiled manifest, not a second APK payload.
+        fixture = Path(temp) / 'app-debug.apk'
+        with ZipFile(APK if apk_path is None else apk_path) as candidate, ZipFile(fixture, 'w') as out:
+            info = candidate.getinfo('AndroidManifest.xml')
+            if not 0 < info.file_size <= 1024 * 1024:
+                raise AssertionError('APK 版本反例的原始 manifest 大小无效')
+            out.writestr(info.filename, candidate.read(info))
+        actual = build_manifest(fixture, gradle_path=GRADLE)
+        _check_local_release(fixture, actual)
+        asset = {'name': actual['apk'], 'size': actual['size'], 'digest': 'sha256:' + actual['sha256']}
+        with fixture.open('rb') as apk_file:
+            check_latest_apk(actual, asset, apk_file, (4, '0.2.2'))
+        gradle.write_text(later, encoding='utf-8')
+        reject(lambda: build_manifest(fixture, gradle_path=gradle), '与 build.gradle 5/0.2.3 不一致')
+        # Mismatch either field independently, keeping all asset bytes/hashes valid.
+        for wrong in ((5, '0.2.2'), (4, '0.2.3')):
+            shifted = dict(actual, versionCode=wrong[0], versionName=wrong[1])
+            with fixture.open('rb') as apk_file:
+                reject(lambda: check_latest_apk(shifted, asset, apk_file, wrong), '与实际 APK')
+    return '忽略注释旧值、拒绝任一字段重复、拒绝 APK 与 latest 任一版本字段错配（含同包正控）'
+
+
 CHECKS = [
     ("build.gradle 版本 0.2.2 / versionCode 4", check_gradle_version),
+    ("交付版本声明与 APK/latest 反例", check_release_version_negative_cases),
     ("AndroidManifest 安装权限与 provider", check_manifest),
     ("UpdateApkProvider 只读契约", check_provider_contract),
     ("SelfUpdate 校验与安装契约", check_selfupdate_contract),
@@ -1785,6 +1985,7 @@ CHECKS = [
     ("MainActivity 首次启动免费声明与项目主页按钮",
      check_app_first_launch_notice_and_project_link),
     ("LICENSE 非商业许可与 README 说明", check_noncommercial_license),
+    ("README 许可范围与根 LICENSE 链接反例", check_readme_license_negative_cases),
     ("self_update.py 纯标准库并复用 fetch_resources", check_module_purity),
     ("parse_latest 合法/非法", check_parse_latest),
     ("normalize_base URL 安全（含代理下内网域名）", check_normalize_base),

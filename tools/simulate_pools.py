@@ -3,7 +3,7 @@
 
 一条命令跑全量断言（实机验证前的确定性检查）：
 
-    python -X utf8 D:/claude/gf/gfserver/tools/simulate_pools.py
+    python -B -X utf8 -I tools/simulate_pools.py  # 从测试副本运行
 
 断言（每池 5000 次，全部 PASS 才输出 ALL_PASS）：
   · roll_gun(30,30,30,30)      5★ ∈ [0.3%,2%]、2★ ∈ [65%,75%]、枪种 ⊆ {1,2}
@@ -25,10 +25,11 @@ import os
 import random
 import sys
 
-ROOT = r"D:/claude/gf/gfserver"
-SERVER = os.path.join(ROOT, "server")
-sys.path.insert(0, SERVER)
-os.chdir(ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import handlers  # noqa: E402 （import 副作用：state 打印一行 [battle]，无害）
 

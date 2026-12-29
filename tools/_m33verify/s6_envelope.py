@@ -9,13 +9,22 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, r"D:\claude\gf\gfserver\server")
-sys.path.insert(0, r"D:\claude\gf\gfserver\tools")
+sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
+from test_isolation import local_regular, require_isolated_root
+from test_copy_runtime import enter_copy
+
+ROOT = require_isolated_root(Path(__file__).absolute().parents[2])
+# Supply only an authorized, sanitized evidence fixture in the copy.
+CRASHLOG = ROOT / '.tmp/s6_crashlog.txt'
+if local_regular(ROOT, CRASHLOG, missing=True) is None:
+    print('输入缺失，未运行：.tmp/s6_crashlog.txt（须提供获授权的脱敏日志证据）')
+    raise SystemExit(1)
+enter_copy(ROOT)
 
 import gfcrypto  # noqa: E402
 import gfserver  # noqa: E402
 
-SRC = Path(r"D:\claude\gf\gfserver\server\gfserver.py")
+SRC = ROOT / 'server/gfserver.py'
 text = SRC.read_text(encoding="utf-8")
 
 KEY = "Dorm/get_data_cell"
@@ -56,7 +65,7 @@ print("[复现] 明文 ack 回 [] -> 客户端拿到 %r -> LitJson 解析成数�
 assert dec_empty == b"[]"
 
 # 4) 该 crashlog 行确实存在（证据）
-crash = Path(r"D:\claude\gf\gfserver\server\logs\crashlog.txt").read_text(
+crash = CRASHLOG.read_text(
     encoding="utf-8", errors="replace")
 hits = [m.start() for m in re.finditer("RequestDormGetDataCell.SuccessJsonHandleData", crash)]
 print("\ncrashlog 中 RequestDormGetDataCell.SuccessJsonHandleData 出现 %d 次" % len(hits))

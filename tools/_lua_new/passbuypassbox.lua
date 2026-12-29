@@ -43,7 +43,11 @@ pcall(function() xlua.private_accessible(CS.ConnectionController) end)
 local PASS_ITEM = 140085
 local PASS_ITEM_BP_ID = 43   -- 仅 43 期 boxes[0] 是 140085（5187: 43=140085;140086）
 local FAILED_TEXT = "购买失败，请重试"
-local PRICE = 30
+local UNKNOWN_PRICE = '正在获取钻石价格'
+local NO_PRICE = '无法确认钻石价格，点击重试'
+local quotes = setmetatable({}, {__mode = 'k'}) -- per mounted purchase box
+local quote_revision = {}
+local custom_requests = setmetatable({}, {__mode = 'k'}) -- includes completed/expired requests
 local bought = {}
 local failed = {}
 local unlocked_items = {}
@@ -56,6 +60,7 @@ local pending_refresh = nil
 local purchase_timeout = 30
 local refresh_retry_seconds = 1
 local session_user, session_uid
+local session = {sent = 0, applied = 0, wallet = 0}
 
 local function sync_session()
     local ok, user, uid = pcall(function()
@@ -72,7 +77,9 @@ local function sync_session()
     end
     if not same or uid ~= session_uid then
         session_user, session_uid = user, uid
-        bought, failed, unlocked_items = {}, {}, {}
+        session = {sent = 0, applied = 0, wallet = 0}
+        bought, failed, unlocked_items, quote_revision = {}, {}, {}, {}
+        quotes = setmetatable({}, {__mode = 'k'})
         for i = #pending_buys, 1, -1 do
             pending_buys[i].handled = true
             pending_buys[i] = nil
@@ -160,14 +167,31 @@ local function capture_success_response(self, www)
     return nil
 end
 
-local function current_bp_id()
-    local ok, order = pcall(function()
-        return CS.PassOrderUserData.Instance:HasActivePassOrder()
+local function json_int(root, key, min, max)
+    local ok, value = pcall(function()
+        local scalar = root:GetValue(key)
+        if scalar and scalar.IsInt then return scalar.Int end
     end)
-    if ok and order ~= nil then
-        return tonumber(order.id) or 0
+    if ok and type(value) == 'number' and value >= min and value <= max and value % 1 == 0 then
+        return value
     end
-    return 0
+end
+
+local function current_bp_id()
+    local ok, id = pcall(function()
+        local order = CS.PassOrderUserData.Instance:HasActivePassOrder()
+        return order and tonumber(order.id)
+    end)
+    return ok and id or 0
+end
+
+local function live_refresh_task()
+    local task = pending_refresh
+    if task and (task.session ~= session or task.bp ~= current_bp_id()) then
+        pending_refresh = nil
+        return nil
+    end
+    return task
 end
 
 local function get_item_owned(item_id)
@@ -423,21 +447,38 @@ local function resolve_order(self)
     return nil
 end
 
-local function refresh_pass_order(self, bpId, active_controller)
+local function parent_page(box)
+    local ok, page = pcall(function()
+        return box:GetComponentInParent(typeof(CS.PassOrderController))
+    end)
+    if ok then return page end
+end
+
+local function matching_page(page, bpId, purchase)
+    local ok, matches = pcall(function()
+        local order = page.currentOrder
+        return order ~= nil and tonumber(order.id) == bpId and page.gameObject.activeInHierarchy == true
+            and (purchase == nil or page == purchase.page or page.buyPassController == purchase.owner)
+    end)
+    return ok and matches
+end
+
+local function refresh_pass_order(self, bpId, active_controller, purchase)
     -- 官方 PassOrderBuyLevelController.RequestBuyGoodHandle 成功链同款：
     -- PassOrderController.RefreshGetAllBtnStatus(true) → RefreshListUI()；
     -- 这里额外 InitData(order) 让页头/皮肤/等级区一起刷新。
-    local order = resolve_order(self)
+    local order = purchase and purchase.order or resolve_order(self)
+    if order == nil or tonumber(order.id) ~= bpId then return false end
     local controllers = active_controller and {active_controller} or find_pass_order_controllers()
+    if purchase and not active_controller and purchase.page then
+        -- Prefer the captured parent, but a remounted controller can still own
+        -- the very same purchase box; it must independently prove that link.
+        table.insert(controllers, 1, purchase.page)
+    end
     if #controllers == 0 then
         -- 兜底：购买框/当前对象层级内查找（按钮通常挂在协议页子节点）。
-        local ok_anc, anc = pcall(function()
-            if self == nil then
-                return nil
-            end
-            return self:GetComponentInParent(typeof(CS.PassOrderController))
-        end)
-        if ok_anc and anc ~= nil then
+        local anc = parent_page(self)
+        if anc ~= nil then
             controllers[1] = anc
         end
     end
@@ -446,39 +487,37 @@ local function refresh_pass_order(self, bpId, active_controller)
         return false
     end
     local refreshed, partial = 0, 0
+    local attempted = {}
     for _, po in ipairs(controllers) do
-        local ok_active, active = pcall(function() return po.gameObject.activeInHierarchy end)
-        if not (ok_active and active == false) then
-        local ok_i, err_i = false, nil
-        if order ~= nil then
-            ok_i, err_i = pcall(function() po:InitData(order) end)
+        if not attempted[po] and matching_page(po, bpId, purchase) then
+            attempted[po] = true
+            local ok_i, err_i = pcall(function() po:InitData(order) end)
             if not ok_i then
                 print('[bp_hotfix] PassOrderController:InitData failed: ' .. tostring(err_i))
             end
-        end
-        local ok_b, err_b = pcall(function() po:RefreshGetAllBtnStatus(true) end)
-        if not ok_b then
-            -- 兼容无参重载：true 参数不被接受时改调无参形态。
-            local ok_b2, err_b2 = pcall(function() po:RefreshGetAllBtnStatus() end)
-            if ok_b2 then
-                ok_b = true
-            else
-                err_b = tostring(err_b) .. ' / noarg: ' .. tostring(err_b2)
+            local ok_b, err_b = pcall(function() po:RefreshGetAllBtnStatus(true) end)
+            if not ok_b then
+                -- 兼容无参重载：true 参数不被接受时改调无参形态。
+                local ok_b2, err_b2 = pcall(function() po:RefreshGetAllBtnStatus() end)
+                if ok_b2 then
+                    ok_b = true
+                else
+                    err_b = tostring(err_b) .. ' / noarg: ' .. tostring(err_b2)
+                end
             end
-        end
-        if not ok_b then
-            print('[bp_hotfix] PassOrderController:RefreshGetAllBtnStatus failed: '
-                .. tostring(err_b))
-        end
-        local ok_l, err_l = pcall(function() po:RefreshListUI() end)
-        if not ok_l then
-            print('[bp_hotfix] PassOrderController:RefreshListUI failed: ' .. tostring(err_l))
-        end
-        if ok_i and ok_b and ok_l then
-            refreshed = refreshed + 1
-        elseif ok_i or ok_b or ok_l then
-            partial = partial + 1
-        end
+            if not ok_b then
+                print('[bp_hotfix] PassOrderController:RefreshGetAllBtnStatus failed: ' .. tostring(err_b))
+            end
+            local ok_l, err_l = pcall(function() po:RefreshListUI() end)
+            if not ok_l then
+                print('[bp_hotfix] PassOrderController:RefreshListUI failed: ' .. tostring(err_l))
+            end
+            if ok_i and ok_b and ok_l then
+                refreshed = refreshed + 1
+                if purchase then return true end
+            elseif ok_i or ok_b or ok_l then
+                partial = partial + 1
+            end
         end
     end
     print('[bp_hotfix] PassOrderController calls complete=' .. tostring(refreshed)
@@ -487,10 +526,10 @@ local function refresh_pass_order(self, bpId, active_controller)
     return refreshed == #controllers
 end
 
-local function try_refresh_pass_order(self, bpId, active_controller)
+local function try_refresh_pass_order(self, bpId, active_controller, purchase)
     local ok, complete
-    if active_controller then
-        ok, complete = pcall(refresh_pass_order, self, bpId, active_controller)
+    if purchase or active_controller then
+        ok, complete = pcall(refresh_pass_order, self, bpId, active_controller, purchase)
     else
         ok, complete = pcall(refresh_pass_order, self, bpId)
     end
@@ -531,18 +570,96 @@ local function realtime()
     return tonumber(CS.UnityEngine.Time.realtimeSinceStartup)
 end
 
+local function show_price(self, text)
+    if self.normalPassBuyPrice_Tex then self.normalPassBuyPrice_Tex.text = text end
+    if self.deluxePassBtn_BuyPrice_Tex then self.deluxePassBtn_BuyPrice_Tex.text = text end
+end
+
+local function quote_from(root, bpId)
+    local status = read_status(root)
+    if status ~= 1 and status ~= 0 then return nil end
+    local ok, quote = pcall(function() return root:GetValue('gf_bp_quote') end)
+    if ok and json_int(quote, 'battlepass_id', 1, 2147483647) == bpId then
+        return json_int(quote, 'price_gem', 1, 2147483644)
+    end
+end
+
+local function current_box(self, bpId, order)
+    return current_bp_id() == bpId and self.currentOrder == order
+        and order ~= nil and tonumber(order.id) == bpId
+        and self.gameObject.activeInHierarchy
+end
+
+local function refresh_quote_label(self, quote)
+    quote.normal, quote.deluxe = nil, nil
+    if quotes[self] ~= quote or not current_box(self, quote.bp, quote.order) or unlocked(quote.bp) then return end
+    local price = quote.price
+    local text = price and ('钻石 ' .. price) or (quote.loading and UNKNOWN_PRICE or NO_PRICE)
+    show_price(self, text)
+    if price then
+        quote.normal, quote.deluxe = self.normalPassBuyPrice_Tex, self.deluxePassBtn_BuyPrice_Tex
+        return quote.normal ~= nil or quote.deluxe ~= nil
+    end
+end
+
+local function validate_purchase_ack(bpId, root)
+    -- The reply belongs to the confirmed request, not to the currently displayed period.
+    if root == nil or read_status(root) ~= 1
+            or json_int(root, 'battlepass_id', 1, 2147483647) ~= bpId then return nil end
+    local ack, bonus = root:GetValue('gf_bp'), root:GetValue('bonus')
+    local items = root:GetValue('unlock_items')
+    if not (ack and ack.IsObject and bonus and bonus.IsObject and items and items.IsArray) then return nil end
+    for i = 0, items.Count - 1 do
+        local item = items[i]
+        if not item or not item.IsInt or item.Int <= 0 then return nil end
+    end
+    if json_int(ack, 'battlepass_id', 1, 2147483647) ~= bpId then return nil end
+    local gem = json_int(ack, 'gem', 0, 2147483647)
+    local purchased = json_int(ack, 'purchased', 0, 1)
+    if gem == nil or purchased == nil or CS.GameData.userInfo == nil then return nil end
+    return {gem = gem, purchased = purchased, revision = json_int(root, 'gf_wallet_revision', 1, 2147483647)}
+end
+
+local function apply_purchase_ack(bpId, ack, serial)
+    -- 两期可以同时成交。按服务端锁内顺序投影余额，旧服务端回退到请求顺序。
+    if (ack.revision and ack.revision > session.wallet)
+            or (not ack.revision and session.wallet == 0 and serial > session.applied) then
+        CS.GameData.userInfo.gem = ack.gem
+        session.wallet = ack.revision or session.wallet
+        session.applied = serial
+    end
+    local ok, row = pcall(function()
+        return CS.PassOrderUserData.Instance.dynamicDataMap:get_Item(bpId)
+    end)
+    if ok and row ~= nil then
+        pcall(function() if not row.isExpired then row.extraBonus = 1 end end)
+    end
+    return ack.purchased == 1
+end
+
 local function finish_buy(pending, data, reason)
     sync_session()
     if pending.handled then return end
     pending.handled = true
     take_pending(pending)
     local self, bpId = pending.owner, pending.bp
+    if pending.quote then
+        local root = not reason and pending.text and decode_response_text(pending.text) or nil
+        local price = quote_from(root, bpId)
+        local quote = pending.quote
+        if quotes[self] == quote and quote.revision == quote_revision[bpId] then
+            quote.loading, quote.price = false, price
+            pcall(refresh_quote_label, self, quote)
+        end
+        return
+    end
+    local first_purchase, replacement_price = false, nil
     local ok, success = pcall(function()
-        if reason then
+        if reason and not pending.validated then
             print('[bp_hotfix] buy ' .. reason .. ' bp=' .. tostring(bpId))
             return false
         end
-        local root = pending.text ~= nil and decode_response_text(pending.text) or nil
+        local root = pending.root or (pending.text ~= nil and decode_response_text(pending.text) or nil)
         local source = pending.text ~= nil and 'captured' or 'callback'
         if root == nil then root = response_root(data) end
         local status = read_status(root)
@@ -550,11 +667,15 @@ local function finish_buy(pending, data, reason)
             .. ' source=' .. source .. ' root=' .. tostring(root ~= nil)
             .. ' status=' .. tostring(status))
         if status ~= 1 then
+            replacement_price = quote_from(root, bpId)
             local why = status == 0 and 'buy failed status=0' or 'buy failed invalid response'
             print('[bp_hotfix] ' .. why .. ' bp=' .. tostring(bpId))
             return false
         end
+        -- Only the WWW handler may validate and run native effects for our request.
+        if not pending.validated or pending.session ~= session then return false end
         bought[bpId] = true
+        first_purchase = apply_purchase_ack(bpId, pending.validated, pending.serial)
         remember_unlock_items(bpId, root)
         return true
     end)
@@ -562,25 +683,70 @@ local function finish_buy(pending, data, reason)
     if (ok and success) or bought[bpId] then
         failed[bpId] = nil
     else
-        failed[bpId] = true
+        -- Any unsuccessful confirmation invalidates previously rendered prices in
+        -- all boxes for this period. Only the originating box may display the reply.
+        quote_revision[bpId] = (quote_revision[bpId] or 0) + 1
+        local quote = pending.confirmation
+        local rendered = false
+        if replacement_price and quotes[self] == quote then
+            quote.price, quote.revision = replacement_price, quote_revision[bpId]
+            local ok_q, shown = pcall(refresh_quote_label, self, quote)
+            rendered = ok_q and shown
+        end
+        if rendered then
+            failed[bpId] = nil
+        else
+            if quotes[self] == quote then quotes[self] = nil end
+            failed[bpId] = true
+        end
     end
-    local ok_i, err_i = pcall(function() self:InitData(self.currentOrder) end)
+    if not (ok and success) then
+        if failed[bpId] and quotes[self] == nil then
+            local ok_m, shown = pcall(function()
+                return current_box(self, bpId, pending.order) and apply_failed_marker(self, bpId)
+            end)
+            print('[bp_hotfix] buy failed marker bp=' .. tostring(bpId) .. ' shown=' .. tostring(ok_m and shown or false))
+        end
+        return
+    end
+    -- The wallet/header is session-wide; only the original still-matching
+    -- box and page may consume a UI refresh for this purchase.
+    pcall(function() CS.CommonTopController.TriggerRefershResourceEvent() end)
+    sync_session()
+    if pending.session ~= session or current_bp_id() ~= bpId then return end
+    local ok_i, err_i = pcall(function()
+        if current_box(self, bpId, pending.order) then self:InitData(pending.order) end
+    end)
     if not ok_i then
         print('[bp_hotfix] buy InitData failed: ' .. tostring(err_i))
     end
-    pcall(function() CS.CommonTopController.TriggerRefershResourceEvent() end)
-    if current_bp_id() == bpId and not try_refresh_pass_order(self, bpId) and bought[bpId] then
-        pending_refresh = {bp = bpId, next_try = realtime()}
+    sync_session()
+    if pending.session ~= session or current_bp_id() ~= bpId then return end
+    pending.next_try = realtime()
+    pending_refresh = pending
+    if try_refresh_pass_order(self, bpId, nil, pending) and pending_refresh == pending then
+        pending_refresh = nil
     end
-    if failed[bpId] == true then
-        local ok_m, shown = pcall(function() return apply_failed_marker(self, bpId) end)
-        print('[bp_hotfix] buy failed marker bp=' .. tostring(bpId)
-            .. ' shown=' .. tostring(ok_m and shown))
+    if first_purchase and pending.session == session and current_bp_id() == bpId then
+        pcall(function()
+            for _, page in ipairs(find_pass_order_controllers()) do
+                if matching_page(page, bpId, pending)
+                        and page.buyPassController == self and self.gameObject.activeInHierarchy then
+                    page:Hidden()
+                    local data = CS.PassGetItemData()
+                    data.normalPay = true
+                    CS.GameData.queuePerformance:Enqueue(CS.Performance(data))
+                    CS.UIManager.Instance:DequeuePerformance()
+                    break
+                end
+            end
+        end)
     end
 end
 
 local function expire_pending()
     sync_session()
+    live_refresh_task()
     local now = realtime()
     for i = #pending_buys, 1, -1 do
         if now >= pending_buys[i].deadline then
@@ -589,26 +755,14 @@ local function expire_pending()
     end
 end
 
-local function buy(self)
-    local bpId = current_bp_id()
-    expire_pending()
-    if bpId <= 0 then return end
-    for _, pending in ipairs(pending_buys) do
-        if tostring(pending.bp) == tostring(bpId) then return end
-    end
-    local ok_u, already = pcall(unlocked)
-    if ok_u and already then
-        pcall(function() self:InitData(self.currentOrder) end)
-        try_refresh_pass_order(self, bpId)
-        return
-    end
-    local pending = {bp = bpId, owner = self, deadline = realtime() + purchase_timeout}
+local function enqueue(pending, request_factory)
     pending_buys[#pending_buys + 1] = pending
     local ok, err = pcall(function()
         local createConnection = xlua.get_generic_method(CS.ConnectionController, 'CreateConnection')
         local createRequest = createConnection(CS.RequestGetBonus)
-        local request = CS.RequestGetBonus(bpId, 99, 0, nil)
+        local request = request_factory()
         pending.request = request
+        custom_requests[request] = true
         -- 元数据 59323：CreateConnection<T>(request, successHandler, failedHandler)。
         createRequest(request, function(data)
             finish_buy(pending, data)
@@ -617,6 +771,49 @@ local function buy(self)
         end)
     end)
     if not ok then finish_buy(pending, nil, 'dispatch failed: ' .. tostring(err)) end
+end
+
+local function fetch_quote(self, bpId)
+    local order = self.currentOrder
+    if bpId <= 0 or not current_box(self, bpId, order) then return end
+    local quote = {bp = bpId, order = order, revision = quote_revision[bpId], loading = true}
+    quotes[self] = quote
+    refresh_quote_label(self, quote)
+    enqueue({bp = bpId, owner = self, order = order, quote = quote, deadline = realtime() + purchase_timeout},
+        function() return CS.RequestGetBonus(-1, 99, bpId, nil) end)
+end
+
+local function buy(self, deluxe)
+    local bpId = current_bp_id()
+    expire_pending()
+    if bpId <= 0 then return end
+    for _, pending in ipairs(pending_buys) do
+        if pending.bp == bpId and not pending.quote then return end
+    end
+    local ok_u, already = pcall(unlocked)
+    if ok_u and already then
+        pcall(function() self:InitData(self.currentOrder) end)
+        try_refresh_pass_order(self, bpId)
+        return
+    end
+    local order = self.currentOrder
+    if not current_box(self, bpId, order) then return end
+    local quote = quotes[self]
+    if not quote or quote.bp ~= bpId or quote.order ~= order or quote.revision ~= quote_revision[bpId] then
+        return fetch_quote(self, bpId)
+    end
+    if quote.loading then return end
+    if not quote.price then return fetch_quote(self, bpId) end
+    local label, rendered
+    if deluxe then label, rendered = self.deluxePassBtn_BuyPrice_Tex, quote.deluxe
+    else label, rendered = self.normalPassBuyPrice_Tex, quote.normal end
+    if not label or label ~= rendered or label.text ~= ('钻石 ' .. quote.price) then
+        return refresh_quote_label(self, quote)
+    end
+    session.sent = session.sent + 1
+    enqueue({bp = bpId, owner = self, order = order, confirmation = quote, serial = session.sent,
+        page = parent_page(self), session = session, deadline = realtime() + purchase_timeout},
+        function() return CS.RequestGetBonus(bpId, 99, 3 + quote.price, nil) end)
 end
 
 local function setPrice(self)
@@ -638,41 +835,62 @@ local function setPrice(self)
         pcall(function() apply_failed_marker(self, bpId) end)
         return
     end
-    local t = self.normalPassBuyPrice_Tex
-    if t ~= nil then
-        t.text = "钻石 " .. PRICE
-    end
-    local t2 = self.deluxePassBtn_BuyPrice_Tex
-    if t2 ~= nil then
-        t2.text = "钻石 " .. PRICE
-    end
+    fetch_quote(self, bpId)
 end
 
 local function myStart(self)
+    sync_session()
+    quotes[self] = nil
     self:Start()
     pcall(function() setPrice(self) end)
     self.normalPassBuy_Btn.onClick:RemoveAllListeners()
     self.normalPassBuy_Btn:AddOnClick(function() buy(self) end)
     self.deluxePassBtn_Buy_Btn.onClick:RemoveAllListeners()
-    self.deluxePassBtn_Buy_Btn:AddOnClick(function() buy(self) end)
+    self.deluxePassBtn_Buy_Btn:AddOnClick(function() buy(self, true) end)
 end
 
 -- RequestGetBonus.SuccessHandleData(WWW) 是唯一能拿到真实响应的地方：其内部
 -- www.text → ConnectionController.DecodeAndMapJson(...)，再把解码出的 JsonData
--- 按 this.type 处理（type=99 时读 bonus/unlock_items 等）。包装它只为在原生
--- 处理前抓取待响应购买请求的 www.text（保存字符串），随后原样交回原生方法，
--- 不改原生处理流程、不为请求对象伪造响应字段。动态返回的 JsonData 由回调
--- 用同一静态 DecodeAndMapJson 解码得到（不依赖 LitJsonJsonDataWrap）。
-util.hotfix_ex(CS.RequestGetBonus, 'SuccessHandleData', function(self, www)
-    sync_session()
-    local pending = find_pending(self)
-    pcall(capture_success_response, self, www)
-    local ok, err = pcall(function() return self:SuccessHandleData(www) end)
-    if not ok then
-        if pending then finish_buy(pending, nil, 'native response failed: ' .. tostring(err)) end
-        print('[bp_hotfix] native SuccessHandleData failed: ' .. tostring(err))
-    end
-end)
+-- 按 this.type 处理（type=99 时读 bonus/unlock_items 等）。普通请求原样交回；
+-- 本补丁自己的确认价请求须在原生发奖/刷新前验包，仅有效且未处理的回包放行。
+-- 不为请求对象伪造响应字段；使用同一 DecodeAndMapJson 解码。
+-- Unlike hotfix_ex, reinstall before returning OR rethrowing: hotfix_ex's
+-- unregister/call/reinstall sequence leaves the hook removed on native errors.
+local function success_wrapper(self, www)
+    xlua.hotfix(CS.RequestGetBonus, 'SuccessHandleData', nil)
+    local ret = table.pack(pcall(function()
+        sync_session()
+        local pending = find_pending(self)
+        if pending == nil then
+            if custom_requests[self] then return end
+            for request in pairs(custom_requests) do
+                local ok, same = pcall(function() return CS.System.Object.ReferenceEquals(request, self) end)
+                if ok and same then return end
+            end
+        end
+        if pending == nil then return self:SuccessHandleData(www) end
+        if pending.received then return end
+        pending.received = true
+        pcall(capture_success_response, self, www)
+        if pending.quote then return end -- custom read-only reply, never a native award
+        if pending.session ~= session then return end
+        local root = decode_response_text(pending.text)
+        local valid, ack = pcall(validate_purchase_ack, pending.bp, root)
+        if not valid or not ack then return end
+        pending.validated, pending.root = ack, root
+        local native = table.pack(pcall(function() return self:SuccessHandleData(www) end))
+        if not native[1] then
+            print('[bp_hotfix] 成交后原生界面更新失败: ' .. tostring(native[2]))
+            finish_buy(pending, nil)
+            return
+        end
+        return table.unpack(native, 2, native.n)
+    end))
+    xlua.hotfix(CS.RequestGetBonus, 'SuccessHandleData', success_wrapper)
+    if not ret[1] then error(ret[2], 0) end
+    return table.unpack(ret, 2, ret.n)
+end
+xlua.hotfix(CS.RequestGetBonus, 'SuccessHandleData', success_wrapper)
 
 -- ConnectionController.Update remains live while the order panel is inactive.
 util.hotfix_ex(CS.ConnectionController, 'Update', function(self)
@@ -683,17 +901,12 @@ end)
 util.hotfix_ex(CS.PassOrderController, 'Update', function(self)
     self:Update()
     sync_session()
-    local task = pending_refresh
+    local task = live_refresh_task()
     if task == nil then return end
-    local bpId = current_bp_id()
-    if bpId ~= task.bp then
-        pending_refresh = nil
-        return
-    end
     local now = realtime()
-    if now >= task.next_try and self.gameObject.activeInHierarchy then
+    if now >= task.next_try and matching_page(self, task.bp, task) then
         task.next_try = now + refresh_retry_seconds
-        if try_refresh_pass_order(self, bpId, self) and pending_refresh == task then
+        if try_refresh_pass_order(task.owner, task.bp, self, task) and pending_refresh == task then
             pending_refresh = nil
         end
     end

@@ -26,7 +26,12 @@ import json
 import sys
 from pathlib import Path
 
-BEFORE = Path(__file__).resolve().parent.parent / ".tmp" / "before_names.json"
+ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from test_isolation import local_regular, require_isolated_root
+from test_copy_runtime import enter_copy
+from test_copy_inputs import HANDOFF
+
 SRC = Path("server/handlers.py")
 IMPL_GLOB = "server/handlers_impl/*.py"
 # 拆包后必须改一层的路径：凡用 __file__ 直拼 data/content 的位置都深了一层
@@ -65,20 +70,28 @@ def fingerprints(path):
 
 
 def main():
+    root = require_isolated_root(ROOT)
     mode = sys.argv[1] if len(sys.argv) > 1 else "compare"
-
-    if mode == "save":
-        fps, dup = fingerprints(SRC)
-        BEFORE.write_text(json.dumps(fps, ensure_ascii=False), encoding="utf-8")
-        print("saved %d fingerprints -> %s" % (len(fps), BEFORE))
+    rel, requirement = HANDOFF['tools/split_check.py']
+    before_path = root / rel
+    if mode == 'save':
+        original = root / SRC
+        if (local_regular(root, original, missing=True) is None
+                or len(original.read_text(encoding='utf-8').splitlines()) <= 400):
+            print('输入缺失，未运行：需要拆分前的 server/handlers.py，不能从现行 facade 生成基线')
+            return 2
+        fps, dup = fingerprints(original)
+        local_regular(root, before_path, missing=True)
+        before_path.write_text(json.dumps(fps, ensure_ascii=False), encoding="utf-8")
+        print("saved %d fingerprints -> %s" % (len(fps), before_path))
         if dup:
             print("!! 原文件里就有重复定义：%s" % ", ".join(sorted(dup)[:10]))
         return 0
-
-    if not BEFORE.is_file():
-        print("!! 没有指纹基线，先跑 save")
+    if local_regular(root, before_path, missing=True) is None:
+        print(f'输入缺失，未运行：{rel}（{requirement}）')
         return 2
-    before = json.loads(BEFORE.read_text(encoding="utf-8"))
+    enter_copy(root)
+    before = json.loads(before_path.read_text(encoding="utf-8"))
 
     impl = sorted(glob.glob(IMPL_GLOB))
     if not impl:

@@ -12,12 +12,9 @@ from .common import l1, stc, handler, _cache, _lock, _arg_int, _game_config_str,
 
 # ---------------------------------------------------------------- 建造/开发（写）
 
-def _gun_5005(gun_id):
-    table = stc("5005")
-    for r in (table["rows"] if isinstance(table, dict) else table):
-        if r[0] == int(gun_id):
-            return r
-    return None
+def _gun_5005(gun_id, *, uint_columns=()):
+    from .common import _find_5005_row
+    return _find_5005_row(gun_id, uint_columns=uint_columns)
 
 
 GUN_COLLECT_KEY = "gun_collect"
@@ -420,6 +417,10 @@ def _multi_slots(d, start, num, max_slot, occupied, partial=False,
     return free or None
 
 
+class _NoGunCollected(Exception):
+    """领取全部没有发放产物，丢弃事务内的临时归一。"""
+
+
 @handler("Gun/getAllDevelopGun")
 @handler("Gun/finishAllDevelop")
 @handler("Gun/finishAllDevelopGun")
@@ -439,8 +440,8 @@ def get_all_develop_gun(uid, req):
 
     def apply(d):
         from .shop import _gun_slot, _act_rows_of
-        slots = dict.fromkeys(_gun_slot(k) for k in _build_pending_writable(d))
-        _develop_rows_writable(d)
+        pending = d.get('_build_pending')
+        slots = dict.fromkeys(_gun_slot(k) for k in pending) if isinstance(pending, dict) else {}
         slots.update(dict.fromkeys(s for s, _ in _act_rows_of(d, 'gun')))
         slots.pop(None, None)
         rows = []
@@ -455,36 +456,47 @@ def get_all_develop_gun(uid, req):
                 rows.append((slot, gun_row))
             else:
                 skipped += 1
+        if not rows:
+            raise _NoGunCollected(_gun_develop_resp(d))
         if skipped:
             state.log_note("Gun/getAllDevelopGun 跳过未完成/无产物槽 %d 个"
                            % skipped)
         add = [dict(row, build_slot=int(slot)) for slot, row in rows]
         return _gun_develop_resp(d, add, paid)
 
-    response = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
+    try:
+        response = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
+    except _NoGunCollected as exc:
+        return exc.args[0]
     state.log_note("Gun/getAllDevelopGun quick=%s -> n=%s paid_item3=%s"
                    % (quick, len(response['gun_with_user_add_list']), response['cost_item3_num']))
     return response
 
 
 def _single_build_error():
-    # 网关在 CheckONE/JSON 编码前透传错误，避免客户端进入单领成功回调。
-    return {'__raw_text__': 'error:1|请检查制造栏位、剩余时间与快速制造契约。\n',
+    # 506 CheckWWWError 的提示分支；error:1 不保证拦截 CheckONE。
+    return {'__raw_text__': 'error:202|请检查制造栏位、剩余时间与快速制造契约。',
             'gun_with_user_add_list': [], 'cost_item3_num': 0}
+
+
+class _SingleBuildNoWrite(Exception):
+    """退出当前事务不保存，携带拒单（False）或已完成 ACK（True）。"""
 
 
 def _finish_develop_gun(uid, req, slot, quick):
     def apply(d):
         if not _single_build_valid(d):
-            return _single_build_error()
-        _develop_rows_writable(d)
+            raise _SingleBuildNoWrite(False)
         gun_row, _room, paid = _collect_build(d, slot, quick)
         if not gun_row:
-            return _single_build_error()
+            raise _SingleBuildNoWrite(False)
         r = dict(gun_row, build_slot=int(slot))
         return _gun_develop_resp(d, [r], paid, single=r)
 
-    response = state.mutate(apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
+    try:
+        response = state.mutate(apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
+    except _SingleBuildNoWrite:
+        return _single_build_error()
     state.log_note("Gun/finishDevelop slot=%s quick=%s -> gun=%s paid_item3=%s"
                    % (slot, quick, response.get("gun_with_user_add", {}).get("gun_id"),
                       response["cost_item3_num"]))
@@ -535,16 +547,16 @@ def gun_quick_develop(uid, req):
 
     def apply(d):
         if not _single_build_valid(d):
-            return None
+            raise _SingleBuildNoWrite(False)
         from .shop import _develop_collectible
         ready, reason = _develop_collectible(d, 'gun', slot)
         if ready:
-            return 0
+            raise _SingleBuildNoWrite(True)
         if reason != 'unfinished':
-            return None
+            raise _SingleBuildNoWrite(False)
         paid, ok = _pay_quick_item(d, 1)
         if not ok:
-            return None
+            raise _SingleBuildNoWrite(False)
         from .shop import _act_rows_of
         _develop_rows_writable(d)
         long_ago = state.now() - 86400 * 30
@@ -553,11 +565,14 @@ def gun_quick_develop(uid, req):
                 a["start_time"] = str(long_ago)
         return paid
 
-    paid = state.mutate(apply, "Gun/quickDevelop slot=%s" % slot)
-    state.log_note("Gun/quickDevelop slot=%s paid_item3=%s（产物留给 finishDevelop）"
-                   % (slot, paid))
-    if paid is None:
-        return _single_build_error()
+    try:
+        paid = state.mutate(apply, "Gun/quickDevelop slot=%s" % slot)
+    except _SingleBuildNoWrite as skip:
+        if not skip.args[0]:
+            return _single_build_error()
+    else:
+        state.log_note("Gun/quickDevelop slot=%s paid_item3=%s（产物留给 finishDevelop）"
+                       % (slot, paid))
     _ensure_plain_ack("Gun/quickDevelop")
     return []
 
@@ -589,6 +604,10 @@ def gun_develop_multi(uid, req):
     if None in fields or min(per.values()) <= 0:
         return dict(_gun_develop_resp(state.load()), gun_ids=[], gun_id=0)
     total = {k: v * num for k, v in per.items()}
+    tier_notes = []
+
+    class _EmptyPool(Exception):
+        pass
 
     def apply(d):
         max_slot = 0
@@ -620,7 +639,9 @@ def gun_develop_multi(uid, req):
         now = state.now()
         for s in slots:
             gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
-                           input_level=lv, build_heavy=heavy, costs=dict(per))
+                           input_level=lv, build_heavy=heavy, costs=dict(per), tier_notes=tier_notes)
+            if not gid:
+                raise _EmptyPool
             ids.append(gid)
             pending[str(s)] = str(gid)
             acts.append({"id": state.next_id(d, "develop_act_info"),
@@ -638,8 +659,14 @@ def gun_develop_multi(uid, req):
             _quest_tick(d, "special_develop_gun", n=num)
         return {"why": "", "ids": ids}
 
-    res = state.mutate(apply, "Gun/developMulti start=%s n=%s costs=%s"
-                       % (start, num, total))
+    try:
+        res = state.mutate(apply, "Gun/developMulti start=%s n=%s costs=%s"
+                           % (start, num, total))
+    except _EmptyPool:
+        res = {"why": "pool", "ids": []}
+    else:
+        for note in tier_notes:
+            state.log_note(note)
     if not isinstance(res, dict):
         res = {"why": "err", "ids": []}
     if res.get("why"):
@@ -2361,18 +2388,9 @@ def _game_config_floats(name):
     return out
 
 
-def _stc_5005_row(gun_id):
+def _stc_5005_row(gun_id, *, uint_columns=()):
     """5005 人形表行（列序见 data/stc/_5005_columns.json）。"""
-    try:
-        rows = stc("5005")
-    except OSError:
-        return None
-    if isinstance(rows, dict):
-        rows = rows.get("rows") or []
-    for r in rows:
-        if r and str(r[0]) == str(gun_id):
-            return r
-    return None
+    return _gun_5005(gun_id, uint_columns=uint_columns)
 
 
 def _gun_rank_of(gun_id):
@@ -3232,11 +3250,11 @@ def gun_combine(uid, req):
         if reject:
             return reply_for(reject, need, have)
         try:
-            res = state.mutate(apply, "Gun/combineGun gun=%s combine=%s"
+            res = state.confirmed_mutate(apply, "Gun/combineGun gun=%s combine=%s"
                                % (gun_key, combine))
         except _CombineReject as exc:
             return reply_for(*exc.args)
-    state.log_note("Gun/combineGun -> %s" % res)
+    state.post_commit_note("Gun/combineGun -> %s" % res)
     return []
 
 

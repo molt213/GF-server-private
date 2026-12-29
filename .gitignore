@@ -67,6 +67,10 @@ docs/*.bak
 # _round2/_round3/_m33verify 等临时工作目录、_xxx.txt 调试输出、
 # 反编译产物(classes.dex/game_smali)、CA 证书私钥，一律不进库。
 tools/_*
+# Required physical-copy Lua test driver (not debug output).
+!tools/_isolua/
+tools/_isolua/*
+!tools/_isolua/runner.lua
 # Release packer inputs: audit only these active Lua sources, not the dumps around them.
 !tools/_lua_new/
 tools/_lua_new/*

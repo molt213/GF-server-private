@@ -15,8 +15,11 @@ import json
 import sys
 from pathlib import Path
 
-SERVER = str(Path(r"D:\claude\gf\gfserver\server"))
-sys.path.insert(0, SERVER)
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import state  # noqa: E402
 

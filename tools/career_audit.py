@@ -29,9 +29,11 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVER = os.path.join(ROOT, "server")
-if SERVER not in sys.path:
-    sys.path.insert(0, SERVER)
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root())
 
 import gfserver  # noqa: E402  （uid 默认值的唯一事实源）
 import handlers as H   # noqa: E402  （必须先插 sys.path）

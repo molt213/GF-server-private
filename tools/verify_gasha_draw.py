@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """verify_gasha_draw.py — 采购抽奖（Dorm/gasha_draw）修复只读验收器。
 
-用法（工作区根 D:/claude/gf/gfserver）：
+用法（在测试副本根目录运行）：
     python -X utf8 -I tools/verify_gasha_draw.py
 
 口径：
@@ -24,7 +24,11 @@ import textwrap
 import traceback
 from pathlib import Path
 
-TOOLS_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = Path(__file__).absolute().parent
+sys.path.insert(0, str(TOOLS_DIR))
+from test_isolation import IsolationError, require_isolated_root
+from test_copy_runtime import enter_copy
+
 GF_DIR = TOOLS_DIR.parent                      # .../gfserver
 SERVER_DIR = GF_DIR / "server"
 L1_FILE = SERVER_DIR / "content" / "player" / "l1.json"
@@ -70,6 +74,8 @@ def sha256(path):
 
 def load_handlers():
     """导入 handlers，并把所有落盘入口打桩（只读）。"""
+    root = require_isolated_root(GF_DIR)
+    enter_copy(root)
     global H, STATE
     for key in ("GF_GASHA_LOWSTAR", "GF_CLIENT_NOW", "GF_BP_NOW"):
         os.environ.pop(key, None)
@@ -897,6 +903,12 @@ TESTS = (
 
 
 def main(argv=None):
+    try:
+        root = require_isolated_root(GF_DIR)
+    except IsolationError as exc:
+        print(f'[FAIL] 0 {exc}')
+        return 1
+    enter_copy(root)
     before = sha256(L1_FILE)
     try:
         load_handlers()

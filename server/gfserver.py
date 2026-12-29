@@ -19,6 +19,7 @@ GF_PUBLIC_ADDR / GF_PUBLIC_HOST / GF_CERT / GF_KEY / GF_CERT_DIR），默认值�
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -30,9 +31,12 @@ import time
 import traceback
 import urllib.parse
 import zipfile
+import zlib
 from collections import OrderedDict
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 import handlers  # 业务接口注册表（server/handlers.py）
 import mall_admin_store as mall_store  # /admin 商城管理的落盘层（固定路径）
@@ -51,23 +55,187 @@ REQUEST_LOG = os.path.join(LOG_DIR, "requests.log")
 CRASH_LOG = os.path.join(LOG_DIR, "crashlog.txt")
 
 # STC 静态表包版本：客户端按 stc_<data_version><md5(data_version)>.zip 取名。
-# 默认值保持历史值；tools/build_stc_5209.py 重建 stc_package.zip 后会写
-# data/cdn/stc_version.json（32 位十六进制），登录 version 闸门改读新值，
-# 客户端即重新拉包。删掉该文件就回到默认版本（可回滚）。
-STC_VERSION_FILE = os.path.join(CDN_DIR, "stc_version.json")
-DEFAULT_DATA_VERSION = "b2e71f94c05d8a3f6d9c4a8e1f7b3d50"
-
-
 def data_version():
-    """当前 stc 包版本（stc_version.json 优先，坏文件回默认值）。"""
+    import event_control
+    return event_control.data_version()
+
+
+# ---------------------------------------------------------------- 切档写入生命周期
+class AccountDrainBusy(Exception):
+    """准入已关闭，或工作属于上一个存档代次。"""
+
+
+class AccountSwapRecoveryError(OSError):
+    """本地换盘未能回退，不得向不完整存档重开写入。"""
+
+
+_ACCOUNT_COND = threading.Condition()
+_ACCOUNT_WRITERS = 0
+_ACCOUNT_SCOPE = threading.local()
+_ACCOUNT_DRAIN = None
+_ACCOUNT_TICKETS = set()  # Android tickets are single-use for this process.
+_ACCOUNT_STOP = threading.Event()
+_LOCAL_DRAIN_TIMEOUT = 10.0
+
+
+def _admit_account_write(generation=None):
+    global _ACCOUNT_WRITERS
+    with _ACCOUNT_COND:
+        if _ACCOUNT_DRAIN is not None or generation not in (None, _ACCOUNT_GENERATION):
+            raise AccountDrainBusy("正在切换存档，请稍后重试或重新登录")
+        _ACCOUNT_WRITERS += 1
+
+
+def _finish_account_write():
+    global _ACCOUNT_WRITERS
+    with _ACCOUNT_COND:
+        _ACCOUNT_WRITERS -= 1
+        if not _ACCOUNT_WRITERS:
+            _ACCOUNT_COND.notify_all()
+
+
+@contextmanager
+def _account_write(generation=None):
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        if generation not in (None, _ACCOUNT_GENERATION):
+            raise AccountDrainBusy("工作属于已经换下的存档")
+        yield
+        return
+    _admit_account_write(generation)
+    _ACCOUNT_SCOPE.active = True
     try:
-        with open(STC_VERSION_FILE, encoding="utf-8") as f:
-            v = json.load(f).get("data_version")
-        if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{32}", v):
-            return v
-    except (OSError, ValueError):
-        pass
-    return DEFAULT_DATA_VERSION
+        yield
+    finally:
+        _ACCOUNT_SCOPE.active = False
+        _finish_account_write()
+
+
+def _start_account_worker(target, **thread_options):
+    global _ACCOUNT_WRITERS
+    # Reserve before starting the thread so there is no uncounted hand-off gap.
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        with _ACCOUNT_COND:
+            _ACCOUNT_WRITERS += 1  # continuation of an already admitted operation
+    else:
+        _admit_account_write()
+
+    def worker():
+        _ACCOUNT_SCOPE.active = True
+        try:
+            target()
+        finally:
+            _ACCOUNT_SCOPE.active = False
+            _finish_account_write()
+
+    try:
+        threading.Thread(target=worker, daemon=True, **thread_options).start()
+    except BaseException:
+        _finish_account_write()
+        raise
+
+
+def _release_account_drain(owner):
+    global _ACCOUNT_DRAIN
+    if _ACCOUNT_DRAIN is not owner:
+        return False
+    _ACCOUNT_DRAIN = None
+    _ACCOUNT_COND.notify_all()
+    return True
+
+
+def _begin_account_drain(owner, timeout_s):
+    global _ACCOUNT_DRAIN
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        return False  # never wait for this thread's own write reservation
+    deadline = time.monotonic() + timeout_s
+    with _ACCOUNT_COND:
+        ticket = owner.get("ticket")
+        if _ACCOUNT_DRAIN is not None or ticket in _ACCOUNT_TICKETS:
+            return False
+        if ticket is not None:
+            _ACCOUNT_TICKETS.add(ticket)
+        _ACCOUNT_DRAIN = owner
+        _ACCOUNT_COND.notify_all()
+        try:
+            while _ACCOUNT_DRAIN is owner:
+                left = deadline - time.monotonic()
+                if not _ACCOUNT_WRITERS:
+                    if timeout_s == 0 or left >= 0:
+                        owner["drained"] = True
+                        return True
+                    break
+                if left <= 0:
+                    break
+                _ACCOUNT_COND.wait(left)
+        finally:
+            if not owner.get("drained"):
+                _release_account_drain(owner)
+        return False
+
+
+def _drain_deadline_input(timeout_s):
+    timeout_s = float(timeout_s)
+    if not math.isfinite(timeout_s) or not 0 <= timeout_s <= threading.TIMEOUT_MAX:
+        raise ValueError("invalid drain timeout")
+    return timeout_s
+
+
+def begin_account_drain(ticket, timeout_s):
+    """Android：关闭准入并等待本进程已接纳的写入，成功后不自动开门。"""
+    if not isinstance(ticket, str) or not re.fullmatch(r"[0-9a-f]{32}", ticket):
+        return False
+    try:
+        timeout_s = _drain_deadline_input(timeout_s)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return _begin_account_drain({"ticket": ticket}, timeout_s)
+
+
+def cancel_account_drain(ticket):
+    with _ACCOUNT_COND:
+        owner = _ACCOUNT_DRAIN
+        if (owner is None or not isinstance(ticket, str) or owner.get("ticket") != ticket
+                or _ACCOUNT_STOP.is_set()):
+            return False
+        return _release_account_drain(owner)
+
+
+def wait_account_drain_started(timeout_s):
+    try:
+        timeout_s = _drain_deadline_input(timeout_s)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    with _ACCOUNT_COND:
+        return _ACCOUNT_COND.wait_for(lambda: _ACCOUNT_DRAIN is not None, timeout_s)
+
+
+def stop_after_account_drain(ticket):
+    """仅在 Java 已提交同票据的停写确认后调用；停止一旦接收不可取消。"""
+    with _ACCOUNT_COND:
+        owner = _ACCOUNT_DRAIN
+        if (owner is None or not isinstance(ticket, str) or owner.get("ticket") != ticket
+                or not owner.get("drained")):
+            return False
+        _ACCOUNT_STOP.set()
+        return True
+
+
+@contextmanager
+def _local_account_swap():
+    owner = {}  # 管理端本地所有者没有 Android 票据，不能被 Android 取消或确认。
+    if not _begin_account_drain(owner, _LOCAL_DRAIN_TIMEOUT):
+        raise AccountDrainBusy("已有存档切换或写入排空超时，请稍后重试")
+    recoverable = True
+    try:
+        with _ADMIN_LOCK:
+            yield
+    except AccountSwapRecoveryError:
+        recoverable = False
+        raise
+    finally:
+        if recoverable:
+            with _ACCOUNT_COND:
+                _release_account_drain(owner)
 
 
 # ---------------------------------------------------------------- 管理接口
@@ -660,16 +828,13 @@ def _admin_next_backup_stamp(exclude=None):
 
 
 def _admin_swap_save(items, exclude=None):
-    """契约文件替换共享件（r47 拆自 _admin_restore_save，apply/restore 共用）：
-    先把 BASE 下现存的契约文件逐个备份到 backup/<新 stamp>（新备份 stamp；
-    exclude 传调用方正在读取的 stamp，防同秒目录名撞车），再逐文件
-    copy2→*.restore.tmp→os.replace 原子替换（失败 unlink tmp 重抛）。
-    items = [(rel, 源文件绝对路径)]。返回 {'backup_stamp': now}。
-    并发口径：业务写盘走 state.save 的 tmp+replace，备份读到的要么是完整
-    旧档要么是完整新档，不撕裂；备份完成到替换完成之间的游戏写入会丢
-    （人在回路操作，可接受）。"""
+    """调用方持有本地排空所有权：先备份，再推进代次并替换整组契约文件。"""
+    selected = {rel for rel, _ in items}
+    if not selected.issubset(_ADMIN_SAVE_FILES):
+        raise AdminError("存档包含契约外文件")
     now = _admin_next_backup_stamp(exclude=exclude)
     backup_dir = os.path.join(_ADMIN_SAVE_BACKUP_ROOT, now)
+    backup = {}
     for rel in _ADMIN_SAVE_FILES:
         cur = os.path.join(BASE, rel)
         if not os.path.isfile(cur):
@@ -677,29 +842,72 @@ def _admin_swap_save(items, exclude=None):
         dst = os.path.join(backup_dir, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(cur, dst)
-    for rel, src_path in items:
-        # rel 来自 _ADMIN_SAVE_FILES 固定白名单；单参 join 同 export 口径。
-        dst = os.path.join(BASE, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        tmp = dst + ".restore.tmp"
-        try:
+        backup[Path(cur)] = dst
+    staged = []
+    changed = []
+    full_account = "content/player/l1.json" in selected
+    failure = None
+    try:
+        for rel, src_path in items:
+            dst = Path(BASE, rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_suffix(".restore.tmp")
+            staged.append((tmp, dst))
             shutil.copy2(src_path, tmp)
-            os.replace(tmp, dst)
-            if rel == "content/player/l1.json":
-                # copy2 保留旧时间戳。换档后不能让等时旧档命中登录或业务缓存。
-                from handlers_impl import common
-                with common._lock:
-                    common._cache.pop("l1", None)
-                with _L1_LOCK:
-                    _L1_CACHE.update(mtime=None, text=None)
-                with _UID_LOCK:
-                    _UID_CACHE.update(mtime=None, uid=None)
+        if full_account and "content/player/mail.json" not in selected:
+            # 旧档没有邮件时必须得到空收件箱，不能继承被换下的账号。
+            inbox = Path(BASE, "content/player/mail.json")
+            tmp = inbox.with_suffix(".restore.tmp")
+            staged.append((tmp, inbox))
+            tmp.write_text("[]", encoding="utf-8")
+            selected.add("content/player/mail.json")
+        # 先持久化作废旧授权：即使换盘中断，也不能在半换档上复用旧会话。
+        _advance_account_generation()
+        try:
+            for tmp, dst in staged:
+                os.replace(tmp, dst)
+                changed.append(dst)
+            if full_account:
+                for rel in _ADMIN_SAVE_FILES:
+                    if rel not in selected:
+                        dst = Path(BASE, rel)
+                        if dst in backup:
+                            dst.unlink()
+                            changed.append(dst)
+            _reset_account_caches()
         except BaseException:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                for dst in reversed(changed):
+                    original = backup.get(dst)
+                    if original is None:
+                        dst.unlink()
+                    else:
+                        tmp = dst.with_suffix(".rollback.tmp")
+                        staged.append((tmp, dst))
+                        shutil.copy2(original, tmp)
+                        os.replace(tmp, dst)
+                _reset_account_caches()
+            except BaseException as exc:
+                raise AccountSwapRecoveryError("换档回退失败，备份仍保留，已关闭写入") from exc
             raise
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        cleanup_failure = None
+        for tmp, _ in staged:
+            try:
+                tmp.unlink(missing_ok=True)
+            except BaseException as exc:
+                primary = failure if failure is not None else cleanup_failure
+                if primary is None:
+                    cleanup_failure = exc
+                else:
+                    # 不让清理失败替换主异常；旧版 Python 也能保留附加信息。
+                    primary.__notes__ = [*getattr(primary, "__notes__", ()),
+                                         "换档暂存文件清理失败：%s" % exc]
+        if cleanup_failure is not None:
+            raise cleanup_failure
     return {"backup_stamp": now}
 
 
@@ -709,17 +917,20 @@ def _admin_restore_save(stamp):
     src = os.path.join(_ADMIN_SAVE_BACKUP_ROOT, stamp)
     if not os.path.isdir(src):
         raise AdminError("备份不存在: %s" % stamp)
-    src_real = os.path.realpath(src)
-    items = []
-    for rel in _ADMIN_SAVE_FILES:
-        real = os.path.realpath(os.path.join(src_real, *rel.split("/")))
-        if real != src_real and not real.startswith(src_real + os.sep):
-            raise AdminError("备份内路径越界: %s" % rel)
-        if os.path.isfile(real):
-            items.append((rel, real))
-    if not items:
-        raise AdminError("备份里没有可恢复的契约文件")
-    res = _admin_swap_save(items, exclude=stamp)
+    with _local_account_swap():
+        src_real = os.path.realpath(src)
+        if os.path.dirname(src_real) != os.path.realpath(_ADMIN_SAVE_BACKUP_ROOT):
+            raise AdminError("备份路径越界")
+        items = []
+        for rel in _ADMIN_SAVE_FILES:
+            real = os.path.realpath(os.path.join(src_real, *rel.split("/")))
+            if real != src_real and not real.startswith(src_real + os.sep):
+                raise AdminError("备份内路径越界: %s" % rel)
+            if os.path.isfile(real):
+                items.append((rel, real))
+        if not items:
+            raise AdminError("备份里没有可恢复的契约文件")
+        res = _admin_swap_save(items, exclude=stamp)
     logline("admin/save restore stamp=%s files=%d backup=%s"
             % (stamp, len(items), res["backup_stamp"]))
     return {"ok": True, "restored": [rel for rel, _ in items],
@@ -844,8 +1055,12 @@ def _admin_apply_slot(name):
     必须在内（同 SaveImport.java REQUIRED 口径），缺了回 400 而不是只换
     可选文件——账号身份不明的档不许顶掉现档。从槽内 l1.json 读新 uid 回
     给 UI。不做身份归一——槽是本服务端导出的档，SaveImport.normalizeIdentity
-    只针对外部包。切档后新 uid 要等客户端重新登录走 issue_session 注册
-    （_ACCOUNT_UID/SESSIONS 是 import 期求值），UI 文案必须写明。"""
+    只针对外部包。切换提交后旧会话作废，需要客户端重新登录。"""
+    with _local_account_swap():
+        return _admin_apply_slot_exclusive(name)
+
+
+def _admin_apply_slot_exclusive(name):
     path = _admin_slot_path(name)          # realpath 复核过在 saves 根内
     if not os.path.isfile(path):
         raise AdminError("槽不存在: %s" % name)
@@ -892,23 +1107,6 @@ def _admin_apply_slot(name):
                         out.write(payload)
                     os.replace(autoslot + ".writing", autoslot)
                 res = _admin_swap_save(items)
-                # The previous slot has just been backed up. Never inherit
-                # its optional state when the selected slot omits a ledger.
-                selected = {rel for rel, _ in items}
-                for rel in _ADMIN_SAVE_FILES:
-                    if rel not in selected:
-                        path = os.path.join(BASE, rel)
-                        if os.path.isfile(path):
-                            os.remove(path)
-                try:
-                    from handlers_impl.battle import _BATTLE, _load_battle_state, BATTLE_AP_PER_TURN
-                    _BATTLE.clear()
-                    _BATTLE.update(mission_id=0, spot_id=0, spot_act_info=[], belong=None,
-                                   turn=1, ap=BATTLE_AP_PER_TURN, seed=0, pending_spot_change=[],
-                                   turn_ended=0, support_limit=-1, support_team_ids=[], support_result={})
-                    _load_battle_state()
-                except Exception:
-                    logline("slot: restart for battle cache refresh")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
     logline("admin/slot apply name=%s files=%d backup=%s"
@@ -1378,52 +1576,41 @@ DEFAULT_UID = "9900001"
 
 # ---- L1 玩家数据（server/content/player/l1.json，改文件即改游戏）-----------
 L1_FILE = state._runtime_path(os.path.join(CONTENT_DIR, "player", "l1.json"))
-_L1_LOCK = threading.Lock()
-_L1_CACHE = {"mtime": None, "text": None}
 
 
 def load_l1_text():
-    """按 mtime 缓存读取 L1 JSON；改文件后无需重启服务端。"""
-    path = os.path.realpath(L1_FILE)
-    if not path.startswith(os.path.realpath(PLAYER_DIR) + os.sep):
-        return None
-    with _L1_LOCK:
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
+    """为登录读取绝对钱包；清账和响应取同一份锁内快照，不用 mtime 缓存。"""
+    from handlers_impl.shop import _MONTHCARD2_PENDING, _MONTHCARD2_BASE_PENDING
+
+    with state._lock:
+        path = os.path.realpath(state.L1_FILE)
+        if not path.startswith(os.path.realpath(PLAYER_DIR) + os.sep):
             return None
-        if _L1_CACHE["mtime"] != mtime:
+        try:
+            data = state.load()
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        # 完整钱包取代增量，包括仅剩自然恢复或零值的旧字段。
+        pending = (_MONTHCARD2_PENDING, _MONTHCARD2_BASE_PENDING)
+        if any(key in data for key in pending):
+            for key in pending:
+                data.pop(key, None)
             try:
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
-            except (OSError, ValueError):
-                # getmtime 之后文件被删/被锁（并发导入存档）/编码坏：本次回
-                # None（Index/index 回 error:0 而不是 500），缓存原样保留，
-                # mtime 变化后下次重试。
-                return None
-            # 客户端把 org_bounty_with_user 里出现的每一行都当成「已领取」：
-            # GameData::ReadUserInfo（VA 0x210c6d4）在 0x211cc4c 无条件
-            # List<int>.Add(listOrgRewardReceived, org_bounty_id)，从不读 get_time
-            # （RequestFetterBaseInfo::SuccessJsonHandleData 0x2b1cdac 同样）。
-            # 下发全量 123 行 → 内部一览每个等级都判已领、据点总览没有黄色角标。
-            # 所以对外只保留真正已领的行；L1 本体不动（领奖要按 org_bounty_id
-            # 找到未领行改 get_time）。口径与 Fetter/orgInfo 一致。
-            try:
-                _obj = json.loads(text)
-            except ValueError:
-                _obj = None
-            if isinstance(_obj, dict) and isinstance(
-                    _obj.get("org_bounty_with_user"), list):
-                _obj["org_bounty_with_user"] = [
-                    r for r in _obj["org_bounty_with_user"]
-                    if isinstance(r, dict)
-                    and str(r.get("get_time") or "0") != "0"
-                ]
-                text = json.dumps(_obj, ensure_ascii=False,
-                                  separators=(",", ":"))
-            _L1_CACHE["text"] = text
-            _L1_CACHE["mtime"] = mtime
-        return _L1_CACHE["text"]
+                state.save(data, "登录完整钱包取代月卡2待交付物资")
+            except state.CommittedAuditError as exc:
+                # L1 已提交：继续下发这一份完整钱包，不重试或回填增量。
+                print("   !! 登录月卡2清账已提交，审计追加失败：%s" % exc,
+                      file=sys.stderr, flush=True)
+        # 客户端把 org_bounty_with_user 里出现的每一行都当作已领取，
+        # 不读 get_time。仅在响应投影过滤；存档保留未领行供 Fetter/orgInfo。
+        if isinstance(data.get("org_bounty_with_user"), list):
+            data["org_bounty_with_user"] = [
+                r for r in data["org_bounty_with_user"]
+                if isinstance(r, dict) and str(r.get("get_time") or "0") != "0"
+            ]
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 # ---- 账号 uid（GF_UID → l1.json user_info.id → 默认）----------------------
@@ -1481,9 +1668,75 @@ def account_uid():
 
 
 # ---- 会话（uid -> sign）----------------------------------------------------
-# 队列接口 getUidEnMicaQueue 签发 uid+sign；Index/index 与后续所有业务接口都用
-# 同一个 sign 解请求 / 封响应。sign 由 openid 确定性派生（32 hex），服务端重启
-# 后不变，所以不需要落盘。
+# 与 Android 冷切日志共同提交；这个文件不属于任何账号槽、备份或导入包。
+_ACCOUNT_GENERATION_FILE = Path(state._runtime_path(os.path.join(BASE, ".account-slots", "generation")))
+_SESSION_LOCK = threading.Lock()
+
+
+def _load_account_generation():
+    path = _ACCOUNT_GENERATION_FILE
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("存档代次路径不能是链接")
+    try:
+        with path.open("rb") as f:
+            raw = f.read(33)
+    except FileNotFoundError:
+        return ""  # 老版本升级且未切档，继续使用原会话。
+    if not re.fullmatch(rb"[0-9a-f]{32}", raw):
+        raise ValueError("存档代次无效，拒绝使用旧会话")
+    return raw.decode("ascii")
+
+
+_ACCOUNT_GENERATION = _load_account_generation()
+
+
+def _advance_account_generation():
+    global _ACCOUNT_GENERATION
+    value = uuid4().hex
+    path = _ACCOUNT_GENERATION_FILE
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("存档代次路径不能是链接")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix="generation-", suffix=".tmp", dir=path.parent,
+                                     delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(value.encode("ascii"))
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            out.close()
+            tmp.unlink()
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    with _ACCOUNT_COND, _SESSION_LOCK:
+        _ACCOUNT_GENERATION = value
+        SESSIONS.clear()
+
+
+def _reset_account_caches():
+    from handlers_impl import battle, common, social
+
+    # copy2 保留 mtime，换出的等时缓存需要显式淘汰。
+    with common._lock:
+        for key in ("l1", "mails"):
+            common._cache.pop(key, None)
+    with _UID_LOCK:
+        _UID_CACHE.update(mtime=None, uid=None)
+    with social._friend_lock:
+        social._friend_cache.update(mtime=None, rows=[], by_uid={})
+    chess = sys.modules.get("chess_gateway")
+    if chess is not None:
+        chess._L1_CACHE.clear()
+    battle._BATTLE.clear()
+    battle._BATTLE.update(mission_id=0, spot_id=0, spot_act_info=[], belong=None,
+                          turn=1, ap=battle.BATTLE_AP_PER_TURN, seed=0, pending_spot_change=[],
+                          turn_ended=0, support_limit=-1, support_team_ids=[], support_result={})
+    battle._load_battle_state.l1_deferred = None
+    battle._load_battle_state()
 def sign_for(openid):
     """会话 sign：32 hex，由 openid 确定性派生（服务端重启后同一个号仍可用）。"""
     return hashlib.sha256(("gfserver:" + openid).encode("utf-8")).hexdigest()[:32]
@@ -1494,34 +1747,38 @@ def _openid_for(uid):
     return "loc_openid_" + uid
 
 
+def _session_sign(openid):
+    # 只给现有签发算法的应用输入加代际作用域；协议与信封算法不变。
+    if _ACCOUNT_GENERATION:
+        return sign_for("account-generation:" + _ACCOUNT_GENERATION + ":" + openid)
+    return sign_for(openid)
+
+
 _ACCOUNT_UID = account_uid()
 _ACCOUNT_OPENID = _openid_for(_ACCOUNT_UID)
 # LOCAL_SIGN 旧名保留：tools/_m33verify/s2_equip_dryrun.py 引用 gfserver.LOCAL_SIGN。
-# 存档 id 仍为 9900001 时，openid 与 sign 的取值和历史完全一致。
-LOCAL_SIGN = sign_for(_ACCOUNT_OPENID)
+LOCAL_SIGN = _session_sign(_ACCOUNT_OPENID)
 SESSIONS = {_ACCOUNT_UID: {"openid": _ACCOUNT_OPENID, "sign": LOCAL_SIGN}}
 
 
 def issue_session(openid):
-    """给 openid 签发（或复用）uid+sign。uid 跟随存档（account_uid）。"""
+    """给当前存档代次签发游戏会话。调用方已获准入。"""
     uid = account_uid()
-    local_openid = _openid_for(uid)
-    if openid in ("", local_openid):
-        sign = sign_for(local_openid)
-        SESSIONS[uid] = {"openid": local_openid, "sign": sign}
+    effective_openid = openid or _openid_for(uid)
+    with _SESSION_LOCK:
+        rec = SESSIONS.get(uid)
+        if rec and rec["openid"] == effective_openid:
+            return uid, rec["sign"]
+        sign = _session_sign(effective_openid)
+        SESSIONS[uid] = {"openid": effective_openid, "sign": sign}
         return uid, sign
-    for u, rec in SESSIONS.items():
-        if u == uid and rec.get("openid") == openid:
-            return u, rec["sign"]
-    sign = sign_for(openid)
-    SESSIONS[uid] = {"openid": openid, "sign": sign}
-    return uid, sign
 
 
 def sign_of(uid):
     """按 uid 取会话 sign；未知 uid 回 None。"""
-    rec = SESSIONS.get(uid)
-    return rec["sign"] if rec else None
+    with _SESSION_LOCK:
+        rec = SESSIONS.get(uid)
+        return rec["sign"] if rec else None
 
 
 _log_lock = threading.Lock()
@@ -1920,7 +2177,12 @@ def admin_android_dedup_scan():
             with _DEDUP_LOCK:
                 _DEDUP_RUNNING[0] = False
 
-    threading.Thread(target=worker, name="gf-dedup", daemon=True).start()
+    try:
+        _start_account_worker(worker, name="gf-dedup")
+    except BaseException:
+        with _DEDUP_LOCK:
+            _DEDUP_RUNNING[0] = False
+        raise
     return True
 
 
@@ -2269,12 +2531,16 @@ class Handler(BaseHTTPRequestHandler):
             # 官方 CDN 仍在发真件，本地缓存 + 按需回源，见 serve_comic。
             return self.serve_comic(path)
         if path.startswith("/android3060/"):
+            # Some requests populate the shared on-disk resource cache.
+            if urllib.parse.unquote(path).endswith(".dat"):
+                try:
+                    with _account_write():
+                        return self.serve_android_file(path)
+                except AccountDrainBusy as exc:
+                    return self._send(503, str(exc), "text/plain; charset=utf-8")
             return self.serve_android_file(path)
         if path.startswith("/data/stc_") and path.endswith(".zip"):
-            # STC 静态表包：客户端按 stc_<data_version><md5(data_version)>.zip 取名
-            # （M5 实证）。data_version 见 data_version()；任何版本都回同一份
-            # 当前包（tools/build_stc_5209.py 重建 5209 后写 stc_version.json）。
-            return self.serve_cdn_file("/stc_package.zip")
+            return self.serve_stc_zip(path)
         # 改包后的新 OSS 主机名与旧 aliyuncs 域名同样走 OSS 配置表路由
         # （2026-11-06：只认旧名时 oss-gfcn-beijing.molt213.top 的配置表请求落 404，
         #  客户端弹「数据配置获取失败 190110__102」）。
@@ -2289,7 +2555,11 @@ class Handler(BaseHTTPRequestHandler):
         if "newserverList" in a_vals and "game" in c_vals:
             return self.serve_serverlist()
         if path.startswith("/passport/"):
-            return self.serve_passport(path, qs, body)
+            try:
+                with _account_write():
+                    return self.serve_passport(path, qs, body)
+            except AccountDrainBusy as exc:
+                return self._send(423, json.dumps({"Err_No": "-1", "Err_Msg": str(exc)}))
         if path.startswith("/index.php"):
             return self.serve_gateway(path, qs, body)
         logline("   -> 404 (unrouted)")
@@ -2359,6 +2629,14 @@ class Handler(BaseHTTPRequestHandler):
             logline("   -> 403 admin denied from %s" % (self.client_address,))
             return self._admin_json(403, {"ok": False,
                                           "error": "admin 只允许本机回环访问"})
+        account_swap = method == "POST" and path in (
+            "/admin/api/save/restore", "/admin/api/slots/apply")
+        # launcher.runpy 注入本进程的票据桥；原生 Android Python 也禁用原地换档。
+        if account_swap and (callable(globals().get("_register_live_runtime"))
+                             or sys.platform == "android" or hasattr(sys, "getandroidapilevel")):
+            self._must_close = True  # 直接拒绝，不读取尚未消费的 POST 正文。
+            return self._admin_json(409, {"ok": False,
+                                          "error": "Android 不支持通过此接口原地换档，请使用应用内管理台恢复备份或切换存档。"})
         limit = _ADMIN_JSON_LIMITS.get(path.rstrip("/"))
         if method == "POST" and limit is not None:
             if self.headers.get("X-GF-Admin") != "1":
@@ -2383,6 +2661,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._admin_json(400, {"ok": False, "error": str(exc)})
         else:
             body = self._read_body() if method == "POST" else b""
+            req = None
+        try:
+            # restore/apply are exclusive controls, never counted against their own drain.
+            if method == "POST" and not account_swap:
+                with _account_write():
+                    return self._serve_admin_action(method, path, body, req)
+            return self._serve_admin_action(method, path, body, req)
+        except AccountDrainBusy as exc:
+            return self._admin_json(409, {"ok": False, "error": str(exc)})
+
+    def _serve_admin_action(self, method, path, body, req):
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         if path in ("/admin/rate", "/admin/rate/", "/admin/api/outfit-rate"):
             from handlers_impl import social as procurement
@@ -2427,11 +2716,13 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/admin/api/events", "/admin/api/events/"):
             import event_control
             if method == "GET":
+                active, version, notice = event_control.generation_state()
                 return self._admin_json(200, {
                     "ok": True,
-                    "state": event_control.load_state(),
-                    "overrides": event_control.active_override_count(),
-                    "data_version": data_version(),
+                    "state": active,
+                    "overrides": event_control.active_override_count(active),
+                    "data_version": version,
+                    **({"notice": notice} if notice else {}),
                 })
             if method != "POST":
                 return self._admin_json(405, {"ok": False})
@@ -2678,6 +2969,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   "started": started})
                 return self._admin_json(400, {"ok": False,
                                               "error": "未知操作：%s" % action})
+            except AccountDrainBusy:
+                raise
             except AdminError as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:
@@ -2703,6 +2996,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 req = _admin_json_body(body)
                 res = _admin_restore_save(req.get("stamp"))
+            except AccountDrainBusy:
+                raise
             except AdminError as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:
@@ -2762,8 +3057,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 req = _admin_json_body(body)
                 name = req.get("name")
-                with _ADMIN_LOCK:
-                    res = _admin_apply_slot(name)
+                res = _admin_apply_slot(name)
+            except AccountDrainBusy:
+                raise
             except AdminError as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:
@@ -2888,6 +3184,24 @@ class Handler(BaseHTTPRequestHandler):
                                           "rows": len(rows)})
         return self._admin_json(404, {"ok": False, "error": "not found"})
 
+    def serve_stc_zip(self, path):
+        import event_control
+        match = re.fullmatch(r"/data/stc_([0-9a-f]{32})([0-9a-f]{32})\.zip", path)
+        if match is None:
+            return self._send(404, "missing\n", "text/plain")
+        version, address_suffix = match.groups()
+        # This suffix is a legacy client filename convention, not ZIP integrity.
+        if hashlib.md5(version.encode("ascii"), usedforsecurity=False).hexdigest() != address_suffix:
+            return self._send(404, "missing\n", "text/plain")
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            try:
+                _, stream, info = stack.enter_context(event_control.open_stc_zip(version))
+            except FileNotFoundError:
+                return self._send(404, "missing\n", "text/plain")
+            return self._serve_local_file(None, info.st_size, "stc " + version,
+                                          stream=stream, content_type="application/zip")[1]
+
     def serve_cdn_file(self, path):
         """只服务白名单里的缓存文件；请求路径只做表查找，不拼磁盘路径。"""
         refresh_cdn_index()
@@ -2952,19 +3266,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, "text/html; charset=utf-8")
 
     def serve_android_file(self, path):
-        """热更资源包 /android3060/<hash><name>.ab（M4：PC 资源重打包后放这里）。
-
-        包名里可能有空格（如 `character_202505activity_ 1_spine`）：客户端会把
-        它百分号编码成 `%20`，不先解码的话归一化后 `%20` 变成 `20`，键就再也
-        匹配不上（实机 404 实证，2026-10-08）。
-
-        另外：音频行（清单 bytes 里 fileInABC==0）的下载名是 <resname>.dat。
-        res-v1 资源卷只含裸音频文件（没有 .dat），所以这里按需用
-        audio_dat 的确定性配方由裸文件生成，保证新装/真机客户端也能拿到
-        与清单 fileHashs[0]/sizeCompress 完全一致的 .dat（见
-        _serve_audio_dat）。.dat 必须在精确名/别名/内容名兜底之前分支，
-        否则 `.dat` 后缀会被内容名兜底误命中到别的包。
+        """下发 /android3060/ 白名单热更包。
+        先解码包名中的 %20；.dat 在查索引前按音频清单裁决。
+        普通包的长度与 Range 响应体取自同一个读取句柄。
         """
+        from contextlib import ExitStack
         refresh_android_index()
         name = urllib.parse.unquote(os.path.basename(path))
         if name.endswith(".dat"):
@@ -2984,16 +3290,15 @@ class Handler(BaseHTTPRequestHandler):
         if full is None:
             logline("   -> 404 android3060 miss %s" % name[-70:])
             return self._send(404, "missing\n", "text/plain")
-        try:
-            size = os.path.getsize(full)
-        except OSError:
-            logline("   -> 404 android3060 miss %s" % name[-70:])
-            return self._send(404, "missing\n", "text/plain")
-        logline("   -> 200 android3060 %s%s (%dB)"
-                % (name[-70:], " [suffix]" if via_suffix else "", size))
-        # 客户端会将续传响应追加到已有 .temp，必须按 Range 只发送缺失部分。
-        self._serve_local_file(full, size, "android3060 %s" % name[-70:],
-                               android_resume=True)
+        label = "android3060 %s%s" % (name[-70:], " [suffix]" if via_suffix else "")
+        with ExitStack() as stack:
+            try:
+                stream = stack.enter_context(open(full, "rb"))
+                size = os.fstat(stream.fileno()).st_size
+            except OSError:
+                logline("   -> 404 android3060 miss %s (open/stat failed)" % name[-70:])
+                return self._send(404, "missing\n", "text/plain")
+            return self._serve_local_file(full, size, label, android_resume=True, stream=stream)[1]
 
     def _serve_audio_dat(self, name):
         """音频 .dat 按需生成/校验。返回 (是否已处理, 响应)。
@@ -3084,24 +3389,34 @@ class Handler(BaseHTTPRequestHandler):
         return self._serve_local_file(target, dat_size, "audio dat %s"
                                       % name[-70:])
 
-    def _serve_local_file(self, full, size, label, *, android_resume=False):
-        """流式下发本地文件（不整份读入内存），返回 (True, None)。
-
-        音频 .dat 最大约 45 MB，客户端热更 20+ 并发；整块 f.read() 再写会让
-        设备进程瞬时占用数百 MB。这里按 256 KB 分块直写 socket。
-        支持单段 Range（bytes=start-end / start- / -suffix）：命中回 206 +
-        Content-Range，非法/多段忽略 Range 回 200 全量（绝不因坏头崩溃）。
-        """
-        value = self.headers.get("Range")
-        # 热更清空 .temp 后仍可能 AddRange(0)，此时按全量请求处理。
-        if android_resume and value and re.fullmatch(r"\s*bytes=0+-\s*", value):
-            rng = None
-        else:
-            try:
-                rng = _parse_single_range(value, size)
-            except ValueError:  # 超长十进制字段超过 Python 的 int 转换限制
+    def _serve_local_file(self, full, size, label, *, android_resume=False, stream=None,
+                          content_type="application/octet-stream"):
+        """按 256 KB 流式下发；传入已打开的句柄时由调用方关闭。"""
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            if stream is None:
+                try:
+                    f = stack.enter_context(open(full, "rb"))
+                    actual_size = os.fstat(f.fileno()).st_size
+                except OSError:
+                    logline("   -> 404 %s (open/stat failed)" % label)
+                    return True, self._send(404, "missing\n", "text/plain")
+                if size is not None and size != actual_size:
+                    return True, self._send(404, "missing\n", "text/plain")
+                size = actual_size
+            else:
+                f = stream  # 普通热更包已从这个打开的句柄取长度。
+            # 重复字段也是多段/歧义请求；不能只返回其中的第一段。
+            ranges = self.headers.get_all("Range", [])
+            value = ranges[0] if len(ranges) == 1 else None
+            # 热更清空 .temp 后仍可能 AddRange(0)，此时按全量请求处理。
+            if android_resume and value and re.fullmatch(r"\s*bytes=0+-\s*", value):
                 rng = None
-        with open(full, "rb") as f:
+            else:
+                try:
+                    rng = _parse_single_range(value, size)
+                except ValueError:  # 超长十进制字段超过 Python 的 int 转换限制
+                    rng = None
             if rng is None:
                 code, start, length = 200, 0, size
                 headers = {"Accept-Ranges": "bytes"}
@@ -3111,22 +3426,26 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {"Accept-Ranges": "bytes",
                            "Content-Range": "bytes %d-%d/%d"
                            % (start, end, size)}
+            logline("   -> %d %s (%dB)" % (code, label, length))
             ka = self._keep_alive_now()
             self.send_response(code)
-            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
             self._send_connection_headers(ka)
             for k, v in headers.items():
                 self.send_header(k, v)
             self.end_headers()
-            f.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = f.read(min(262144, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+            try:
+                f.seek(start)
+                remaining = length
+                while remaining:
+                    chunk = f.read(min(262144, remaining))
+                    if not chunk:
+                        raise EOFError("response body shorter than Content-Length")
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (OSError, EOFError):
+                self.close_connection = self._must_close = True
         return True, None
 
     def serve_oss(self, path):
@@ -3300,6 +3619,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"Err_No": "0", "Err_Msg": ""}))
 
     def serve_gateway(self, path, qs, body):
+        # 不能只按 HTTP 动词或路由名识别写入：登录、首页和成就后置也会落盘。
+        try:
+            with _account_write():
+                return self._serve_gateway_action(path, qs, body)
+        except AccountDrainBusy as exc:
+            return self._send(423, "error:0|%s。\n" % exc, "text/plain")
+
+    def _serve_gateway_action(self, path, qs, body):
         """游戏网关 /index.php/<wid>/<Ctl>/<Act>。版本闸门是明文 JSON（M3 实测
         样本）；其余动作 M2 才实现，先用网关原生错误格式回。"""
         parts = [p for p in path.split("/") if p]  # ['index.php', wid, Ctl, Act]
@@ -3339,16 +3666,18 @@ class Handler(BaseHTTPRequestHandler):
             # 回 "#" + AuthCode 信封（固定密钥 yundoudou），载荷是 gzip 的
             # {"uid","sign","is_username_exist"}（SDKAdapter::RequestGetUIDWithTokenHandle 实证）。
             openid = (form.get("openid") or [""])[0]
-            sid = (form.get("sid") or [""])[0]
             uid, sign = issue_session(openid)
             # Match the first-name handler: a name in either legacy record
             # skips the naming flow; a truly unnamed save enters it.
             from handlers_impl.index import has_user_name
-            payload = json.dumps({"uid": uid, "sign": sign,
-                                  "is_username_exist": has_user_name(state.load())})
+            try:
+                named = has_user_name(state.load())
+            except FileNotFoundError:
+                # 导入存档期间可能暂缺 L1；只对缺档回空名，不掩盖权限/读盘异常。
+                named = False
+            payload = json.dumps({"uid": uid, "sign": sign, "is_username_exist": named})
             body_out = "#" + gfcrypto.encode_json_text(payload, gfcrypto.QUEUE_KEY)
-            logline("   -> 200 getUidEnMicaQueue openid=%r sid=%r -> uid=%s sign=%s…"
-                    % (openid, sid[:16], uid, sign[:8]))
+            logline("   -> 200 getUidEnMicaQueue")
             return self._send(200, body_out)
         if key == "Index/index":
             # 主数据：请求 outdatacode = AuthCode(会话 sign)，响应同 sign 封 L1 JSON。
@@ -3361,8 +3690,17 @@ class Handler(BaseHTTPRequestHandler):
                                   "text/plain")
             req = form.get("outdatacode", [""])[0]
             plain = gfcrypto.decode(req, sign) if req else b""
+            if _ACCOUNT_GENERATION and not plain:
+                return self._send(200, "error:0|票据错误，请重新登录。\n", "text/plain")
             logline("   -> 200 gw index uid=%s req=%r"
                     % (uid, plain[:200].decode("utf-8", "replace")))
+            # 在任何登录结算之前识别导入期间暂缺的 L1，不把权限等 I/O 故障当缺档。
+            try:
+                os.stat(state.L1_FILE)
+            except FileNotFoundError as exc:
+                if exc.filename != os.fspath(state.L1_FILE):
+                    raise
+                return self._send(200, "error:0|L1 数据缺失。\n", "text/plain")
             # 登录结算：到期的修复把生命补满（本地移植没有常驻定时器，见
             # handlers.settle_fixes）。没到期项时不写盘。
             settled = handlers.settle_fixes_now()
@@ -3414,19 +3752,15 @@ class Handler(BaseHTTPRequestHandler):
             sm = handlers.settle_simulation_missions_now()
             if sm:
                 logline("   -> 登录结算：模拟作战播种/归一 %d 项" % sm)
-            # 四基础资源每 3 分钟自然恢复（低于软上限时按 last_recover_time 补算）
-            br = handlers.settle_base_resources_now()
-            if any(br):
-                logline("   -> 登录结算：四基础资源恢复 +%d/+%d/+%d/+%d" % br)
+            # 有月卡2时先在同一快照结算自然恢复；否则按常规时钟补算。
+            with state._lock:
+                mc = handlers.settle_monthly_cards_now()
+                handlers.settle_base_resources_now()
             # 主线 196 关行预置（新档缺行默认锁定、1-1 开放；已有行不动）。
             # 必须在 settle_mission_unlocks_now 之前：后者按已有胜场翻转锁定行。
             mm = handlers.settle_main_missions_precreate_now()
             if mm:
                 logline("   -> 登录结算：预置主线关卡行 %d 条（1-1 开放）" % mm)
-            # 主线/紧急/夜战已通关关卡自愈，补齐下一关和缺漏的首通赠枪邮件。
-            mu = handlers.settle_mission_unlocks_now()
-            if mu:
-                logline("   -> 登录结算：主线解锁/首通邮件补齐 %d 项" % mu)
             # 新号模板的 mission-key 表不能为空；按静态钥匙定义补零值骨架，
             # 否则下一关 mission 行虽已解锁，客户端列表仍显示「情报未解锁」。
             mk = handlers.settle_mission_key_schema_now()
@@ -3491,16 +3825,19 @@ class Handler(BaseHTTPRequestHandler):
             sa = handlers.settle_attendance_month_now()
             if sa:
                 logline("   -> 登录结算：跨月签到进度归一 %d 项" % sa)
-            # 月卡每日权益（钻石/物资）幂等结算：必须赶在 load_l1_text() 之前，
-            # 登录响应的 user_info 才带最新 gem/资源与 monthlycardN_end_time。
-            mc = handlers.settle_monthly_cards_now()
+            # 月卡已和自然恢复在上面同锁结算；此处只记实际结算结果。
+            # 登录响应仍从最新快照读取 gem/资源与 monthlycardN_end_time。
             if mc:
                 logline("   -> 登录结算：月卡每日权益 %d 张" % mc)
             # 前线协议 pt 兼容键对齐单一真源 item 10606（item_with_user_info）。
             bpt = handlers.settle_battlepass_pt_now()
             if bpt:
                 logline("   -> 登录结算：battlepass_pt_item.10606 对齐 item 10606")
-            text = load_l1_text()
+            with state._lock:  # 章节补偿与登录快照之间不能换盘。
+                mu = handlers.settle_mission_unlocks_now()
+                text = load_l1_text()
+            if mu:
+                logline("   -> 登录结算：主线解锁/首通邮件补齐 %d 项" % mu)
             if text is None:
                 logline("   !! content/player/l1.json 缺失，回 error:0")
                 return self._send(200, "error:0|L1 数据缺失。\n", "text/plain")
@@ -3543,17 +3880,40 @@ class Handler(BaseHTTPRequestHandler):
         sign = sign_of(uid)
         req_code = (form.get("outdatacode") or [""])[0]
         signcode = (form.get("signcode") or [""])[0]
-        if sign and (req_code or signcode):
+        if sign and (req_code or signcode or key == "Mall/quickBuyResource"):
             # downloadSuccess 的 signcode 解出来就是会话 sign（客户端自证），
             # 其它接口是 outdatacode 信封。
-            plain = gfcrypto.decode(req_code or signcode, sign)
-            req_obj = {}
-            if plain:
+            if key == "Mall/quickBuyResource":
+                # 无法解码不是有效的缺字段对象；保留非法输入交给该路由的 202 分支。
+                plain = b""
                 try:
+                    plain = gfcrypto.decode(req_code or signcode, sign)
                     req_obj = json.loads(plain.decode("utf-8"))
-                except ValueError:
-                    req_obj = {}
-            if key in ("Index/modName", "Friend/setIntro"):
+                except (ValueError, RecursionError, EOFError, zlib.error):
+                    req_obj = None
+            elif key in ("Friend/setMedal", "Friend/setCard", "Friend/setTeam", "Friend/setDorm",
+                         "Friend/setIntro", "Friend/setMedalIsVisible", "Index/setUserName", "Index/modName"):
+                try:
+                    plain = gfcrypto.decode(req_code or signcode, sign)
+                    if _ACCOUNT_GENERATION and not plain:
+                        return self._send(200, "error:0|票据错误，请重新登录。\n", "text/plain")
+                    req_obj = json.loads(plain.decode("utf-8"))
+                except (ValueError, RecursionError, EOFError, zlib.error):
+                    # 只结束协议队列；坏正文不进入业务或成就后置。
+                    if key == "Index/setUserName":
+                        return self._send(200, "error:9", "text/plain")
+                    return self._send(200, gfcrypto.encode_bytes("[]", sign))
+            else:
+                plain = gfcrypto.decode(req_code or signcode, sign)
+                if _ACCOUNT_GENERATION and not plain:
+                    return self._send(200, "error:0|票据错误，请重新登录。\n", "text/plain")
+                req_obj = {}
+                if plain:
+                    try:
+                        req_obj = json.loads(plain.decode("utf-8"))
+                    except ValueError:
+                        req_obj = {}
+            if key in ("Index/modName", "Index/setUserName", "Friend/setIntro"):
                 plain = b""  # 已解析为 req_obj，日志不保留昵称或签名。
             if act == "crashLog":
                 log_crash(plain)
@@ -3653,50 +4013,50 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         logline("!! achievement after_request failed %s\n%s"
                                 % (key, traceback.format_exc()[-900:]))
+            unhandled = resp is None and not skip_pv
+
+            def log_response(message, *, detail=False):
+                # 响应诊断失败不能把已完成的业务转成 500。
+                try:
+                    if detail:
+                        with _log_lock:
+                            with open(os.path.join(LOG_DIR, "mission_bodies.log"),
+                                      "a", encoding="utf-8") as f:
+                                f.write(message)
+                    else:
+                        logline(message)
+                except (OSError, ValueError):
+                    if skip_pv or unhandled:
+                        raise
+                    sink = "mission_bodies.log" if detail else "requests.log/stdout"
+                    try:
+                        print("!! gateway response diagnostic I/O failed: " + sink,
+                              file=sys.stderr, flush=True)
+                    except (OSError, ValueError):
+                        pass  # 备用诊断输出也不可用时，仍保留原回执。
+
             if isinstance(resp, dict) and "__raw_text__" in resp:
                 raw_out = str(resp["__raw_text__"])
-                logline("   -> 200 gw %s [raw] req=%r resp=%r"
-                        % (key, plain[:160].decode("utf-8", "replace"), raw_out))
+                log_response("   -> 200 gw %s [raw] req=%r resp=%r"
+                             % (key, plain[:160].decode("utf-8", "replace"), raw_out))
                 return self._send(200, raw_out, "text/plain")
-            unhandled = resp is None and not skip_pv
             if unhandled:
-                # 诊断用：未注册端点把自身名字回给客户端，弹窗/日志即可定位。
-                resp = {"gfserver_unhandled": key}
+                resp = {"gfserver_unhandled": key}  # 回显未注册端点，便于定位。
             payload = json.dumps(resp, ensure_ascii=False)
             if key in PLAIN_ACK_ROUTES:
-                # 明文 ack 端点：响应载荷**不 gzip 且不带 '#' 前缀**。
-                # 客户端这些端点的 SuccessHandleData 用 AC.AuthCode::Decode
-                # （不剥 '#'、不解压）校验「解密结果 == "[]"」
-                # （ConnectionController::CheckONE 反汇编 2026-10-05）；
-                # 带 '#' 或 gzip 都会解出非 "[]" → 「程序运行错误！请重新登录！」。
+                # ACK 不 gzip、不带 '#'；CheckONE 直接校验解密结果 "[]"。
                 body_out = gfcrypto.encode_bytes(payload, sign)
             else:
                 body_out = "#" + gfcrypto.encode_json_text(payload, sign)
-            logline("   -> 200 gw %s [%s] req=%r resp=%dB"
-                    % (key, "未注册兜底" if unhandled else "handler",
-                       plain[:160].decode("utf-8", "replace"), len(body_out)))
-            if key.startswith("Gun/") or key.startswith("Fairy/"):
-                # 编成类端点的响应原文落盘（CheckONE 校验「解密结果=="[]"」的
-                # 逐字节比对用；body 含 '#' 前缀，正是客户端 WWW.text 收到的）。
-                with _log_lock:
-                    with open(os.path.join(LOG_DIR, "mission_bodies.log"),
-                              "a", encoding="utf-8") as f:
-                        f.write("[resp %s] %s\n%s\n%s\n" % (
-                            time.strftime("%m-%d %H:%M:%S"), key, body_out,
-                            "-" * 60))
-            if key.startswith("Mission/") and '"win_type_ids"' in payload:
-                # 验收取证（第 65 轮）：此前 mission_bodies.log 只落 Gun/Fairy
-                # 响应，验收员无法从该文件复核判胜/判负的顶层 win_type_ids
-                # （实测 grep 'resp=' / 'win_type_ids' 均为 0，只能回退到
-                # stdout）。这里补落「载荷里真的带判胜字段」的 Mission/* 响应
-                # 原文（明文 payload，便于 grep）；普通 startTurn/endTurn/
-                # teamMove 响应不满足条件，日志体积可控。
-                with _log_lock:
-                    with open(os.path.join(LOG_DIR, "mission_bodies.log"),
-                              "a", encoding="utf-8") as f:
-                        f.write("[resp %s] %s\n%s\n%s\n" % (
-                            time.strftime("%m-%d %H:%M:%S"), key, payload,
-                            "-" * 60))
+            log_response("   -> 200 gw %s [%s] req=%r resp=%dB"
+                         % (key, "未注册兜底" if unhandled else "handler",
+                            plain[:160].decode("utf-8", "replace"), len(body_out)))
+            if (key.startswith(("Gun/", "Fairy/"))
+                    or (key.startswith("Mission/") and '"win_type_ids"' in payload)):
+                # 编成用客户端信封逐字节比对；判胜/判负取证用明文载荷。
+                log_response("[resp %s] %s\n%s\n%s\n" % (
+                    time.strftime("%m-%d %H:%M:%S"), key,
+                    payload if key.startswith("Mission/") else body_out, "-" * 60), detail=True)
             return self._send(200, body_out)
         if (form.get("a") or [""])[0] in ("bannerAndSpot", "banner", "spot"):
             # 首页「小电视」横幅 + 据点图位（transit 域，明文表单）。数据在
@@ -3870,6 +4230,19 @@ def _chess_gateway_target():
     return host, port
 
 
+def _chess_admission_generation():
+    with _ACCOUNT_COND:
+        return _ACCOUNT_GENERATION if _ACCOUNT_DRAIN is None else None
+
+
+def _bind_chess_settlement(generation, settle):
+    def write(*keys):
+        with _account_write(generation):
+            return settle(*keys)
+
+    return write
+
+
 def _run_chess_gateway(host, port):
     """在 daemon 线程里跑 chess_gateway.serve（asyncio.run 建新 loop）。
 
@@ -3885,8 +4258,9 @@ def _run_chess_gateway(host, port):
         return
     try:
         gw = chess_gateway.Gateway(tick=1.0, turn_timeout=8.0,
-                                   max_rounds=5, speed=1.0)
-        asyncio.run(chess_gateway.serve(host, port, gw))
+                                   max_rounds=5, speed=1.0,
+                                   bind_settlement=_bind_chess_settlement)
+        asyncio.run(chess_gateway.serve(host, port, gw, _chess_admission_generation))
     except OSError as exc:
         logline("!! chess_gateway 启动失败 %s:%d: %s（主服务继续）"
                 % (host, port, exc))
@@ -3909,7 +4283,13 @@ def start_chess_gateway():
 
 
 def main():
+    import event_control
+    # Verify a complete generation (or its predecessor) before opening sockets.
+    _, _, notice = event_control.generation_state()
     os.makedirs(LOG_DIR, exist_ok=True)
+    if notice:
+        logline("[event-stc] " + notice)
+        print("[event-stc] " + notice, flush=True)
     refresh_cdn_index()
     load_content_keys()
     load_dedup_alias()
@@ -3959,7 +4339,7 @@ def main():
     if sys.platform.startswith("linux") or hasattr(sys, "getandroidapilevel"):
         try:
             import local_ui
-            local_ui.install()
+            local_ui.install(_account_write, _start_account_worker, AccountDrainBusy)
         except Exception:
             logline("native settings unavailable " + traceback.format_exc()[-600:])
     try:
@@ -3968,11 +4348,21 @@ def main():
         logline("!! chess_gateway 启动线程失败（主服务继续）：%s"
                 % traceback.format_exc()[-600:])
 
+    register = globals().get("_register_live_runtime")
+    if register is not None:
+        register(begin_account_drain, cancel_account_drain, wait_account_drain_started,
+                 stop_after_account_drain)
     try:
-        while True:
-            time.sleep(3600)
+        _ACCOUNT_STOP.wait()
     except KeyboardInterrupt:
         print("bye", flush=True)
+    finally:
+        for listener, worker in ((httpd, t), (httpsd, t2)):
+            listener.shutdown()
+            listener.server_close()
+            worker.join()
+        # The Android owner exits the process after run() returns; the old gate
+        # stays closed, including for already-connected daemon request threads.
 
 
 if __name__ == "__main__":

@@ -33,8 +33,12 @@ import unittest
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]        # gfserver/
-sys.path.insert(0, str(ROOT / "server"))
+ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+enter_copy(require_isolated_root(ROOT))
 
 import daily_data as dd                              # noqa: E402
 import state                                        # noqa: E402

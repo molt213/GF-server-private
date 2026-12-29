@@ -4,116 +4,6 @@ pcall(function() xlua.private_accessible(CS.GameData) end)
 pcall(function() xlua.private_accessible(CS.Mission) end)
 pcall(function() xlua.private_accessible(CS.MissionInfo) end)
 
--- 通关后把后续关卡在客户端内存里立即置 open=true（无需重登即可在章节选择看到）。
--- 规则镜像服务端 battle_settle._story_progress：索引只收 campaign>=0、
--- duplicate_type==0、if_emergency in {0,1,3} 的 5016 主线行。
-local function build_story_index()
-    local idx = {}
-    local ok, err = pcall(function()
-        local list = CS.GameData.listMissionInfo
-        if list == nil then
-            return
-        end
-        for i = 0, list.Count - 1 do
-            local info = list:GetDataByIndex(i)
-            if info ~= nil then
-                local id = tonumber(info.id)
-                local camp = tonumber(info.campaign)
-                local sub = tonumber(info.sub) or 0
-                local emerg = tonumber(info.if_emergency)
-                local dup = tonumber(info.duplicate_type) or 0
-                if id ~= nil and camp ~= nil and camp >= 0 and dup == 0
-                        and (emerg == 0 or emerg == 1 or emerg == 3) then
-                    idx[camp .. '_' .. emerg .. '_' .. sub] = id
-                end
-            end
-        end
-    end)
-    if not ok then
-        print('[mission_unlock] build index failed: ' .. tostring(err))
-    end
-    return idx
-end
-
-local function story_targets(idx, camp, sub, emerg)
-    local out = {}
-    local function add(id)
-        if id ~= nil then
-            out[#out + 1] = id
-        end
-    end
-    if emerg == 0 then
-        -- 普通：同章下一节；无则下一章第 1 节；第 1 节或无下一节解锁本章紧急 1 节；
-        -- 第 4 章章末且无下一节再解锁 0-1。
-        local nxt = idx[camp .. '_0_' .. (sub + 1)]
-        if nxt ~= nil then
-            add(nxt)
-        else
-            add(idx[(camp + 1) .. '_0_1'])
-        end
-        if sub == 1 or nxt == nil then
-            add(idx[camp .. '_1_1'])
-        end
-        if camp == 4 and nxt == nil then
-            add(idx['0_0_1'])
-        end
-    elseif emerg == 1 then
-        -- 紧急：下一节紧急；无则本章夜战 1 节（4 章再解锁 0-1）。
-        local nxt = idx[camp .. '_1_' .. (sub + 1)]
-        if nxt ~= nil then
-            add(nxt)
-        else
-            add(idx[camp .. '_3_1'])
-            if camp == 4 then
-                add(idx['0_0_1'])
-            end
-        end
-    elseif emerg == 3 then
-        -- 夜战：下一节夜战。
-        add(idx[camp .. '_3_' .. (sub + 1)])
-    end
-    return out
-end
-
-local function unlock_next_missions(mission)
-    local info = nil
-    if mission ~= nil then
-        info = mission.missionInfo
-    end
-    if info == nil then
-        info = CS.GameData.currentSelectedMissionInfo
-    end
-    if info == nil then
-        return
-    end
-    local camp = tonumber(info.campaign)
-    local sub = tonumber(info.sub) or 0
-    local emerg = tonumber(info.if_emergency)
-    local dup = tonumber(info.duplicate_type) or 0
-    if camp == nil or camp < 0 or dup ~= 0
-            or (emerg ~= 0 and emerg ~= 1 and emerg ~= 3) then
-        return
-    end
-    local idx = build_story_index()
-    local targets = story_targets(idx, camp, sub, emerg)
-    local done = {}
-    for _, mid in ipairs(targets) do
-        if not done[mid] then
-            done[mid] = true
-            local ok, err = pcall(function()
-                local m = CS.GameData.listMission:GetDataById(mid)
-                if m ~= nil and not m.open then
-                    m.open = true
-                    print('[mission_unlock] open ' .. tostring(mid))
-                end
-            end)
-            if not ok then
-                print('[mission_unlock] set ' .. tostring(mid) .. ' failed: ' .. tostring(err))
-            end
-        end
-    end
-end
-
 -- One cleanup per settlement screen; reset when Start begins a new settlement.
 local last_scene_state = setmetatable({}, { __mode = 'k' })
 
@@ -121,11 +11,7 @@ local Start = function(self)
 	last_scene_state[self] = nil
 	self:Start();
 	if not self.isAutoMission then
-		-- 2026-12-22 复核：当前 Mission 不存在（listMission 缺该 id / info 为空 /
-		-- listMission 异常）时不得在 mission.medal1 处抛错，否则后面的
-		-- unlock_next_missions 永远执行不到；这里判空后安全跳过奖章写入，
-		-- 仍按原顺序在 pcall 内调用 unlock_next_missions（其内部对 nil
-		-- mission 回退 currentSelectedMissionInfo，信息缺失时直接返回）。
+		-- 旧档缺当前 Mission 时只跳过本地奖章写入。章节进度由结果解析回调消费。
 		local mission = nil;
 		local ok_info, info = pcall(function()
 			return CS.GameData.currentSelectedMissionInfo
@@ -145,7 +31,6 @@ local Start = function(self)
 				else
 					print('[mission_unlock] current mission missing; skip medal1')
 				end
-				pcall(function() unlock_next_missions(mission) end)
 			end
 			if mission ~= nil then
 				if not mission.medal2 then
@@ -192,8 +77,8 @@ local function is_daily_info(info)
     return daily
 end
 
--- 5016 主线判定（与服务端 battle_settle._story_progress 及本脚本 unlock 索引
--- 同口径）：campaign>=0、duplicate_type==0、if_emergency in {0,1,3}。活动/其他
+-- 5016 主线判定与服务端 battle_settle._story_progress 同口径：
+-- campaign>=0、duplicate_type==0、if_emergency in {0,1,3}。活动/其他
 -- 非 daily 关卡（if_emergency==2 / -1 等）不算主线，保持原生跳转行为。
 local function is_main_mission_info(info)
     if info == nil then
@@ -213,6 +98,60 @@ local function is_main_mission_info(info)
     return ok and main
 end
 
+local function story_int(row, key)
+    if not row:Contains(key) then return nil end
+    local n = tonumber(row:GetValue(key).String)
+    if n and n >= 0 and n <= 2147483647 and n % 1 == 0 then return n end
+end
+
+local function apply_story_row(row)
+    local id = story_int(row, 'mission_id')
+    if not id or id == 0 or story_int(row, 'is_open') ~= 1 or story_int(row, 'is_close') ~= 0 then return end
+    local list = CS.GameData.listMission
+    local m = list:GetDataById(id)
+    if m == nil then
+        local info = CS.GameData.listMissionInfo:GetDataById(id)
+        if info == nil or list:ContainsKey(id) then return end
+        m = CS.Mission()
+        m.missionInfo = info
+        list:Add(m)
+    end
+    m.open = true
+    m.clocked = false
+    local count, wins = story_int(row, 'counter'), story_int(row, 'win_counter')
+    if count then m.counter = math.max(m.counter, count) end
+    if wins then m.winCount = math.max(m.winCount, wins) end
+end
+
+local function apply_story_unlocks(data, info)
+    if not is_main_mission_info(info) or is_daily_info(info) or data == nil
+            or data:Contains('mission_lose_result') then return end
+    if data:Contains('mission_win_result') then data = data:GetValue('mission_win_result') end
+    if not data:Contains('gf_story_rows') then return end
+    local rows = data:GetValue('gf_story_rows')
+    for i = 0, rows.Count - 1 do
+        local ok, err = pcall(apply_story_row, rows[i])
+        if not ok then print('[mission_unlock] row failed: ' .. tostring(err)) end
+    end
+end
+
+-- The existing xLua convention temporarily unhooks even static native calls.
+-- Preserve native acceptance and exceptions; never infer unlocks from rank/ID.
+local analysis_mission_result
+analysis_mission_result = function(data, win, ...)
+    local ok_info, info = pcall(read_mission_info)
+    xlua.hotfix(CS.GameData, 'AnalysisMissionResult', nil)
+    local result = table.pack(pcall(CS.GameData.AnalysisMissionResult, data, win, ...))
+    xlua.hotfix(CS.GameData, 'AnalysisMissionResult', analysis_mission_result)
+    if not result[1] then error(result[2], 0) end
+    if result[2] == true and win == true and ok_info then
+        local ok, err = pcall(apply_story_unlocks, data, info)
+        if not ok then print('[mission_unlock] result failed: ' .. tostring(err)) end
+    end
+    return table.unpack(result, 2, result.n)
+end
+xlua.hotfix(CS.GameData, 'AnalysisMissionResult', analysis_mission_result)
+
 local function jump_to_mission_select(tag)
     local ok, err = pcall(function()
         CS.CommonController.GotoScene('MissionSelection')
@@ -231,13 +170,46 @@ local function jump_to_mission_select(tag)
     return false
 end
 
+-- Advance only after each binding returns normally. Keep the selected route even
+-- if the first cleanup mutates the data used by the original branch checks.
+local close_steps = {
+    {'audio', function() CS.CommonAudioController.PlayUI(CS.AudioUI.UI_default) end},
+    {'mission action', function() CS.GameData.ClearMissionActionData() end},
+    {'mission result', function() CS.GameData.missionResult = nil end},
+    {'temp team', function() CS.DeploymentBackgroundController.ClearTempTeamPosData() end},
+}
+local function resume_close(close)
+    if close.running or close.done then return end
+    close.running = true
+    while close.step <= #close_steps do
+        local step = close_steps[close.step]
+        local ok, err = pcall(step[2])
+        if not ok then
+            close.running = false
+            print('[gf-ui] OnClickLastScene ' .. step[1] .. ' failed: ' .. tostring(err))
+            return
+        end
+        close.step = close.step + 1
+    end
+    close.done = jump_to_mission_select('OnClickLastScene')
+    close.running = false
+end
+
 local JumpSence = function(self)
+    local close = last_scene_state[self]
+    if close ~= nil then return resume_close(close) end
     if self.isAutoMission then return self:JumpSence() end
     local info = read_mission_info()
     if is_main_mission_info(info) and not is_daily_info(info) then
+        -- Share the success flag with the close callback, including re-entry
+        -- while the scene binding is dispatching. Direct failure keeps its native fallback.
+        close = {running = true, step = 1}
+        last_scene_state[self] = close
         if jump_to_mission_select('JumpSence') then
+            close.running, close.done = false, true
             return
         end
+        last_scene_state[self] = nil
         return self:JumpSence()
     end
     -- daily / 非主线 / info 为空：保留原生行为（灰域回 DailyGame / ReturnLastScene / 目标场景）。
@@ -246,16 +218,8 @@ end
 util.hotfix_ex(CS.CommonCombatSettlementController, 'JumpSence', JumpSence)
 
 local OnClickLastScene = function(self)
-    local previous = last_scene_state[self]
-    if previous ~= nil then
-        -- Clearing mission action can invalidate the info used by the original
-        -- branch checks. Once cleanup starts, retry only the chosen scene.
-        if previous == 'retry' then
-            last_scene_state[self] = 'jumping'
-            last_scene_state[self] = jump_to_mission_select('OnClickLastScene') and 'done' or 'retry'
-        end
-        return
-    end
+    local close = last_scene_state[self]
+    if close ~= nil then return resume_close(close) end
     if self.isAutoMission then return self:OnClickLastScene() end
     local info = read_mission_info()
     if not is_main_mission_info(info) or is_daily_info(info) then
@@ -294,26 +258,8 @@ local OnClickLastScene = function(self)
     end
     -- 原生顺序：音效、清结算和临时队伍、再跳转。清理开始后不再委派
     -- 原生点击路径，即使场景绑定抛异常也不能让原生访问已清的结算数据。
-    last_scene_state[self] = 'jumping'
-    local ok_audio, err_audio = pcall(function()
-        CS.CommonAudioController.PlayUI(CS.AudioUI.UI_default)
-    end)
-    if not ok_audio then
-        print('[gf-ui] OnClickLastScene audio failed: ' .. tostring(err_audio))
-    end
-    local ok_clean, err_clean = pcall(function()
-        CS.GameData.ClearMissionActionData()
-        CS.GameData.missionResult = nil
-    end)
-    if not ok_clean then
-        print('[gf-ui] OnClickLastScene cleanup failed: ' .. tostring(err_clean))
-    end
-    local ok_temp, err_temp = pcall(function()
-        CS.DeploymentBackgroundController.ClearTempTeamPosData()
-    end)
-    if not ok_temp then
-        print('[gf-ui] OnClickLastScene temp team cleanup failed: ' .. tostring(err_temp))
-    end
-    last_scene_state[self] = jump_to_mission_select('OnClickLastScene') and 'done' or 'retry'
+    close = {step = 1}
+    last_scene_state[self] = close
+    return resume_close(close)
 end
 util.hotfix_ex(CS.CommonCombatSettlementController, 'OnClickLastScene', OnClickLastScene)

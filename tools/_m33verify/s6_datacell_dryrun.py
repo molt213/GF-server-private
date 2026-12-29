@@ -10,8 +10,14 @@ import os
 import sys
 import time
 
-sys.path.insert(0, r"D:\claude\gf\gfserver\server")
-sys.path.insert(0, r"D:\claude\gf\gfserver\tools")
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
+
+ROOT = require_isolated_root()
+enter_copy(ROOT)
 
 import state  # noqa: E402
 import handlers  # noqa: E402
@@ -19,8 +25,8 @@ import gfserver  # noqa: E402
 
 UID = gfserver.account_uid()   # 跟随当前存档 uid（与 gfserver 会话签发一致）
 
-L1 = r"D:\claude\gf\gfserver\server\content\player\l1.json"
-LOG = r"D:\claude\gf\gfserver\server\content\player\l1.changes.log"
+L1 = str(ROOT / 'server/content/player/l1.json')
+LOG = str(ROOT / 'server/content/player/l1.changes.log')
 
 st_before = (os.path.getsize(L1), os.path.getmtime(L1))
 lg_before = (os.path.getsize(LOG), os.path.getmtime(LOG))

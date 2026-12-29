@@ -32,12 +32,15 @@ TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(TOOLS_DIR)            # gfserver/
 SERVER_DIR = os.path.join(PROJECT_DIR, "server")
 
-sys.path.insert(0, SERVER_DIR)
+sys.path.insert(0, TOOLS_DIR)
+from test_isolation import require_isolated_root
+from test_copy_runtime import enter_copy
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 try:
+    enter_copy(require_isolated_root())
     import gfserver  # noqa: E402  导入本身即校验：SESSIONS 初始化走 account_uid()
     import daily_data  # noqa: E402,F401  字面量扫描目标（handlers 传递导入，显式列出）
     import fixcost  # noqa: E402,F401

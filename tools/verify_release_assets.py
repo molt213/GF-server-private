@@ -11,25 +11,31 @@
   2) 资产名集合必须恰好等于 REQUIRED_ALL（缺一样即 FAIL，也不允许夹带未知资产）；
   3) 逐个资产校验大小 > 0，并核对 SHA256SUMS.txt 每一行的 sha256 与 GitHub 记录的 digest 一致；
   4) 回读 latest.json：sha256/size/apk 与 app-debug.apk 一致，
-     versionCode/versionName 与 android-server/app/build.gradle 一致；
+     versionCode/versionName 与已下载 APK 清单及 android-server/app/build.gradle 一致；
   5) 回读 SHA256SUMS.txt 自身字节的 sha256 与 GitHub 记录的 digest 一致；
-  6) 本地源文件（若存在）与 Release 记录逐字节一致（可用 --no-local 跳过）。
+  6) 本地源文件与 Release 记录逐字节一致（可用 --no-local 跳过）。
+     --candidate-v022 仅将服务端 APK 的对照路径固定为 .tmp/v022-candidate/app-debug.apk。
 
 用法：
     python -X utf8 -I tools/verify_release_assets.py [--repo molt213/GF-server]
-                                                     [--tag v0.2.0] [--no-local]
+                                  [--tag v0.2.0] [--no-local | --candidate-v022]
 退出码 0 = 全部通过。
 """
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GRADLE = ROOT / "android-server" / "app" / "build.gradle"
+sys.path.insert(0, str(ROOT / 'tools'))
+from gen_latest_json import read_apk_version, read_version, sha256_file
 
 DEFAULT_REPO = "molt213/GF-server"
 REQUIRED_THREE = ("app-debug.apk", "gf_cn_506_local.apk", "GFSaveExport.exe")
@@ -49,35 +55,38 @@ LOCAL_SOURCES = {
 _SUM_LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
-def _gh_api_json(endpoint):
-    proc = subprocess.run(["gh", "api", endpoint], capture_output=True)
+def _gh_api(args, stdout=subprocess.PIPE):
+    # GitHub 和下载重定向都必须走发布专用代理；不继承可能绕过代理的 NO_PROXY。
+    env = {key: value for key, value in os.environ.items() if key.upper() not in
+           ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')}
+    env.update(HTTP_PROXY='http://127.0.0.1:12001', HTTPS_PROXY='http://127.0.0.1:12001')
+    proc = subprocess.run(['gh', 'api', *args], env=env, stdin=subprocess.DEVNULL,
+                          stdout=stdout, stderr=subprocess.PIPE)
     if proc.returncode != 0:
-        raise AssertionError("gh api %s 失败：%s" % (
-            endpoint, proc.stderr.decode("utf-8", "replace").strip()))
-    return json.loads(proc.stdout.decode("utf-8"))
+        raise AssertionError('gh api %s 失败：%s' % (
+            args[-1], proc.stderr.decode('utf-8', 'replace').strip()))
+    return proc.stdout
+
+
+def _gh_api_json(endpoint):
+    return json.loads(_gh_api([endpoint]).decode('utf-8'))
+
+
+def _gh_api_asset(repo, asset_id, stdout):
+    endpoint = 'repos/%s/releases/assets/%s' % (repo, asset_id)
+    return _gh_api(['-H', 'Accept: application/octet-stream', endpoint], stdout)
 
 
 def _gh_api_bytes(repo, asset_id):
-    endpoint = "repos/%s/releases/assets/%s" % (repo, asset_id)
-    proc = subprocess.run(
-        ["gh", "api", "-H", "Accept: application/octet-stream", endpoint],
-        capture_output=True)
-    if proc.returncode != 0:
-        raise AssertionError("下载资产 %s 失败：%s" % (
-            asset_id, proc.stderr.decode("utf-8", "replace").strip()))
-    return proc.stdout
+    return _gh_api_asset(repo, asset_id, subprocess.PIPE)
+
+
+def _gh_api_download(repo, asset_id, destination):
+    _gh_api_asset(repo, asset_id, destination)
 
 
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _digest_hex(asset):
@@ -93,19 +102,64 @@ def _digest_hex(asset):
 
 
 def _gradle_version():
-    text = GRADLE.read_text(encoding="utf-8")
-    code = re.search(r"\bversionCode\s+(\d+)\b", text)
-    name = re.search(r'\bversionName\s+"([^"]+)"', text)
-    if not code or not name:
-        raise AssertionError("build.gradle 读不到 versionCode/versionName")
-    return int(code.group(1)), name.group(1)
+    return read_version(GRADLE)
+
+
+def check_latest_apk(data, apk_asset, apk_file, declared):
+    """Compare latest metadata with both the Gradle declaration and downloaded bytes."""
+    if data.get('apk') != 'app-debug.apk':
+        raise AssertionError('latest.json apk 字段不是 app-debug.apk')
+    if data.get('sha256') != _digest_hex(apk_asset):
+        raise AssertionError('latest.json sha256 与 app-debug.apk 不一致')
+    if type(data.get('size')) is not int or data['size'] != apk_asset.get('size'):
+        raise AssertionError('latest.json size 与 app-debug.apk 不一致')
+    version = data.get('versionCode'), data.get('versionName')
+    if type(version[0]) is not int or version != declared:
+        raise AssertionError('latest.json 版本 %s/%s 与 build.gradle %s/%s 不一致'
+                             % (*version, *declared))
+    apk_file.seek(0, os.SEEK_END)
+    if apk_file.tell() != data['size']:
+        raise AssertionError('已下载 app-debug.apk 的大小与 Release 不一致')
+    apk_file.seek(0)
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: apk_file.read(1 << 20), b''):
+        digest.update(chunk)
+    if digest.hexdigest() != data['sha256']:
+        raise AssertionError('已下载 app-debug.apk 的 SHA-256 与 Release 不一致')
+    actual = read_apk_version(apk_file)
+    if actual != version:
+        raise AssertionError('latest.json 版本 %s/%s 与实际 APK %s/%s 不一致'
+                             % (*version, *actual))
+    return '%s / versionCode %s ↔ 已下载 app-debug.apk 一致' % (version[1], version[0])
+
+
+def _v022_candidate():
+    temp = ROOT / '.tmp'
+    directory = temp / 'v022-candidate'
+    path = directory / 'app-debug.apk'
+    try:
+        for parent in (temp, directory):
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise AssertionError('候选 APK 的父路径必须是无链接的普通目录')
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise AssertionError('找不到 v0.2.2 候选 APK：.tmp/v022-candidate/app-debug.apk') from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise AssertionError('候选 APK 必须是无链接的普通文件')
+    return path
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Release 资产门禁（必须带三件套）")
     ap.add_argument("--repo", default=DEFAULT_REPO, help="GitHub 仓库 slug")
     ap.add_argument("--tag", default=None, help="指定 tag；默认取最新正式 Release")
-    ap.add_argument("--no-local", action="store_true", help="跳过本地源文件比对")
+    local_mode = ap.add_mutually_exclusive_group()
+    local_mode.add_argument("--no-local", action="store_true", help="跳过本地源文件比对")
+    local_mode.add_argument("--candidate-v022", action="store_true",
+                            help="仅以 .tmp/v022-candidate/app-debug.apk 对照服务端 APK")
     args = ap.parse_args(argv)
 
     endpoint = ("repos/%s/releases/tags/%s" % (args.repo, args.tag)
@@ -191,19 +245,21 @@ def main(argv=None):
         if _sha256(raw) != _digest_hex(assets["latest.json"]):
             raise AssertionError("latest.json 下载内容与 GitHub digest 不一致")
         data = json.loads(raw.decode("utf-8"))
-        if data.get("apk") != "app-debug.apk":
-            raise AssertionError("latest.json apk 字段不是 app-debug.apk")
-        if data.get("sha256") != _digest_hex(assets["app-debug.apk"]):
-            raise AssertionError("latest.json sha256 与 app-debug.apk 不一致")
-        if data.get("size") != assets["app-debug.apk"].get("size"):
-            raise AssertionError("latest.json size 与 app-debug.apk 不一致")
-        code, name = _gradle_version()
-        if data.get("versionCode") != code or data.get("versionName") != name:
-            raise AssertionError(
-                "latest.json 版本 %s/%s 与 build.gradle %s/%s 不一致" % (
-                    data.get("versionCode"), data.get("versionName"), code, name))
-        return "%s / versionCode %s ↔ app-debug.apk 一致" % (
-            data.get("versionName"), data.get("versionCode"))
+        declared = _gradle_version()
+        temp = ROOT / '.tmp'
+        try:
+            temp.mkdir()
+        except FileExistsError:
+            pass
+        info = temp.lstat()
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise AssertionError('APK 下载临时目录不是仓库内的普通目录')
+        apk_asset = assets['app-debug.apk']
+        # --no-local does not waive checking the exact released bytes.
+        with tempfile.TemporaryFile(dir=temp) as apk_file:
+            _gh_api_download(args.repo, apk_asset['id'], apk_file)
+            return check_latest_apk(data, apk_asset, apk_file, declared)
 
     def check_local_sources():
         if args.no_local:
@@ -211,14 +267,17 @@ def main(argv=None):
         assets = {a["name"]: a for a in release["assets"]}
         checked = []
         for name in REQUIRED_THREE:
-            path = next((p for p in LOCAL_SOURCES[name] if p.is_file()), None)
+            if args.candidate_v022 and name == 'app-debug.apk':
+                path = _v022_candidate()
+            else:
+                path = next((p for p in LOCAL_SOURCES[name] if p.is_file()), None)
             if path is None:
                 raise AssertionError("找不到本地源文件对照：%s" % name)
             size = path.stat().st_size
             if size != assets[name].get("size"):
                 raise AssertionError("本地 %s 大小 %d != Release %s" % (
                     name, size, assets[name].get("size")))
-            if _sha256_file(path) != _digest_hex(assets[name]):
+            if sha256_file(path) != _digest_hex(assets[name]):
                 raise AssertionError("本地 %s SHA-256 与 Release 资产不一致" % name)
             checked.append("%s (%d B)" % (name, size))
         return "、".join(checked)

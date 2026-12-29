@@ -1,12 +1,35 @@
-"""Regression subprocess bodies; the child launcher binds the fixture before import."""
+"""Attendance and monthly-card subprocess entrypoints."""
+import argparse
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 
-from test_isolation import active_scope
+ROOT = Path(__file__).absolute().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from test_isolation import IsolationError, local_regular, require_isolated_root
+from test_copy_runtime import child_env, enter_copy
+
+
+def fixture_paths(root, td):
+    td = Path(td)
+    if not td.is_relative_to(root / '.tmp') or td.name != 'l1.json':
+        raise IsolationError('regression child needs a copy-local L1 fixture')
+    tmp, log = td.with_suffix('.json.tmp'), td.with_suffix('.changes.log')
+    local_regular(root, td)
+    local_regular(root, tmp, missing=True)
+    local_regular(root, log, missing=True)
+    return td, tmp, log
 
 
 def attendance(td):
-    active_scope()
+    root = require_isolated_root()
+    paths = fixture_paths(root, td)
+    td = paths[0]
+    enter_copy(root)
     import state
+    state.L1_FILE, state.L1_TMP, state.L1_LOG = paths
     state.now = lambda: 1798734600
     import handlers_impl.index as i
     from handlers_impl import common
@@ -28,8 +51,12 @@ def attendance(td):
 
 
 def monthcard(td):
-    active_scope()
+    root = require_isolated_root()
+    paths = fixture_paths(root, td)
+    td = paths[0]
+    enter_copy(root)
     import state
+    state.L1_FILE, state.L1_TMP, state.L1_LOG = paths
     import handlers as h
     from handlers_impl import common
     common.L1_FILE = str(td)
@@ -56,3 +83,25 @@ def monthcard(td):
         'r4': r4,
         'r5': r5,
     }, ensure_ascii=False))
+
+
+def main():
+    root = require_isolated_root()
+    if sys.argv[1:] == ['--isolation-probe']:
+        # Report the inherited cwd, before enter_copy() could fix it.
+        result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=root,
+                                env=child_env(root), capture_output=True, shell=False, timeout=15)
+        print(json.dumps({'cwd': os.getcwd(), 'gf_lua53_lib': 'GF_LUA53_LIB' in os.environ,
+                          'git_keys': sorted(k for k in os.environ if k.startswith('GIT_')),
+                          'git_ceiling': os.environ.get('GIT_CEILING_DIRECTORIES'),
+                          'git_discovered': result.returncode == 0}))
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('attendance', 'monthcard'))
+    parser.add_argument('fixture', type=Path)
+    args = parser.parse_args()
+    {'attendance': attendance, 'monthcard': monthcard}[args.mode](args.fixture)
+
+
+if __name__ == '__main__':
+    main()
