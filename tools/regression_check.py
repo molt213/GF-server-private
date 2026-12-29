@@ -5923,6 +5923,7 @@ def _resource_download_policy(source_path):
     answers = {'origin.test': [public], 'assets.test': [second], 'v6.test': [ip6],
                'private.test': ['10.0.0.1'], 'mixed.test': [public, '192.168.1.1'],
                'fake.test': ['198.18.3.226', public], 'reserved.test': ['2001:db8::1'],
+               'fake_private.test': ['198.18.3.226', '10.0.0.1'],
                'empty.test': [], 'localhost': ['127.0.0.1'], 'local.test': ['::1']}
     proxy = 'http://127.0.0.1:12001'
 
@@ -5988,7 +5989,7 @@ def _resource_download_policy(source_path):
           patch.object(ssl.SSLContext, 'wrap_socket', wrap),
           patch.object(fetch.urllib.request, 'getproxies', side_effect=AssertionError('ambient proxy'))):
         blocked = ('localhost', 'LOCALHOST.', '127.0.0.1', '[::1]', 'private.test',
-                   'local.test', 'mixed.test', 'fake.test', 'reserved.test',
+                   'local.test', 'mixed.test', '198.18.3.226', 'reserved.test',
                    'empty.test', 'unresolved.test')
         for channel in (proxy, None):
             for host in blocked:
@@ -6036,7 +6037,7 @@ def _resource_download_policy(source_path):
         eq(replies, [])
 
         for channel in (proxy, None):
-            for dest in ('http://private.test/hop', 'http://fake.test/hop',
+            for dest in ('http://private.test/hop', 'http://198.18.3.226/hop',
                          'http://empty.test/hop', 'http://localhost./hop', 'ftp://origin.test/hop'):
                 peers.clear()
                 wire.clear()
@@ -6057,6 +6058,35 @@ def _resource_download_policy(source_path):
         get('https://v6.test/download', proxy)
         eq(wire[0].startswith(b'CONNECT [2606:4700:4700::1111]:443 '), True)
         eq(tls[-1], 'v6.test')
+        peers.clear()
+        wire.clear()
+        tls.clear()
+        lookups.clear()
+        replies.extend((ok,))
+        get('https://fake.test/download')
+        eq(lookups, ['fake.test'], 'fake-ip 域名只解析一次')
+        eq(peers.pop(), ('198.18.3.226', 443), 'fake-ip 域名只连 fake-ip 地址')
+        eq(tls.pop(), 'fake.test', 'fake-ip 不改 TLS SNI')
+        eq(b'Host: fake.test\r\n' in wire.pop(), True)
+        peers.clear()
+        wire.clear()
+        tls.clear()
+        lookups.clear()
+        replies.extend((ok,))
+        get('https://fake_private.test/download')
+        eq(peers.pop(), ('198.18.3.226', 443), '同次解析混入私有地址也只连 fake-ip')
+        eq(tls.pop(), 'fake_private.test', 'fake-ip 混合解析保留 TLS SNI')
+        eq(b'Host: fake_private.test\r\n' in wire.pop(), True)
+        peers.clear()
+        wire.clear()
+        tls.clear()
+        lookups.clear()
+        replies.extend((tunnel, ok))
+        get('http://fake_private.test/download', proxy)
+        eq(peers, [('127.0.0.1', 12001)], 'fake-ip 经代理只连代理')
+        eq(wire[0], b'CONNECT 198.18.3.226:80 HTTP/1.1\r\nHost: 198.18.3.226:80\r\n\r\n',
+           'fake-ip 代理 CONNECT 固定 fake 地址')
+        eq(b'Host: fake_private.test\r\n' in wire[1], True)
         peers.clear()
         reject('http://localhost/x', proxy=proxy, allow_local=True)
         eq(peers, [], '控制例外只允许设备直连')

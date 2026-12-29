@@ -1,6 +1,11 @@
 # v0.2.2 发布说明
 
-说明初稿：2026-12-21；最后更新：2026-12-29。v0.2.2 尚未公开发布，实际发布日期以发布页为准。版本：`0.2.2` / `versionCode 4`。产物：服务端 APK `app-debug.apk`。
+说明初稿：2026-12-21；最后更新：2026-12-30（热修：恢复 fake-ip 兼容）。版本：`0.2.2` / `versionCode 4`。产物：服务端 APK `app-debug.apk`。
+
+## 热修（2026-12-30）
+
+- 修复 v0.2.2 合并时删除 v0.2.1 fake-ip 兼容导致的回归：手机 VPN（Clash / mihomo 等 TUN fake-ip 模式）下 `github.com` 解析到 `198.18.0.0/15` 时，更新检查报「拒绝环回/私有/保留地址」。现恢复为仅对域名解析到 fake-ip 池（`198.18.0.0/15`、`fdfe:dcba:9876::/48`）放行且只连接 fake-ip 地址；IP 字面量与真实私有/环回/保留地址仍一律拒绝。
+- 同 versionCode 4 / versionName 0.2.2 重建并替换 v0.2.2 Release 资产，签名证书不变（`fe353c51…`）；旧版 0.2.2（`57981870…`）请重新下载覆盖安装。
 
 ## 本版内容
 
@@ -84,7 +89,7 @@
 - 发布门禁新增递归私钥块扫描：扫描整个 APK 顶层条目与所有内嵌 zip 容器（含 `server.zip`、`server-code.zip`、`app.imy` 及其嵌套 zip），仅允许服务端运行所需的 `server.zip!certs/server.key` 与 `server-code.zip!certs/server.key`；其它任何路径出现 PEM 私钥标记即判失败。
 - 内置更新验收（`tools/verify_self_update.py`）新增两项检查：首次启动免费声明（精确文案、`AlertDialog`、SharedPreferences 只弹一次）与「项目主页」按钮（`Intent.ACTION_VIEW` 打开 GitHub 地址）；并检查 `LICENSE` 为非商业许可、README 明确非商业授权范围，以及四份说明文件不含禁用词。文档约定使用「本地移植」，但门禁不检查该词是否出现。
 - 版本号升至 0.2.2 / versionCode 4，内置更新门禁与 `latest.json` 版本期望同步。
-- **候选 APK（2026-12-29）**：`app-debug.apk` 374,626,787 B，SHA-256 `57981870a1adf9b3fc45ec47f2d024f45f0b60474e738da9b99e9dca8bcae858`，签名证书 SHA-256 `fe353c5114c660e109791bb7bac4a8091cdc65e59a0a03ec298875e9e8a86dcb`。`tools/build_clean_apk.py --candidate-v022` 构建成功；`tools/verify_resource_manifest.py --candidate-v022` 为 75 PASS / 0 FAIL；`CODE_EXTRA` 24 项，`server-code.zip` 含 31 个 Python 源，`server.zip` 含 `.builtin-seeds/new.seed.zip`（187659B）与 `legacy.seed.zip`（2052599B）；旧包 `.tmp/relfix/app-debug.apk` 未覆盖。
+- **候选 APK（2026-12-30 热修，替换 2026-12-29 构建）**：`app-debug.apk` 374,626,787 B，SHA-256 `edb33f34a2cbe774fae3a47a35147a917ec5ff1e278efeff8c7dcda5c1b5a242`（原构建摘要 `57981870…` 已作废），签名证书 SHA-256 `fe353c5114c660e109791bb7bac4a8091cdc65e59a0a03ec298875e9e8a86dcb`。`tools/build_clean_apk.py --candidate-v022` 构建成功；`tools/verify_resource_manifest.py --candidate-v022` 为 75 PASS / 0 FAIL；`tools/verify_self_update.py` 为 25 PASS / 0 FAIL；`CODE_EXTRA` 24 项，`server-code.zip` 含 31 个 Python 源，`server.zip` 含 `.builtin-seeds/new.seed.zip`（187659B）与 `legacy.seed.zip`（2052599B），无其他存档；旧包 `.tmp/relfix/app-debug.apk` 未覆盖。
 - 音频尾缀修复记录为 `ResConfigLocal.resVison` **190320 → 190321**，包长 1278696 → 1278693 字节。历史重打包记录称 **190319 → 190320** 只改 `CommonAudioController`、保留 986 条音频元数据及尾部，缺 190319 逐项快照，不能在本轮复验。190307 与当前候选的累计差异不能证明 190318 → 190319。**190321 → 190322** 及包长 1282832 字节也只作历史记录。
 
 - **回归执行范围**：原登记 300 项中仅执行逐项确认安全的 150 项，150/150 通过；其余 150 项未执行（119 held + 31 dropped），不称 300 项全套通过。

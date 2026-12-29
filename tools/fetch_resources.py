@@ -43,9 +43,16 @@ tarfile.extract（该接口在旧版本有路径穿越问题）。
   * SHA256SUMS.txt 来自远端、属于不可信输入，其中的文件名只允许纯文件名；
     归档成员同样只允许落在目标目录内部。
 
+两条例外（v0.2.3 恢复 v0.2.1 的 fake-ip 兼容，不削弱防 SSRF 的意图）：
+  * host 直接写 IP 字面量时照原规则判定——手写 fake-ip / 内网地址没有借口；
+  * host 是域名、解析结果落在**代理软件 TUN 模式的 fake-ip 池**时放行，
+    但只连接其中的 fake-ip 地址：代理接管 DNS 后本地看不到真实地址，真连接
+    由 VPN 层按域名/TLS SNI 还原；该段在本机没有真实主机，未装代理时不可路由，
+    不构成 SSRF 通路（github.com -> 198.18.x.x 是典型 fake-ip 误杀）。
+
 直连和 HTTP 代理均使用已校验的数字地址（代理用 CONNECT），不把域名交给
-代理重新解析；TLS/SNI 和 HTTP Host 仍使用源主机名。包括 fake-ip 在内的
-非公网解析结果一律拒绝。--allow-local 只允许受控首跳直连本机回环。
+代理重新解析；TLS/SNI 和 HTTP Host 仍使用源主机名。--allow-local 只允许
+受控首跳直连本机回环。
 
 用法：
     python -I tools/fetch_resources.py \\
@@ -130,6 +137,14 @@ _EXTRA_DENY_SUFFIX = (".py", ".pyc", ".pyo", ".so", ".dex", ".jar", ".apk",
 # 显式列出不该访问的地址段，避免 Android Python 3.11 与宿主版本
 # 对特殊用途地址的属性语义不同。IPv6 还须在公网单播地址块内。
 PUBLIC_IPV6 = ipaddress.ip_network("2000::/3")
+# 代理软件 TUN 模式下的 fake-ip 池：域名被回一个假地址，真实连接由 VPN 层
+# 按域名/TLS SNI 还原。Clash / mihomo 默认 198.18.0.1/16 + fdfe:dcba:9876::/126，
+# Surge 用 198.18.0.0/15，这里取并集。这段地址在本机没有真实主机（没装代理时
+# 不可路由），所以只在域名解析时放行不构成 SSRF 通路；字面量 IP 照旧拒绝。
+FAKE_IP_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("fdfe:dcba:9876::/48"),
+)
 BLOCKED_NETS = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -157,6 +172,11 @@ def is_public(ip):
     """能不能当公网目标；不接受特殊用途地址或 IPv6 转换前缀。"""
     return ((ip.version == 4 or ip in PUBLIC_IPV6)
             and not any(ip in net for net in BLOCKED_NETS))
+
+
+def is_fake_ip(ip):
+    """是不是代理软件 TUN 模式的 fake-ip 应答地址。"""
+    return any(ip in net for net in FAKE_IP_NETS)
 
 # 网络被掐断时 SSL read 不一定报错（表现为永久阻塞），所以每卷都带断点续传，
 # 单卷最多重试 RETRIES 轮；READ_TIMEOUT 是单次 socket 读的静默上限。
@@ -355,8 +375,18 @@ def _resolve_target(url, allow_local=False):
         ips = tuple(dict.fromkeys(_as_ip(info[4][0]) for info in infos))
         if not ips or None in ips:
             raise ValueError("源主机无法解析到可验证地址")
+        fake = tuple(ip for ip in ips if is_fake_ip(ip))
+        if fake:
+            # 出现 fake-ip 说明本地 DNS 被代理 TUN 接管；同一次解析里的其余
+            # 地址不可信也不该被连接，只连 fake-ip 池（由 VPN 层还原域名）。
+            return host, port, fake
     for ip in ips:
         if not is_public(ip):
+            if literal is not None and is_fake_ip(ip):
+                raise ValueError("拒绝环回/私有/保留地址：%s -> %s。"
+                                 "fake-ip 段不能直接当服务器地址用，"
+                                 "请把地址写成域名（如 https://github.com/...）。"
+                                 % (host, ip))
             raise ValueError("拒绝环回/私有/保留地址：%s -> %s。"
                              "若使用 fake-ip，请配置该域名采用真实 DNS 解析。" % (host, ip))
     return host, port, ips

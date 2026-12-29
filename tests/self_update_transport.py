@@ -49,6 +49,7 @@ class _OfflineNetwork:
             'origin.test': (ORIGIN_IP,), 'assets.test': (ASSET_IP,),
             'printer.local': ('192.168.1.9',), 'mixed.test': (ORIGIN_IP, '10.0.0.1'),
             'reserved.test': ('192.0.2.1',), 'fake.test': ('198.18.3.226',),
+            'fake_mixed.test': ('198.18.3.226', '10.0.0.1'),
             'empty.test': (),
         }
         if host not in answers:
@@ -214,7 +215,7 @@ def check_rejected_hops(mod):
         ('https://printer.local/x', '环回/私有/保留'),
         ('https://mixed.test/x', '环回/私有/保留'),
         ('https://reserved.test/x', '环回/私有/保留'),
-        ('https://fake.test/x', '环回/私有/保留'),
+        ('https://198.18.3.226/x', '环回/私有/保留'),
         ('https://unresolved.test/x', '无法解析'),
         ('https://empty.test/x', '无法解析'),
     )
@@ -241,6 +242,26 @@ def check_rejected_hops(mod):
                     net.verify([(ORIGIN_IP, port)] * 2, [b'/update origin.test ', b'/via origin.test '],
                                tls, proxy)
                     ambient.assert_not_called()
+
+    # fake-ip TUN: a domain resolving into the proxy's fake-ip pool is allowed,
+    # connects only to fake-ip addresses, and keeps the original Host/TLS name.
+    for proxy in (None, PROXY):
+        for host in ('fake.test', 'fake_mixed.test'):
+            with _offline(ambient=False, no_proxy='never.test') as (net, ambient):
+                net.reply(_response(b'ok'), proxy=proxy)
+                with mod.open_public_url(f'https://{host}/x', proxy) as resp:
+                    _eq(resp.read(), b'ok', 'fake-ip domain accepted')
+                net.verify([('198.18.3.226', 443)], [f'/x {host} '.encode()],
+                           [host], proxy)
+                ambient.assert_not_called()
+    with _offline(ambient=False, no_proxy='never.test') as (net, ambient):
+        net.reply(_redirect('https://fake.test/final'), _response(b'ok'))
+        with mod.open_public_url(ORIGIN) as resp:
+            _eq(resp.read(), b'ok', 'redirect to fake-ip domain accepted')
+        net.verify([(ORIGIN_IP, 443), ('198.18.3.226', 443)],
+                   [b'/update origin.test ', b'/final fake.test '],
+                   ['origin.test', 'fake.test'])
+        ambient.assert_not_called()
 
     # If the proxy refuses numeric CONNECT, do not try an origin hostname or switch to direct.
     with _offline(no_proxy='never.test') as (net, ambient):
