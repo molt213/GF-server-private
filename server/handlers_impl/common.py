@@ -272,6 +272,38 @@ def _career_mail_open(mail, now):
             <= _career_int(mail.get("end_time", 2147483647), -1))
 
 
+def _mail_time_open(mail, now=None):
+    """邮件有效期：缺失/空时间字段视为不限；存在边界时 start <= now <= end。
+
+    旧档/旧测试合成的邮件没有 start_time/end_time，必须按旧契约继续可展示、
+    可领取；只有实际写出边界时才按边界过滤（展示/单领/全领共用）。
+    """
+    if not isinstance(mail, dict):
+        return False
+    if now is None:
+        now = state.now()
+    for key in ("start_time", "end_time"):
+        raw = mail.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if not raw:
+                continue
+        if isinstance(raw, bool):
+            return False
+        try:
+            bound = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if key == "start_time":
+            if now < bound:
+                return False
+        elif now > bound:
+            return False
+    return True
+
+
 def _seven_uint(value, low=0, high=2147483647):
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
         value = int(value)
@@ -409,8 +441,11 @@ def _client_mails(mails, d=None):
     """主线、七日补给和生涯都按邮件存在性判可领。已领原件只留在存档。"""
     result, seen = [], set()
     seven = None
+    now = state.now()
     for m in mails:
         if not isinstance(m, dict):
+            continue
+        if not _mail_time_open(m, now):
             continue
         kind = str(m.get("type"))
         if str(m.get("if_received")) == "1" and (
@@ -421,7 +456,6 @@ def _client_mails(mails, d=None):
                 d = state.load()
             book = d.get("_career_quests", {})
             key = str(m.get("sub_id"))
-            now = state.now()
             if (key in book.get("paid", {}) or key not in book.get("done", {})
                     or book.get("mail_id", {}).get(key) != _mi_int(m, "id")
                     or ("21", key) in seen or not _career_mail_open(m, now)):
@@ -431,7 +465,6 @@ def _client_mails(mails, d=None):
             if d is None:
                 d = state.load()
             if seven is None:
-                now = state.now()
                 period = _seven_period(d, now)
                 book = _seven_receipts(d)
                 rows = [(row, day) for row in mails if (day := _seven_day(row, period, now))]

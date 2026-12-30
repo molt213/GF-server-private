@@ -12,10 +12,12 @@ MISSION_LEDGER_PATH = "content/player/mission_reward_ledger.json"
 BATTLE_STATE_PATH = "data/battle_state.json"
 CAREER_LEDGER_PATH = "data/career_claim_ledger.json"
 DAILY_QUEST_PATH = "data/daily_quest_state.json"
+QUEST_LEDGER_PATH = "data/quest_claim_ledger.json"
 FRIEND_STATE_PATH = "data/friend_state.json"
 FRIENDS_PATH = "data/friends.json"
 
-# 唯一契约：手机端只认这 8 条数据路径（required 表示缺失即打包失败）。
+# 唯一契约：手机端、管理台导出、PC savepack 都只认这 9 条数据路径
+# （required 表示缺失即打包失败）。
 PACK_FILES = {
     L1_PATH: "required",
     MAIL_PATH: "optional",
@@ -23,6 +25,7 @@ PACK_FILES = {
     BATTLE_STATE_PATH: "optional",
     CAREER_LEDGER_PATH: "optional",
     DAILY_QUEST_PATH: "optional",
+    QUEST_LEDGER_PATH: "optional",
     FRIEND_STATE_PATH: "optional",
     FRIENDS_PATH: "optional",
 }

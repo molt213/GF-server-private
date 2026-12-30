@@ -73,7 +73,7 @@ def _prepare_out(out: Path) -> Path:
 
 
 def _raw_size(source: Path) -> int:
-    """8 条契约文件未压缩的总字节数。"""
+    """9 条契约文件未压缩的总字节数。"""
     total = 0
     for rel in PACK_FILES:
         p = source / rel

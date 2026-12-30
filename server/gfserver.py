@@ -222,7 +222,9 @@ def stop_after_account_drain(ticket):
 
 @contextmanager
 def _local_account_swap():
-    owner = {}  # 管理端本地所有者没有 Android 票据，不能被 Android 取消或确认。
+    # 管理端本地所有者没有 Android 票据，不能被 Android 取消或确认；
+    # thread 仅用于识别「本线程已持有排空」（导出快照嵌套调用判定）。
+    owner = {"thread": threading.get_ident()}
     if not _begin_account_drain(owner, _LOCAL_DRAIN_TIMEOUT):
         raise AccountDrainBusy("已有存档切换或写入排空超时，请稍后重试")
     recoverable = True
@@ -937,22 +939,126 @@ def _admin_restore_save(stamp):
             "backup_stamp": res["backup_stamp"]}
 
 
+def _local_drain_owned_by_current_thread():
+    with _ACCOUNT_COND:
+        owner = _ACCOUNT_DRAIN
+    return isinstance(owner, dict) and owner.get("thread") == threading.get_ident()
+
+
+@contextmanager
+def _admin_save_snapshot_guard():
+    """导出/capture 快照保护：写入排空 + state._lock；已持有时不嵌套排空。
+
+    _begin_account_drain 不可重入：_admin_apply_slot_exclusive 的自动备份
+    已在 _local_account_swap()+state._lock 内，此时只补（可重入的）
+    state._lock。HTTP 导出/存档槽在 serve_admin 已排除 _account_write 包裹，
+    因此未持有时会真正排空在途写作者后再读快照。
+    """
+    if _local_drain_owned_by_current_thread():
+        with state._lock:
+            yield
+        return
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        # 调用方已登记为写作者（无法等待自身预占）；至少与 state.mutate 互斥。
+        with state._lock:
+            yield
+        return
+    owner = {"thread": threading.get_ident()}
+    if not _begin_account_drain(owner, _LOCAL_DRAIN_TIMEOUT):
+        raise AccountDrainBusy("已有存档切换或写入排空超时，请稍后重试")
+    try:
+        with state._lock:
+            yield
+    finally:
+        with _ACCOUNT_COND:
+            _release_account_drain(owner)
+
+
+def _admin_snapshot_save_files():
+    """在快照保护内把全部存在的契约文件字节读进内存。"""
+    files = {}
+    for rel in _ADMIN_SAVE_FILES:
+        # rel 来自 _ADMIN_SAVE_FILES 固定白名单（无目录上跳成分、无盘符）；
+        # 单参 join 在 Windows 下生成混合分隔符路径，打开读取均可用。
+        full = os.path.join(BASE, rel)
+        try:
+            with open(full, "rb") as fh:
+                files[rel] = fh.read()
+        except OSError:
+            continue
+    return files
+
+
+def _admin_snapshot_uid(files):
+    """从快照里的 l1 字节解析 uid（与 zip 内 L1 同代，不二次读盘）。"""
+    raw = files.get("content/player/l1.json")
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    info = data.get("user_info") if isinstance(data, dict) else None
+    if not isinstance(info, dict):
+        return None
+    return info.get("id")
+
+
+def _admin_export_meta(name, files, uid):
+    """生成与 tools/savepack 契约兼容的 meta.json（format gfsave-1）。"""
+    meta_files = {}
+    total_bytes = 0
+    for rel in _ADMIN_SAVE_FILES:
+        if rel not in files:
+            continue
+        data = files[rel]
+        count = None
+        try:
+            obj = json.loads(data.decode("utf-8"))
+            if isinstance(obj, (list, dict)):
+                count = len(obj)
+        except (UnicodeDecodeError, ValueError):
+            count = None
+        meta_files[rel] = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+            "count": count,
+            "origin": "copy",
+        }
+        total_bytes += len(data)
+    meta_uid = uid if isinstance(uid, str) else ("" if uid is None else str(uid))
+    return {
+        "format": "gfsave-1",
+        "source": "local",
+        "uid": meta_uid,
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created_local": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
+        "pack_name": name,
+        "friends_included": "data/friends.json" in files,
+        "files": meta_files,
+        "file_count": len(meta_files),
+        "total_bytes": total_bytes,
+    }
+
+
 def _admin_export_zip():
-    buf = io.BytesIO()
-    included = []
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for rel in _ADMIN_SAVE_FILES:
-            # rel 来自 _ADMIN_SAVE_FILES 固定白名单（无目录上跳成分、无盘符）；
-            # 单参 join 在 Windows 下生成混合分隔符路径，isfile/写入均可用。
-            full = os.path.join(BASE, rel)
-            if not os.path.isfile(full):
-                continue
-            zf.write(full, rel)
-            included.append(rel)
-    uid = _admin_save_current().get("uid")
-    uid = re.sub(r"[^0-9A-Za-z_-]", "", str(uid)) if uid is not None else ""
-    name = "save-%s-%s.gfsave.zip" % (uid or "unknown",
+    # 先在写入排空 + state._lock 下把契约文件与 uid 整体读入内存（一致快照），
+    # 释放锁后再压缩；避免 zip 逐文件读盘时与领奖等跨文件写交错出半套状态。
+    with _admin_save_snapshot_guard():
+        files = _admin_snapshot_save_files()
+        raw_uid = _admin_snapshot_uid(files)
+    included = [rel for rel in _ADMIN_SAVE_FILES if rel in files]
+    safe_uid = (re.sub(r"[^0-9A-Za-z_-]", "", str(raw_uid))
+                if raw_uid is not None else "")
+    name = "save-%s-%s.gfsave.zip" % (safe_uid or "unknown",
                                       time.strftime("%Y%m%d"))
+    meta = _admin_export_meta(name, files, raw_uid)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel in included:
+            zf.writestr(rel, files[rel])
+        zf.writestr("meta.json", json.dumps(
+            meta, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"))
     return name, buf.getvalue(), included
 
 
@@ -2631,6 +2737,10 @@ class Handler(BaseHTTPRequestHandler):
                                           "error": "admin 只允许本机回环访问"})
         account_swap = method == "POST" and path in (
             "/admin/api/save/restore", "/admin/api/slots/apply")
+        # 导出/存档槽在 _admin_export_zip 内自己进入写入排空；不能先登记
+        # _account_write 预占——_begin_account_drain 不会等待本线程自己的预占。
+        account_snapshot = method == "POST" and path in (
+            "/admin/api/save/export", "/admin/api/slots/capture")
         # launcher.runpy 注入本进程的票据桥；原生 Android Python 也禁用原地换档。
         if account_swap and (callable(globals().get("_register_live_runtime"))
                              or sys.platform == "android" or hasattr(sys, "getandroidapilevel")):
@@ -2664,7 +2774,8 @@ class Handler(BaseHTTPRequestHandler):
             req = None
         try:
             # restore/apply are exclusive controls, never counted against their own drain.
-            if method == "POST" and not account_swap:
+            # export/capture enter their own write drain inside _admin_export_zip.
+            if method == "POST" and not (account_swap or account_snapshot):
                 with _account_write():
                     return self._serve_admin_action(method, path, body, req)
             return self._serve_admin_action(method, path, body, req)
@@ -3013,6 +3124,8 @@ class Handler(BaseHTTPRequestHandler):
                                               "error": "method not allowed"})
             try:
                 name, payload, included = _admin_export_zip()
+            except AccountDrainBusy:
+                raise
             except Exception:
                 logline("!! admin save export error\n" + traceback.format_exc())
                 return self._admin_json(500, {"ok": False, "error": "内部错误"})
@@ -3042,6 +3155,8 @@ class Handler(BaseHTTPRequestHandler):
                 name = req.get("name")
                 with _ADMIN_LOCK:
                     res = _admin_capture_slot(name)
+            except AccountDrainBusy:
+                raise
             except AdminError as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:

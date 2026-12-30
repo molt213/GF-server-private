@@ -23070,6 +23070,804 @@ CHECKS.extend([
 ])
 
 
+# ------------------------------------------------------------------ v0.2.2 复核回归
+
+def t_v022_quest_claim_atomic():
+    """quest-claim-atomic：主档写失败不得把任务记为已领（奖励不能丢且可补领）。
+
+    模拟 state.save 失败（账本已写、L1 未落盘）：恢复后重试必须真正发奖且只
+    到账一次；同一任务连领 10 次、双请求并发也只到账一次。
+    """
+    import state as state_mod
+    claimed = {"daily": {}, "weekly": {}}
+    daily_rec = {"day": _QUEST_DAY_END, "list": [20], "counts": [0],
+                 "refreshed": []}
+    data = {
+        "user_info": {"id": "2184747"},
+        "item_with_user_info": [
+            {"id": "1", "item_id": "10605", "number": "0"},
+            {"id": "2", "item_id": "10606", "number": "0"}],
+        "quest_progress": {
+            "day": _QUEST_DAY_END, "week": _QUEST_WEEK_END,
+            "daily": {"heart_collect": 5}, "weekly": {}},
+    }
+
+    def run_failure_then_retry(fake, qmod):
+        def fail_save(d, note=""):
+            raise OSError("simulated main save failure")
+        with patch.object(state_mod, "save", side_effect=fail_save):
+            try:
+                failed = handlers.index_accomplish_daily_quest(
+                    "2184747", {"daily_quest_id": 20})
+            except OSError:
+                pass
+            else:
+                if failed.get("accomplish_quest_list"):
+                    raise AssertionError(
+                        "主档写入失败却向客户端报告实领：%r" % (failed,))
+        before = state_mod.load()
+        eq(handlers._item_num(before, 10605), 0,
+           "主档写失败后不应已有奖励到账")
+        resp = handlers.index_accomplish_daily_quest(
+            "2184747", {"daily_quest_id": 20})
+        saved = state_mod.load()
+        eq(handlers._item_num(saved, 10605), 5,
+           "主档恢复重试应补发 10605-5（每日 20）")
+        eq(handlers._item_num(saved, 10606), 5,
+           "主档恢复重试应补发 10606-5（每日 20）")
+        eq(resp.get("accomplish_quest_list"), [20],
+           "重试响应应把 20 记为本次实领")
+        eq(resp.get("weekly_accumulation"), 5,
+           "重试后周活跃应为 5（只加一次）")
+        for _ in range(9):
+            again = handlers.index_accomplish_daily_quest(
+                "2184747", {"daily_quest_id": 20})
+            eq(again.get("accomplish_quest_list"), [],
+               "同一任务重复领取不应再记实领")
+        final = state_mod.load()
+        eq(handlers._item_num(final, 10605), 5,
+           "同一任务连领 10 次只应到账一次（10605）")
+        eq(handlers._item_num(final, 10606), 5,
+           "同一任务连领 10 次只应到账一次（10606）")
+
+    _with_quest_claim_env(data, claimed, daily_rec, run_failure_then_retry)
+
+    def run_concurrent(fake, qmod):
+        def claim(_):
+            return handlers.index_accomplish_daily_quest(
+                "2184747", {"daily_quest_id": 20})
+        with ThreadPoolExecutor(2) as pool:
+            replies = list(pool.map(claim, range(2)))
+        saved = state_mod.load()
+        eq(handlers._item_num(saved, 10605), 5,
+           "双请求并发领同一任务只应到账一次（10605）")
+        eq(handlers._item_num(saved, 10606), 5,
+           "双请求并发领同一任务只应到账一次（10606）")
+        won = [r.get("accomplish_quest_list") for r in replies
+               if r.get("accomplish_quest_list")]
+        eq(won, [[20]], "并发两请求中应恰有一条报告实领 20")
+
+    _with_quest_claim_env(data, claimed, daily_rec, run_concurrent)
+
+
+def t_v022_gamesetting_null():
+    """gamesetting-null：user_game_setting 缺失/null/坏类型时首存不得 TypeError。
+
+    Index/gameSetting 必须把 user_game_setting 归一为 dict，settings 仍为
+    JSON 字符串，响应仍是明文 []，合法旧值保留，新号首存/旧档覆盖/重登正常。
+    """
+    cases = (("null", None), ("missing", ...), ("str", "broken"),
+             ("list", [1]), ("int", 7))
+    for label, initial in cases:
+        data = {"user_info": {"id": "42", "user_id": "42"}}
+        if initial is not ...:
+            data["user_game_setting"] = initial
+        with _isolated_player(data) as state:
+            reply = handlers.dispatch("Index/gameSetting", "42",
+                                      {"settings": {"bgm": 1, "voice": 0}})
+            eq(reply, [], "Index/gameSetting 响应应保持明文 []（%s）" % label)
+            saved = state.load()
+            ug = saved.get("user_game_setting")
+            if not isinstance(ug, dict):
+                raise AssertionError(
+                    "user_game_setting=%r 首次保存后应归一为 dict（%s）"
+                    % (ug, label))
+            raw = ug.get("settings")
+            if not isinstance(raw, str):
+                raise AssertionError(
+                    "settings 应以 JSON 字符串保存，实际 %r（%s）" % (raw, label))
+            eq(json.loads(raw), {"bgm": 1, "voice": 0},
+               "settings JSON 内容（%s）" % label)
+            eq(str(ug.get("uid")), "42", "uid 应取当前 user_info.user_id（%s）" % label)
+
+    data = {"user_info": {"id": "42", "user_id": "42"},
+            "user_game_setting": {"uid": "41", "settings": '{"old":true}',
+                                  "extra": "keep"}}
+    with _isolated_player(data) as state:
+        eq(handlers.dispatch("Index/gameSetting", "42",
+                             {"settings": {"new": 2}}), [],
+           "旧档覆盖响应仍应为 []")
+        saved = state.load()
+        ug = saved.get("user_game_setting")
+        if not isinstance(ug, dict):
+            raise AssertionError("合法旧 user_game_setting 被破坏：%r" % (ug,))
+        eq(ug.get("extra"), "keep", "合法旧 dict 的其它键应保留")
+        eq(str(ug.get("uid")), "42", "合法旧值 uid 更新为当前 user_info.user_id")
+        eq(json.loads(ug.get("settings")), {"new": 2},
+           "旧 settings 应被覆盖为新 JSON 串")
+        from handlers_impl import common
+        common._cache.pop("l1", None)
+        eq(handlers.dispatch("Index/gameSetting", "42",
+                             {"settings": {"new": 3}}), [],
+           "重登后再存仍应返回 []")
+        eq(json.loads(state.load()["user_game_setting"]["settings"]),
+           {"new": 3}, "重登后再次保存应生效")
+        eq(_gateway_request(state, "Index/gameSetting",
+                            {"settings": {"new": 4}}, ack=True), None,
+           "Index/gameSetting 网关仍应走明文 [] ack")
+
+
+def t_v022_expired_mail_display_and_single():
+    """expired-mail：过期普通/全服邮件不展示、单领拒绝且不改收据/余额。
+
+    兼容旧契约：缺 start_time/end_time 的旧邮件仍展示并可领；边界
+    start_time <= now <= end_time 视为有效；未到 start_time 不展示。
+    """
+    import state as state_mod
+    from handlers_impl import battle_settle as bs, common
+    now = 1797782401   # 2026-12-21 00:00:01 北京时间（种子全服信 00:00 已过期）
+    mails = [
+        {"id": "9001", "type": "6", "user_id": "0",
+         "start_time": 1797473876, "end_time": 1797782400,
+         "mp": "1000", "ammo": "1000", "mre": "1000", "part": "1000",
+         "if_received": "0", "if_read": "0"},
+        {"id": "9002", "type": "6", "user_id": "0",
+         "start_time": 1797473876, "end_time": now,
+         "mp": "10", "if_received": "0", "if_read": "0"},
+        {"id": "9003", "type": "6", "user_id": "0",
+         "start_time": now + 10, "end_time": now + 100,
+         "mp": "20", "if_received": "0", "if_read": "0"},
+        {"id": "9004", "type": "1", "if_received": "0", "if_read": "0",
+         "item_ids": "45-2"},
+        {"id": "9005", "type": "6", "user_id": "0",
+         "start_time": now, "end_time": now,
+         "mp": "1", "if_received": "0", "if_read": "0"},
+    ]
+    def fresh():
+        return {
+            "user_info": {"id": "42", "mp": "0", "ammo": "0",
+                          "mre": "0", "part": "0"},
+            "explore_info": {"mp": "0", "ammo": "0", "mre": "0", "part": "0"},
+            "item_with_user_info": [],
+        }
+
+    with (_isolated_player(fresh(), mails) as state,
+          patch.object(state_mod, "now", return_value=now),
+          patch.object(bs, "_settle_mail_path")):
+        listed = handlers.dispatch("Index/getMailList", "42", {})
+        ids = [str(m.get("id")) for m in listed if isinstance(m, dict)]
+        if "9001" in ids:
+            raise AssertionError("过期全服邮件 9001 仍被 getMailList 下发：%r" % (ids,))
+        if "9003" in ids:
+            raise AssertionError(
+                "未到 start_time 的邮件 9003 仍被 getMailList 下发：%r" % (ids,))
+        for want in ("9002", "9004", "9005"):
+            if want not in ids:
+                raise AssertionError(
+                    "有效/兼容邮件 %s 不应被过滤，实际 %r" % (want, ids))
+
+    with (_isolated_player(fresh(), mails) as state,
+          patch.object(state_mod, "now", return_value=now)):
+        handlers.dispatch("Index/getResourceInMail", "42",
+                          {"mail_with_user_id": "9001"})
+        saved = state.load()
+        eq(saved["user_info"].get("mp"), "0", "领取过期邮件不得增加 mp")
+        eq(saved["user_info"].get("ammo"), "0", "领取过期邮件不得增加 ammo")
+        common._cache.pop("mails", None)
+        rows = {str(m.get("id")): m for m in common.mails_content()}
+        eq(str(rows["9001"].get("if_received")), "0",
+           "过期邮件领取失败不得置 if_received=1")
+
+    with (_isolated_player(fresh(), mails) as state,
+          patch.object(state_mod, "now", return_value=now)):
+        handlers.dispatch("Index/getResourceInMail", "42",
+                          {"mail_with_user_id": "9004"})
+        eq(handlers._item_num(state.load(), 45), 2,
+           "无时间字段旧邮件仍应可领")
+
+
+def t_v022_expired_mail_mainline():
+    """expired-mail：type 10 local_main 主线邮件展示/领取共用有效期判断。
+
+    过期主线邮件不展示、单领拒绝且不增加资源；无时间字段的主线旧邮件仍可领
+    且重复领取幂等（兼容 t_main_mail_claim_once 的旧契约）。
+    """
+    import state as state_mod
+    from handlers_impl import battle_settle as bs, common
+    now = 1797782401
+    def fresh():
+        return {
+            "user_info": {"id": "42", "mp": "0", "ammo": "0",
+                          "mre": "0", "part": "0"},
+            "explore_info": {"mp": "0", "ammo": "0", "mre": "0", "part": "0"},
+            "item_with_user_info": [],
+        }
+    expired = {
+        "id": "9101", "type": "10", "sub_id": "1", "remark": "local_main_1",
+        "user_id": "42", "if_received": "0", "if_read": "0",
+        "start_time": 1797473876, "end_time": 1797782400, "mp": "77"}
+
+    with (_isolated_player(fresh(), [dict(expired)]) as state,
+          patch.object(state_mod, "now", return_value=now),
+          patch.object(bs, "_settle_mail_path")):
+        listed = handlers.dispatch("Index/getMailList", "42", {})
+        ids = [str(m.get("id")) for m in listed if isinstance(m, dict)]
+        if "9101" in ids:
+            raise AssertionError("过期主线邮件 9101 仍被 getMailList 下发：%r" % (ids,))
+
+    with (_isolated_player(fresh(), [dict(expired)]) as state,
+          patch.object(state_mod, "now", return_value=now)):
+        handlers.dispatch("Index/getResourceInMail", "42",
+                          {"mail_with_user_id": "9101"})
+        saved = state.load()
+        eq(saved["user_info"].get("mp"), "0", "过期主线邮件领取不得增加 mp")
+        common._cache.pop("mails", None)
+        rows = {str(m.get("id")): m for m in common.mails_content()}
+        eq(str(rows["9101"].get("if_received")), "0",
+           "过期主线邮件领取失败不得置 if_received=1")
+
+    legacy = {
+        "id": "9102", "type": "10", "sub_id": "2", "remark": "local_main_2",
+        "user_id": "42", "if_received": "0", "if_read": "0", "mp": "55"}
+    with (_isolated_player(fresh(), [legacy]) as state,
+          patch.object(state_mod, "now", return_value=now)):
+        handlers.dispatch("Index/getResourceInMail", "42",
+                          {"mail_with_user_id": "9102"})
+        eq(state.load()["user_info"].get("mp"), "55",
+           "无时间字段主线旧邮件仍应可领")
+        handlers.dispatch("Index/getResourceInMail", "42",
+                          {"mail_with_user_id": "9102"})
+        eq(state.load()["user_info"].get("mp"), "55",
+           "主线旧邮件重复领取不得重复入账")
+
+
+def t_v022_expired_mail_bulk_claim():
+    """expired-mail：混合全领只发有效邮件，资源增量与到账一致，重试增量为零。"""
+    import state as state_mod
+    from handlers_impl import battle_settle as bs, common
+    now = 1797782401
+    mails = [
+        {"id": "9201", "type": "6", "user_id": "0",
+         "start_time": 1797473876, "end_time": 1797782400,
+         "mp": "1000", "if_received": "0", "if_read": "0"},
+        {"id": "9202", "type": "6", "user_id": "0",
+         "start_time": 1797473876, "end_time": now + 1000,
+         "mp": "10", "if_received": "0", "if_read": "0"},
+        {"id": "9203", "type": "1", "if_received": "0", "if_read": "0",
+         "item_ids": "45-2"},
+        {"id": "9204", "type": "10", "sub_id": "1", "remark": "local_main_1",
+         "user_id": "42", "if_received": "0", "if_read": "0",
+         "start_time": 1797473876, "end_time": 1797782400, "mp": "77"},
+    ]
+    data = {
+        "user_info": {"id": "42", "mp": "0", "ammo": "0", "mre": "0", "part": "0"},
+        "explore_info": {"mp": "0", "ammo": "0", "mre": "0", "part": "0"},
+        "item_with_user_info": [],
+    }
+    with (_isolated_player(data, mails) as state,
+          patch.object(state_mod, "now", return_value=now),
+          patch.object(bs, "_settle_mail_path")):
+        handlers.dispatch("Index/quickGetResourceInMails", "42", {})
+        saved = state.load()
+        eq(saved["user_info"].get("mp"), "10",
+           "混合全领只应发有效普通邮件 10（过期普通与过期主线不得发）")
+        eq(handlers._item_num(saved, 45), 2, "混合全领应发无时间字段旧邮件道具")
+        common._cache.pop("mails", None)
+        rows = {str(m.get("id")): m for m in common.mails_content()}
+        eq(str(rows["9201"].get("if_received")), "0",
+           "过期普通邮件不得被全领标记已领")
+        eq(str(rows["9204"].get("if_received")), "0",
+           "过期主线邮件不得被全领标记已领")
+        eq(str(rows["9202"].get("if_received")), "1", "有效普通邮件应标记已领")
+        handlers.dispatch("Index/quickGetResourceInMails", "42", {})
+        after = state.load()
+        eq(after["user_info"].get("mp"), "10", "重试全领资源增量为零")
+        eq(handlers._item_num(after, 45), 2, "重试全领不得重复发道具")
+
+
+def t_v022_export_snapshot():
+    """export-snapshot：管理台导出/capture 须在一致快照下完成，不能半套状态。
+
+    交错测试：导出过程中模拟领奖原子更新 L1 与 quest_claim_ledger；导出 zip
+    里的 L1 与账本必须同代（不能旧 L1 配新账本），文件名 uid 与包内一致。
+    同时验证 apply 自动备份调用真实 _admin_export_zip 不嵌套排空报错。
+    """
+    import io
+    import tempfile
+    import zipfile
+    import gfserver
+
+    root_tmp = Path(ROOT) / ".tmp"
+    root_tmp.mkdir(parents=True, exist_ok=True)
+    old_l1 = {"user_info": {"id": "111", "name": "A", "marker": "old"}}
+    new_l1 = {"user_info": {"id": "222", "name": "B", "marker": "new"}}
+    old_led = {"claimed": {"daily": {}, "weekly": {}}, "state_marker": "old"}
+    new_led = {"claimed": {"daily": {}, "weekly": {}}, "state_marker": "new"}
+
+    def write_tree(base, l1_obj, led_obj):
+        entries = {
+            "content/player/l1.json": l1_obj,
+            "content/player/mail.json": [],
+            "content/player/mission_reward_ledger.json": {},
+            "data/battle_state.json": {},
+            "data/career_claim_ledger.json": {"claimed": {}},
+            "data/daily_quest_state.json": {},
+            "data/quest_claim_ledger.json": led_obj,
+            "data/friend_state.json": {},
+            "data/friends.json": [],
+        }
+        for rel, obj in entries.items():
+            p = Path(base) / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(obj, fh, ensure_ascii=False)
+
+    def run_interleaved(action, trigger):
+        done = {"v": False}
+        real_write = zipfile.ZipFile.write
+        real_writestr = zipfile.ZipFile.writestr
+        def bump():
+            if not done["v"]:
+                done["v"] = True
+                trigger()
+        def write_hook(self, filename, arcname=None, *args, **kwargs):
+            res = real_write(self, filename, arcname, *args, **kwargs)
+            bump()
+            return res
+        def writestr_hook(self, zinfo_or_arcname, data, *args, **kwargs):
+            res = real_writestr(self, zinfo_or_arcname, data, *args, **kwargs)
+            bump()
+            return res
+        with patch.object(zipfile.ZipFile, "write", write_hook), \
+                patch.object(zipfile.ZipFile, "writestr", writestr_hook):
+            return action()
+
+    def assert_snapshot_consistent(payload, label):
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            names = set(zf.namelist())
+            for rel in gfserver._ADMIN_SAVE_FILES:
+                if rel not in names:
+                    raise AssertionError(
+                        "%s 导出包缺少契约文件 %s" % (label, rel))
+            l1 = json.loads(zf.read("content/player/l1.json").decode("utf-8"))
+            led = json.loads(zf.read("data/quest_claim_ledger.json")
+                            .decode("utf-8"))
+        uid = str(l1["user_info"]["id"])
+        marker = led.get("state_marker")
+        ok = ((uid == "111" and marker == "old")
+              or (uid == "222" and marker == "new"))
+        if not ok:
+            raise AssertionError(
+                "%s 导出快照撕裂：L1 uid=%s 配账本 marker=%s（半套状态）"
+                % (label, uid, marker))
+        return uid
+
+    with tempfile.TemporaryDirectory(prefix="gf_export_",
+                                     dir=str(root_tmp)) as td:
+        td = Path(td)
+        write_tree(td, old_l1, old_led)
+        def update_both():
+            write_tree(td, new_l1, new_led)
+
+        with patch.object(gfserver, "BASE", str(td)):
+            name, payload, included = run_interleaved(
+                gfserver._admin_export_zip, update_both)
+        eq(set(included), set(gfserver._ADMIN_SAVE_FILES),
+           "导出 included 应覆盖全部存在契约文件")
+        uid = assert_snapshot_consistent(payload, "export")
+        if ("-%s-" % uid) not in name:
+            raise AssertionError(
+                "导出文件名 uid 与包内 L1 不一致：name=%s uid=%s" % (name, uid))
+
+        # capture 复用同一导出链路，也必须一致快照
+        write_tree(td, old_l1, old_led)
+        saves = td / "saves"
+        saves.mkdir()
+        with patch.object(gfserver, "BASE", str(td)), \
+                patch.object(gfserver, "_ADMIN_SLOT_ROOT", str(saves)), \
+                patch.object(gfserver, "logline"):
+            cap = run_interleaved(
+                lambda: gfserver._admin_capture_slot("snap"), update_both)
+        eq(cap.get("ok"), True, "capture 应成功")
+        snap = saves / "snap.gfsave.zip"
+        if not snap.is_file():
+            raise AssertionError("capture 未写出槽文件：%s" % snap)
+        with open(snap, "rb") as fh:
+            cap_payload = fh.read()
+        assert_snapshot_consistent(cap_payload, "capture")
+
+        # apply 自动备份：调用真实 _admin_export_zip，不能嵌套排空调度报错
+        apply_dir = td / "apply"
+        write_tree(apply_dir, old_l1, old_led)
+        apply_saves = apply_dir / "saves"
+        apply_saves.mkdir(parents=True)
+        target = apply_saves / "target.gfsave.zip"
+        with zipfile.ZipFile(target, "w") as zf:
+            zf.writestr("content/player/l1.json",
+                        json.dumps(new_l1, ensure_ascii=False))
+            zf.writestr("data/quest_claim_ledger.json",
+                        json.dumps(new_led, ensure_ascii=False))
+        with (patch.object(gfserver, "BASE", str(apply_dir)),
+              patch.object(gfserver, "_ADMIN_SLOT_ROOT", str(apply_saves)),
+              patch.object(gfserver, "_ADMIN_SAVE_BACKUP_ROOT",
+                           str(apply_dir / "backup")),
+              patch.object(gfserver, "_ACCOUNT_GENERATION_FILE",
+                           apply_dir / ".account-slots" / "generation"),
+              patch.object(gfserver, "account_uid", return_value="111"),
+              patch.object(gfserver, "_reset_account_caches"),
+              patch.object(gfserver, "logline")):
+            res = gfserver._admin_apply_slot("target")
+        eq(res.get("ok"), True, "切档应成功（不得因自动备份嵌套排空失败）")
+        eq(str(res.get("uid")), "222", "切档结果应返回新账号 uid")
+        auto = apply_saves / "Auto_111.gfsave.zip"
+        if not auto.is_file():
+            raise AssertionError("apply 自动备份未生成：%s" % auto)
+        with zipfile.ZipFile(auto) as zf:
+            auto_l1 = json.loads(zf.read("content/player/l1.json"))
+        eq(str(auto_l1["user_info"]["id"]), "111",
+           "自动备份应保存切档前账号")
+        with open(apply_dir / "content/player/l1.json", encoding="utf-8") as fh:
+            now_l1 = json.load(fh)
+        eq(str(now_l1["user_info"]["id"]), "222", "切档后当前 L1 应为新账号")
+
+
+def t_v022_sangvis_chip_quick():
+    """sangvis-chip-quick：快速开发/快速完成钻石不足必须整单拒绝。
+
+    少 1、为 0 都拒绝：不扣钻石/材料/battery，不新增芯片，不移除 act；
+    足够或富余时按应付价足额扣款；重复 finish 幂等；非 quick/材料不足不回归。
+    """
+    import state as state_mod
+    from handlers_impl import sangvis as svis
+    NOW = 1797306059
+    def chip_data(gem="0", acts=None, owned=None):
+        return {
+            "user_info": {"id": "42", "gem": str(gem)},
+            "item_with_user_info": [
+                {"id": "1", "item_id": "506", "number": "5000"},
+                {"id": "2", "item_id": "30001", "number": "5"}],
+            "sangvis_chip_with_user_info": list(owned or []),
+            "sangvis_chip_research_act_info": list(acts or []),
+            "outhouse_establish_info": [
+                {"establish_type": "902", "establish_lv": "10"}],
+        }
+    def act_row(chip_id, end):
+        return {"id": "1", "chip_id": str(chip_id), "user_id": "42",
+                "start_time": str(NOW - 100), "end_time": str(end),
+                "if_quick": 0, "battery": 1000, "materials": []}
+    def run(data, route, req):
+        with (_isolated_player(data) as state,
+              patch.object(state, "now", return_value=NOW),
+              patch.object(svis, "_stc_rows", return_value=[])):
+            reply = handlers.dispatch(route, "42", req)
+            return reply, state.load()
+
+    # 1) 快速开发：钻石为 0（应付 1）→ 整单拒绝，什么都不能扣/发
+    reply, saved = run(chip_data(gem="0"), "Sangvis/developChip",
+                       {"chip_id": 1001, "if_quick": 1,
+                        "selectItemNumMap": {"30001": 1}})
+    eq(str(saved["user_info"].get("gem")), "0",
+       "快速开发钻石为 0 拒单后余额仍 0")
+    eq(handlers._item_num(saved, 506), 5000,
+       "快速开发钻石不足不得扣 battery")
+    eq(handlers._item_num(saved, 30001), 5,
+       "快速开发钻石不足不得扣材料")
+    eq(len(saved.get("sangvis_chip_with_user_info") or []), 0,
+       "快速开发钻石不足不得发芯片")
+    eq(len(saved.get("sangvis_chip_research_act_info") or []), 0,
+       "快速开发钻石不足不得残留 act")
+
+    # 2) 快速开发：少 1（应付 6 有 5）→ 整单拒绝
+    reply, saved = run(chip_data(gem="5"), "Sangvis/developChip",
+                       {"chip_id": 1003, "if_quick": 1,
+                        "selectItemNumMap": {"30001": 1}})
+    eq(str(saved["user_info"].get("gem")), "5",
+       "快速开发少 1 钻拒单不得扣钻")
+    eq(handlers._item_num(saved, 506), 5000,
+       "快速开发少 1 钻拒单不得扣 battery")
+    eq(handlers._item_num(saved, 30001), 5,
+       "快速开发少 1 钻拒单不得扣材料")
+    eq(len(saved.get("sangvis_chip_with_user_info") or []), 0,
+       "快速开发少 1 钻不得发芯片")
+    eq(len(saved.get("sangvis_chip_research_act_info") or []), 0,
+       "快速开发少 1 钻不得残留 act")
+
+    # 3) 快速开发：富余（10 应付 6）→ 足额扣 6 并正常发芯片
+    reply, saved = run(chip_data(gem="10"), "Sangvis/developChip",
+                       {"chip_id": 1003, "if_quick": 1,
+                        "selectItemNumMap": {"30001": 1}})
+    eq(str(saved["user_info"].get("gem")), "4",
+       "快速开发应按应付价 6 足额扣款（10→4）")
+    eq(handlers._item_num(saved, 506), 4000, "快速开发应扣 battery 1000")
+    eq(handlers._item_num(saved, 30001), 4, "快速开发应扣材料 1")
+    owned = saved.get("sangvis_chip_with_user_info") or []
+    eq(len(owned), 1, "快速开发足额应发芯片")
+    eq(str(owned[0].get("chip_id")), "1003", "发出的芯片应为 1003")
+
+    # 4) 非 quick 开发路径不回归：扣材料/电池并写 act，不扣钻
+    reply, saved = run(chip_data(gem="10"), "Sangvis/developChip",
+                       {"chip_id": 1001, "if_quick": 0,
+                        "selectItemNumMap": {"30001": 1}})
+    eq(str(saved["user_info"].get("gem")), "10", "非快速开发不得扣钻")
+    eq(handlers._item_num(saved, 506), 4000, "非快速开发应扣 battery")
+    eq(handlers._item_num(saved, 30001), 4, "非快速开发应扣材料")
+    eq(len(saved.get("sangvis_chip_with_user_info") or []), 0,
+       "非快速开发不得直接发芯片")
+    acts = saved.get("sangvis_chip_research_act_info") or []
+    eq(len(acts), 1, "非快速开发应写入进行中 act")
+    eq(str(acts[0].get("chip_id")), "1001", "进行中 act 芯片应为 1001")
+
+    # 5) 材料不足旧语义不回归：不扣材料、电池仍扣、act 建立
+    data = chip_data(gem="0")
+    data["item_with_user_info"][1]["number"] = "0"
+    reply, saved = run(data, "Sangvis/developChip",
+                       {"chip_id": 1001, "if_quick": 0,
+                        "selectItemNumMap": {"30001": 2}})
+    eq(handlers._item_num(saved, 506), 4000,
+       "非快速材料不足时 battery 仍按旧逻辑扣除")
+    eq(handlers._item_num(saved, 30001), 0,
+       "材料不足不得扣成负数")
+    eq(len(saved.get("sangvis_chip_research_act_info") or []), 1,
+       "非快速材料不足仍应建立 act（旧语义）")
+
+    # 6) 快速完成：钻石为 0 / 少 1（应付 6）→ 拒绝，保留 act、不发芯片
+    for gem in ("0", "5"):
+        data = chip_data(gem=gem, acts=[act_row(1003, NOW + 1800)])
+        reply, saved = run(data, "Sangvis/finishDevelop",
+                           {"chip_id": 1003, "if_quick": 1})
+        eq(str(saved["user_info"].get("gem")), gem,
+           "快速完成钻石不足（%s）拒单不得扣钻" % gem)
+        eq(len(saved.get("sangvis_chip_with_user_info") or []), 0,
+           "快速完成钻石不足（%s）不得发芯片" % gem)
+        acts = saved.get("sangvis_chip_research_act_info") or []
+        if len(acts) != 1 or str(acts[0].get("chip_id")) != "1003":
+            raise AssertionError(
+                "快速完成钻石不足（%s）不得移除进行中 act：%r"
+                % (gem, acts))
+
+    # 7) 快速完成：富余（10 应付 6）→ 足额扣 6，完成入库，重复 finish 幂等
+    data = chip_data(gem="10", acts=[act_row(1003, NOW + 1800)])
+    with (_isolated_player(data) as state,
+          patch.object(state, "now", return_value=NOW),
+          patch.object(svis, "_stc_rows", return_value=[])):
+        handlers.dispatch("Sangvis/finishDevelop", "42",
+                          {"chip_id": 1003, "if_quick": 1})
+        saved = state.load()
+        eq(str(saved["user_info"].get("gem")), "4",
+           "快速完成应按应付价 6 足额扣款（10→4）")
+        owned = saved.get("sangvis_chip_with_user_info") or []
+        eq(len(owned), 1, "快速完成足额应发芯片")
+        eq(str(owned[0].get("chip_id")), "1003", "发出的芯片应为 1003")
+        eq(len(saved.get("sangvis_chip_research_act_info") or []), 0,
+           "快速完成应移除 act")
+        handlers.dispatch("Sangvis/finishDevelop", "42",
+                          {"chip_id": 1003, "if_quick": 1})
+        again = state.load()
+        eq(str(again["user_info"].get("gem")), "4",
+           "重复 finish 幂等不得再扣钻")
+        eq(len(again.get("sangvis_chip_with_user_info") or []), 1,
+           "重复 finish 幂等不得重复入库")
+
+    # 8) 普通完成：未到期拒绝、到期完成且不扣钻
+    reply, saved = run(chip_data(gem="10", acts=[act_row(1003, NOW + 300)]),
+                       "Sangvis/finishDevelop",
+                       {"chip_id": 1003, "if_quick": 0})
+    eq(len(saved.get("sangvis_chip_with_user_info") or []), 0,
+       "未到期普通完成不得入库")
+    eq(len(saved.get("sangvis_chip_research_act_info") or []), 1,
+       "未到期普通完成应保留 act")
+    reply, saved = run(chip_data(gem="10", acts=[act_row(1003, NOW - 1)]),
+                       "Sangvis/finishDevelop",
+                       {"chip_id": 1003, "if_quick": 0})
+    eq(str(saved["user_info"].get("gem")), "10", "到期普通完成不得扣钻")
+    eq(len(saved.get("sangvis_chip_with_user_info") or []), 1,
+       "到期普通完成应入库芯片")
+    eq(len(saved.get("sangvis_chip_research_act_info") or []), 0,
+       "到期普通完成应移除 act")
+
+
+def t_v022_uniform_order_mall_ids():
+    """uniform-order：解析 mall_ids 全形状 + 旧字段多件 + 拒绝 itemId。
+
+    同时确认 Mall/buyVehicleSkin 共用解析器时仍拒绝未实证皮肤列商品。
+    """
+    def run(req, gem="1000", owned=None):
+        data = {"user_info": {"id": "42", "gem": gem},
+                "commander_uniform_info": list(owned or []),
+                "item_with_user_info": []}
+        with _isolated_player(data) as state:
+            reply = handlers.dispatch("Mall/buyUniform", "42", req)
+            saved = state.load()
+        return reply, saved
+
+    def uniforms(saved):
+        return [str(r.get("commander_uniform_id"))
+                for r in (saved.get("commander_uniform_info") or [])
+                if isinstance(r, dict)]
+
+    # mall_ids 数组（裸 id）
+    reply, saved = run({"mall_ids": [1211]})
+    eq(reply.get("status"), 1, "mall_ids 数组单件购买应成功")
+    eq(str(saved["user_info"].get("gem")), "600", "购买 1211 应扣 400 钻")
+    eq(uniforms(saved), ["1211"], "购买 1211 应发放制服")
+
+    # mall_ids 数组（元素为对象，含 id / mall_id）
+    reply, saved = run({"mall_ids": [{"id": 1211}, {"mall_id": 1212}]})
+    eq(reply.get("status"), 1, "mall_ids 对象数组多件购买应成功")
+    eq(str(saved["user_info"].get("gem")), "200", "两件制服共扣 800 钻")
+    eq(sorted(uniforms(saved)), ["1211", "1212"], "两件制服都应发放")
+
+    # mall_ids 逗号串
+    reply, saved = run({"mall_ids": "1211,1212"})
+    eq(reply.get("status"), 1, "mall_ids 逗号串多件购买应成功")
+    eq(str(saved["user_info"].get("gem")), "200", "逗号串两件共扣 800 钻")
+    eq(sorted(uniforms(saved)), ["1211", "1212"], "逗号串两件都应发放")
+
+    # mall_ids 对象映射
+    reply, saved = run({"mall_ids": {"1211": 1, "1212": 1}})
+    eq(reply.get("status"), 1, "mall_ids 对象映射多件购买应成功")
+    eq(str(saved["user_info"].get("gem")), "200", "映射两件共扣 800 钻")
+    eq(sorted(uniforms(saved)), ["1211", "1212"], "映射两件都应发放")
+
+    # 旧字段单件/多件：mall_list/mallList/mall_data/mallData
+    for field in ("mall_list", "mallList", "mall_data", "mallData"):
+        reply, saved = run({field: [{"id": 1211}, {"id": 1212}]})
+        eq(reply.get("status"), 1, "%s 多件购买应成功" % field)
+        eq(str(saved["user_info"].get("gem")), "200",
+           "%s 多件应扣总价 800" % field)
+        eq(sorted(uniforms(saved)), ["1211", "1212"], "%s 多件都应发放" % field)
+
+    reply, saved = run({"mall_list": {"id": 1211, "num": 1}})
+    eq(reply.get("status"), 1, "旧 mall_list 单对象购买应成功")
+    eq(uniforms(saved), ["1211"], "旧 mall_list 单对象应发放 1211")
+
+    # itemId 仍须拒绝，不得被当作 mall_info.id
+    for req in ({"itemId": 1211}, {"mall_list": [{"itemId": 1211}]},
+                {"mall_ids": [{"itemId": 1211}]}):
+        reply, saved = run(req)
+        eq(reply.get("status"), 0, "itemId 不得作为商品 id 解析：%r" % (req,))
+        eq(str(saved["user_info"].get("gem")), "1000",
+           "itemId 拒单不得扣钻：%r" % (req,))
+        eq(uniforms(saved), [], "itemId 拒单不得发制服：%r" % (req,))
+
+    # 载具皮肤：未实证皮肤列商品仍一律拒绝（不能顺带放宽）
+    data = {"user_info": {"id": "42", "gem": "1000"},
+            "vehicle_with_user_info": []}
+    with _isolated_player(data) as state:
+        reply = handlers.dispatch("Mall/buyVehicleSkin", "42",
+                                  {"mall_list": [{"id": "405", "num": 1}]})
+        eq(reply.get("status"), 0, "载具皮肤未实证列商品仍须拒绝")
+        saved = state.load()
+        eq(str(saved["user_info"].get("gem")), "1000",
+           "载具皮肤拒绝不得扣钻")
+
+
+def t_v022_uniform_order_atomic():
+    """uniform-order：整单校验任一失败零变动；重复请求只成交一次。"""
+    def run(req, gem="1000", owned=None):
+        data = {"user_info": {"id": "42", "gem": gem},
+                "commander_uniform_info": list(owned or []),
+                "item_with_user_info": []}
+        with _isolated_player(data) as state:
+            reply = handlers.dispatch("Mall/buyUniform", "42", req)
+            saved = state.load()
+        return reply, saved
+
+    def uniforms(saved):
+        return [str(r.get("commander_uniform_id"))
+                for r in (saved.get("commander_uniform_info") or [])
+                if isinstance(r, dict)]
+
+    # 同单重复
+    reply, saved = run({"mall_list": [{"id": 1211}, {"id": 1211}]})
+    eq(reply.get("status"), 0, "同单重复制服应整单拒绝")
+    eq(str(saved["user_info"].get("gem")), "1000", "同单重复拒绝不得扣钻")
+    eq(uniforms(saved), [], "同单重复拒绝不得发制服")
+
+    # 混合已拥有（先买未拥有、后跟已拥有）→ 整单拒绝
+    owned = [{"user_id": "42", "commander_uniform_id": "1211",
+              "color_get": [], "get_color_num": "0", "create_time": "1"}]
+    reply, saved = run({"mall_list": [{"id": 1212}, {"id": 1211}]},
+                       gem="1000", owned=owned)
+    eq(reply.get("status"), 0, "含已拥有制服的混合订单应整单拒绝")
+    eq(str(saved["user_info"].get("gem")), "1000",
+       "含已拥有制服拒单不得扣钻")
+    eq(uniforms(saved), ["1211"], "含已拥有制服拒单不得新增制服")
+
+    # 余额足够首件但不够整单 → 整单拒绝
+    reply, saved = run({"mall_list": [{"id": 1211}, {"id": 1212}]},
+                       gem="500")
+    eq(reply.get("status"), 0, "余额不足整单应拒绝")
+    eq(str(saved["user_info"].get("gem")), "500", "余额不足整单拒绝不得扣钻")
+    eq(uniforms(saved), [], "余额不足整单拒绝不得发制服")
+
+    # 混入非制服 / 不存在商品 → 整单拒绝
+    for bad in ("1", "999999"):
+        reply, saved = run({"mall_list": [{"id": 1211}, {"id": bad}]})
+        eq(reply.get("status"), 0,
+           "混入非制服/不存在商品 %s 应整单拒绝" % bad)
+        eq(str(saved["user_info"].get("gem")), "1000",
+           "混入非法商品 %s 拒绝不得扣钻" % bad)
+        eq(uniforms(saved), [], "混入非法商品 %s 拒绝不得发制服" % bad)
+
+    # 重复请求只成交一次
+    data = {"user_info": {"id": "42", "gem": "1000"},
+            "commander_uniform_info": [], "item_with_user_info": []}
+    with _isolated_player(data) as state:
+        first = handlers.dispatch("Mall/buyUniform", "42",
+                                  {"mall_list": [{"id": 1211}]})
+        second = handlers.dispatch("Mall/buyUniform", "42",
+                                   {"mall_list": [{"id": 1211}]})
+        saved = state.load()
+    eq(first.get("status"), 1, "首次购买应成功")
+    eq(second.get("status"), 0, "重复购买不得再成交")
+    eq(str(saved["user_info"].get("gem")), "600", "重复购买只应扣 400 钻")
+    eq(uniforms(saved), ["1211"], "重复购买只应有一条制服")
+
+
+def t_v022_uniform_order_concurrent():
+    """uniform-order：并发双请求只成交一次（锁内复查拥有与余额）。"""
+    import threading
+    import state as state_mod
+    data = {"user_info": {"id": "42", "gem": "800"},
+            "commander_uniform_info": [], "item_with_user_info": []}
+    with _isolated_player(data) as state:
+        real_mutate = state.mutate
+        real_mutate_if = state.mutate_if
+        barrier = threading.Barrier(2)
+        def gated_mutate(fn, note=""):
+            try:
+                barrier.wait(timeout=1.5)
+            except threading.BrokenBarrierError:
+                pass
+            return real_mutate(fn, note)
+        def gated_mutate_if(validate, fn, note=""):
+            try:
+                barrier.wait(timeout=1.5)
+            except threading.BrokenBarrierError:
+                pass
+            return real_mutate_if(validate, fn, note)
+        def buy(_):
+            return handlers.dispatch("Mall/buyUniform", "42",
+                                     {"mall_list": [{"id": 1211}]})
+        with patch.object(state_mod, "mutate", side_effect=gated_mutate), \
+                patch.object(state_mod, "mutate_if",
+                             side_effect=gated_mutate_if):
+            with ThreadPoolExecutor(2) as pool:
+                replies = list(pool.map(buy, range(2)))
+        saved = state.load()
+    statuses = sorted(str(r.get("status")) for r in replies)
+    eq(statuses, ["0", "1"], "并发同单应恰有一条成交")
+    eq(str(saved["user_info"].get("gem")), "400", "并发只应扣一次 400 钻")
+    rows = saved.get("commander_uniform_info") or []
+    eq([str(r.get("commander_uniform_id")) for r in rows], ["1211"],
+       "并发只应新增一条制服")
+
+
+CHECKS.extend([
+    ('v022-quest-claim-atomic', t_v022_quest_claim_atomic),
+    ('v022-gamesetting-null', t_v022_gamesetting_null),
+    ('v022-expired-mail-display-single', t_v022_expired_mail_display_and_single),
+    ('v022-expired-mail-mainline', t_v022_expired_mail_mainline),
+    ('v022-expired-mail-bulk', t_v022_expired_mail_bulk_claim),
+    ('v022-export-snapshot', t_v022_export_snapshot),
+    ('v022-sangvis-chip-quick', t_v022_sangvis_chip_quick),
+    ('v022-uniform-order-mall-ids', t_v022_uniform_order_mall_ids),
+    ('v022-uniform-order-atomic', t_v022_uniform_order_atomic),
+    ('v022-uniform-order-concurrent', t_v022_uniform_order_concurrent),
+])
+
+
 def main(argv):
     global handlers
     root = require_isolated_root(Path(ROOT))

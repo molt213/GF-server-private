@@ -695,7 +695,56 @@ def _refresh_count_csv(ids):
 QUEST_CLAIM_LEDGER_FILE = state._runtime_path(os.path.join(BASE, "data", "quest_claim_ledger.json"))
 # 原子写的临时落点（与正式文件同目录的固定文件名，不参与路径拼接）。
 QUEST_CLAIM_LEDGER_TMP = state._runtime_path(os.path.join(BASE, "data", "quest_claim_ledger.tmp"))
+# L1 内部的权威领奖账本键：账本随 state.save 与奖励在同一次 L1 原子替换中
+# 写入，主档写失败时不会留下「账本已记、奖励未发」的半提交。旧
+# data/quest_claim_ledger.json 仍可读取/迁移，并在 L1 提交成功后镜像回写。
+# 对外响应（Index/index）由 prepare_battlepass_login 统一剔除该内部键。
+QUEST_CLAIM_KEY = "_quest_claim_ledger"
 _QUEST_KINDS = ("daily", "weekly")
+
+
+def _quest_ledger_copy(data):
+    """账本结构归一 + 深拷贝：调用方可放心修改，不污染 L1 里的权威副本。"""
+    if not isinstance(data, dict):
+        data = {}
+    else:
+        data = deepcopy(data)
+    claimed = data.get("claimed")
+    if not isinstance(claimed, dict):
+        claimed = data["claimed"] = {}
+    for kind in _QUEST_KINDS:
+        if not isinstance(claimed.get(kind), dict):
+            claimed[kind] = {}
+    return data
+
+
+def _quest_ledger_load_for(d=None):
+    """取账本快照：d 有 L1 权威账本时以它为准，否则回退旧账本文件。"""
+    if isinstance(d, dict):
+        internal = d.get(QUEST_CLAIM_KEY)
+        if isinstance(internal, dict) and isinstance(internal.get("claimed"), dict):
+            return _quest_ledger_copy(internal)
+    return _quest_ledger_copy(_quest_ledger_load())
+
+
+def _quest_ledger_store(d, ledger):
+    """把本次账本写入 L1 事务快照；只能由 state.mutate 的 apply 内调用。"""
+    d[QUEST_CLAIM_KEY] = ledger
+
+
+def _quest_ledger_mirror():
+    """L1 提交成功后把权威账本镜像回旧文件；失败只留痕，不影响已落账结果。"""
+    with state._lock:
+        try:
+            d = state.load()
+            ledger = d.get(QUEST_CLAIM_KEY)
+            if isinstance(ledger, dict):
+                _quest_ledger_save(ledger)
+        except (OSError, ValueError) as exc:
+            try:
+                state.log_note("quest claim ledger mirror skipped: %r" % (exc,))
+            except OSError:
+                pass
 
 
 def _quest_ledger_load():
@@ -738,10 +787,10 @@ def _quest_claim_fresh(kind, rec, now):
     return _quest_period_ends(t)[1] == _quest_period_ends(now)[1]
 
 
-def _quest_claimed_ids(kind, now=None):
+def _quest_claimed_ids(kind, now=None, d=None):
     """当前周期内已领的任务 identity 集合（daily / weekly 各一本账）。"""
     now = state.now() if now is None else now
-    bucket = _quest_ledger_load()["claimed"].get(kind)
+    bucket = _quest_ledger_load_for(d)["claimed"].get(kind)
     out = set()
     if not isinstance(bucket, dict):
         return out
@@ -769,11 +818,11 @@ DAILY_ACCUM_POINTS = 5
 WEEKLY_ACCUM_POINTS = 40
 
 
-def _weekly_accum_baseline(now=None):
+def _weekly_accum_baseline(now=None, d=None):
     """首次迁移的账本基线：40×本周已领weekly + 5×今日已领daily。"""
     now = state.now() if now is None else now
-    return (WEEKLY_ACCUM_POINTS * len(_quest_claimed_ids("weekly", now))
-            + DAILY_ACCUM_POINTS * len(_quest_claimed_ids("daily", now)))
+    return (WEEKLY_ACCUM_POINTS * len(_quest_claimed_ids("weekly", now, d))
+            + DAILY_ACCUM_POINTS * len(_quest_claimed_ids("daily", now, d)))
 
 
 def _weekly_accum_value(d, now=None):
@@ -795,7 +844,7 @@ def _weekly_accum_value(d, now=None):
     except (TypeError, ValueError):
         return 0
     if "weekly_accum" not in rec:
-        return _weekly_accum_baseline(now)
+        return _weekly_accum_baseline(now, d)
     try:
         val = int(rec.get("weekly_accum"))
     except (TypeError, ValueError):
@@ -831,8 +880,8 @@ def _weekly_accum_sync_item(d, value):
 def _weekly_accum_apply_claim(d, now, gained):
     """本次领奖后的活跃度累计：base = 当前账本值（首次按磁盘账本基线），
     new = max(0, base + gained)，写回 weekly_accum 并同步 item 10605。
-    调用方必须保证它发生在 _quest_ledger_save 之前（否则首次迁移的基线会把
-    本次新领条目也算进去，重复累加）。
+    调用方必须保证它发生在把本次新领条目写入 L1 账本（_quest_ledger_store）
+    之前（否则首次迁移的基线会把本次新领条目也算进去，重复累加）。
     """
     rec, _day_ok, _week_ok = _quest_ensure_period(d, now)
     base = _weekly_accum_value(d, now)
@@ -1162,7 +1211,7 @@ def _daily_block(d, rec, end_time):
     # daily_complete 是派生值（官方口径：已达标任务条数，见
     # _quest_complete_count），不落账本；只统计当天抽中的这 8 条。
     done_n = _quest_complete_count(5188, daily_prog, only_ids=ids)
-    claimed = _quest_claimed_ids("daily")
+    claimed = _quest_claimed_ids("daily", d=d)
     return {"refresh_count": ",".join(str(c) for c in counts) or "0",
             "daily_quest_pool": ",".join(str(i) for i in pool) or "0",
             "daily_quest_list": ",".join(str(i) for i in ids) or "0",
@@ -1194,7 +1243,7 @@ def _weekly_row(d, uid, end_time):
     ids = _quest_id_list(5189)
     csv = ",".join(str(i) for i in ids)
     _, weekly_prog = _quest_progress_view(d)
-    claimed = _quest_claimed_ids("weekly")
+    claimed = _quest_claimed_ids("weekly", d=d)
     return {
         "id": "0",
         "user_id": str(state.ui(d).get("user_id") or uid or ""),
@@ -1237,7 +1286,7 @@ def _weekly_block(d, uid, end_time):
     ids = _quest_id_list(5189)
     csv = ",".join(str(i) for i in ids)
     _, weekly_prog = _quest_progress_view(d)
-    claimed = _quest_claimed_ids("weekly")
+    claimed = _quest_claimed_ids("weekly", d=d)
     progress = _quest_progress_out(
         _WEEKLY_PROGRESS_KEYS, weekly_prog, "weekly_complete",
         _quest_complete_count(5189, weekly_prog, skip_type="weekly_complete"))
@@ -1866,7 +1915,11 @@ def game_setting(uid, req):
         st = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
     if isinstance(st, str) and st:
         def apply(d):
-            ug = d.setdefault("user_game_setting", {})
+            ug = d.get("user_game_setting")
+            if not isinstance(ug, dict):
+                # 新号种子/旧档可能是 null 或坏类型；缺失/null/非 dict 统一归一为
+                # dict，合法旧值保持原样。
+                ug = d["user_game_setting"] = {}
             ug["uid"] = str(state.ui(d).get("user_id") or ug.get("uid") or "")
             ug["settings"] = st
         state.mutate(apply, "Index/gameSetting len=%d" % len(st))

@@ -1276,33 +1276,28 @@ def mall_gem_to_resource(uid, req):
 
 
 def _mall_req_ids(req):
-    """请求里的 mall_list → [(mall_id(str), num)]（键名与容器形状都做兼容）。
+    """请求里的订单 → [(mall_id(str), num)]（键名与容器形状都做兼容）。
 
-    `mall_list` 是 RequestClothes（clsfields meta 12067，字段 mallList）与
-    RequestBuyVehicleSkin（meta 12217，字段 mallList）的**唯一**请求字段，
-    但 JSON 键名与容器形状没有键名级实证（keyscan 109382 / 109333 只打出
-    无关 UI 路径串，symmap 方法归属错位）→ 这里同时吃：
+    RequestClothes（clsfields meta 12067，字段 mallList）与
+    RequestBuyVehicleSkin（meta 12217，字段 mallList）是旧键；客户端
+    RequestClothes 的订单字段也可能是 mall_ids（同 RequestPushChoosedSkinInfo
+    的 mall_ids）→ 新旧键一起认，且吃以下形状：
       · list：元素是 dict{id|mall_id, num} 或裸 id；
       · dict：单行对象（含 id/mall_id）或 {id: num} 表；
+      · 逗号串 / 单值数字串（如 "1211,1212"）；
       · JSON 字符串（先 json.loads）。
     解析不出回 []，调用方一律回 status=0（不猜、不改档）。
     口径参照 _sangvis_mall_parse（handlers.py:7937），但**不接受 itemId**：
     该字段语义未实证（OneClickBuyPackage 的 itemId 更可能是道具 id），
     拿它当 mall_info.id 会错扣钻石。
     """
-    raw = None
+    sources = []
     if isinstance(req, dict):
-        for key in ("mall_list", "mallList", "mall_data", "mallData"):
+        for key in ("mall_ids", "mall_list", "mallList", "mall_data", "mallData"):
             if req.get(key) is not None:
-                raw = req.get(key)
-                break
-    elif isinstance(req, list):
-        raw = req
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except (TypeError, ValueError):
-            raw = None
+                sources.append(req.get(key))
+    elif isinstance(req, (list, tuple)):
+        sources.append(req)
     out = []
 
     def add(mid, num=1):
@@ -1315,24 +1310,48 @@ def _mall_req_ids(req):
             n = 1
         out.append((s, max(1, n)))
 
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, dict):
-                mid = item.get("id")
-                if mid is None:
-                    mid = item.get("mall_id")
-                add(mid, item.get("num") or 1)
-            else:
-                add(item, 1)
-    elif isinstance(raw, dict):
-        if any(k in raw for k in ("id", "mall_id")):
-            mid = raw.get("id")
+    def add_value(value):
+        if isinstance(value, dict):
+            mid = value.get("id")
             if mid is None:
-                mid = raw.get("mall_id")
-            add(mid, raw.get("num") or 1)
+                mid = value.get("mall_id")
+            if mid is None:
+                mid = value.get("mallId")
+            add(mid, value.get("num") or 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add_value(item)
+        elif isinstance(value, str):
+            for token in value.split(","):
+                add(token, 1)
         else:
-            for mid, num in raw.items():
-                add(mid, num)
+            add(value, 1)
+
+    for raw in sources:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, (list, dict)):
+                raw = parsed
+            else:
+                raw = [token.strip() for token in text.split(",") if token.strip()]
+        before = len(out)
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                add_value(item)
+        elif isinstance(raw, dict):
+            if any(k in raw for k in ("id", "mall_id", "mallId")):
+                add_value(raw)
+            else:
+                for mid, num in raw.items():
+                    add(mid, num)
+        if len(out) > before:
+            break
     if not out and isinstance(req, dict):
         mid = req.get("id")
         if mid is None:
@@ -1394,8 +1413,8 @@ def mall_buy_uniform(uid, req):
     0x430→134 GemBuyRes = mall_gem_to_resource handlers.py:6451、
     0x438→135 GemBuyItem = mall_gem_to_item handlers.py:6295）。
 
-    请求键：`mall_list`（RequestClothes 字段 mallList；JSON 键名未做键名级
-    实证，容器形状见 _mall_req_ids）。requiredKeys 空 → 解析不出按 status=0。
+    请求键：`mall_ids` / `mall_list`（RequestClothes 字段；JSON 键名与容器
+    形状见 _mall_req_ids）。requiredKeys 空 → 解析不出按 status=0。
     响应键：**无实证** —— keyscan 109383 --all 只打出无关 UI 路径串
     'Img_Tips'（symmap 方法归属错位）→ 按同族购买端点 mall_gem_to_giftbag
     （handlers.py:6244；MallGood::RequestBuyGoodHandle 以 status==1 为成功
@@ -1407,54 +1426,84 @@ def mall_buy_uniform(uid, req):
     chess_uniform_prize 319 行，91211→"1211" 实测）解析。落账行形状逐键照
     _grant_package 的制服分支（handlers.py:4711-4722；L1
     commander_uniform_info 42 行同形）：{user_id, commander_uniform_id,
-    color_get:[], get_color_num:"0", create_time}。幂等：已拥有同 id 时
-    不扣钻、回 status=0（重复购买不该白扣）。
+    color_get:[], get_color_num:"0", create_time}。整单校验全部通过后在同一
+    state 事务内按总价扣钻并发放全部订单；任一失败整单拒绝且零变动。
+    幂等：已拥有同 id 时整单拒绝、不扣钻、回 status=0（重复购买不该白扣）。
     """
     pairs = _mall_req_ids(req)
     if not pairs:
         state.log_note("Mall/buyUniform 无可解析 mall_list req=%r"
                        % (str(req)[:200],))
         return {"status": 0}
-    mid, num = pairs[0]
-    good = _mall_info_row(mid)
-    if good is None:
-        return {"status": 0}
-    uids = _uniform_ids(good.get("prize_id"))
-    if not uids:
-        state.log_note("Mall/buyUniform id=%s 非制服商品 prize_id=%s"
-                       % (mid, good.get("prize_id")))
-        return {"status": 0}
-    price = int(good.get("gemprice") or 0) * num
-    cu_id = str(uids[0])
+    order = []
+    seen_mids = set()
+    seen_uniforms = set()
     have = {str(r.get("commander_uniform_id"))
             for r in (l1().get("commander_uniform_info") or [])
             if isinstance(r, dict)}
-    if cu_id in have:
-        state.log_note("Mall/buyUniform id=%s 制服 %s 已拥有，不重复成交"
-                       % (mid, cu_id))
+    total_price = 0
+    for mid, num in pairs:
+        if mid in seen_mids:
+            state.log_note("Mall/buyUniform id=%s 同单重复，整单拒绝" % mid)
+            return {"status": 0}
+        seen_mids.add(mid)
+        good = _mall_info_row(mid)
+        if good is None:
+            return {"status": 0}
+        uids = _uniform_ids(good.get("prize_id"))
+        if not uids:
+            state.log_note("Mall/buyUniform id=%s 非制服商品 prize_id=%s"
+                           % (mid, good.get("prize_id")))
+            return {"status": 0}
+        cu_id = str(uids[0])
+        if cu_id in seen_uniforms or cu_id in have:
+            state.log_note("Mall/buyUniform id=%s 制服 %s 重复/已拥有，整单拒绝"
+                           % (mid, cu_id))
+            return {"status": 0}
+        seen_uniforms.add(cu_id)
+        price = int(good.get("gemprice") or 0) * num
+        total_price += price
+        order.append((mid, num, cu_id, price))
+    if _mall_gem_balance(state.load()) < total_price:
+        state.log_note("Mall/buyUniform 余额不足 total=%d" % total_price)
         return {"status": 0}
+
+    def validate(d):
+        if _mall_gem_balance(d) < total_price:
+            return False
+        owned = {str(r.get("commander_uniform_id"))
+                 for r in (d.get("commander_uniform_info") or [])
+                 if isinstance(r, dict)}
+        return not any(cu_id in owned for _, _, cu_id, _ in order)
 
     def apply(d):
         u = state.ui(d)
-        if int(u.get("gem") or 0) < price:
-            return None
-        if price:
-            state.add_res(d, gem=-price)
+        if total_price:
+            state.add_res(d, gem=-total_price)
         rows = d.get("commander_uniform_info")
         if not isinstance(rows, list):
             rows = d["commander_uniform_info"] = []
-        rows.append({"user_id": str(u.get("id") or 0),
-                     "commander_uniform_id": cu_id,
-                     "color_get": [], "get_color_num": "0",
-                     "create_time": str(int(state.now()))})
-        return cu_id
+        owner = str(u.get("id") or 0)
+        created = str(int(state.now()))
+        granted = []
+        for mid, num, cu_id, price in order:
+            rows.append({"user_id": owner,
+                         "commander_uniform_id": cu_id,
+                         "color_get": [], "get_color_num": "0",
+                         "create_time": created})
+            granted.append(cu_id)
+        return granted
 
-    got = state.mutate(apply, "Mall/buyUniform id=%s uniform=%s price=%d"
-                              % (mid, cu_id, price))
-    if got is None:
+    ids_txt = ",".join(mid for mid, _, _, _ in order)
+    uniforms_txt = ",".join(cu_id for _, _, cu_id, _ in order)
+    bought, granted = _mall_mutate(
+        validate, apply,
+        "Mall/buyUniform ids=%s uniforms=%s price=%d"
+        % (ids_txt, uniforms_txt, total_price))
+    if not bought:
         return {"status": 0}
-    state.log_note("Mall/buyUniform id=%s -> commander_uniform %s"
-                   % (mid, cu_id))
+    state.log_note("Mall/buyUniform ids=%s -> commander_uniform %s"
+                   % (ids_txt, ",".join(granted or [])))
     return {"status": 1}
 
 

@@ -205,16 +205,17 @@ def _literal_strings(node) -> set:
 
 
 def _inline_gateway_keys(tree: ast.AST) -> tuple:
-    """serve_gateway 里内联处理的端点。
+    """serve_gateway / _serve_gateway_action 里内联处理的端点。
 
     版本闸门 / 票据队列 / 主数据这三类不走 @handler，直接在网关函数里
     判断，所以注册表看不见它们。不把它们算进来会把 `Index/version`
-    这类已实现端点误报成缺口。
+    这类已实现端点误报成缺口。网关拆成 serve_gateway（排空入口）+
+    _serve_gateway_action（内联逻辑）后两处都要扫。
     """
     inline_keys, inline_acts = set(), set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.FunctionDef)
-                and node.name == "serve_gateway"):
+                and node.name in ("serve_gateway", "_serve_gateway_action")):
             continue
         for sub in ast.walk(node):
             if not isinstance(sub, ast.Compare):
@@ -233,24 +234,56 @@ def _inline_gateway_keys(tree: ast.AST) -> tuple:
     return inline_keys, inline_acts
 
 
+def _handler_source_files(handlers_py: Path) -> list:
+    """入口文件 + 对应 handlers_impl 目录下全部 *.py。
+
+    拆包后 server/handlers.py 只是 ``from handlers_impl import *`` 转发入口，
+    真实 @handler 注册在 server/handlers_impl/*.py；--handlers 指向
+    handlers_impl 内某个文件时，扫描其所在目录的全部 *.py。
+    """
+    candidates = [handlers_py]
+    parent = handlers_py.parent
+    impl_dir = parent if parent.name == "handlers_impl" else parent / "handlers_impl"
+    if impl_dir.is_dir():
+        candidates.extend(sorted(impl_dir.glob("*.py")))
+    files = []
+    seen = set()
+    for path in candidates:
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if path.is_file():
+            files.append(path)
+    return files
+
+
 def read_server(handlers_py: Path, server_py: Path) -> tuple:
     """AST 取 @handler 注册表、PLAIN_ACK_ROUTES 与网关内联端点。
 
     不 import 服务端模块：那会拉起全部依赖并要求 data/stc 就位；
-    这里只做静态清点，AST 足够。
+    这里只做静态清点，AST 足够。入口 handlers.py 只是转发，必须连同
+    同目录 handlers_impl/*.py 一起扫描；注册名为集合去重。
     """
     handlers = set()
-    tree = ast.parse(handlers_py.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    for path in _handler_source_files(Path(handlers_py)):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError):
             continue
-        for dec in node.decorator_list:
-            if (isinstance(dec, ast.Call)
-                    and getattr(dec.func, "id", None) == "handler"
-                    and dec.args
-                    and isinstance(dec.args[0], ast.Constant)
-                    and isinstance(dec.args[0].value, str)):
-                handlers.add(dec.args[0].value)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for dec in node.decorator_list:
+                if (isinstance(dec, ast.Call)
+                        and getattr(dec.func, "id", None) == "handler"
+                        and dec.args
+                        and isinstance(dec.args[0], ast.Constant)
+                        and isinstance(dec.args[0].value, str)):
+                    handlers.add(dec.args[0].value)
 
     plain_ack = set()
     inline_keys, inline_acts = set(), set()
@@ -450,6 +483,9 @@ def render_md(data: dict, inputs: dict) -> str:
     L.append("# 路由覆盖审计（客户端 × 服务端）")
     L.append("")
     L.append("> 自动生成于 %s。重跑：`python tools/route_audit.py`" % data["generated"])
+    if inputs.get("static_missing"):
+        L.append("")
+        L.append("> **客户端覆盖率未验证**：%s" % inputs["static_missing"])
     L.append("")
     L.append("## 输入")
     L.append("")
@@ -623,6 +659,13 @@ def render_md(data: dict, inputs: dict) -> str:
     return "\n".join(L) + "\n"
 
 
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(BASE))
+    except ValueError:
+        return str(path)
+
+
 def _safe_out(path_arg: str, default_name: str) -> Path:
     """输出路径必须落在仓库内（工具只写 docs/ 下两个产物）。"""
     path = Path(path_arg).expanduser()
@@ -670,15 +713,25 @@ def main(argv=None) -> int:
     elif "--no-capture" in argv:
         cap_args = []
 
-    if not static_path.is_file():
-        raise SystemExit("找不到静态表：%s" % static_path)
-
     print("=" * 56)
     print("   路由覆盖审计  →  客户端 vs 服务端")
     print("=" * 56)
-    print("[1/4] 读静态表 %s" % static_path.name)
-    static = read_static(static_path)
-    print("      %d 条（去重后）" % len(static))
+    static_missing = None
+    if not static_path.is_file():
+        # 客户端静态表（tools/_simrecon_requrls_map.out）是本地未跟踪输入；
+        # 缺失时不能静默当全部已验证，也不该崩溃：明确提示覆盖率未验证，
+        # 仍继续完成服务端注册面/内联端点/PLAIN_ACK 统计。
+        static_missing = (
+            "客户端覆盖率未验证：找不到客户端静态表 %s（客户端路由输入缺失）"
+            % static_path)
+        print("[!] %s" % static_missing)
+        print("      缺失路径：%s" % static_path)
+        print("      仅完成服务端注册面 / 网关内联 / PLAIN_ACK 统计")
+        static = []
+    else:
+        print("[1/4] 读静态表 %s" % static_path.name)
+        static = read_static(static_path)
+        print("      %d 条（去重后）" % len(static))
 
     print("[2/4] 读实抓与日志")
     cap, cap_files = read_capture(cap_args)
@@ -699,22 +752,33 @@ def main(argv=None) -> int:
 
     data = audit(static, cap, log, handlers, plain_ack,
                  inline_keys, inline_acts, l1)
+    data["coverage_verified"] = static_missing is None
+    data["static_missing_reason"] = static_missing or ""
     data["inputs"] = {
-        "static": str(static_path.relative_to(BASE)),
+        "static": _display_path(static_path),
+        "static_missing": static_missing or "",
         "capture_glob": "、".join(cap_args) or "（无）",
         "captures": cap_files,
-        "log": str(log_path.relative_to(BASE)) if log_path.is_relative_to(BASE)
-               else str(log_path),
-        "handlers": str(handlers_path.relative_to(BASE)),
-        "server": str(server_path.relative_to(BASE)),
+        "log": _display_path(log_path),
+        "handlers": _display_path(handlers_path),
+        "server": _display_path(server_path),
     }
     md = render_md(data, data["inputs"])
 
-    md_path = _safe_out(_arg(argv, "--out") or "docs/ROUTE_COVERAGE.md", "")
-    json_path = _safe_out(_arg(argv, "--json-out") or "docs/ROUTE_COVERAGE.json", "")
-    md_path.write_text(md, encoding="utf-8")
-    json_path.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                         encoding="utf-8")
+    md_arg = _arg(argv, "--out")
+    json_arg = _arg(argv, "--json-out")
+    written = []
+    # 缺客户端静态表时不自动覆盖默认 docs 产物（覆盖率未验证的降级结果），
+    # 只有显式 --out/--json-out 才写出。
+    if md_arg is not None or not static_missing:
+        md_path = _safe_out(md_arg or "docs/ROUTE_COVERAGE.md", "")
+        md_path.write_text(md, encoding="utf-8")
+        written.append(md_path)
+    if json_arg is not None or not static_missing:
+        json_path = _safe_out(json_arg or "docs/ROUTE_COVERAGE.json", "")
+        json_path.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                             encoding="utf-8")
+        written.append(json_path)
 
     c = data["counts"]
     print()
@@ -731,9 +795,12 @@ def main(argv=None) -> int:
                   % (r["route"], r["capture"], r["log"], r["history"],
                      "静态表有" if r["in_static"] else "静态表无"))
     print()
-    print("已写入：")
-    print("  %s" % md_path)
-    print("  %s" % json_path)
+    if written:
+        print("已写入：")
+        for path in written:
+            print("  %s" % path)
+    else:
+        print("未写默认审计产物（客户端覆盖率未验证；可显式传 --out/--json-out）")
     return 0
 
 

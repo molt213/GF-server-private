@@ -37,7 +37,7 @@ _ZIP_DATE = (1980, 1, 1, 0, 0, 0)   # 固定 zip 时间戳，保证可复现
 
 # ---------------------------------------------------------------- A 侧读取
 def read_a_files(server_dir) -> dict:
-    """从 server 目录拷 8 个契约文件（存在才拷；l1 缺失即失败）。"""
+    """从 server 目录拷 9 个契约文件（存在才拷；l1 缺失即失败）。"""
     srv = Path(server_dir).expanduser().resolve()
     if not srv.is_dir():
         raise PackError("--server 不是目录：%s" % srv)
@@ -205,20 +205,70 @@ def _read_members(zip_path) -> dict:
         raise PackError("不是有效的 zip（或 CRC 已损坏）：%s —— %s" % (zpath, exc)) from exc
 
 
-def read_pack(zip_path) -> tuple:
-    """读包 → (meta dict, {path: bytes})。缺 meta 即失败。"""
+def _legacy_meta(members: dict) -> dict:
+    """旧版无 meta.json 包（旧 PC 8 项 / 管理台 9 项）的兼容元数据。
+
+    原包没有 meta 可核对，只能按包内现有成员现算 sha256/bytes/count 与
+    l1 uid，并标 legacy_no_meta=True；不伪装成带原始元数据的包。
+    """
+    files = {}
+    for rel in sorted(members):
+        if rel == META_NAME:
+            continue
+        data = members[rel]
+        files[rel] = {
+            "sha256": sha256_bytes(data),
+            "bytes": len(data),
+            "count": count_of(parse_json_bytes(data, rel)),
+            "origin": "legacy",
+        }
+    uid = ""
+    if L1_PATH in members:
+        uid = normalize_mod.read_uid(members[L1_PATH])
+    return {
+        "format": "gfsave-1",
+        "source": "local",
+        "uid": uid,
+        "created_utc": "",
+        "created_local": "",
+        "pack_name": "",
+        "legacy_no_meta": True,
+        "files": files,
+        "file_count": len(files),
+        "total_bytes": sum(v["bytes"] for v in files.values()),
+    }
+
+
+def read_pack(zip_path, *, allow_legacy: bool = False) -> tuple:
+    """读包 → (meta dict, {path: bytes})。
+
+    默认缺 meta.json 即失败；allow_legacy=True（或 read_legacy_pack）时
+    兼容旧版无 meta 包，按包内成员现算 meta 并标 legacy_no_meta=True。
+    """
     members = _read_members(zip_path)
     if META_NAME not in members:
-        raise PackError("包里没有 %s" % META_NAME)
+        if not allow_legacy:
+            raise PackError(
+                "包里没有 %s（旧版无 meta 包可传 allow_legacy=True 或调用 "
+                "packer.read_legacy_pack() 兼容读取，或重新打包）" % META_NAME)
+        return _legacy_meta(members), members
     meta = parse_json_bytes(members.pop(META_NAME), META_NAME)
     if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
         raise PackError("%s 结构不对（缺 files）" % META_NAME)
     return meta, members
 
 
+def read_legacy_pack(zip_path) -> tuple:
+    """旧版无 meta.json 包的明确兼容入口（有 meta 时等价 read_pack）。"""
+    return read_pack(zip_path, allow_legacy=True)
+
+
 # ---------------------------------------------------------------- 校验
-def check_pack(zip_path, server_dir=None) -> tuple:
-    """完整校验。返回 (ok, report dict)；不抛 PackError（错误进 report）。"""
+def check_pack(zip_path, server_dir=None, *, allow_legacy: bool = False) -> tuple:
+    """完整校验。返回 (ok, report dict)；不抛 PackError（错误进 report）。
+
+    allow_legacy=True 时兼容旧版无 meta 包（先现算元数据再按同口径校验）。
+    """
     report = {"pack": str(Path(zip_path).resolve()), "checks": [],
               "errors": [], "warnings": [], "meta": None}
     err, warn = report["errors"], report["warnings"]
@@ -227,11 +277,13 @@ def check_pack(zip_path, server_dir=None) -> tuple:
         err.append(msg)
 
     try:
-        meta, members = read_pack(zip_path)
+        meta, members = read_pack(zip_path, allow_legacy=allow_legacy)
     except PackError as exc:
         bad(str(exc))
         return False, report
     report["meta"] = meta
+    if meta.get("legacy_no_meta"):
+        warn.append("旧版包没有 %s，已按兼容模式现算元数据" % META_NAME)
     listed = meta.get("files") or {}
 
     # 1) 必需文件
@@ -297,12 +349,22 @@ def check_pack(zip_path, server_dir=None) -> tuple:
 
 
 # ---------------------------------------------------------------- 解包
-def unpack_pack(zip_path, to_dir) -> dict:
-    """解包到目录（保持包内布局：content/…、data/…、meta.json）。"""
+def unpack_pack(zip_path, to_dir, *, allow_legacy: bool = False) -> dict:
+    """解包到目录（保持包内布局：content/…、data/…、meta.json）。
+
+    默认拒绝无 meta.json 的旧包；allow_legacy=True 时现算兼容 meta 一并解出。
+    """
     members = _read_members(zip_path)      # 含 meta.json，且路径已过白名单
     if META_NAME not in members:
-        raise PackError("包里没有 %s" % META_NAME)
-    meta = parse_json_bytes(members[META_NAME], META_NAME)
+        if not allow_legacy:
+            raise PackError(
+                "包里没有 %s（旧版无 meta 包可传 allow_legacy=True 兼容解包）"
+                % META_NAME)
+        meta = _legacy_meta(members)
+        members[META_NAME] = json.dumps(
+            meta, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+    else:
+        meta = parse_json_bytes(members[META_NAME], META_NAME)
     dest = Path(to_dir).expanduser().resolve()
     if dest.exists() and not dest.is_dir():
         raise PackError("--to 已存在且不是目录：%s" % dest)

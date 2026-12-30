@@ -191,6 +191,7 @@ def sangvis_develop_chip(uid, req):
         return _sangvis_chip_payload(l1(), chip_id)
 
     battery, dev_time, item_value, _special = info
+    quick_gems = _sangvis_quick_gem(dev_time) if quick else 0
 
     def apply(d):
         if _sangvis_chip_owned(d, chip_id):
@@ -209,6 +210,13 @@ def sangvis_develop_chip(uid, req):
         have = _item_num(d, SANGVIS_BATTERY_ITEM)
         if have < battery:
             return {"why": "no-battery:%d<%d" % (have, battery), "act": None}
+        if quick:
+            # 快速开发必须先确认钻石够付全价，再扣材料/电池；不足时整单
+            # 拒绝，不能只扣一部分却照常完成发放芯片。
+            have_gem = int(state.ui(d).get("gem") or 0)
+            if have_gem < quick_gems:
+                return {"why": "no-gem:%d<%d" % (quick_gems, have_gem),
+                        "act": None}
         # 材料：优先 selectItemNumMap（实扣），否则只记录 5093 的占位串
         raw_map = req.get("selectItemNumMap")
         pairs = []
@@ -236,14 +244,8 @@ def sangvis_develop_chip(uid, req):
         now = state.now()
         end = now + max(0, dev_time)
         if quick:
-            gems = _sangvis_quick_gem(dev_time)
-            have_gem = int(state.ui(d).get("gem") or 0)
-            take = min(have_gem, gems)
-            if take:
-                state.add_res(d, gem=-take)
-            if take < gems:
-                state.log_note("Sangvis/developChip 钻石不足：需 %d 有 %d 实扣 %d"
-                               % (gems, have_gem, take))
+            if quick_gems:
+                state.add_res(d, gem=-quick_gems)
             end = now
         act = {"id": state.next_id(d, "sangvis_chip_research_act_info"),
                "chip_id": str(chip_id), "user_id": state.ui(d).get("id"),
@@ -319,12 +321,12 @@ def sangvis_finish_develop(uid, req):
         if quick and end > now:
             gems = _sangvis_quick_gem(end - now)
             have = int(state.ui(d).get("gem") or 0)
-            take = min(have, gems)
-            if take:
-                state.add_res(d, gem=-take)
-            if take < gems:
-                state.log_note("Sangvis/finishDevelop 钻石不足：需 %d 有 %d "
-                               "实扣 %d" % (gems, have, take))
+            if have < gems:
+                # 钻石不足整单拒绝：不扣钻、不发芯片、不移除进行中 act。
+                return {"why": "no-gem:%d<%d" % (gems, have), "gems": 0,
+                        "act": act}
+            if gems:
+                state.add_res(d, gem=-gems)
         owned = d.setdefault("sangvis_chip_with_user_info", [])
         if not any(str(r.get("chip_id")) == str(chip_id) for r in owned):
             owned.append({"user_id": state.ui(d).get("id"),

@@ -148,7 +148,7 @@ def s4(ctx: Ctx):
     return "%d 个文件全部一致" % len(meta["files"])
 
 
-@step("S5 契约路径核对（包内 = server 里实际存在的 8 路径）")
+@step("S5 契约路径核对（包内 = server 里实际存在的 9 路径）")
 def s5(ctx: Ctx):
     expect = sorted(rel for rel in PACK_FILES
                     if (ctx.server / rel).is_file())
@@ -1183,6 +1183,74 @@ def s19(ctx: Ctx):
 
     return ("%s：high %d → 净包 0（info %d），verify PASS"
             % (dirty_src, rep["counts"]["high"], rep2["counts"]["info"]))
+
+
+@step("S20 旧版无 meta 包兼容（旧 PC 8 项 / 管理台 9 项）")
+def s20(ctx: Ctx):
+    from savepack.contract import QUEST_LEDGER_PATH
+
+    base = ctx.tmp / "s20"
+    base.mkdir(parents=True, exist_ok=True)
+    objs = {
+        L1_PATH: {"user_info": {"id": "12345", "name": "tester"}},
+        "content/player/mail.json": [],
+        "content/player/mission_reward_ledger.json": {"12345": {"1": 1}},
+        "data/battle_state.json": {"uid": "12345"},
+        "data/career_claim_ledger.json": {"claimed": {}},
+        "data/daily_quest_state.json": {"12345": {"day": 1}},
+        QUEST_LEDGER_PATH: {"claimed": {"daily": {}, "weekly": {}}},
+        "data/friend_state.json": {},
+        "data/friends.json": [],
+    }
+    assert set(objs) == set(PACK_FILES), sorted(set(PACK_FILES) ^ set(objs))
+    encoded = {rel: json.dumps(obj, ensure_ascii=False).encode("utf-8")
+               for rel, obj in objs.items()}
+
+    def raw_zip(path, names):
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for rel in names:
+                zf.writestr(rel, encoded[rel])
+        return path
+
+    legacy_names = [rel for rel in PACK_FILES if rel != QUEST_LEDGER_PATH]
+    old_pc = raw_zip(base / "old-pc.gfsave.zip", legacy_names)
+    old_admin = raw_zip(base / "old-admin.gfsave.zip", list(PACK_FILES))
+    for label, zp in (("old-pc", old_pc), ("old-admin", old_admin)):
+        members = packer._read_members(zp)
+        assert L1_PATH in members, "%s _read_members 缺 l1" % label
+        try:
+            packer.read_pack(zp)
+        except PackError as exc:
+            assert "meta" in str(exc).lower(), str(exc)
+        else:
+            raise AssertionError("%s 默认 read_pack 应拒绝缺 meta 包" % label)
+        meta, legacy_members = packer.read_legacy_pack(zp)
+        assert meta.get("legacy_no_meta") is True, meta
+        assert meta.get("uid") == "12345", meta
+        assert L1_PATH in legacy_members and META_NAME not in legacy_members
+        ok0, rep0 = packer.check_pack(zp)
+        assert not ok0 and any("meta" in str(e).lower()
+                               for e in rep0["errors"]), rep0
+        ok1, rep1 = packer.check_pack(zp, allow_legacy=True)
+        assert ok1, rep1["errors"]
+        dest = base / (label + "-unpacked")
+        try:
+            packer.unpack_pack(zp, dest)
+        except PackError as exc:
+            assert "meta" in str(exc).lower(), str(exc)
+        else:
+            raise AssertionError("%s 默认解包应拒绝缺 meta 包" % label)
+        res = packer.unpack_pack(zp, dest, allow_legacy=True)
+        assert L1_PATH in res["files"] and META_NAME in res["files"], res
+    # 新包（S1 真实 server 打的 9 项 + meta）走严格与兼容两路读回一致
+    if ctx.zip_local and ctx.zip_local.is_file():
+        meta_new, members_new = packer.read_pack(ctx.zip_local)
+        assert isinstance(meta_new.get("files"), dict)
+        assert L1_PATH in members_new
+        rmeta, rmembers = packer.read_legacy_pack(ctx.zip_local)
+        assert not rmeta.get("legacy_no_meta")
+        assert L1_PATH in rmembers
+    return "旧 PC 8 项/管理台 9 项无 meta 包兼容读取、校验、解包均 PASS"
 
 
 def main(argv=None) -> int:

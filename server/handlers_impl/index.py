@@ -2914,7 +2914,10 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
     10605 增量更新 quest_progress.weekly_accum（B2.3，见 _weekly_accum_apply_claim）。
 
     校验（表行 count 达标 + 本周期未领）与发奖都在 state.mutate 内完成：
-    账本读写同一把锁，双击/并发第二次请求只会拿到空包。
+    账本读写同一把锁，双击/并发第二次请求只会拿到空包。领奖账本写入 L1
+    （_quest_claim_ledger）随 state.save 与奖励同一次原子替换落盘；旧
+    data/quest_claim_ledger.json 只作迁移读取与提交后的兼容镜像，主档写失败
+    不会把任务提前记为已领。
     达标口径与客户端 get_IsAccomplished 一致（current_count >= condition，
     见 _quest_done_ids）；每日只认当天抽中的那几条（池里其它任务不在列表
     上，客户端不会去领）。
@@ -2940,6 +2943,9 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
     # 账本判定与发奖，缩短持 state 锁的时间。
     rows = {_career_int(r.get("identity")): r
             for r in _stc_zip_rows(table_id) if isinstance(r, dict)}
+    from .quest import (_quest_ledger_load_for, _quest_ledger_mirror,
+                        _quest_ledger_store)
+    staged = []
 
     def apply(_d):
         # now 在锁内取：跨日/跨周边界正好落在请求里时，账本周期判定与
@@ -2949,7 +2955,7 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
         # 并清 item 10605）；记录发奖前 10605 计数，循环后用实际增量算 gained。
         _quest_ensure_period(_d, now)
         before_item = _weekly_accum_item_num(_d)
-        ledger = _quest_ledger_load()
+        ledger = _quest_ledger_load_for(_d)
         pruned = _quest_ledger_prune(ledger, now)
         bucket = ledger["claimed"][kind]
         daily_prog, weekly_prog = _quest_progress_view(_d, now)
@@ -2984,18 +2990,29 @@ def _quest_claim_run(uid, req, kind, claim_all=False):
             bucket[str(qid)] = {"time": int(now)}
         if made:
             # B2.3：本周活跃度 +本次实发 10605 增量（每日 8308=10605-5，
-            # 每周 8309=10605-40）。必须在 _quest_ledger_save **之前**调用：
-            # 首次部署没有 weekly_accum 键时，_weekly_accum_value 会按磁盘账本
-            # 回推基线，若账本已先保存本次新领条目，基线会把本次再算一遍。
+            # 每周 8309=10605-40）。必须在账本写入 L1 **之前**调用：
+            # 首次部署没有 weekly_accum 键时，_weekly_accum_value 会按账本
+            # 回推基线，若账本已先写入本次新领条目，基线会把本次再算一遍。
             gained = max(0, _weekly_accum_item_num(_d) - before_item)
             _weekly_accum_apply_claim(_d, now, gained)
         if made or pruned:
-            _quest_ledger_save(ledger)
+            # 账本与奖励同在一次 state.save 原子替换内落盘；独立文件只在
+            # 提交成功后镜像，绝不早于主档写入。
+            _quest_ledger_store(_d, ledger)
+            staged.append(True)
         return made, total, already
 
-    return state.mutate(
-        apply, "Index/accomplish%sQuest 领奖 ids=%d%s"
-        % (kind.capitalize(), len(ids), " all" if claim_all else ""))
+    try:
+        result = state.mutate(
+            apply, "Index/accomplish%sQuest 领奖 ids=%d%s"
+            % (kind.capitalize(), len(ids), " all" if claim_all else ""))
+    except state.CommittedAuditError:
+        if staged:
+            _quest_ledger_mirror()
+        raise
+    if staged:
+        _quest_ledger_mirror()
+    return result
 
 
 def _quest_claim_block(uid, kind, as_array=False):
@@ -4852,6 +4869,7 @@ def prepare_battlepass_login(text):
     d.pop("_career_quests", None)
     d.pop("_main_quest_mail_paid", None)
     d.pop("_mail_attachment_pending", None)
+    d.pop("_quest_claim_ledger", None)
     view = d["battlepass_pt_item"] = _bp_pt_view(d)
     for key in (_BP_TEMP_BASE, _BP_CLOSED_PT, _BP_OPENING, _BP_SELECTED_LIVE, _MONTHCARD_HELD,
                 'battle_defeat_pending', '_battle_terminal_loss', '_bp_wallet_revision'):

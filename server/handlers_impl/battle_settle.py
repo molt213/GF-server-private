@@ -16,7 +16,8 @@ from .common import _advance_gun_exp, _grant_inventory_item, _item_num, _stc_row
 from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
 from .common import (_ensure_plain_ack, _arg_int, _package, _grant_package,
                      mails_content, _client_mails, _game_config_int, _stc_objs,
-                     _prize_all_row, BASE, STC_DIR, add_commander_experience)
+                     _mail_time_open, _prize_all_row, BASE, STC_DIR,
+                     add_commander_experience)
 from .battle import (BATTLE_AP_SPOT_TYPES, _BATTLE, _battle_l1_record, _battle_mirror_moves,
                      _battle_mirror_rows, _battle_settle_log,
                      _clear_enemy_fields, _note_pending_surround, _project_unit_spot_health,
@@ -5365,6 +5366,8 @@ def _grant_mail(d, mail):
     「领取全部」打成 500 —— 2026-10-14 实机验收：coins='1-1120' 让
     int('1-1120') 抛 ValueError，整次领取失败、客户端一直转圈）。
     返回 True 表示新发奖，None 表示仅修复已入账的邮件状态，False 表示未领取。"""
+    if not _mail_time_open(mail, state.now()):
+        return False  # 过期/未到生效时间：单领与全领共用展示侧的有效期判断
     if str(mail.get("type")) == "21":
         return False  # 只能由 _career_claim 校验并提交
     try:
