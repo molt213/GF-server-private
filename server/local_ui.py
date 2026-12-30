@@ -14,10 +14,13 @@ def error():
 def install(account_write, start_account_worker, drain_busy):
     from java import dynamic_proxy, jclass
     from android.os import Handler, Looper
-    from android.widget import TextView, EditText, FrameLayout, LinearLayout, Toast
+    from android.widget import TextView, EditText, FrameLayout, LinearLayout, Toast, ImageView
     from android.widget import ListView, ArrayAdapter, ScrollView, CheckBox
     from android.app import AlertDialog
-    from android.graphics.drawable import GradientDrawable
+    from android.graphics import Typeface
+    from android.graphics.drawable import GradientDrawable, RippleDrawable
+    from android.content.res import ColorStateList
+    from android.text import TextUtils
     from java.lang import Runnable
     from android.view.inspector import WindowInspector
     from handlers_impl.social import save_outfit_rate, outfit_rate_bp, current_theme
@@ -35,6 +38,30 @@ def install(account_write, start_account_worker, drain_busy):
     def px(v):
         return int(v * app.getResources().getDisplayMetrics().density + 0.5)
 
+    def argb(value):
+        return value - 0x100000000 if value > 0x7FFFFFFF else value
+
+    def palette(ctx):
+        """与 Ui.java 一致的 MD3 明/暗品牌橙配色（仅本组快捷入口与弹窗使用）。"""
+        mode = ctx.getResources().getConfiguration().uiMode & 48
+        if mode == 32:  # UI_MODE_NIGHT_YES
+            return {
+                'tonal_bg': argb(0xFF57432B), 'tonal_fg': argb(0xFFFBDEBC),
+                'primary': argb(0xFFF6BC6F), 'on_primary': argb(0xFF462B00),
+                'on_surface': argb(0xFFEDE0D4), 'on_surface_variant': argb(0xFFD3C4B4),
+                'outline': argb(0xFF9C8F80),
+                'card': argb(0xFF211B13), 'icon_bg': argb(0xFF57432B),
+                'on_icon_bg': argb(0xFFFBDEBC), 'ripple': argb(0x33FFFFFF),
+            }
+        return {
+            'tonal_bg': argb(0xFFFBDEBC), 'tonal_fg': argb(0xFF57432B),
+            'primary': argb(0xFF805611), 'on_primary': argb(0xFFFFFFFF),
+            'on_surface': argb(0xFF211B13), 'on_surface_variant': argb(0xFF4F4539),
+            'outline': argb(0xFF817568),
+            'card': argb(0xFFF9ECDF), 'icon_bg': argb(0xFFFBDEBC),
+            'on_icon_bg': argb(0xFF57432B), 'ripple': argb(0x1F000000),
+        }
+
     def proc_label():
         return '采购设置  %g%%' % (outfit_rate_bp() / 100)
 
@@ -45,6 +72,43 @@ def install(account_write, start_account_worker, drain_busy):
     def bg_label():
         cur = lbg.selected_id()
         return '登录背景  已换' if cur != lbg.DEFAULT_ID else '登录背景'
+
+    def row_texts(tag):
+        """快捷设置页三行的标题与动态副标题。"""
+        if tag == tag_proc:
+            return '采购设置', '当前概率 %g%% · 点击调整主题与概率' % (outfit_rate_bp() / 100)
+        if tag == tag_evt:
+            n = ec.active_override_count()
+            return '活动控制', (('已生效 %d 项覆盖 · 点击管理' % n) if n
+                              else '未改动官方活动 · 点击管理')
+        cur = lbg.selected_id()
+        if cur != lbg.DEFAULT_ID:
+            item = lbg.selected_item()
+            return '登录背景', '已切换：%s' % (item.get('name') or cur)
+        return '登录背景', '当前：官方默认 · 点击自选'
+
+    def update_row(row):
+        """保存后刷新快捷设置行（同时兼容旧版悬浮按钮 TextView）。"""
+        if row is None:
+            return
+        try:
+            tag = str(row.getTag() or '')
+        except Exception:
+            return
+        title = row.findViewWithTag(tag + '.title')
+        if title is not None:
+            t, s = row_texts(tag)
+            title.setText(t)
+            sub = row.findViewWithTag(tag + '.sub')
+            if sub is not None:
+                sub.setText(s)
+            row.setContentDescription(t + '，' + s)
+        elif tag == tag_proc:
+            row.setText(proc_label())
+        elif tag == tag_evt:
+            row.setText(evt_label())
+        elif tag == tag_bg:
+            row.setText(bg_label())
 
     class Run(dynamic_proxy(Runnable)):
         def __init__(self, fn):
@@ -97,14 +161,16 @@ def install(account_write, start_account_worker, drain_busy):
                 error()
 
     def style(v, selected=False):
+        pal = palette(v.getContext())
         bg = GradientDrawable()
-        bg.setColor(-14013136 if not selected else -1006818)
-        bg.setStroke(px(1), -1006818 if selected else -11051143)
-        bg.setCornerRadius(px(5))
+        bg.setColor(pal['primary'] if selected else pal['tonal_bg'])
+        bg.setCornerRadius(px(20))
         v.setBackground(bg)
-        v.setTextColor(-15132391 if selected else -1)
+        v.setTextColor(pal['on_primary'] if selected else pal['tonal_fg'])
         v.setGravity(17)
-        v.setTextSize(14.0)
+        v.setTextSize(13.0)
+        v.setTypeface(Typeface.create('sans-serif-medium', 0))
+        v.setAllCaps(False)
 
     def add(parent, view, height=-2, margin=4):
         p = LinearLayout.LayoutParams(-1, px(height) if height > 0 else height)
@@ -123,6 +189,7 @@ def install(account_write, start_account_worker, drain_busy):
         v = TextView(parent.getContext())
         v.setTextSize(13.5)
         v.setText(title)
+        v.setTextColor(palette(parent.getContext())['on_surface_variant'])
         return add(parent, v)
 
     def layout(ctx):
@@ -277,7 +344,7 @@ def install(account_write, start_account_worker, drain_busy):
             except OSError:
                 edit.setError('写入失败，请检查手机剩余空间')
                 return
-            btn.setText(proc_label())
+            update_row(btn)
             dlg.dismiss()
             Toast.makeText(ctx, '已保存，请重新进入采购页', 0).show()
 
@@ -643,7 +710,7 @@ def install(account_write, start_account_worker, drain_busy):
                     if err_msg:
                         Toast.makeText(ctx, '保存失败：' + err_msg, 1).show()
                         return
-                    btn.setText(evt_label())
+                    update_row(btn)
                     dlg.dismiss()
                     if is_reset:
                         Toast.makeText(ctx, '已全部恢复默认，请重登游戏', 0).show()
@@ -679,7 +746,7 @@ def install(account_write, start_account_worker, drain_busy):
             try:
                 with account_write():
                     chosen = lbg.set_selected(bid)
-                btn.setText(bg_label())
+                update_row(btn)
                 Toast.makeText(ctx, '已切换登录背景：%s（完全退出重开游戏生效）' % chosen['name'], 0).show()
             except Exception as ex:
                 Toast.makeText(ctx, '切换失败：%s' % ex, 1).show()
@@ -692,6 +759,78 @@ def install(account_write, start_account_worker, drain_busy):
 
     # ---- Attach buttons to MainActivity -------------------------------------
 
+    def drawable_id(ctx, name):
+        return ctx.getResources().getIdentifier(name, 'drawable', app.getPackageName())
+
+    def build_row(ctx, tag, icon_name, click_fn):
+        """快捷设置页的一行 MD3 设置项：圆底图标 + 标题/副标题 + 右侧 chevron。"""
+        pal = palette(ctx)
+        row = LinearLayout(ctx)
+        row.setOrientation(0)
+        row.setGravity(16)  # Gravity.CENTER_VERTICAL
+        row.setMinimumHeight(px(64))
+        row.setPadding(px(16), px(12), px(12), px(12))
+        row.setTag(tag)
+        row.setClickable(True)
+        row.setFocusable(True)
+        bg = GradientDrawable()
+        bg.setColor(pal['card'])
+        bg.setCornerRadius(px(12))
+        try:
+            row.setBackground(RippleDrawable(ColorStateList.valueOf(pal['ripple']), bg, None))
+        except Exception:
+            row.setBackground(bg)
+
+        box = FrameLayout(ctx)
+        circle = GradientDrawable()
+        circle.setShape(1)  # GradientDrawable.OVAL
+        circle.setColor(pal['icon_bg'])
+        box.setBackground(circle)
+        icon = ImageView(ctx)
+        icon.setImageResource(drawable_id(ctx, icon_name))
+        try:
+            icon.setImageTintList(ColorStateList.valueOf(pal['on_icon_bg']))
+        except Exception:
+            icon.setColorFilter(pal['on_icon_bg'])
+        box.addView(icon, FrameLayout.LayoutParams(px(22), px(22), 17))
+        row.addView(box, LinearLayout.LayoutParams(px(40), px(40)))
+
+        col = LinearLayout(ctx)
+        col.setOrientation(1)
+        title = TextView(ctx)
+        title.setTextSize(16.0)
+        title.setTypeface(Typeface.create('sans-serif-medium', 0))
+        title.setTextColor(pal['on_surface'])
+        title.setTag(tag + '.title')
+        col.addView(title, LinearLayout.LayoutParams(-1, -2))
+        sub = TextView(ctx)
+        sub.setTextSize(13.0)
+        sub.setTextColor(pal['on_surface_variant'])
+        sub.setTag(tag + '.sub')
+        sub.setSingleLine(True)
+        try:
+            sub.setEllipsize(jclass('android.text.TextUtils$TruncateAt').END)
+        except Exception:
+            pass
+        sp = LinearLayout.LayoutParams(-1, -2)
+        sp.topMargin = px(2)
+        col.addView(sub, sp)
+        colLp = LinearLayout.LayoutParams(0, -2, 1.0)
+        colLp.setMargins(px(14), 0, px(8), 0)
+        row.addView(col, colLp)
+
+        chev = ImageView(ctx)
+        chev.setImageResource(drawable_id(ctx, 'ic_chevron_right_filled'))
+        try:
+            chev.setImageTintList(ColorStateList.valueOf(pal['on_surface_variant']))
+        except Exception:
+            chev.setColorFilter(pal['on_surface_variant'])
+        row.addView(chev, LinearLayout.LayoutParams(px(20), px(20)))
+
+        row.setOnClickListener(Click(click_fn))
+        update_row(row)
+        return row
+
     def attach(act):
         if act is None or not str(act.getClass().getName()).endswith('.MainActivity'):
             return
@@ -699,7 +838,29 @@ def install(account_write, start_account_worker, drain_busy):
         if content is None:
             return
 
-        # 1. Top-right: Procurement settings button
+        # 新主界面「快捷设置」页留了容器（tag=gf-local-panel）：生成三行 MD3 设置项
+        panel = content.findViewWithTag('gf-local-panel')
+        if panel is not None:
+            placeholder = content.findViewWithTag('gf-local-placeholder')
+            if placeholder is not None:
+                placeholder.setVisibility(8)
+            specs = (
+                (tag_proc, 'ic_storefront_filled', open_procurement_dialog),
+                (tag_evt, 'ic_event_filled', open_event_dialog),
+                (tag_bg, 'ic_wallpaper_filled', open_login_bg_dialog),
+            )
+            for tag, icon_name, click_fn in specs:
+                existing = content.findViewWithTag(tag)
+                if existing is not None:
+                    update_row(existing)
+                    continue
+                row = build_row(act, tag, icon_name, click_fn)
+                lp = LinearLayout.LayoutParams(-1, -2)
+                lp.setMargins(0, px(4), 0, px(8))
+                panel.addView(row, lp)
+            return
+
+        # 旧版主界面（没有快捷槽）保持原有右上/右下位置，仅统一成 MD3 配色。
         existing_proc = content.findViewWithTag(tag_proc)
         if existing_proc is not None:
             existing_proc.setText(proc_label())
@@ -707,15 +868,14 @@ def install(account_write, start_account_worker, drain_busy):
             v = TextView(act)
             v.setTag(tag_proc)
             v.setText(proc_label())
-            style(v, True)
+            style(v, False)
             v.setOnClickListener(Click(open_procurement_dialog))
-            v.setElevation(float(px(6)))
+            v.setElevation(float(px(3)))
             lp = FrameLayout.LayoutParams(px(135), px(43), 53)
             lp.rightMargin = px(16)
             lp.topMargin = px(16)
             content.addView(v, lp)
 
-        # 2. Bottom-right: Event control button
         existing_evt = content.findViewWithTag(tag_evt)
         if existing_evt is not None:
             existing_evt.setText(evt_label())
@@ -723,15 +883,14 @@ def install(account_write, start_account_worker, drain_busy):
             ev = TextView(act)
             ev.setTag(tag_evt)
             ev.setText(evt_label())
-            style(ev, True)
+            style(ev, False)
             ev.setOnClickListener(Click(open_event_dialog))
-            ev.setElevation(float(px(6)))
+            ev.setElevation(float(px(3)))
             lp2 = FrameLayout.LayoutParams(px(135), px(45), 85)
             lp2.rightMargin = px(16)
             lp2.bottomMargin = px(28)
             content.addView(ev, lp2)
 
-        # 3. Bottom-right (above Event control): Login Background button
         existing_bg = content.findViewWithTag(tag_bg)
         if existing_bg is not None:
             existing_bg.setText(bg_label())
@@ -739,9 +898,9 @@ def install(account_write, start_account_worker, drain_busy):
             bv = TextView(act)
             bv.setTag(tag_bg)
             bv.setText(bg_label())
-            style(bv, True)
+            style(bv, False)
             bv.setOnClickListener(Click(open_login_bg_dialog))
-            bv.setElevation(float(px(6)))
+            bv.setElevation(float(px(3)))
             lp3 = FrameLayout.LayoutParams(px(135), px(43), 85)
             lp3.rightMargin = px(16)
             lp3.bottomMargin = px(82)
