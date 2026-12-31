@@ -382,6 +382,8 @@ def _mall_ab_policy():
     形如 {"1001": "gem", "1002": "both", "1003": "keep", "default": "gem"}。
     用于二分「客户端到底看哪个字段决定活动页在不在」——文件缺失时 default=gem。
     """
+    if os.path.exists(MALL_KEEP_TOKEN_FILE):
+        return {"default": "keep"}
     try:
         with open(MALL_AB_FILE, encoding="utf-8") as f:
             return json.load(f)
@@ -389,8 +391,11 @@ def _mall_ab_policy():
         return {}
 
 
-def _gem_convert(r):
-    """把「活动」页的代币价商品改写成钻石价并搬进「礼包 → 特惠礼包」（用户要求，2026-10-08）。
+_MALL_POLICY_UNSET = object()  # 区分单件调用省略策略和配置文件中的非法 null。
+
+
+def _gem_convert(r, ab_policy=_MALL_POLICY_UNSET):
+    """把「活动」页的代币价商品改写成钻石价并搬进「礼包 → 七日礼包」。
 
     活动页（classification 1001~1008）的商品原本 pay_type=1 + itemprice=
     "道具id-数量"（真核面具/蚀心面具/各种活动代币），玩家在本地移植拿不到这些代币。
@@ -409,15 +414,14 @@ def _gem_convert(r):
         （子页列表为空，客户端反复点下一个）；
       · 保留代币价再加 gemprice（both 臂）→ 子页同样全空（有 gemprice 就没有货币归属）。
     也就是说：带钻石价的商品在「活动」页里没有任何子页可放。所以统一搬进
-    礼包→特惠礼包（3002，本身就是钻石价页、顶栏无货币条），商品照常显示、照常售卖。
+    礼包→七日礼包（3001，本身就是钻石价页、顶栏无货币条），商品照常显示、照常售卖。
 
     诊断开关：data/_mall_keep_token 存在时不转换（A/B 对照用）；
     data/_mall_ab.json 可按 classification 分臂（见 _mall_ab_policy）。
     """
-    if os.path.exists(MALL_KEEP_TOKEN_FILE):
-        return r
-    policy = _mall_ab_policy().get(str(r.get("classification_id")),
-                                   _mall_ab_policy().get("default", "gem"))
+    if ab_policy is _MALL_POLICY_UNSET:
+        ab_policy = _mall_ab_policy()
+    policy = ab_policy.get(str(r.get("classification_id")), ab_policy.get("default", "gem"))
     if policy == "keep":
         return r
     if str(r.get("pay_type")) != "1":
@@ -446,11 +450,129 @@ _MONTHCARD_TYPE_BY_ID = {
 }
 
 
+def _mall_access(d):
+    """506 FunctionControl。前置关卡已开放即可，铜章按 mission.medal1 逐关计。"""
+    missions = {str(x["mission_id"]): x for x in d.get("mission_with_user_info") or []
+                if isinstance(x, dict) and x.get("mission_id")
+                and _fi_int(x.get("is_open", 1)) == 1 and not _fi_int(x.get("is_close"))}
+    medals = sum(_fi_int(x.get("medal1")) > 0 for x in missions.values())
+    level = _fi_int(d.get("user_info", {}).get("level"))
+    unlocked = set()
+    if mall_store.extension():
+        for f in stc("function_control_info"):
+            pre = str(f.get("pre_mission") or "0")
+            if (str(f.get("turn_on")) == "1" and level >= _fi_int(f.get("need_level"))
+                    and medals >= _fi_int(f.get("need_copper_medal"))
+                    and (pre == "0" or pre in missions)):
+                unlocked.add(f["function_name"])
+    owned = {("skin", str(k)) for k in d.get("skin_with_user_info") or {}}
+    owned.update(("item", str(x.get("item_id"))) for x in d.get("item_with_user_info") or []
+                 if _fi_int(x.get("number")) > 0)
+    owned.update(("commander_uniform", str(x.get("commander_uniform_id")))
+                 for x in d.get("commander_uniform_info") or [])
+    return unlocked, owned
+
+
+def _mall_open(row, access):
+    return all(k in access[0] for k in mall_store.policy(row).get("features", ()))
+
+
+def _shelf():
+    return mall_store.active_rows(stc("mall_info"))
+
+
+def _event_offer(row, selected):
+    # 活动保留自己的货币、上下架和原始编号，只共享手动限次。
+    chosen = mall_store.extension().get("aliases", {}).get(str(row["id"]), str(row["id"]))
+    return mall_store.limit_row(row, selected.get(chosen, {}).get("_mall_limit"))
+
+
+def _mall_quota(d, good, now, access=None):
+    """同一商品切换活动币和钻石时共享次数，按 506 的日限或总限显示剩余量。"""
+    mid = str(good["id"])
+    if mid in _MONTHCARD_TYPE_BY_ID:
+        return 1, 0, 0  # 每次只购一份，续费从有效期末顺延。
+    daily = int(good.get("daily_quota") or 0)
+    quota = int(good.get("quota") or 0)
+    if mall_store.fixed_reason(good):
+        _, owned = access if access is not None else _mall_access(d)
+        if any((k, str(v)) in owned for k, v in mall_store.policy(good).get("once", ())):
+            return 0, 0, 1
+        cap, period = 1, 0
+    elif daily or quota == 1:
+        cap, period = daily or 1, _bj_day_start(now)
+    elif 2000 < quota < 3000:
+        cap, period = quota - 2000, 0
+    else:
+        return -1, 0, 0
+    ext = mall_store.extension()
+    key = ext.get("aliases", {}).get(mid, mid)
+    history = d.get("_mall_purchases", {})
+    bought = 0
+    for k in ext.get("groups", {}).get(key, (mid,)):
+        record = history.get(k, {})
+        if period == 0:
+            bought += record.get("total", record.get("count", 0))
+        elif record.get("day", record.get("period")) == period:
+            bought += record.get("today", record.get("count", 0))
+    # 旧版「1 钻换 60 钻」也记在 98001。保留原账，默认一次的离线首充仍应可见。
+    if (mid == "98001" and quota == 2001 and not daily and not good.get("_mall_limit")
+            and bought and "_gf_first_recharge" not in d
+            and _zero_spend(d.get("user_record", {}))):
+        return 1, period, bought
+    return max(0, cap - bought), period, bought
+
+
+def _zero_spend(record):
+    return isinstance(record, dict) and re.fullmatch(r"0+(?:[.]0+)?", str(record.get("spend_point", 0)))
+
+
+def _mall_transaction(good, num, apply, note, *, check_order=None):
+    """在同一把存档锁内核限、扣费、发货并记次数。拒单抛出以丢弃整个草稿。"""
+    class Rejected(Exception):
+        pass
+
+    def purchase(d):
+        mid = str(good["id"])
+        access = _mall_access(d)
+        if (not _mall_open(good, access) or str(good["type"]) == "9"
+                or (mid.isdigit() and int(mid) >= 1000000 and not mall_store.policy(good))):
+            raise Rejected
+        if check_order is not None:
+            check_order(d)
+        now = state.now()
+        rest, period, _ = _mall_quota(d, good, now, access)
+        if num <= 0 or num > 9999 or (rest >= 0 and num > rest):
+            raise Rejected
+        if str(good["type"]) == "66":
+            ids = _uniform_ids(good.get("prize_id"))
+            owned = {str(r.get("commander_uniform_id")) for r in d.get("commander_uniform_info") or []}
+            if num != 1 or not ids or any(str(i) in owned for i in ids):
+                raise Rejected
+        result = apply(d)
+        if not result or (isinstance(result, list) and any("prize_missing" in row for row in result)):
+            raise Rejected
+        if rest >= 0 and mid not in _MONTHCARD_TYPE_BY_ID:
+            history = d.setdefault("_mall_purchases", {})
+            prev = history.get(mid, {})
+            day = _bj_day_start(now)
+            today = prev.get("today", prev.get("count", 0)) if prev.get("day", prev.get("period")) == day else 0
+            total = prev.get("total", prev.get("count", 0)) + num
+            history[mid] = {"period": period, "count": today + num if period else total,
+                            "day": day, "today": today + num, "total": total}
+        return result
+
+    try:
+        return state.mutate(purchase, note)
+    except Rejected:
+        return None
+
+
 @handler("Mall/staticTables")
 def mall_static_tables(uid, req):
     """商城静态表。样本 schema（gfport 0135 响应，2.15MB）。
 
-    mall_list 逐行来自静态表 mall_info，补两个动态列 end_time/rest_num=-1；
+    mall_list 逐行来自静态表 mall_info，补到期时间与余量，不限购为 -1；
     max_limit / monthlycard 取玩家 L1；max_cost_list 读 content/mall（见下）。
 
     **type=9 的行必须丢掉**：客户端 RequestMallListHandler 会把它们建成
@@ -461,7 +583,9 @@ def mall_static_tables(uid, req):
 
     活动页代币价统一改钻石价，见 _gem_convert。
     """
-    u = ui()
+    settle_monthly_cards_now()
+    data, now = state.load(), state.now()
+    u = state.ui(data)
     if os.path.exists(MALL_SAMPLE_FILE):
         # 诊断开关：直接回放实抓的官方响应（samples.json 的 Mall/staticTables），
         # 用来区分「我们的数据不对」和「客户端渲染层坏了」。文件删掉即恢复。
@@ -478,24 +602,31 @@ def mall_static_tables(uid, req):
     except Exception:
         ev_shop_rows = []
         ev_shop_ids = set()
-    for row in stc("mall_info"):
-        if str(row.get("type")) == "9":
+    access = _mall_access(data)
+    selected = {str(r["id"]): r for r in _shelf()}
+    ev_end_ts = now + 30 * 86400
+    visible = [(r, False) for mid, r in selected.items() if mid not in ev_shop_ids]
+    visible.extend((r, True) for r in ev_shop_rows)
+    ab_policy = _MALL_POLICY_UNSET
+    for row, event in visible:
+        mid = str(row["id"])
+        if str(row.get("type")) == "9" or not _mall_open(row, access):
             continue
-        if str(row.get("id")) in ev_shop_ids:
-            continue
-        r = _gem_convert(dict(row))
-        mc_type = _MONTHCARD_TYPE_BY_ID.get(str(r.get("id")))
-        if mc_type:
-            r["month_card_type"] = mc_type
-        r["end_time"] = -1
-        r["rest_num"] = -1
-        mall_list[str(i)] = r
-        i += 1
-    ev_end_ts = state.now() + 30 * 86400
-    for row in ev_shop_rows:
-        r = dict(row)
-        r["end_time"] = ev_end_ts
-        r["rest_num"] = -1
+        if event:
+            r = _event_offer(row, selected)
+        else:
+            if ab_policy is _MALL_POLICY_UNSET:
+                ab_policy = _mall_ab_policy()
+            r = _gem_convert(mall_store.limit_row(row, row.get("_mall_limit")), ab_policy)
+        r.pop("_mall_saved", None)
+        if mid == "98001":
+            # 506 MallGood.pointPrice。仅本地 6 元档用于识别配套服务端，不改 SDK 商品。
+            r["pointprice"] = "6"
+        if mid in _MONTHCARD_TYPE_BY_ID:
+            r["month_card_type"] = _MONTHCARD_TYPE_BY_ID[mid]
+        r["end_time"] = ev_end_ts if event else -1
+        r["rest_num"] = _mall_quota(data, r, now, access)[0]
+        r.pop("_mall_limit", None)
         mall_list[str(i)] = r
         i += 1
     return {
@@ -513,12 +644,12 @@ def mall_static_tables(uid, req):
         "pointmall_quota": {},
         "pointmall_type23_quota": [],
         # 前线协议 pt：当期口径（_bp_pt_view），与 Battlepass/index 同步。
-        "battlepass_pt_item": _bp_pt_view(l1()),
+        "battlepass_pt_item": _bp_pt_view(data),
         "mall_score": {},
         "monthlycard1_end_time": u.get("monthlycard1_end_time", "0"),
         "monthlycard2_end_time": u.get("monthlycard2_end_time", "0"),
         "monthlycard3_end_time": u.get("monthlycard3_end_time", "0"),
-        "gem_mall_ids": l1().get("user_record", {}).get("gem_mall_ids", ""),
+        "gem_mall_ids": data.get("user_record", {}).get("gem_mall_ids", ""),
     }
 
 
@@ -545,72 +676,346 @@ def prize_rows():
 
 # 月卡商品固定 id 白名单：mall_info 34 列没有「月卡时长」语义，只能按
 # 上一轮约定的占位商品 id 识别（98007/98008/98009 = monthlycard1/2/3）。
-_MONTHCARD_IDS = {"98007": "1", "98008": "2", "98009": "3"}
+_MONTHCARD_IDS = {key: name[-1] for key, name in _MONTHCARD_TYPE_BY_ID.items()}
 _MONTHCARD_DAYS = 30
 
 
-def _grant_good(d, good, num):
-    """按 mall_info 行发奖（口径与邮件 _grant_mail 一致）。
+_MONTHCARD_DAILY = {
+    "1": {"gem": 30},
+    "2": {"mp": 500, "ammo": 500, "mre": 500, "part": 300},
+    "3": {},
+}
+# 入账与客户端交付是两件事。商城列表不消费资源增量，保留尚未交付的天数。
+_MONTHCARD2_PENDING = "_monthlycard2_pending_days"
+_MONTHCARD2_BASE_PENDING = "_monthlycard2_base_pending"
 
-    mp/ammo/mre/part → add_wallet（客户端确认框实测 4000/4000/4000/1000 就是这四个
-    字段）；item_ids → 道具；gift → 5087 礼物（gift_with_user_info）；
-    prize_id → 奖池表（枪 / 道具 / 资源）。返回发到的东西清单，供日志核对。
 
-    2026-11-10 新增：
-      · gem 列 → state.add_res(d, gem=...)。军需页「1 钻买 N 钻」的 N 就在
-        mall_info.gem；旧实现完全忽略该列，买完只扣不返。
-      · 月卡白名单 id → 把 monthlycardN_end_time 推到 max(当前, now)+30 天。
-        该字段是**绝对时间戳**，必须直接赋值；用 state.add_res 会把旧时间戳
-        和新时间戳相加（它做的是加法，不是覆盖）。
-    """
-    got = []
-    res = {}
-    for k in ("mp", "ammo", "mre", "part"):
-        v = int(good.get(k) or 0) * num
-        if v:
-            res[k] = v
-    if res:
-        state.add_wallet(d, **res)
-        got.append(res)
-    # gem（钻石充值档位）：gem 列 × num，落 user_info.gem（客户端重登读档可见）。
+def _mc_int(row, key):
+    """L1 user_info 字段 → int（字段缺失/坏值/非有限浮点回 0）。"""
     try:
-        gv = int(good.get("gem") or 0) * num
-    except (TypeError, ValueError):
-        gv = 0
-    if gv:
-        state.add_res(d, gem=gv)
-        got.append({"gem": gv})
-    # 月卡（98007/98008/98009）：延长 30 天，未过期时从原到期时间顺延。
+        return int((row or {}).get(key) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _shop_ui(d, why=""):
+    """L1 user_info dict；非 dict 坏档（None/标量/list）按空 dict 处理并留痕。
+
+    2026-12-22 复核：_monthly_cards_due/_mall_gem_balance 等只读路径旧实现
+    `(d.get('user_info') or {}).get(...)` 对真值非 dict 抛 AttributeError
+    → 登录/首页/静态表/Mall/quickBuy 500。只读按空处理、不写盘。
+    """
+    u = d.get("user_info") if isinstance(d, dict) else None
+    if isinstance(u, dict):
+        return u
+    if isinstance(d, dict) and "user_info" in d:
+        state.log_note("%suser_info=%s 坏档按空处理"
+                       % ((why + ": ") if why else "", type(u).__name__))
+    return {}
+
+
+_MONTHCARD_HELD = '_monthlycard_held_days'
+
+
+def _monthly_capacity(d, n):
+    """整份权益有空间才交付；同时检查客户端会读取的两份余额。"""
+    u = _shop_ui(d, 'monthly capacity')
+    ex = d.get('explore_info')
+    capacity = 2147483647
+    for key, amount in _MONTHCARD_DAILY[n].items():
+        balance = _mc_int(u, key)
+        if n == '2' and isinstance(ex, dict):
+            balance = max(balance, _mc_int(ex, key))
+        capacity = min(capacity, (2147483647 - balance) // amount)
+    return max(0, capacity)
+
+
+def _monthly_cards_due(d, now=None):
+    """是否有到期未结算的月卡当日权益（只读检查，供 *_now 无差异不写盘）。"""
+    now = int(state.now() if now is None else now)
+    today = _bj_day_start(now)
+    u = _shop_ui(d, "_monthly_cards_due")
+    held = d.get(_MONTHCARD_HELD)
+    if isinstance(held, dict) and any(_mc_int(held, n) > 0 and _monthly_capacity(d, n) for n in ('1', '2')):
+        return True
+    for n in ("1", "2", "3"):
+        end = _mc_int(u, "monthlycard%s_end_time" % n)
+        if end <= now:
+            continue
+        last = _mc_int(u, "last_monthlycard%s_recover_time" % n)
+        if last <= 0 or _bj_day_start(last) < today:
+            return True
+    return False
+
+
+def settle_monthly_cards(d, now=None):
+    """月卡每日权益幂等结算（北京时间日界，见 common._bj_day_start）。
+
+    对 N=1..3：若 monthlycardN_end_time > now 且 last_monthlycardN_recover_time
+    的日界早于今日日界（或 <=0）→ 发当日权益并推进 last_..._recover_time 到
+    今日日界 epoch；同一自然日重复调用不发、已过期不发。续费顺延
+    max(cur, now)+30 天逻辑在购买路径（_grant_good）里直接赋值 end_time。
+    N=3 无资源可发，只推进 recover 记账（自律次数上限由 train 按 end_time 判）。
+    返回本次实际结算明细列表（供日志/购买回包把权益并入 prize Package）。
+    """
+    from .index import _base_resource_due, _repair_base_resource_inputs, _settle_base_resources
+
+    now = int(state.now() if now is None else now)
+    today = _bj_day_start(now)
+    u = state.ui(d)
+    # 购买已续期、或其他入口已持有效卡时，先在这一份状态上补自然恢复，
+    # 避免月卡把钱包提前抬过软上限。两笔增量分开记，交付时一起消费。
+    end = _mc_int(u, "monthlycard2_end_time")
+    last = _mc_int(u, "last_monthlycard2_recover_time")
+    held = d.get(_MONTHCARD_HELD)
+    if not isinstance(held, dict):
+        held = {}
+    if (end > now and (last <= 0 or _bj_day_start(last) < today)) or _mc_int(held, '2') > 0:
+        if _base_resource_due(d, now):
+            amounts = _settle_base_resources(d, now)
+            if any(amounts):
+                pending = _monthly_card2_base_pending(d)
+                d[_MONTHCARD2_BASE_PENDING] = {
+                    k: pending.get(k, 0) + amount
+                    for k, amount in zip(state.WALLET_KEYS, amounts)}
+        else:
+            # A monthly increment still needs a finite wallet before the next tick.
+            _repair_base_resource_inputs(d)
+    granted = []
+    for n in ("1", "2", "3"):
+        end = _mc_int(u, "monthlycard%s_end_time" % n)
+        last = _mc_int(u, "last_monthlycard%s_recover_time" % n)
+        due = end > now and (last <= 0 or _bj_day_start(last) < today)
+        if due:
+            u["last_monthlycard%s_recover_time" % n] = str(today)
+        days = int(due) + max(0, _mc_int(held, n))
+        if not days:
+            continue
+        count = min(days, _monthly_capacity(d, n))
+        if count < days:
+            held[n] = days - count
+        else:
+            held.pop(n, None)
+        if not count:
+            continue
+        benefit = {k: v * count for k, v in _MONTHCARD_DAILY[n].items()}
+        if n == '2':
+            state.add_wallet(d, **benefit)
+            d[_MONTHCARD2_PENDING] = _monthly_card2_pending_days(d) + count
+        elif benefit:
+            state.add_res(d, **benefit)
+        granted.append(dict(benefit, monthlycard=n))
+    if held:
+        d[_MONTHCARD_HELD] = held
+    else:
+        d.pop(_MONTHCARD_HELD, None)
+    return granted
+
+
+def settle_monthly_cards_now():
+    """登录/首页/商城静态表入口：到期才结算月卡每日权益（无到期不写盘）。
+
+    返回本次结算的月卡张数（0 = 无需结算）。
+    """
+    with state.account_write(), state._lock:
+        now = state.now()
+        # 用锁内的实际存档预检，不读 mtime 缓存；无待发权益不进入写事务。
+        if not _monthly_cards_due(state.load(), now):
+            return 0
+        ok, res = state.mutate_if(lambda d: _monthly_cards_due(d, now),
+                                  lambda d: settle_monthly_cards(d, now),
+                                  "settleMonthlyCards: 月卡每日权益")
+    n = len(res) if ok else 0
+    if n:
+        state.log_note("settleMonthlyCards: 结算 %d 张月卡 -> %s"
+                       % (n, json.dumps(res, ensure_ascii=False)))
+    return n
+
+
+def _monthly_card2_pending_days(d):
+    try:
+        return max(0, int(d.get(_MONTHCARD2_PENDING) or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _monthly_card2_base_pending(d):
+    pending = d.get(_MONTHCARD2_BASE_PENDING)
+    if not isinstance(pending, dict):
+        return {}
+    return {k: amount for k in state.WALLET_KEYS
+            if (amount := _mc_int(pending, k)) > 0}
+
+
+def _take_monthly_card2_delivery(d):
+    days = _monthly_card2_pending_days(d)
+    base = _monthly_card2_base_pending(d)
+    d.pop(_MONTHCARD2_PENDING, None)
+    d.pop(_MONTHCARD2_BASE_PENDING, None)
+    return {k: days * amount + base.get(k, 0)
+            for k, amount in _MONTHCARD_DAILY["2"].items() if days or k in base}
+
+
+def take_monthly_card2_delivery_now():
+    """首页按增量消费；登录用完整钱包取代增量，购买用 Package。"""
+    ok, result = state.mutate_if(
+        lambda d: _MONTHCARD2_PENDING in d or _MONTHCARD2_BASE_PENDING in d,
+        _take_monthly_card2_delivery, "月卡2已结算物资交付")
+    return result if ok else {}
+
+
+def _grant_good(d, good, num, *, reply=None):
+    """同一份 Package 负责入账和回显。缺表、选择池和空奖均由外层放弃整笔草稿。"""
+    pid = str(good.get("prize_id") or "0")
+    # 含人形时保持 506 的逐份实例关联，避免把同一实例显示在所有奖包。
+    if num > 1 and (mall_store.policy(good).get("gun") or
+                    (pid != "0" and (_prize_all_row(pid) or {}).get("gun_id") not in (0, "0", None, ""))):
+        prizes = []
+        for _ in range(num):
+            part = {}
+            got = _grant_good(d, good, 1, reply=part)
+            if "prize" not in part:
+                return got
+            prizes.extend(part["prize"])
+        if reply is not None:
+            reply["prize"] = prizes
+        return [{"package": pid, "num": num}]
+    pkg = _prize_for_grant(pid, num) if pid != "0" else _package()
+    if not pkg:
+        return [{"prize_missing": pid}]
+    direct = {}
+    for key in (*state.WALLET_KEYS, "gem", "bp_pay", "core", "gem_pay"):
+        raw = str(good.get(key) or 0)
+        if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) * num > 2147483647:
+            return [{"prize_missing": pid}]
+        direct[key] = int(raw) * num
+    for key in ("gift", "item_ids"):
+        raw = str(good.get(key) or "")
+        if not raw or raw == "0":
+            continue
+        pairs = _item_chunks(raw)
+        if (len(pairs) != len(raw.replace("|", ",").split(","))
+                or any(i <= 0 or n <= 0 or n * num > 2147483647 for i, n in pairs)):
+            return [{"prize_missing": pid}]
+        direct[key] = ",".join("%d-%d" % (i, n * num) for i, n in pairs)
+    if int(good.get("skin") or 0):
+        direct["skin"] = str(good["skin"])
+    gun = mall_store.policy(good).get("gun")
+    if gun:
+        pkg["gun_id"] = [int(gun)] * num + pkg["gun_id"]
+    _merge_package(pkg, direct)
+    if pkg["gun_id"]:
+        from .factory import _gun_5005
+        if not all(_gun_5005(gid) for gid in pkg["gun_id"]):
+            return [{"prize_missing": pid}]
+        state.rows_list(d, "gun_with_user_info")
     mc = _MONTHCARD_IDS.get(str(good.get("id")))
+    if any(pkg.values()):
+        # 5079 已通过 _prize_for_grant，另加的直售人形是确定奖励。
+        _grant_present(d, pkg, selected=True)
+    elif not mc:
+        return [{"prize_missing": pid}]
     if mc:
+        now = int(state.now())
         key = "monthlycard%s_end_time" % mc
         u = state.ui(d)
-        try:
-            cur = int(u.get(key) or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        new_end = max(cur, int(state.now())) + _MONTHCARD_DAYS * 86400
-        u[key] = str(new_end)
-        got.append({"monthcard": mc, "end_time": new_end})
-    for iid, cnt in _item_chunks(good.get("item_ids")):
-        state.add_item(d, iid, cnt * num)
-        got.append({"item": iid, "num": cnt * num})
-    # gift 是 5087 StcGift_item（如 400001-100），必须落 gift_with_user_info：
-    # 旧实现把它当 item_ids 写进 item_with_user_info，客户端的 Gift 库存
-    # 不会增加，商城皮肤礼包买完也送不出去/解锁不了（INDEX_SKIN_CONTRACT §7.2；
-    # 与 _grant_package 的 gift 分支同口径）。
-    for gid, cnt in _item_chunks(good.get("gift")):
-        if gid:
-            _chess_grant_gift(d, gid, cnt * num)
-            got.append({"gift": gid, "num": cnt * num})
-    got += _grant_prize(d, good.get("prize_id"), num)
-    return got
+        u[key] = str(max(now, _mc_int(u, key)) + _MONTHCARD_DAYS * 86400)
+        for benefit in settle_monthly_cards(d, now):
+            if "gem" in benefit:
+                pkg["gem"] += benefit["gem"]
+        if mc == "2":
+            _merge_package(pkg, _take_monthly_card2_delivery(d))
+    if reply is not None:
+        reply["prize"] = [pkg]
+    return [{"package": pid, "num": num}]
 
 
 def _positive_count(value):
-    if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", str(value)) or int(value) > 2147483647:
         raise ValueError("positive integer required")
     return int(value)
+
+
+def _offline_recharge(uid, req):
+    """506 军需页 98001。预期消费点随确认发送，服务端只按已落盘的单调余额结算。"""
+    from decimal import Decimal, InvalidOperation
+    from .factory import _gun_5005
+    from .common import _package_gun
+
+    rejected = {"status": 0}
+    if (set(req) != {"mall_id", "num", "spend_before"}
+            or type(req["mall_id"]) is not int or req["mall_id"] != 98001
+            or type(req["num"]) is not int or req["num"] != 1
+            or type(req["spend_before"]) not in (int, float)
+            or not 0 <= req["spend_before"] <= 2147483641):
+        return rejected
+    expected = Decimal(str(req["spend_before"]))
+
+    def check_order(d):
+        info = d.get("user_info") or {}
+        if not uid or not info.get("id") or str(info["id"]) != str(uid):
+            raise _NoAction(rejected)
+        rec = d.setdefault("user_record", {})
+        if not isinstance(rec, dict):
+            raise _NoAction(rejected)
+        current = Decimal(str(rec.get("spend_point", 0)))
+        if not current.is_finite() or not 0 <= current <= 2147483647:
+            raise _NoAction(rejected)
+        if "_gf_first_recharge" in d:
+            receipt = d["_gf_first_recharge"]
+            if not isinstance(receipt, dict) or current <= 0 or str(rec["spend_point"]) != receipt.get("after"):
+                raise _NoAction(rejected)
+            if Decimal(receipt["before"]) == expected:
+                # 回包丢失后即使已售罄也能查回上一单。仅返回已有实例，不再产生奖包增量。
+                reply = dict(status=1, replay=1, first=0, gem=int(info["gem"]), spend_point=receipt["after"])
+                if receipt.get("fal"):
+                    gun = next((r for r in d.get("gun_with_user_info", [])
+                                if str(r["id"]) == receipt["fal"] and str(r["gun_id"]) == "106"), None)
+                    if gun:
+                        reply["sync"] = {"guns": [_package_gun(gun)]}
+                raise _NoAction(reply)
+        if current != expected:
+            raise _NoAction(rejected)
+
+    def apply(d):
+        info = state.ui(d)
+        if not re.fullmatch(r"[0-9]{1,10}", str(info.get("gem", 0))):
+            return None
+        balance = int(info.get("gem", 0))
+        if not 0 <= balance <= 2147483587:
+            return None
+        after = format((expected + 6).normalize(), "f")
+        receipt = {"before": str(expected), "after": after}
+        reply = dict(status=1, replay=0, first=int(expected == 0), gem=balance + 60, spend_point=after)
+        if expected == 0:
+            # 只接完整 5079。核对所有发奖列，防止残表或错包把首次资格永久吃掉。
+            pkg = _prize_for_grant(99999)
+            if (pkg != _package(mp=1000, ammo=1000, mre=1000, part=1000, gun_id=[106],
+                                item_ids="1-10,3-10", gem_pay=0, sangvis="")
+                    or not _gun_5005(106)):
+                return None
+            state.sync_wallet(d)
+            _grant_present(d, pkg, selected=True)
+            receipt["fal"] = str(pkg["guns"][0]["gun_with_user_id"])
+            reply["prize"] = [pkg]
+        state.add_res(d, gem=60)
+        d["user_record"]["spend_point"] = after
+        d["_gf_first_recharge"] = receipt
+        return reply
+
+    try:
+        good = next((r for r in _shelf() if str(r["id"]) == "98001"), None)
+        if (not good or str(good.get("type")) != "8" or str(good.get("classification_id")) != "2000"
+                or str(good.get("gem")) != "60" or str(good.get("prize_id")) != "0"
+                or str(good.get("pay_type")) != "0"):
+            return rejected
+        return _mall_transaction(good, 1, apply, "Mall/gemToGiftbag offline 98001",
+                                 check_order=check_order) or rejected
+    except _NoAction as skipped:
+        return skipped.args[0]
+    except (OSError, ValueError, InvalidOperation, OverflowError, KeyError, TypeError, IndexError) as exc:
+        print("offline 98001 failed:", type(exc).__name__)
+        return rejected
 
 
 @handler("Mall/gemToGiftbag")
@@ -619,13 +1024,16 @@ def mall_gem_to_giftbag(uid, req):
 
     请求 {"mall_id": N, "num": M}（2026-10-08 实机实抓）。
     status==1 时客户端按商品的 Package 本地发奖，再扣钻石或代币。
-    不填 prize：它按 num 逐项读取对象，误传 [prize_id] 会在扣款前抛错。
-    仅用 gf_gun_add_list 将本次新建的实例交给 3060 在原回调后补入名单。
+    含人形时给出逐件的 prize 对象。不能填 [prize_id]，否则在扣款前抛错。
 
     num>1 的批量折扣（GetBatchGemPrice）未复刻：本服商品 discount=1.00，
     num=1 时与客户端算法同值。
     """
+    if not isinstance(req, dict):
+        return {"status": 0}
     mid = str(req.get("mall_id") or "")
+    if mid == "98001" or "spend_before" in req:
+        return _offline_recharge(uid, req)
     try:
         num = _positive_count(req.get("num", 1))
     except ValueError:
@@ -636,12 +1044,13 @@ def mall_gem_to_giftbag(uid, req):
         import event_control
         ev_good = event_control.active_shop_row_by_id(mid)
         if ev_good is not None:
-            good = ev_good
+            good = _event_offer(ev_good, {str(r["id"]): r for r in _shelf()})
             is_event_token_good = True
-    except Exception:
-        pass
-    if good is None:
-        for row in stc("mall_info"):
+    except Exception as exc:
+        print("Mall/gemToGiftbag event lookup failed:", type(exc).__name__)
+        return {"status": 0}
+    if ev_good is None:
+        for row in _shelf():
             if str(row.get("id")) == mid:
                 good = _gem_convert(dict(row))
                 break
@@ -665,38 +1074,30 @@ def mall_gem_to_giftbag(uid, req):
         label = "Mall/gemToGiftbag id=%s" % mid
         cost = "price=%d" % cost_total
 
-    class RejectPurchase(Exception):
-        pass
+    reply = {"status": 1}
 
     def apply(d):
         # mutate 正常返回即保存，余额不足须在锁内中止。
         if cost_item_id is not None:
             if cost_total > 0:
                 if _item_num(d, cost_item_id) < cost_total:
-                    raise RejectPurchase
+                    return None
                 state.add_item(d, cost_item_id, -cost_total)
         else:
             if int(state.ui(d).get("gem") or 0) < cost_total:
-                raise RejectPurchase
+                return None
             if cost_total:
                 state.add_res(d, gem=-cost_total)
 
-        # _grant_prize 在原列表末尾追加。锁内截取本单增量，绝不二次发奖。
-        start = len(d.get("gun_with_user_info") or [])
-        got = _grant_good(d, good, num)
-        if any("prize_missing" in entry for entry in got):
-            raise RejectPurchase
-        added = (d.get("gun_with_user_info") or [])[start:]
-        return got, [{"id": g["id"], "gun_id": g["gun_id"]} for g in added]
+        got = _grant_good(d, good, num, reply=reply)
+        if any("prize_missing" in entry for entry in got) or (not got and str(good.get("prize_id") or 0) == "0"):
+            return None
+        return got
 
-    try:
-        got, guns = state.mutate(apply, "%s num=%d %s" % (label, num, cost))
-    except RejectPurchase:
+    got = _mall_transaction(good, num, apply, "%s num=%d %s" % (label, num, cost))
+    if got is None:
         return {"status": 0}
     state.log_note("%s -> %s" % (label, json.dumps(got, ensure_ascii=False)))
-    reply = {"status": 1}
-    if guns:
-        reply["gf_gun_add_list"] = guns
     return reply
 
 
@@ -722,33 +1123,37 @@ def mall_gem_to_item(uid, req):
     余额不足回 status=0 → 扣钻 + _grant_good（item_ids "10606-5" →
     10606 += 5×num）。state.add_item 同步协议积分，商城只记录本次增量。
 
-    响应只回 {"status":1}：status==1 之后客户端紧跟本地扣款，塞 prize 会让
-    Package.GetPackage 抛异常中断扣款（见 mall_gem_to_giftbag 的实机结论）。
+    普通道具仍只回 {"status":1}。含人形时与礼包共用逐件原生投影。
     """
+    if not isinstance(req, dict):
+        return {"status": 0}
     mid = str(req.get("mall_id") or "")
+    if mid == "98001" or "spend_before" in req:
+        return {"status": 0}
     try:
-        num = int(req.get("num") or 1)
-    except (TypeError, ValueError):
-        num = 1
-    num = max(1, num)
+        num = _positive_count(req.get("num", 1))
+    except ValueError:
+        return {"status": 0}
     good = None
     is_event_token_good = False
     try:
         import event_control
         ev_good = event_control.active_shop_row_by_id(mid)
         if ev_good is not None:
-            good = ev_good
+            good = _event_offer(ev_good, {str(r["id"]): r for r in _shelf()})
             is_event_token_good = True
-    except Exception:
-        pass
-    if good is None:
-        for row in stc("mall_info"):
+    except Exception as exc:
+        print("Mall/gemToItem event lookup failed:", type(exc).__name__)
+        return {"status": 0}
+    if ev_good is None:
+        for row in _shelf():
             if str(row.get("id")) == mid:
                 good = _gem_convert(dict(row))
                 break
     if good is None:
         return {"status": 0}
 
+    reply = {"status": 1}
     ip = str(good.get("itemprice") or "").strip()
     if is_event_token_good and str(good.get("pay_type")) == "1" and "-" in ip:
         c_head, c_tail = ip.split("-", 1)
@@ -763,15 +1168,15 @@ def mall_gem_to_item(uid, req):
                 return None
             if cost_total > 0:
                 state.add_item(d, cost_item_id, -cost_total)
-            return _grant_good(d, good, num)
+            return _grant_good(d, good, num, reply=reply)
 
-        got = state.mutate(apply_token, "Mall/gemToGiftbag token id=%s num=%d item=%d-%d"
+        got = _mall_transaction(good, num, apply_token, "Mall/gemToItem token id=%s num=%d item=%d-%d"
                            % (mid, num, cost_item_id, cost_total))
         if got is None:
             return {"status": 0}
-        state.log_note("Mall/gemToGiftbag token id=%s -> %s"
+        state.log_note("Mall/gemToItem token id=%s -> %s"
                        % (mid, json.dumps(got, ensure_ascii=False)))
-        return {"status": 1}
+        return reply
 
     price = int(good.get("gemprice") or 0) * num
     # 协议点数增量 = item_ids 里 10606 的数量 × num（35/36 号 = 5×num）。
@@ -786,13 +1191,13 @@ def mall_gem_to_item(uid, req):
             return None
         if price:
             state.add_res(d, gem=-price)
-        got = _grant_good(d, good, num)
+        got = _grant_good(d, good, num, reply=reply)
         if bp_add:
             got.append({"battlepass_pt": bp_add})
         return got
 
     try:
-        got = state.mutate(apply, "Mall/gemToItem id=%s num=%d price=%d"
+        got = _mall_transaction(good, num, apply, "Mall/gemToItem id=%s num=%d price=%d"
                                   % (mid, num, price))
     except _BpRejected:
         return {"status": 0}
@@ -800,7 +1205,7 @@ def mall_gem_to_item(uid, req):
         return {"status": 0}
     state.log_note("Mall/gemToItem id=%s -> %s"
                    % (mid, json.dumps(got, ensure_ascii=False)))
-    return {"status": 1}
+    return reply
 
 
 @handler("Mall/gemToMax")
@@ -908,11 +1313,11 @@ def mall_gem_to_resource(uid, req):
     """
     mid = str(req.get("mall_id") or "")
     try:
-        num = max(1, int(req.get("num") or 1))
-    except (TypeError, ValueError):
-        num = 1
+        num = _positive_count(req.get("num", 1))
+    except ValueError:
+        return {"status": 0}
     good = None
-    for row in stc("mall_info"):
+    for row in _shelf():
         if str(row.get("id")) == mid and str(row.get("type")) == "2":
             good = _gem_convert(dict(row))
             break
@@ -1239,19 +1644,18 @@ def mall_if_able(uid, req):
 
 
 def _quick_resource_grant(key, gems):
-    """506 OneClickBuyPackage：单精度乘积按千分位修正，再向下取整。"""
+    """506 报价的两个操作数存为单精度，乘积按双精度向下取整。"""
     def f32(value):
         return struct.unpack("<f", struct.pack("<f", value))[0]
-
-    rate = f32(2.77 if key == "part" else 8.33)
-    amount = f32(f32(gems) * rate)
-    return math.floor(f32(round(f32(amount * 1000)) / 1000))
+    return math.floor(f32(gems) * f32(2.77 if key == "part" else 8.33))
 
 
 @handler("Mall/quickBuyResource")
 def mall_quick_buy_resource(uid, req):
     """506 midx 101209 的 resource 是各项分配的钻石数，成功仍回 CheckONE 的 []。"""
     invalid = {"_quick_buy_error": "invalid-gems"}
+    if isinstance(req, dict) and "resource" not in req:
+        return []
     resource = req.get("resource") if isinstance(req, dict) else None
     if isinstance(resource, str):
         try:
@@ -1259,10 +1663,14 @@ def mall_quick_buy_resource(uid, req):
         except (ValueError, RecursionError):
             return invalid
     if not isinstance(resource, dict) or not resource or any(
-            k not in state.WALLET_KEYS or type(v) is not int or v <= 0
+            k not in state.WALLET_KEYS or type(v) is not int or not 0 <= v <= 2147483647
             for k, v in resource.items()):
         return invalid
     price = sum(resource.values())
+    if not price:
+        return []
+    if price > 2147483647 or not all(resource.values()):
+        return invalid
 
     class _QuickBuyReject(Exception):
         pass
@@ -1273,7 +1681,11 @@ def mall_quick_buy_resource(uid, req):
             # mutate 即使返回 None 也会 save，拒单须在锁内中止。
             raise _QuickBuyReject("no-gems")
         grants = {k: _quick_resource_grant(k, v) for k, v in resource.items()}
-        if min(grants.values()) <= 0:
+        ex = d.get("explore_info")
+        if gems > 2147483647 or any(
+                not 0 <= int(wallet.get(k) or 0) <= 2147483647 - n
+                for k, n in grants.items()
+                for wallet in (state.ui(d), ex if isinstance(ex, dict) else {})):
             raise _QuickBuyReject("invalid-gems")
         state.add_res(d, gem=-price)
         state.add_wallet(d, **grants)
@@ -4195,11 +4607,13 @@ def _present_package(d, box_id, box, n, sel):
     return pkg
 
 
-def _grant_present(d, pkg):
+def _grant_present(d, pkg, *, selected=False):
     """发奖后仅将本批新行投影为 506 Package.GetPackage 读取的对象，保留 L1 原行。"""
-    start = len(d.get("gun_with_user_info") or [])
-    old_fairies = set(d.get("fairy_with_user_info") or {}) if pkg["fairy_ids"] else None
-    _grant_prize_assets(d, pkg)
+    start = len(state.rows_list(d, "gun_with_user_info")) if pkg["gun_id"] else 0
+    old_fairies = None
+    if pkg["fairy_ids"]:
+        old_fairies = set(state.instance_map(d, "fairy_with_user_info"))
+    _grant_prize_assets(d, pkg, selected=selected)
 
     # 人形和妖精由 GetPackage 直接读专用实例键，不能用登录行的 id 代替。
     if pkg["gun_id"]:
@@ -4240,11 +4654,10 @@ def _grant_present(d, pkg):
             unit.update({k: r[k] for k in skills})
             units.append(unit)
         pkg["sangvis_list"] = units
-    if pkg.get("vehicle_component"):
-        from .activity import _new_component_row
+    if pkg.get("vehicle_component_list"):
+        rows = pkg["vehicle_component_list"]
         pkg["vehicle_component_list"] = []
-        for cid in pkg["vehicle_component"].split(";"):
-            row = _new_component_row(d, int(cid))
+        for row in rows:
             component = _vehicle_component_resp(row)
             component["skill"] = row["skill"]  # 506 构造函数 get_String 后按逗号拆分。
             pkg["vehicle_component_list"].append(component)
@@ -4276,7 +4689,7 @@ def giftbox_open(uid, req):
             raise RejectPresent from exc
 
         state.add_item(d, box_id, -n)
-        _grant_present(d, pkg)
+        _grant_present(d, pkg, selected=True)
         reply = {"id": box_id, "icon": "", "name": "", "content": "", "bp": 0,
                  "gem_pay": 0, "commander_uniform_id": 0, "furniture_id": 0,
                  "sangvis": "", "vehicle_component": ""}

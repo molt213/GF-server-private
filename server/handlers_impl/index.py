@@ -3574,7 +3574,7 @@ def home(uid, req):
     try:
         import achievement_system as _ach
         _ach.on_home(uid)
-    except Exception:
+    except (OSError, ValueError):
         # 成就算账失败不能把主界面打成 500；写日志便于真机诊断，保留既有 home。
         import traceback
         state.log_note("achievement home sync failed: " + traceback.format_exc()[-800:])
@@ -3584,6 +3584,8 @@ def home(uid, req):
     settle_squad_skill_now()     # 到点的重装部队技能训练结算（F 组）
     settle_gun_upgrade_now()     # 到点的人形技能训练结算（批次1-4，upgrade_act_info）
     settle_datacell_now()        # 情报中心时钟对齐（G 组）
+    from .shop import settle_monthly_cards_now, take_monthly_card2_delivery_now
+    settle_monthly_cards_now()
     settle_sangvis_bp_now()      # 融合势能 603 按 7200s 恢复到 6
     settle_gun_collect_now()     # 图鉴收集串迁移（持有但未收集）
     settle_blackcard_mirror_now()  # user_info.blackCardPieces/Exchange 镜像
@@ -3603,6 +3605,8 @@ def home(uid, req):
         energy = (0, int((d.get("user_record") or {}).get(
             "last_energy_recover_time") or 0))
         base_res = (0, 0, 0, 0)
+    delivery = take_monthly_card2_delivery_now()
+    base_res = tuple(n + delivery.get(k, 0) for k, n in zip(state.WALLET_KEYS, base_res))
     from .quest import _career_snapshot
     d, _, visible_mails = _career_snapshot()
     u = d["user_info"]

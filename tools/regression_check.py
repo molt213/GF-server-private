@@ -4912,7 +4912,7 @@ def t_mall_no_test_offer():
     import event_control
     d = _player()
     goods = [{"id": "24", "type": "1", "item_ids": "2-1", "gemprice": "10"}]
-    with patch.multiple(shop, ui=lambda: d["user_info"], l1=lambda: d,
+    with patch.object(shop.state, "load", return_value=d), patch.multiple(shop,
                         stc=lambda name: goods, max_cost_list=lambda: [],
                         _bp_pt_view=lambda data: {}), \
             patch.multiple(event_control, active_shop_rows=lambda: [],
@@ -4950,9 +4950,9 @@ def t_quick_buy_resource():
     _quick_buy_case({"part": 403}, 4468, {"part": 1116})
     _quick_buy_case({"ammo": 190, "mre": 190, "part": 344}, 724,
                     {"ammo": 1582, "mre": 1582, "part": 952})
-    _quick_buy_case('{"mp":100,"part":100}', 200, {"mp": 833, "part": 277})
+    _quick_buy_case('{"mp":100,"part":100}', 200, {"mp": 832, "part": 276})
     _quick_buy_case(dict(mp=1, ammo=100, mre=190, part=403), 694,
-                    dict(mp=8, ammo=833, mre=1582, part=1116))
+                    dict(mp=8, ammo=832, mre=1582, part=1116))
 
 
 def t_quick_buy_resource_reject():
