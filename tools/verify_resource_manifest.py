@@ -2,11 +2,12 @@
 
 用法：
     python -X utf8 -I tools/verify_resource_manifest.py
+    python -X utf8 -I tools/verify_resource_manifest.py --manifest-only  # 外置清单和实体，不验 APK
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190307：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
-  * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
+  * 清单 190307、190324、190325、190326：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
+  * 按版本核对 986 或 989 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 8 个受审 bundle 的 15 个 exact/resname AB 文件 + 2 个证书（本地与 APK 内 sha256/size）；
   * make_assets / Payload.java CODE_EXTRA 精确一致（24 项）与过滤/脱敏规则；
@@ -15,6 +16,7 @@
   * 新增资源包只外置下载、不进 APK（不许出现 data/theme_icons/、loginbg_*.jpg，
     banner_*.jpg 只允许 PR #2 合并前宿主就有的历史文件）。
 """
+import argparse
 import binascii
 import hashlib
 import importlib
@@ -33,6 +35,7 @@ import tempfile
 import threading
 import urllib.error
 import zipfile
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -72,12 +75,11 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import trim_manifest as TM  # noqa: E402
 
-EXPECTED_VISON = "190307"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
 EXPECTED_ADD_LEN = 3146
-EXPECTED_AUDIO_ROWS = 986
+EXPECTED_AUDIO_ROWS = {"190307": 986, "190324": 986, "190325": 989, "190326": 989}
 
 EXPECTED_ENTRIES = {
     "asset_particlesother": {
@@ -321,9 +323,8 @@ def _find_zip_entry_banned(zf, needles=BANNED_BYTES):
 
 def check_manifest_vison():
     _, sc, _ = load_manifest()
-    if sc["resVison"] != EXPECTED_VISON:
-        raise AssertionError("resVison 期望 %r，实际 %r"
-                             % (EXPECTED_VISON, sc["resVison"]))
+    if sc["resVison"] not in EXPECTED_AUDIO_ROWS:
+        raise AssertionError("未核准的 resVison=%r" % sc["resVison"])
     return "resVison=%s" % sc["resVison"]
 
 
@@ -352,6 +353,38 @@ def check_manifest_lists_len():
     return "Base=%d Add=%d" % (b, a)
 
 
+def _expected_entry(name):
+    """外置版本沿用 190307 文件名，仅替换已复核的语言包与 Lua 包摘要和大小。"""
+    _, sc, _ = load_manifest()
+    version = sc["resVison"]
+    entry = EXPECTED_ENTRIES[name]
+    if version in ("190324", "190325", "190326"):
+        if name == "resource_avglanguage":
+            return dict(entry, sizeCompress=904690,
+                        fileHash="5A-93-55-7E-F8-73-C3-7B-A5-7B-3C-D7-35-90-B5-78-D2-E2-95-61")
+        if name == "asset_textlpatch":
+            if version == "190326":
+                return dict(entry, sizeCompress=1570252,
+                            fileHash="CD-0C-75-C2-FE-E7-98-51-CF-5A-00-53-BB-34-6E-C3-A8-80-35-68")
+            if version == "190324":
+                return dict(entry, sizeCompress=1276149,
+                            fileHash="CF-6C-EE-CD-31-C5-55-A5-BF-D9-FD-94-14-54-91-2A-C6-C2-18-D5")
+            # 同号未分发候选，旧清单只接受各自的 Lua，不能混搭。
+            snapshot = sha256_file(MANIFEST)
+            if snapshot == "4d4fe1753dc7e998727c22c2e331d1e8c835a8dfc30e48d7eef05f0afdd24a07":  # 剧情与人形资源基线
+                return dict(entry, sizeCompress=1278315,
+                            fileHash="32-9F-61-16-4E-B6-1B-62-EE-01-5E-90-99-FF-A5-83-20-29-F2-06")
+            if snapshot == "b470155e828abce9ee3566dc806d92d3bde5c5b8a3417f0851c29c85903cb8d6":  # 动态立绘基础包
+                return dict(entry, sizeCompress=1280825,
+                            fileHash="0F-B3-8D-2E-C5-5D-18-DB-1E-32-95-85-55-3C-16-82-45-5D-53-E7")
+            if snapshot == "221cc2f7b97f8efa9772a320cfbe90df94cf1ac7993bb86a3262a94507d93a91":  # 动态立绘补全包
+                return dict(entry, sizeCompress=1281931,
+                            fileHash="7B-B9-5E-60-61-8C-2E-D3-F4-B8-72-6B-6A-FA-5E-2E-47-00-C9-92")
+            return dict(entry, sizeCompress=1324721,
+                        fileHash="43-53-72-1A-88-E3-D3-AB-C3-C0-0D-C7-3D-4A-56-A5-83-BE-98-48")
+    return entry
+
+
 def check_manifest_entry(name):
     def run():
         _, _, lists = load_manifest()
@@ -361,7 +394,7 @@ def check_manifest_entry(name):
             raise AssertionError("清单中 %s 条目数期望 1，实际 %d"
                                  % (name, len(hits)))
         lst, it = hits[0]
-        exp = EXPECTED_ENTRIES[name]
+        exp = _expected_entry(name)
         for key in ("hashString", "fileHash", "sizeCompress", "resname"):
             if it[key] != exp[key]:
                 raise AssertionError("%s.%s 期望 %r，实际 %r"
@@ -426,11 +459,13 @@ def _stream_protocol_digest(fp):
 
 
 def _audio_rows():
-    _, _, lists = load_manifest()
+    _, sc, lists = load_manifest()
     rows = lists["bytes"]
-    if len(rows) != EXPECTED_AUDIO_ROWS:
-        raise AssertionError("bytes 行数 %d != %d"
-                             % (len(rows), EXPECTED_AUDIO_ROWS))
+    version = sc["resVison"]
+    expected = EXPECTED_AUDIO_ROWS.get(version)
+    if expected is None or len(rows) != expected:
+        raise AssertionError("resVison=%s，bytes 行数 %d != %s"
+                             % (version, len(rows), expected))
     return rows
 
 
@@ -458,7 +493,7 @@ def check_manifest_audio_rows_shape():
     for r in rows:
         ext = r["fileName"].rsplit(".", 1)[-1].lower()
         exts[ext] = exts.get(ext, 0) + 1
-    return "986 行 fileInABC=0、fileName/resname 无重复（扩展名 %s）" % exts
+    return "%d 行 fileInABC=0、fileName/resname 无重复（扩展名 %s）" % (len(rows), exts)
 
 
 def _check_one_audio_row(r, problems):
@@ -519,8 +554,8 @@ def check_manifest_audio_rows_dat():
         _check_one_audio_row(r, problems)
     if problems:
         raise AssertionError("；".join(problems[:10]))
-    return ("986 行：.dat size/sha1==清单、zip 两个条目均为真实音频且摘要匹配、"
-            "裸文件 size/sha1 匹配")
+    return ("%d 行：.dat size/sha1==清单、zip 两个条目均为真实音频且摘要匹配、"
+            "裸文件 size/sha1 匹配" % len(rows))
 
 
 def check_audio_index_matches_manifest():
@@ -546,8 +581,8 @@ def check_audio_index_matches_manifest():
             break
     if problems:
         raise AssertionError("；".join(problems[:8]))
-    return ("audio_index 986 条与清单 fileName/sizeOriginal/fileHash/"
-            "datSha1/datSize 精确一致")
+    return ("audio_index %d 条与清单 fileName/sizeOriginal/fileHash/"
+            "datSha1/datSize 精确一致" % len(idx))
 
 
 def check_audio_dat_deterministic():
@@ -591,10 +626,16 @@ def check_audio_dat_module_contract():
     if not AUDIO_SEED_ROWS.is_file():
         raise AssertionError("缺少 %s" % AUDIO_SEED_ROWS)
     seed = json.loads(AUDIO_SEED_ROWS.read_text(encoding="utf-8"))
-    if len(seed) != EXPECTED_AUDIO_ROWS:
-        raise AssertionError("audio_seed_rows.json 行数 %d != %d"
-                             % (len(seed), EXPECTED_AUDIO_ROWS))
-    return "audio_dat 导出 generate/deflate_zeros；零流可解；种子 986 行"
+    rows = _audio_rows()
+    if not isinstance(seed, list) or len(seed) != len(rows):
+        raise AssertionError("audio_seed_rows.json 应为 %d 行数组" % len(rows))
+    for entry, row in zip(seed, rows):
+        if any(entry[k] != row[k] for k in ("fileName", "resname", "sizeOriginal", "fileHash")):
+            raise AssertionError("种子与清单不一致：%s" % row["fileName"])
+        hashes = row["fileHashs"]
+        if not hashes or hashes[1:] != [h for h in entry["fileHashsOfficial"] if h != hashes[0]]:
+            raise AssertionError("种子与清单摘要尾部不一致：%s" % row["fileName"])
+    return "audio_dat 导出 generate/deflate_zeros；零流可解；种子 %d 行逐项一致" % len(seed)
 
 
 def check_gfserver_audio_dat_path():
@@ -628,7 +669,7 @@ def check_gfserver_audio_dat_path():
         raise AssertionError("_serve_audio_dat 未调用 audio_dat.generate()")
     if "stale" not in helper and "regenerate" not in helper:
         raise AssertionError("_serve_audio_dat 无 stale→重生成路径")
-    if "_AUDIO_FILES" not in src and "_ANDROID_FILES[name] = target" not in src:
+    if "_AUDIO_FILES[name] = identity" not in helper:
         raise AssertionError("生成后未更新索引缓存")
     # 并发：每名一把锁，锁内做校验/生成/替换。
     if "_audio_dat_lock(" not in src or "_AUDIO_DAT_LOCKS" not in src:
@@ -641,7 +682,8 @@ def check_gfserver_audio_dat_path():
     if not re.search(r"if _handled:\s*\n\s*return resp", body):
         raise AssertionError("serve_android_file .dat 分支未返回 _serve_audio_dat 的响应")
     # 去重回退：裸文件取不到时用别名表解析保留者。
-    if "_DEDUP_ALIAS.get(resname)" not in helper:
+    if ("files, aliases = _ANDROID_SNAPSHOT[:2]" not in helper
+            or "files.get(aliases.get(resname))" not in helper):
         raise AssertionError("_serve_audio_dat 未对裸文件做去重别名回退")
     # 流式输出：不得把整份 .dat f.read() 后整块写出。
     if "def _serve_local_file" not in src:
@@ -671,13 +713,14 @@ class _StubHandler:
     def __init__(self):
         self.wfile = io.BytesIO()
         self.code = None
-        self.headers = []
+        self.headers = HTTPMessage()
+        self.response_headers = []
 
     def send_response(self, code):
         self.code = code
 
     def send_header(self, k, v):
-        self.headers.append((k, v))
+        self.response_headers.append((k, v))
 
     def endheaders(self):
         pass
@@ -689,6 +732,8 @@ class _StubHandler:
 def _install_stub_methods(stub):
     mod = load_gfserver_module()
     h = mod.Handler
+    stub._keep_alive_now = h._keep_alive_now.__get__(stub, type(stub))
+    stub._send_connection_headers = h._send_connection_headers.__get__(stub, type(stub))
     stub._send = h._send.__get__(stub, type(stub))
     stub._serve_local_file = h._serve_local_file.__get__(stub, type(stub))
     stub._serve_audio_dat = h._serve_audio_dat.__get__(stub, type(stub))
@@ -699,12 +744,15 @@ def _install_stub_methods(stub):
 class _GfGlobals:
     """保存/恢复 gfserver 的全局索引状态，避免污染其它检查。"""
 
-    NAMES = ("ANDROID_DIR", "_ANDROID_FILES", "_ANDROID_KEYS", "_ANDROID_STAMP",
-             "_AUDIO_INDEX", "_DEDUP_ALIAS", "_CONTENT_KEYS")
+    NAMES = ("ANDROID_DIR", "_ANDROID_SNAPSHOT", "_ANDROID_STAMP", "_ANDROID_MISSES",
+             "_ANDROID_MISS_UNTIL", "_AUDIO_INDEX", "_AUDIO_FILES", "_DEDUP_ALIAS")
 
     def __enter__(self):
         self.mod = load_gfserver_module()
         self.saved = {n: getattr(self.mod, n) for n in self.NAMES}
+        self.mod._ANDROID_MISSES = set()
+        self.mod._DEDUP_ALIAS = {}
+        self.mod._AUDIO_FILES = {}
         return self.mod
 
     def __exit__(self, *exc):
@@ -749,8 +797,7 @@ def check_audio_dat_concurrent_requests():
         bare.write_bytes((ANDROID3060 / resname).read_bytes())
         with _GfGlobals() as g:
             g.ANDROID_DIR = td
-            g._ANDROID_FILES.clear()
-            g._ANDROID_FILES[resname] = str(bare)
+            g.refresh_android_index(force=True)
             g._AUDIO_INDEX = {resname: (fn, size_orig, row["fileHash"],
                                         dat_sha, dat_size)}
             results = []
@@ -807,9 +854,8 @@ def check_audio_dat_dedup_alias_fallback():
         keeper_path.write_bytes((ANDROID3060 / resname).read_bytes())
         with _GfGlobals() as g:
             g.ANDROID_DIR = td
-            g._ANDROID_FILES.clear()
-            g._ANDROID_FILES[keeper] = str(keeper_path)
             g._DEDUP_ALIAS = {resname: keeper}     # 裸 resname 已删
+            g.refresh_android_index(force=True)
             g._AUDIO_INDEX = {resname: (fn, size_orig, row["fileHash"],
                                         dat_sha, dat_size)}
             stub = _install_stub_methods(_StubHandler())
@@ -836,8 +882,7 @@ def check_audio_dat_missing_index_404():
         _safe_child(td, name).write_bytes(stale)
         with _GfGlobals() as g:
             g.ANDROID_DIR = td
-            g._ANDROID_STAMP = None
-            g._ANDROID_FILES.clear()
+            g.refresh_android_index(force=True)
             g._AUDIO_INDEX = {}                 # 模拟 audio_index 导入失败
             stub = _install_stub_methods(_StubHandler())
             stub._serve_android_file("/android3060/" + name)
@@ -854,7 +899,7 @@ def check_audio_dat_missing_index_404():
 
 def check_bundle_file(name, kind):
     def run():
-        exp = EXPECTED_ENTRIES[name]
+        exp = _expected_entry(name)
         fn = EXACT_FILES[name] if kind == "exact" else RESNAME_FILES[name]
         path = ANDROID3060 / fn
         if not path.is_file():
@@ -970,7 +1015,7 @@ def check_apk_exists():
 
 
 def check_apk_no_audio_dat():
-    """APK 内不得含 986 个 .dat（音频按需由设备端生成，不随包膨胀）。"""
+    """APK 内不得含 .dat（音频按需由设备端生成，不随包膨胀）。"""
     with zipfile.ZipFile(APK) as z:
         names = z.namelist()
         dat = [n for n in names if n.split("/")[-1].endswith(".dat")]
@@ -1191,7 +1236,8 @@ def check_code_zip_bundles():
     with _open_asset_zip("assets/server-code.zip") as z:
         names = set(z.namelist())
         seen = set()
-        for name, meta in sorted(EXPECTED_ENTRIES.items()):
+        for name in sorted(EXPECTED_ENTRIES):
+            meta = _expected_entry(name)
             for rel in BUNDLE_RELS[name]:
                 if rel in seen:
                     continue
@@ -2323,16 +2369,16 @@ def check_fetch_extract_and_cleanup():
             ".dl 目录（含 progress）清理干净；源无增量行返回完成不报错")
 
 
-CHECKS = [
-    ("清单 resVison==190307", check_manifest_vison),
+MANIFEST_CHECKS = [
+    ("清单 resVison 在核准版本内", check_manifest_vison),
     ("清单 resUrl 为本地回环", check_manifest_url),
     ("清单 resHttpsUrl 为空", check_manifest_https_url),
     ("清单 Base/Add 条目数 3175/3146", check_manifest_lists_len),
-    ("清单 986 行音频结构（fileInABC=0/无重复）", check_manifest_audio_rows_shape),
-    ("清单 986 行音频与 .dat/裸文件全量自洽", check_manifest_audio_rows_dat),
-    ("server/audio_index.py 与清单 986 行一致", check_audio_index_matches_manifest),
+    ("清单音频结构（fileInABC=0/无重复）", check_manifest_audio_rows_shape),
+    ("清单音频与 .dat/裸文件全量自洽", check_manifest_audio_rows_dat),
+    ("server/audio_index.py 与清单逐项一致", check_audio_index_matches_manifest),
     ("audio_dat 确定性（样本与本地字节一致）", check_audio_dat_deterministic),
-    ("audio_dat 模块契约 + 种子 986 行", check_audio_dat_module_contract),
+    ("audio_dat 模块契约 + 同版本种子", check_audio_dat_module_contract),
     ("gfserver .dat 按需生成代码路径", check_gfserver_audio_dat_path),
     ("音频 .dat 并发请求全部成功", check_audio_dat_concurrent_requests),
     ("音频 .dat 去重别名回退", check_audio_dat_dedup_alias_fallback),
@@ -2362,6 +2408,9 @@ CHECKS = [
     ("resname别名资源包 asset_textes", check_bundle_file("asset_textes", "resname")),
     ("resname别名资源包 resource_spine", check_bundle_file("resource_spine", "resname")),
     ("resname别名资源包 character_commander", check_bundle_file("character_commander", "resname")),
+]
+
+CHECKS = MANIFEST_CHECKS + [
     ("make_assets.CODE_EXTRA 精确内容", check_make_assets_code_extra),
     ("make_assets want/code_want/私密过滤", check_make_assets_filters),
     ("make_assets 脱敏/mail 模板规则", check_make_assets_clean_rules),
@@ -2401,9 +2450,12 @@ CHECKS = [
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest-only", action="store_true", help="仅核对外置清单、资源实体和音频服务")
+    args = parser.parse_args()
     passed = 0
     failed = 0
-    for name, fn in CHECKS:
+    for name, fn in (MANIFEST_CHECKS if args.manifest_only else CHECKS):
         try:
             detail = fn()
             print("PASS %s%s" % (name, (" | " + detail) if detail else ""))

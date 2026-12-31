@@ -23,6 +23,7 @@ Usage:
 """
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -42,9 +43,22 @@ OUT = os.path.join(CDN, "android3060")
 SRC = os.path.join("D:/steam/steamapps/common/GIRLS' FRONTLINE",
                    "GrilsFrontLine_Data", "StreamingAssets", "Res", "Pc")
 
-# Source files whose PC copy does not match the official manifest (size and
-# SHA-1 both differ) -- never written, see ImplReport open[].
+# These PC banks were excluded for size and digest mismatches. Only the
+# registered 6P62 and AVG replacements can override the legacy exclusion.
 SRC_MISMATCH = {"AVG.acb", "6P62.acb", "NPC_Deele.acb"}
+
+
+def skip_mismatch(row):
+    name = row["fileName"]
+    if name not in SRC_MISMATCH:
+        return False
+    if name not in ("6P62.acb", "AVG.acb"):
+        return True
+    with open(os.path.join(BASE, "audio_seed_rows.json"), encoding="utf-8") as f:
+        seed = json.load(f)
+    return not any(all(entry[key] == row[key] for key in
+                       ("fileName", "resname", "fileHash", "sizeOriginal"))
+                   for entry in seed)
 
 
 def log(msg):
@@ -158,7 +172,7 @@ def main():
     stats = {}
     total = 0
     for r in rows:
-        if r["fileName"] in SRC_MISMATCH:
+        if skip_mismatch(r):
             log("SKIP src-mismatch-list %s" % r["fileName"])
             stats["skip-known"] = stats.get("skip-known", 0) + 1
             continue

@@ -207,6 +207,34 @@ def sha1_dashed_file(path):
         return protocol_digest(iter(lambda: f.read(1 << 20), b""))
 
 
+class DatMismatch(ValueError):
+    """派生包与当前清单不一致，不能发布或下发。"""
+
+
+def _identity(f, meta):
+    st = os.fstat(f.fileno())
+    return (tuple(meta), st.st_dev, st.st_ino, st.st_ctime_ns,
+            st.st_mtime_ns, st.st_size)
+
+
+def open_verified(path, meta, verified):
+    """在将要发送的句柄上复核。只有同一清单行、同一未变文件才复用验证。"""
+    f = open(path, "rb")
+    try:
+        identity = _identity(f, meta)
+        if identity != verified:
+            expected_sha, expected_size = meta[-2:]
+            if (identity[-1] != expected_size
+                    or protocol_digest(iter(lambda: f.read(1 << 20), b"")) != expected_sha
+                    or _identity(f, meta) != identity):
+                raise DatMismatch("stale size/sha1 or file changed during validation")
+            f.seek(0)
+        return f, identity
+    except BaseException:
+        f.close()
+        raise
+
+
 # ------------------------------------------------------------------ 名字
 def ensure_plain_name(value):
     """校验音频名只含安全字符、不是路径（防目录穿越）。
@@ -255,11 +283,13 @@ def _end_of_central(cd_size, cd_offset, count):
         "<4s4H2LH", b"PK\x05\x06", 0, 0, count, count, cd_size, cd_offset, 0)
 
 
-def generate(bare_dir, bare_name, file_name, size_original, out_dir, out_name):
+def generate(bare_dir, bare_name, file_name, size_original, out_dir, out_name,
+             *, expected=None):
     """由裸文件生成 <out_dir>/<out_name>（先写 .part 再 os.replace 原子替换）。
 
     只要 (裸文件字节, fileName, sizeOriginal)，产物字节即确定。
-    返回 (dat_size, dat_sha1_dashed)。生成失败会清理 .part。
+    返回 (dat_size, dat_sha1_dashed)。服务端传 expected 时先比对再发布。
+    生成失败会清理 .part。
     """
     ensure_plain_name(bare_name)
     ensure_plain_name(file_name)
@@ -346,6 +376,8 @@ def generate(bare_dir, bare_name, file_name, size_original, out_dir, out_name):
             dst.flush()
             dst.seek(0)
             dat_sha1 = protocol_digest(iter(lambda: dst.read(1 << 20), b""))
+        if expected is not None and (dat_size, dat_sha1) != expected:
+            raise DatMismatch("generated size/sha1 != index")
         os.replace(part, target)
         return dat_size, dat_sha1
     except BaseException:
