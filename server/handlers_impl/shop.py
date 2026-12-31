@@ -2317,92 +2317,101 @@ def start_operation(uid, req):
     """安排后勤。请求键反汇编 RequestStartOperation::Request 定案：
     {team_id, operation_id, max_level, exec_num}（exec_num=连续安排批次数，
     客户端倒计时 = start_time + duration*exec_num）。"""
-    team_id = str(req.get("team_id") or 0)
-    op_id = str(req.get("operation_id") or 0)
-    exec_num = max(1, int(req.get("exec_num") or 1))
+    team_id = _develop_number(req, "team_id", minimum=1)
+    op_id = _develop_number(req, "operation_id", minimum=1)
+    exec_num = _develop_number(req, "exec_num", default=1, minimum=1)
+    if not team_id or not op_id or not exec_num or not _operation_schedule(op_id):
+        return _develop_reject("后勤任务或梯队无效。")
 
     def apply(d):
         rows = d.setdefault("operation_act_info", [])
-        rows[:] = [r for r in rows if str(r.get("team_id")) != team_id]
-        row = {"id": state.next_id(d, "operation_act_info"),
-               "operation_id": op_id, "user_id": str(uid),
-               "team_id": team_id, "start_time": str(state.now()),
+        if any(str(r.get("team_id")) == str(team_id) for r in rows):
+            raise _NoAction(_develop_reject("梯队已在执行后勤。"))
+        # 同秒中止再派遣会复用“当前最大值 + 1”。独立抽取正 Int32，避开在途实例。
+        used = {str(r.get("id")) for r in rows}
+        rng = random.SystemRandom()
+        ident = str(rng.randrange(1, 2**31))
+        while ident in used:
+            ident = str(rng.randrange(1, 2**31))
+        row = {"id": ident,
+               "operation_id": str(op_id), "user_id": str(uid),
+               "team_id": str(team_id), "start_time": str(state.now()),
                "exec_num": str(exec_num)}
         rows.append(row)
-        return row
+        return {"operation_act_info": rows, "user_info": state.ui(d)}
 
-    row = state.mutate(apply, "Operation/startOperation op=%s team=%s exec=%d"
-                       % (op_id, team_id, exec_num))
-    d = state.load()
-    return {"operation_act_info": d.get("operation_act_info", []),
-            "user_info": state.ui(d)}
+    return _commit_action(apply, "Operation/startOperation op=%s team=%s exec=%d"
+                          % (op_id, team_id, exec_num))
+
+
+def _operation_schedule(op_id):
+    try:
+        row = _operation_stc_row(op_id)
+    except (OSError, ValueError):
+        return None
+    duration = _develop_number(row, "duration", minimum=1)
+    return (row, duration) if duration else None
+
+
+def _settle_operation(req, *, abort):
+    """506 通常只传 operation_id。若有梯队或实例号必须同时匹配，歧义时不猜。"""
+    op_id = _develop_number(req, "operation_id", minimum=1)
+    team = _develop_number(req, "team_id", default=0, minimum=1)
+    if not op_id or team is None:
+        return []
+    ids = {_instance_key(req[k]) for k in ("operation_act_id", "act_id", "id") if k in req}
+    schedule = _operation_schedule(op_id)
+    if not schedule or None in ids or len(ids) > 1:
+        return []
+    stc_row, duration = schedule
+
+    def apply(d):
+        rows = d.get("operation_act_info") or []
+        matches = [r for r in rows if str(r.get("operation_id")) == str(op_id)
+                   and (not team or str(r.get("team_id")) == str(team))
+                   and (not ids or str(r.get("id")) in ids)]
+        if len(matches) != 1:
+            raise _NoAction([])
+        row = matches[0]
+        start = _develop_number(row, "start_time", minimum=1)
+        count = _develop_number(row, "exec_num", default=1, minimum=1)
+        if not start or not count:
+            raise _NoAction([])
+        batches = min(count, max(0, state.now() - start) // duration)
+        if not batches and not abort:
+            raise _NoAction([])
+        if batches:
+            state.add_wallet(d, **_operation_gain(d, batches, stc_row))
+        if abort or batches == count:
+            rows.remove(row)
+        else:
+            # 按整轮推进，保留下轮已经走过的秒数。
+            row.update(start_time=str(start + batches * duration), exec_num=str(count - batches))
+        if abort:
+            return []
+        # 日周任务按一次完整派遣计，指定关卡生涯按实际发放轮次计。
+        if batches == count:
+            _quest_tick(d, "operation")
+        if (op_id == 5 and _fi_int(row.get("team_id")) > 0
+                and any(str(g.get("team_id")) == str(row["team_id"]) and _fi_int(g.get("gun_id")) > 0
+                        for g in d.get("gun_with_user_info") or [])):
+            _rb_tick(d, "operation_5", n=batches)
+        return [{"item_id": "0", "big_success": 0} for _ in range(batches)]
+
+    action = "abortOperation" if abort else "finishOperation"
+    return _commit_action(apply, "Operation/%s op=%s team=%s" % (action, op_id, team))
 
 
 @handler("Operation/finishOperation")
 def finish_operation(uid, req):
-    """OperationAction.RequestFinishOperationHandle 逐项读掉落和大成功，
-    每项按本地表加一轮资源，循环后清队。已结算的重试回空数组。"""
-    op_id = str(req.get("operation_id") or 0)
-    stc_row = _operation_stc_row(op_id)
-
-    def apply(d):
-        rows = d.get("operation_act_info") or []
-        row = None
-        for r in rows:
-            if str(r.get("operation_id")) == op_id:
-                row = r
-                break
-        if row is None:
-            return 0, {}
-        batches = max(1, int(row.get("exec_num") or 1))
-        gain = _operation_gain(d, batches, stc_row)
-        state.add_wallet(d, **gain)
-        rows.remove(row)
-        # 任务进度：后勤完成一次（5189 operation「累计后勤支援」/5188
-        # operation 行）。只在本行真的存在并结算完时记，早退（row is None）
-        # 不记；abortOperation 是中止，不算完成，故那里不埋点。
-        _quest_tick(d, "operation")
-        return batches, gain
-
-    batches, gain = state.mutate(
-        apply, "Operation/finishOperation op=%s" % op_id)
-    state.log_note("Operation/finishOperation op=%s gain=%r" % (op_id, gain))
-    # APPROX：沿用普通成功、无额外掉落。item_id 必须为字符串，big_success 走布尔转换。
-    return [{"item_id": "0", "big_success": 0} for _ in range(batches)]
+    """每个已完成批次返回一项普通成功结果，未到点或重试回空数组。"""
+    return _settle_operation(req, abort=False)
 
 
 @handler("Operation/abortOperation")
 def abort_operation(uid, req):
-    """中止后勤。请求 {operation_id}。客户端文案：中止只发已完成批次的奖励
-    —— completed = elapsed // duration（封顶 exec_num）。
-    响应根是数组（RequestAbortOperation.SuccessJsonHandleData 对根做
-    get_Count/get_Item(int) 迭代，读 item_id/big_success；回 dict 会抛
-    "not a dictionary"）。道具掉落暂缺表 → 空数组；四资源收益在服务端
-    照发（客户端本地有预测，重登对齐）。"""
-    op_id = str(req.get("operation_id") or 0)
-    stc_row = _operation_stc_row(op_id)
-
-    def apply(d):
-        rows = d.get("operation_act_info") or []
-        row = None
-        for r in rows:
-            if str(r.get("operation_id")) == op_id:
-                row = r
-                break
-        if row is None:
-            return []
-        exec_num = int(row.get("exec_num") or 1)
-        duration = int(float((stc_row or {}).get("duration", 0) or 0)) or 1
-        elapsed = max(0, state.now() - int(float(row.get("start_time") or 0)))
-        batches = min(exec_num, elapsed // duration)
-        gain = _operation_gain(d, batches, stc_row)
-        state.add_wallet(d, **gain)
-        rows = [r for r in rows if r is not row]
-        d["operation_act_info"] = rows
-        return []
-
-    state.mutate(apply, "Operation/abortOperation op=%s" % op_id)
-    return []
+    """中止只发已完成批次的资源，清除对应队伍，不计完成任务。"""
+    return _settle_operation(req, abort=True)
 
 
 # ---------------------------------------------------------------- 5068 公式池

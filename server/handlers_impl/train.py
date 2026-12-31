@@ -23,6 +23,31 @@ from .factory import _GiftReject, _gift_favor_gain, _book_target, _quick_develop
 # 注册多别名兜底；实机走查时按 logcat 真名校正）。
 
 
+def _auto_positive(value):
+    if type(value) is int and 0 < value < 10**19:
+        return value
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal():
+        return int(value)
+    return 0
+
+
+def _auto_acts_out(d):
+    """auto_mission_act_info 响应形状（只读）：真实 L1 可能为 null 或坏容器，
+    一律回 list（dict → dict 行列表），避免响应回 None 让客户端空引用。"""
+    acts = d.get('auto_mission_act_info') if isinstance(d, dict) else None
+    if isinstance(acts, list):
+        return acts
+    if isinstance(acts, dict):
+        return [v for v in acts.values() if isinstance(v, dict)]
+    return []
+
+
+def _auto_empty_result():
+    return {'success_number': 0, 'add_user_exp': 0, 'add_gun': [],
+            'free_exp': 0, 'add_equip': [], 'add_prize': [],
+            'add_gun_exp': [], 'add_fairy_exp': []}
+
+
 @handler("Automission/startAutoMission")
 @handler("Automission/startAutomission")
 def start_auto_mission(uid, req):
@@ -35,65 +60,63 @@ def start_auto_mission(uid, req):
     end_time = now + 5039.duration × number；is_quick=1 时 end_time=now
     并按 quick_auto_mission_num 扣 item 525（本档 60:1;120:2;9999:3）。
     """
-    mid = int(req.get("auto_mission_id") or 0)
-    teams = _parse_team_ids(req.get("team_ids"))
-    try:
-        number = max(1, int(req.get("number") or 1))
-    except (TypeError, ValueError):
-        number = 1
-    number = min(number, _auto_mission_max_number())
-    is_quick = bool(req.get("is_quick"))
-    row = _auto_mission_row(mid)
-    if row is None:
-        d = state.load()
-        resp = {"auto_mission_act_info": d.get("auto_mission_act_info", []),
-                "user_info": state.ui(d)}
-        # 8 个结算键在开始响应里也给一份零值壳：客户端结算面板解析器对
-        # 缺键会 get_Count 抛 "JsonData instance has to be initialized"。
-        resp.update({"success_number": 0, "add_user_exp": 0, "add_gun": [],
-                     "free_exp": 0, "add_equip": [], "add_prize": [],
-                     "add_gun_exp": [], "add_fairy_exp": []})
-        return resp
-    duration = max(1, _mi_int(row, "duration", 1))
-    # 全体出征闸门：5039.team_count 是要求的最少队伍数；不够只记录不拦截
-    # （客户端 isResourceEnough 的口径尚未实机对照，避免误拒正常请求）。
-    need_teams = _mi_int(row, "team_count")
-    if need_teams and len(teams) < need_teams:
-        print("[automission] start mid=%s teams=%s < team_count=%s"
-              % (mid, teams, need_teams), flush=True)
-    now = state.now()
-    end_time = now if is_quick else now + duration * number
+    mid = _develop_number(req, "auto_mission_id", minimum=1)
+    number = _develop_number(req, "number", default=1, minimum=1, maximum=max(_auto_mission_limits()))
+    is_quick = _develop_number(req, "is_quick", default=0, maximum=1)
+    row = _auto_mission_row(mid) if mid else None
+    duration = _develop_number(row, "duration", minimum=1)
+    required = _develop_number(row, "team_count", minimum=1)
+    if not number or is_quick is None or not duration or not required:
+        return _develop_reject("自律作战参数无效。")
+    raw = req.get("team_ids")
+    if isinstance(raw, str):
+        raw = [s.strip() for s in raw.replace("|", ",").split(",")]
+    teams = _instance_keys(raw)
+    invalid = _develop_reject("自律作战梯队无效或已占用。")
+    if not teams or len(teams) != len(raw) or len(teams) != required:
+        return invalid
+    costs = {k: _develop_number(row, k) for k in state.WALLET_KEYS}
+    if None in costs.values():
+        return _develop_reject("自律作战参数无效。")
+    total = {k: cost * number for k, cost in costs.items()}
 
     def apply(d):
-        acts = d.setdefault("auto_mission_act_info", [])
-        if not isinstance(acts, list):
-            acts = d["auto_mission_act_info"] = []
-        acts[:] = [a for a in acts
-                   if str(a.get("auto_mission_id")) != str(mid)]
+        from .battle import _BATTLE
+        now = state.now()
+        if number > _auto_mission_max_number(d, now):
+            raise _NoAction(_develop_reject("自律作战参数无效。"))
+        if d.get("auto_mission_act_info") is None:
+            d["auto_mission_act_info"] = []
+        acts = d["auto_mission_act_info"]
+        if not isinstance(acts, list) or any(not isinstance(a, dict) or
+                                             str(a.get("auto_mission_id")) == str(mid) for a in acts):
+            raise _NoAction(_develop_reject("该关卡已有自律作战。"))
+        busy = {t for a in acts for t in _parse_team_ids(a.get("team_ids"))}
+        busy.update(str(a.get("team_id")) for a in d.get("operation_act_info") or [] if isinstance(a, dict))
+        if _BATTLE.get("mission_id"):
+            busy.update(map(str, _BATTLE.get("team_spots") or {}))
+        available = {str(g["team_id"]) for g in _automission_team_guns(d, teams)}
+        maximum = _develop_number(state.ui(d), "maxteam", default=14)
+        if (not maximum or any(int(t) > maximum or t in busy or t not in available for t in teams)):
+            raise _NoAction(invalid)
+        item = _game_config_int("quick_auto_mission_item", 525)
+        fee = _quick_auto_cost(duration) if is_quick else 0
+        if not _wallet_payable(d, total)[0] or (fee and _item_number(d, item) < fee):
+            raise _NoAction(_develop_reject("自律作战资源或快速自律券不足。"))
+        state.sync_wallet(d)
+        state.add_wallet(d, **{k: -v for k, v in total.items()})
+        if fee:
+            state.add_item(d, item, -fee)
+        end_time = now + (0 if is_quick else duration * number)
         acts.append({"id": state.next_id(d, "auto_mission_act_info"),
-                     "user_id": str(state.ui(d).get("id") or ""),
-                     "auto_mission_id": str(mid),
-                     "team_ids": ",".join(teams),
-                     "end_time": str(end_time),
-                     "number": str(number)})
-        if is_quick:
-            item = _game_config_int("quick_auto_mission_item", 525)
-            cost = min(_quick_auto_cost(duration), _item_number(d, item))
-            if cost > 0:
-                state.add_item(d, item, -cost)
-        return True
+                     "user_id": str(state.ui(d).get("id") or uid),
+                     "auto_mission_id": str(mid), "team_ids": ",".join(teams),
+                     "end_time": str(end_time), "number": str(number)})
+        # 开始回包仍含 506 结算面板要求的八个零值键。
+        return dict(_automission_settle(d, mid, 0, []), auto_mission_act_info=acts, user_info=state.ui(d))
 
-    state.mutate(apply, "Automission/startAutoMission id=%s teams=%s n=%s quick=%s"
-                 % (mid, teams, number, is_quick))
-    d = state.load()
-    return {
-        "auto_mission_act_info": d.get("auto_mission_act_info", []),
-        "user_info": state.ui(d),
-        # 8 个结算键的零值壳（理由同上方 row is None 分支）。
-        "success_number": 0, "add_user_exp": 0, "add_gun": [],
-        "free_exp": 0, "add_equip": [], "add_prize": [],
-        "add_gun_exp": [], "add_fairy_exp": [],
-    }
+    return _commit_action(apply, "Automission/startAutoMission id=%s teams=%s n=%s quick=%s"
+                          % (mid, teams, number, is_quick))
 
 
 @handler("Automission/abortAutoMission")
@@ -110,49 +133,53 @@ def abort_auto_mission(uid, req):
 
     state.mutate(apply, "Automission/abortAutoMission id=%s" % mid)
     d = state.load()
-    return {"auto_mission_act_info": d.get("auto_mission_act_info", []),
+    return {"auto_mission_act_info": _auto_acts_out(d),
             "user_info": state.ui(d)}
+
+
+def _auto_settlement_act(d, mid):
+    """两个结算入口都在 mutate 锁内读取唯一、有效的已付费任务。"""
+    acts = d.get('auto_mission_act_info')
+    if not mid or not isinstance(acts, list):
+        return None
+    matches = [r for r in acts if isinstance(r, dict)
+               and _auto_positive(r.get('auto_mission_id')) == mid]
+    if len(matches) != 1 or _auto_mission_row(mid) is None:
+        return None
+    act = matches[0]
+    number = _auto_positive(act.get('number'))
+    end = _auto_positive(act.get('end_time'))
+    if number and end and number <= max(_auto_mission_limits()):
+        return act, number, end
+    return None
 
 
 @handler("Automission/quickAutoMission")
 @handler("Automission/quickAutomission")
 def quick_auto_mission(uid, req):
-    """快速自律（立即完成）：清 act 行，按 5039 立即结算。
-
-    与 finishAutomission 共用 _automission_settle；number 取 act 行/请求，
-    按 quick_auto_mission_num 扣 item 525 后一次性发满批收益（CBT-09/10）。
-    """
-    mid = int(req.get("auto_mission_id") or 0)
+    """只加速已开工的任务。到期或快速开工已付券的任务可以直接结算。"""
+    mid = _develop_number(req, "auto_mission_id", minimum=1)
+    if not mid or not _auto_mission_row(mid):
+        return _develop_reject("自律作战参数无效。")
 
     def apply(d):
-        acts = d.get("auto_mission_act_info") or []
-        act = None
-        for r in acts:
-            if str(r.get("auto_mission_id")) == str(mid):
-                act = r
-                break
-        d["auto_mission_act_info"] = [
-            a for a in acts if str(a.get("auto_mission_id")) != str(mid)]
-        try:
-            number = max(1, int((act or {}).get("number")
-                                or req.get("number") or 1))
-        except (TypeError, ValueError):
-            number = 1
-        number = min(number, _auto_mission_max_number())
-        teams = _parse_team_ids((act or {}).get("team_ids")
-                                if act is not None else req.get("team_ids"))
-        item = _game_config_int("quick_auto_mission_item", 525)
-        cost = min(_quick_auto_cost(_auto_mission_duration(mid)),
-                   _item_number(d, item))
-        if cost > 0:
+        task = _auto_settlement_act(d, mid)
+        if not task:
+            raise _NoAction(_develop_reject("没有可加速的自律作战。"))
+        act, number, end_time = task
+        acts = d["auto_mission_act_info"]
+        if end_time > state.now():
+            item = _game_config_int("quick_auto_mission_item", 525)
+            cost = _quick_auto_cost(_auto_mission_duration(mid))
+            if _item_number(d, item) < cost:
+                raise _NoAction(_develop_reject("自律作战资源或快速自律券不足。"))
             state.add_item(d, item, -cost)
-        return _automission_settle(d, mid, number, teams)
+        acts.remove(act)
+        out = _automission_settle(d, mid, number, _parse_team_ids(act.get("team_ids")), verified=True)
+        out.update(auto_mission_act_info=acts, user_info=state.ui(d))
+        return out
 
-    res = state.mutate(apply, "Automission/quickAutoMission id=%s" % mid)
-    d = state.load()
-    res["auto_mission_act_info"] = d.get("auto_mission_act_info", [])
-    res["user_info"] = state.ui(d)
-    return res
+    return _commit_action(apply, "Automission/quickAutoMission id=%s" % mid)
 
 
 @handler("Mission/autoMissionPresets")
@@ -3193,14 +3220,37 @@ def _auto_mission_duration(mid):
     return max(1, _mi_int(_auto_mission_row(mid), "duration", 1))
 
 
-def _auto_mission_max_number():
-    """number 上限：game_config auto_mission_times（本档 "3,5" → 5）。"""
-    vals = []
-    for part in _game_config_str("auto_mission_times").split(","):
-        part = part.strip()
-        if part.isdigit():
-            vals.append(int(part))
-    return max(vals) if vals else 1
+def _auto_mission_limits():
+    vals = [int(part.strip()) for part in _game_config_str('auto_mission_times').split(',')
+            if part.strip().isascii() and part.strip().isdigit()]
+    return (vals[0], vals[1]) if len(vals) >= 2 else (3, 5)
+
+
+def _auto_mission_max_number(d=None, now=None):
+    """自律作战单次 number 上限：按自律月卡（monthlycard3）有效期选 3/5。
+
+    game_config auto_mission_times（本档 "3,5"）：第一项 = 无月卡上限，
+    第二项 = 月卡上限；配置不足两项时兜底 3/5。客户端
+    Data::AutoMonthlyInTime 按 now < user_info.monthlycard3_end_time 选 5，
+    所以服务端必须同口径（旧实现无脑取 max()=5，未买卡也能 5 批）。
+    d 可传当前 mutate 中的 L1（避免重复读盘/读到旧档）；缺省 state.load()。
+    """
+    normal, plus = _auto_mission_limits()
+    if d is None:
+        d = state.load()
+    now = state.now() if now is None else now
+    try:
+        u = (d or {}).get("user_info") if isinstance(d, dict) else None
+        if not isinstance(u, dict):
+            u = {}
+        end = int(u.get("monthlycard3_end_time") or 0)
+    except (TypeError, ValueError, OverflowError):
+        end = 0
+    try:
+        active = end > int(now)
+    except (TypeError, ValueError, OverflowError):
+        active = False
+    return plus if active else normal
 
 
 def _csv_ints(text):
@@ -3283,8 +3333,8 @@ def _automission_gun_exp(row, gun, batches, team_count):
     return int(base * (links + 1) / 2 + 0.5) * batches
 
 
-def _automission_settle(d, mid, number, team_ids):
-    """按 5039 发奖：四资源 / 指挥官经验 / 人形 / 装备 / 组件 / 全局经验。
+def _automission_settle(d, mid, number, team_ids, *, verified=False):
+    """按 5039 结算指挥官经验 / 人形 / 装备 / 组件 / 全局经验。
 
     返回 RequestFinishAutoMissionHandler(0x2a8d104) 的 8 个键。条目形状按
     metadata 字面量（tools/meta_mem2.bin:336196-336474）：
@@ -3302,23 +3352,21 @@ def _automission_settle(d, mid, number, team_ids):
     batches = max(0, int(number or 0))
     if not row or batches <= 0:
         return out
+    # 5039 的 experience 是单批收益，响应只带这次增加的量。
+    unit_exp = _commander_int(row.get("experience"))
+    if not unit_exp:
+        raise ValueError("invalid auto mission experience")
+    user_exp = add_commander_experience(d, unit_exp * batches)
     # 任务进度：自律作战完成（5188 auto_battle「自律作战」/bingo auto_mission
     # 「任意关卡完成自律作战」）。finishAutomission 与 quickAutoMission 共用本
     # 函数，两处入口都只在这一步之后才真正发奖，故在此记。
     # 按批次数记：一次结算 3 批 = 完成 3 次自律作战（batches 已在上面夹到
     # >=1，max(1,…) 只是口径兜底）。
     _quest_tick(d, "auto_battle", n=max(1, int(batches or 1)))
-    # 资源 + 指挥官经验
-    gain = {}
-    for k in ("mp", "ammo", "mre", "part"):
-        v = _mi_int(row, k) * batches
-        if v:
-            gain[k] = v
-    if gain:
-        state.add_wallet(d, **gain)
-    user_exp = _mi_int(row, "experience") * batches
-    user = state.ui(d)
-    user["experience"] = str(int(user.get("experience") or 0) + user_exp)
+    # 5016 普通 1-1 是 mission_id=5，5039 的 1 是 0-1。
+    if verified and int(mid) == 5 and _automission_team_guns(d, team_ids):
+        _rb_tick(d, "auto_mission_1", n=batches)
+    # 5039.mp/ammo/mre/part 是开工成本，结算不能把所扣四资再当收益发回。
     out["add_user_exp"] = user_exp
     out["free_exp"] = _add_free_exp(d, _free_exp_amount(user_exp))
     # 人形掉落
@@ -3395,6 +3443,7 @@ def _automission_settle(d, mid, number, team_ids):
     draw = _mi_int(row, "draw_event_id")
     if draw:
         out["add_prize"].append({"mission_auto_drop": draw, "PackageID": draw})
+    _achievement_tick(d, "auto_mission", batches)
     out["success_number"] = batches
     # team_effect 战力门槛：官方口径未校准（客户端 isResourceEnough 的口径尚未
     # 实机对照），本批只记录不拦截——避免把正常结算判成 0 收益。
@@ -3402,7 +3451,7 @@ def _automission_settle(d, mid, number, team_ids):
     if effect:
         print("[automission] mid=%s team_effect gate=%s (未拦截)" % (mid, effect),
               flush=True)
-    return out
+    return _achievement_reply(out)
 
 
 def _automission_result(mid, number, team_ids):
@@ -3421,43 +3470,33 @@ def automission_finish(uid, req):
     + add_prize/add_gun_exp/add_fairy_exp；缺后三者会在 get_Count 抛
     "JsonData instance has to be initialized"，卡住结算面板。
 
-    收益按 5039：四资源×批次、experience×批次、get_gun_num/get_equip_num/
+    收益按 5039：experience×批次、get_gun_num/get_equip_num/
     get_component_num×批次抽池。批次 = act 行 number（到点完成）或
     elapsed//duration（未到点只结已完成批次）。
     """
-    mid = int(req.get("auto_mission_id") or 0)
-    now = state.now()
-    def apply(d):
-        rows = d.get("auto_mission_act_info") or []
-        act = None
-        for r in rows:
-            if str(r.get("auto_mission_id")) == str(mid):
-                act = r
-                break
-        if mid:
-            rows = [r for r in rows if str(r.get("auto_mission_id")) != str(mid)]
-        else:
-            rows = []
-        d["auto_mission_act_info"] = rows
-        number = int((act or {}).get("number") or req.get("number") or 1)
-        teams = _parse_team_ids((act or {}).get("team_ids")
-                                if act is not None else req.get("team_ids"))
-        done = number
-        if act is not None:
-            duration = _auto_mission_duration(mid)
-            end_time = int(act.get("end_time") or 0)
-            if end_time > now:
-                start_time = end_time - duration * max(1, number)
-                done = max(0, min(number, (now - start_time) // duration))
-        if done > 0:
-            return _automission_settle(d, mid, done, teams)
-        return {"success_number": 0, "add_user_exp": 0, "add_gun": [],
-                "free_exp": 0, "add_equip": [], "add_prize": [],
-                "add_gun_exp": [], "add_fairy_exp": []}
+    mid = _auto_positive(req.get('auto_mission_id'))
 
-    res = state.mutate(apply, "Automission/finishAutomission id=%s" % mid)
+    def apply(d):
+        task = _auto_settlement_act(d, mid)
+        if not task:
+            raise _NoAction(_auto_empty_result())
+        act, number, end_time = task
+        now = state.now()
+        done = number
+        if end_time > now:
+            duration = _auto_mission_duration(mid)
+            start_time = end_time - duration * number
+            done = max(0, min(number, (now - start_time) // duration))
+        if not done:
+            # 过早的 finish 不能抢先吃掉 quick 尚未结算的凭据。
+            raise _NoAction(_auto_empty_result())
+        d['auto_mission_act_info'].remove(act)
+        return _automission_settle(d, mid, done, _parse_team_ids(act.get('team_ids')),
+                                   verified=True)
+
+    res = _commit_action(apply, "Automission/finishAutomission id=%s" % mid)
     d = state.load()
-    res["auto_mission_act_info"] = d.get("auto_mission_act_info", [])
+    res["auto_mission_act_info"] = _auto_acts_out(d)
     res["user_info"] = state.ui(d)
     return res
 
