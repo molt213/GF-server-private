@@ -2895,7 +2895,7 @@ def establish_upgrade(uid, req):
 
     校验：同 type 下一级行存在、前置 upgrade_condition 满足、扣
     next.upgrade_coin（电池 = user_info.coin1）；写 upgrade_establish_id /
-    upgrade_starttime。已在升级中 / 已满级 / 前置不足都原样返回并留痕。
+    upgrade_starttime。已在升级中 / 已满级 / 前置不足走 506 错误回执，不提交。
 
     响应必须是**明文 ack []**：RequestEstablishUpgradeStart::SuccessHandleData
     (0x2b14ce8) 走 WWW::get_text → ConnectionController::CheckONE
@@ -2905,55 +2905,41 @@ def establish_upgrade(uid, req):
     crashlog 20:35:29 实证）。
     """
     _ensure_plain_ack("Outhouse/establish_upgrade", "EstablishUpgradeStart")
-    etype = req.get("establish_type")
-    eid = req.get("establish_id")
-    now = state.now()
+    error = _develop_reject("设施当前无法升级。")
+    etype = _develop_number(req, "establish_type", default=0)
+    eid = _develop_number(req, "establish_id", default=0)
+    if etype is None or eid is None or not (etype or eid):
+        return error
 
     def apply(d):
         row = _establish_row_by(d, etype, eid)
-        if row is None:
-            return {"why": "no-row", "row": None}
-        if (str(row.get("upgrade_starttime") or "0") not in ("", "0")
-                or str(row.get("upgrade_establish_id") or "0") not in ("", "0")):
-            return {"why": "upgrading", "row": row}
-        try:
-            lv = int(row.get("establish_lv") or 0)
-        except (TypeError, ValueError):
-            lv = 0
+        if (not row or (etype and str(row.get("establish_type")) != str(etype))
+                or str(row.get("upgrade_starttime") or "0") != "0"
+                or str(row.get("upgrade_establish_id") or "0") != "0"):
+            raise _NoAction(error)
+        lv = _develop_number(row, "establish_lv")
+        if lv is None:
+            raise _NoAction(error)
         nxt = _establish_next_row(row.get("establish_type"), lv)
-        if nxt is None:
-            return {"why": "max-level", "row": row}
-        ok, missing = _establish_prereq_ok(d, nxt.get("upgrade_condition"))
+        if not nxt or not _instance_key(nxt.get("establish_id")):
+            raise _NoAction(error)
+        ok, _ = _establish_prereq_ok(d, nxt.get("upgrade_condition"))
         if not ok:
-            return {"why": "prereq:%s" % ",".join(missing), "row": row}
-        try:
-            coin = int(nxt.get("upgrade_coin") or 0)
-        except (TypeError, ValueError):
-            coin = 0
-        have = int((state.ui(d).get("coin1") or 0))
-        if coin and have < coin:
-            return {"why": "coin1:%d<%d" % (have, coin), "row": row}
+            raise _NoAction(_develop_reject("设施升级前置条件不足。"))
+        coin = _develop_number(nxt, "upgrade_coin")
+        have = _develop_number(state.ui(d), "coin1", default=0)
+        if coin is None or have is None:
+            raise _NoAction(error)
+        if coin > have:
+            raise _NoAction(_develop_reject("电池不足。"))
         if coin:
             state.add_res(d, coin1=-coin)
             _rb_tick(d, "consume_build_coin", n=coin)
-        row["upgrade_establish_id"] = str(nxt.get("establish_id") or "")
-        row["upgrade_starttime"] = str(now)
-        return {"why": "", "row": row, "coin": coin,
-                "next": str(nxt.get("establish_id") or "")}
+        row["upgrade_establish_id"] = str(nxt["establish_id"])
+        row["upgrade_starttime"] = str(state.now())
+        return []
 
-    res = state.mutate(apply, "Outhouse/establish_upgrade type=%s id=%s"
-                             % (etype, eid))
-    if not isinstance(res, dict):
-        res = {"why": "err", "row": None}
-    if res.get("why"):
-        state.log_note("Outhouse/establish_upgrade 未开始 type=%s id=%s 原因=%s"
-                       % (etype, eid, res["why"]))
-    else:
-        state.log_note("Outhouse/establish_upgrade %s -> %s 扣 coin1=%s"
-                       % (res["row"].get("establish_id"), res.get("next"),
-                          res.get("coin")))
-    # 明文 ack：客户端 CheckONE 只认 "[]"/"1"，不解析响应体（见 docstring）。
-    return []
+    return _commit_action(apply, "Outhouse/establish_upgrade type=%s id=%s" % (etype, eid))
 
 
 @handler("Outhouse/establish_upgrade_finish")
@@ -3397,6 +3383,9 @@ def gun_memoir_unlock(uid, req):
                     and str(r.get("stage_id")) == str(sid)):
                 return 0                  # 已解锁 → 幂等
         rows.append({"gun_id": str(gid), "stage_id": str(sid)})
+        if gid > 0 and sid > 0 and any(
+                _fi_int(g.get("gun_id")) == gid for g in d.get("gun_with_user_info") or []):
+            _rb_tick(d, "doll_memoris")
         return 1
 
     n = state.mutate(apply, "Gun/memoir gun=%s stage=%s" % (gid, sid))

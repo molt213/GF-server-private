@@ -902,10 +902,16 @@ def vehicle_unlock_tech_tree(uid, req):
         if node_ids:
             have = [x for x in str(row.get("unlocked_nodes") or "").split(",")
                     if x.strip()]
+            previous = set(have)
             for n in node_ids:
                 if str(n) not in have:
                     have.append(str(n))
             row["unlocked_nodes"] = ",".join(have)
+            if v == vid and previous != set(have):
+                tree = set(_vehicle_unlocked_nodes(v).split(",")) - {""}
+                if tree and not tree <= previous and tree <= set(have):
+                    book = d.setdefault("_career_quests", {})
+                    book.setdefault("vehicle_tree_completed", {})[str(v)] = 1
         else:
             row["unlocked_nodes"] = _vehicle_unlocked_nodes(v)
         row["skill_id"] = _vehicle_skill_id(v)
@@ -919,53 +925,53 @@ def vehicle_unlock_tech_tree(uid, req):
 
 @handler("Vehicle/fix")
 def vehicle_fix(uid, req):
-    """载具修复开始（RequestVehicleStartFix::Request midx=110474）。
-
-    请求 {"if_quick": N, "fix_vehicle_list": [实例id,...]}（槽位
-    0x7a3de38='if_quick' / 0x7a7d850='fix_vehicle_list'）。if_quick=1
-    即快速修复（参照 Gun/fixGuns：立即修满，不额外扣券——客户端弹窗
-    本地已扣，服务端再扣会双扣）。
-    响应（'#'+gzip 信封，**JSON 数组**）：每行 SquadFixAction::.ctor 的
-    无守卫键 id/squad_fix_slot/end_time 必须齐（见本节头注释）；空单回
-    []（get_Count==0 → 客户端循环跳过，合法）。
-    落账：写 vehicle_fix_act_info 槽位行 + 载具行 fix_end_time；快速
-    修复直接 life 补满。成本不扣（fix_cost_vehicle/vehicle_repair_cost
-    语义未证实，扣错重登回滚才弹错；客户端弹窗已按本地扣）。
-    """
-    if_quick = _fi_int(req.get("if_quick"), 0)
-    ids = _vehicle_req_ids(req, "fix_vehicle_list", "vehicle_list",
-                           "vehicle_with_user_ids", "vehicle_with_user_id")
-    now = state.now()
+    """506 发车型号到槽号的映射，兼容按实例号的旧数组。普通返回逐车数组。"""
+    quick = _develop_number(req, "if_quick", default=0, maximum=1)
+    if quick is None:
+        return _develop_reject("维修参数无效。")
+    raw = next((req[k] for k in ("fix_vehicle_list", "vehicle_list", "vehicle_with_user_ids",
+                                 "vehicle_with_user_id") if k in req), None)
+    targets = _repair_targets(raw, "vehicle_with_user_id", quick)
+    if not targets:
+        return _develop_reject("请选择需要维修的载具。")
 
     def apply(d):
+        acts = _vehicle_fix_rows(d)
+        busy = {str(a.get("vehicle_with_user_id")) for a in acts}
+        used = {_fi_int(a.get("fix_slot")) for a in acts}
+        cap = _fi_int(state.ui(d).get("max_fix_slot"), 5)
         out = []
-        for iid in ids:
-            row = _vehicle_row_by_instance(d, iid)
-            if row is None:
-                continue
-            full = _vehicle_full_life(row)
-            slot = _vehicle_fix_slot_free(d)
-            end = now if if_quick else now + _vehicle_fix_duration(
-                row.get("life"), full)
-            if if_quick:
-                row["life"] = str(full)
-            row["fix_end_time"] = str(end)
-            if slot is not None:
-                _vehicle_fix_rows(d).append({
-                    "fix_slot": str(slot),
-                    "vehicle_with_user_id": str(row.get("id")),
-                    "end_time": str(end),
-                })
+        for iid, slot in targets.items():
+            if isinstance(raw, dict):
+                row = next((r for r in _vehicle_vmap(d).values()
+                            if str(r.get("vehicle_id")) == iid), None)
             else:
-                print("[vehicle] warn: no free fix slot for %s"
-                      % row.get("id"), flush=True)
-            out.append(_vehicle_fix_row_payload(row, slot or 1, end))
+                row = _vehicle_row_by_instance(d, iid)
+            if not row or not row.get("id") or str(row["id"]) in busy:
+                raise _NoAction(_develop_reject("载具无效或正在维修。"))
+            busy.add(str(row["id"]))
+            full = _vehicle_full_life(row)
+            if quick:
+                price = _game_config_int("vehicle_repair_cost", 10)
+                if price <= 0 or _item_num(d, 4) < price or _fi_int(row.get("life")) >= full:
+                    raise _NoAction(_develop_reject("请确认载具状态及快速修复契约。"))
+                state.add_item(d, 4, -price)
+                row["life"] = str(full)
+                row["fix_end_time"] = "0"
+                continue
+            if slot is None:
+                slot = _vehicle_fix_slot_free(d)
+            if not slot or slot > cap or slot in used:
+                raise _NoAction(_develop_reject("维修槽位不可用。"))
+            used.add(slot)
+            end = state.now() + _vehicle_fix_duration(row.get("life"), full)
+            row["fix_end_time"] = str(end)
+            acts.append({"fix_slot": str(slot), "vehicle_with_user_id": str(row["id"]),
+                         "end_time": str(end)})
+            out.append(_vehicle_fix_row_payload(row, slot, end))
         return out
 
-    out = state.mutate(apply, "Vehicle/fix quick=%s ids=%s"
-                       % (if_quick, ids))
-    print("[vehicle] fix quick=%s n=%d" % (if_quick, len(out)), flush=True)
-    return out
+    return _commit_action(apply, "Vehicle/fix quick=%s" % quick)
 
 
 @handler("Vehicle/fixFinish")

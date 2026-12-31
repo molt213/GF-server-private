@@ -1115,12 +1115,11 @@ def _rescue_cost(row):
 #     （505=钻石、506=电池，见 game_config accelerate_write "505:300;506:7500"）。
 #   响应：非加速 {}（客户端自己按本地表扣电池/全局经验并起计时器）；
 #         加速 {"EstablishBuild": package}（Package::GetPackage 读 'EstablishBuild'）。
-#   产物 = 礼物 200001 作战报告书（每本 3000 全局经验）/ 200002 特种报告书
-#   （每本 10000 经验、5 电池）—— 客户端 5087 表 gift_item 行实证。
+#   产物 = 礼物 200001 作战报告书或 5000 道具 46 特种作战报告书。
 #   计时器长度 = 设施 205（计算机）当前等级 parameter_1（lv10 = 14400 秒），
 #   客户端每帧用 Data.GetExpGiftProduceTime() 重算，所以服务端只写 start/num。
 REPORT_GIFT_NORMAL = 200001
-REPORT_GIFT_SP = 200002
+REPORT_ITEM_SP = 46
 
 
 def _report_build_time(d):
@@ -1136,11 +1135,33 @@ def _report_quick_cost(sec):
     return max(1, (int(sec) + 199) // 200), max(1, int(round(int(sec) / 8.07)))
 
 
-def _grant_report_gift(d, gift_id, num):
-    """把 N 本报告书写进 gift_with_user_info（礼物行口径，同 _chess_grant_gift）。"""
-    if num <= 0:
-        return
-    _chess_grant_gift(d, int(gift_id), int(num))
+def _grant_report(d, pkg, product, num):
+    if product == REPORT_ITEM_SP:
+        state.add_item(d, product, num)
+        pkg["item_ids"] = "%d-%d" % (product, num)
+        _rb_tick(d, "write_squad_report")
+    elif product == REPORT_GIFT_NORMAL:
+        _chess_grant_gift(d, product, num)
+        pkg["gift"] = "%d-%d" % (product, num)
+        _rb_tick(d, "write_report")
+    else:
+        raise _NoAction(_develop_reject("报告书订单无效。"))
+
+
+def _report_pay_quick(d, sec, cost_id):
+    gem, power = _report_quick_cost(sec)
+    if cost_id == 505:
+        if _fi_int(state.ui(d).get("gem")) < gem:
+            return False
+        state.add_res(d, gem=-gem)
+    elif cost_id == 506:
+        if _item_num(d, 506) < power:
+            return False
+        state.add_item(d, 506, -power)
+        _rb_tick(d, "consume_build_coin", n=power)
+    else:
+        return False
+    return True
 
 
 def _report_estab_row(d, etype):
@@ -1148,6 +1169,72 @@ def _report_estab_row(d, etype):
         if str(r.get("establish_type")) == str(etype):
             return r
     return None
+
+
+def _report_order(req, *, finish=False):
+    """201 单独校验，拒单不能落入人形/宠物房的成功回包和清单逻辑。"""
+    invalid = _develop_reject("报告书订单无效。")
+    number = _develop_number(req, "num", minimum=1)
+    special = _develop_number(req, "special_report", default=0, maximum=1)
+    cost_id = _develop_number(req, "cost_id", default=0)
+    payway = req.get("payway", "")
+    flag = str(req.get("is_quick", False)).lower()
+    if (flag not in ("true", "false", "1", "0") or special is None
+            or ((not finish or "num" in req) and number is None)
+            or cost_id not in (0, 505, 506) or payway not in ("", "gem", "gem_pay", "build_coin")):
+        return invalid
+    quick = flag in ("true", "1")
+    method = 506 if payway == "build_coin" else 505 if payway else 0
+    if (cost_id and method and cost_id != method) or (quick and not (cost_id or method)):
+        return invalid
+    product = REPORT_ITEM_SP if special else REPORT_GIFT_NORMAL
+
+    def apply(d):
+        row = _report_estab_row(d, "201")
+        limit = _establish_param(d, 206, 1)
+        if row is None or not limit:
+            raise _NoAction(invalid)
+        start = _develop_number(row, "build_starttime", default=0)
+        count = _develop_number(row, "build_num", default=0, maximum=limit)
+        tmp = row.get("build_tmp_data")
+        now = state.now()
+        pkg = _package()
+        if finish:
+            if (not start or start > now or not count
+                    or tmp not in ("%d:%d" % (REPORT_GIFT_NORMAL, count), "%d:%d" % (REPORT_ITEM_SP, count))
+                    or ("num" in req and number != count)
+                    or ("special_report" in req and tmp != "%d:%d" % (product, count))):
+                raise _NoAction(invalid)
+            sec = max(0, start + _report_build_time(d) - now)
+            if sec and (not quick or not _report_pay_quick(d, sec, cost_id or method)):
+                raise _NoAction(_develop_reject("报告书未完成或加速费用不足。"))
+            _grant_report(d, pkg, int(tmp.split(":")[0]), count)
+            row.update(build_starttime="0", build_num="0", build_tmp_data=None)
+            return {"outhouse_establish_info": [row], "EstablishBuild": pkg, "user_info": state.ui(d)}
+
+        if number > limit or start != 0 or count != 0 or tmp not in (None, ""):
+            raise _NoAction(invalid)
+        exp = _game_config_int("squad_spreport_exp", 3000) if special else 3000
+        power = _game_config_int("squad_spreport_battery", 3) if special else 3
+        if (exp <= 0 or power <= 0 or _item_num(d, 507) < number * exp
+                or _item_num(d, 506) < number * power):
+            raise _NoAction(_develop_reject("编撰材料不足。"))
+        # 先在草稿扣基本费用，加速按余量判断。任何一步拒绝都会丢弃整份草稿。
+        state.add_item(d, 507, -number * exp)
+        state.add_item(d, 506, -number * power)
+        _rb_tick(d, "consume_build_coin", n=number * power)
+        if quick:
+            if not _report_pay_quick(d, _report_build_time(d), cost_id or method):
+                raise _NoAction(_develop_reject("报告书加速费用不足。"))
+            _grant_report(d, pkg, product, number)
+            return {"EstablishBuild": pkg}
+        row.update(build_starttime=str(now), build_num=str(number), build_tmp_data="%d:%d" % (product, number))
+        return {}
+
+    try:
+        return _commit_action(apply, "Outhouse/report %s" % ("finish" if finish else "start"))
+    except (OSError, ValueError):
+        return _develop_reject("报告书保存失败，请重试。")
 
 
 @handler("Outhouse/establish_build")
@@ -1159,7 +1246,12 @@ def establish_build(uid, req):
     计时结束后客户端打 establish_build_finish 取产物。
     加速（is_quick）：立即产出并返回 EstablishBuild 包，按剩余时间扣钻石/电池。
     """
-    etype = str(req.get("establish_type") or "201")
+    etype = _develop_number(req, "establish_type", minimum=1)
+    if etype is None:
+        return _develop_reject("设施类型无效。")
+    if etype == 201:
+        return _report_order(req)
+    etype = str(etype)
     try:
         num = int(req.get("num") or 0)
     except (TypeError, ValueError):
@@ -1177,37 +1269,6 @@ def establish_build(uid, req):
         pkg = _package()
         if row is None:
             return {"EstablishBuild": pkg}
-        if etype == "201":
-            if num <= 0:
-                return {"EstablishBuild": pkg}
-            if quick:
-                sec = _report_build_time(d)
-                gem_cost, bc_cost = _report_quick_cost(sec)
-                if cost_id == 505 or payway in ("gem", "gem_pay"):
-                    state.add_res(d, gem=-gem_cost)
-                elif cost_id == 506 or payway == "build_coin":
-                    pass           # 电池（buildCoin）是客户端本地资源，不落 coin1
-                elif cost_id > 0:
-                    state.add_item(d, cost_id, -gem_cost)
-                _grant_report_gift(d, REPORT_GIFT_NORMAL, num)
-                pkg["gift"] = "%d-%d" % (REPORT_GIFT_NORMAL, num)
-                row["build_starttime"] = "0"
-                row["build_num"] = "0"
-                row["build_tmp_data"] = None
-                return {"EstablishBuild": pkg}
-            # 非加速：扣全局经验（item 507），起 4h 计时器；电池由客户端本地扣
-            u = state.ui(d)
-            have_bc = int(u.get("coin1") or 0)
-            have_exp = _item_number(d, 507)
-            n = min(num, have_exp // 3000 if have_exp >= 3000 else num)
-            if n <= 0:
-                return {"EstablishBuild": pkg}
-            state.add_item(d, 507, -(3000 * n))
-            row["build_starttime"] = str(now)
-            row["build_num"] = str(n)
-            row["build_tmp_data"] = "%d:%d" % (REPORT_GIFT_NORMAL, n)
-            return {}
-        # 其它设施维持旧语义：只写计时器，产物由 finish 决定
         row["build_starttime"] = str(now)
         row["build_num"] = str(num)
         return {}
@@ -1233,69 +1294,59 @@ def establish_build_finish(uid, req):
     所以服务端只在**有产物**时动账、不重复扣。
 
     产物：
-      · 人形建造室（establish_type 101）：_build_pending 里的枪 → 落 gun 行，
-        包内 gun_id（成本在 Gun/developGun 已扣）；
+      · 人形建造室（establish_type 101）：仅收已到点的枪，包内 gun_id
+        （成本在 Gun/developGun 已扣）；
       · 宠物房：房间行的 furniture_id / build_tmp_data 里带宠物家具
         （家具表 classes/type==299）时产出一只宠物 —— 家具实例行 + 追加进
         explore_info.pets（客户端 ExploreData::GetPets VA 0x2de19d0 用
         GameData.listFurniture 按实例 id 解析，查不到就静默丢弃）。
     """
-    etype = str(req.get("establish_type") or "101")
+    etype = _develop_number(req, "establish_type", default=101, minimum=1)
+    if etype is None:
+        return _develop_reject("设施类型无效。")
+    if etype == 201:
+        return _report_order(req, finish=True)
+    etype = str(etype)
     quick = bool(req.get("is_quick"))
     payway = str(req.get("payway") or "")
+
+    if etype == "101":
+        from .factory import _collect_build
+
+        def collect_guns(d):
+            room = _report_estab_row(d, "101")
+            selected = _develop_number(req, "build_slot", "slot", default=0, minimum=1)
+            if room is None or selected is None:
+                raise _NoAction(_develop_reject("暂无已完成的人形建造。"))
+            pkg = _package()
+            acts = dict(_act_rows_of(d, "gun"))
+            pending = d.get("_build_pending") or {}
+            # 一行 101 可汇总多个制造槽，room_id 不能用来枚举产物。
+            for slot in sorted(_occupied_gun_slots(d), key=_fi_int):
+                if not slot or (selected and slot != str(selected)):
+                    continue
+                # 旧 act 有计时但缺产物时，用实际待领枪号补查时长，不改写未到点槽。
+                act = acts.get(slot)
+                if act and not _develop_ident("gun", act):
+                    gid = _fi_int(pending.get(slot))
+                    if gid <= 0 or not _develop_finished("gun", gid, act.get("start_time")):
+                        continue
+                # 此入口没有快速制造契约结算，不能把设施的 is_quick 当作快造授权。
+                gun, _, _ = _collect_build(d, slot, quick=False)
+                if gun:
+                    pkg["gun_id"].append(int(gun["gun_id"]))
+            if not pkg["gun_id"]:
+                raise _NoAction(_develop_reject("暂无已完成的人形建造。"))
+            return {"outhouse_establish_info": [room], "EstablishBuild": pkg,
+                    "user_info": state.ui(d)}
+
+        return _commit_action(collect_guns, "Outhouse/establish_build_finish type=101")
 
     def apply(d):
         rows = [r for r in d.get("outhouse_establish_info") or []
                 if str(r.get("establish_type")) == etype]
         row = rows[0] if rows else None
         pkg = _package()
-        if etype == "201" and row is not None:
-            # 资料室办公桌：build_num 本是报告书数量，build_tmp_data = "礼物id:数量"
-            try:
-                num = int(row.get("build_num") or 0)
-            except (TypeError, ValueError):
-                num = 0
-            if num > 0:
-                gift_id = REPORT_GIFT_NORMAL
-                tmp = str(row.get("build_tmp_data") or "")
-                head = tmp.split(":", 1)[0]
-                if head.isdigit():
-                    gift_id = int(head)
-                if quick:
-                    sec = max(0, int(row.get("build_starttime") or 0)
-                              + _report_build_time(d) - state.now())
-                    gem_cost, bc_cost = _report_quick_cost(sec)
-                    try:
-                        cost_id = int(req.get("cost_id") or 0)
-                    except (TypeError, ValueError):
-                        cost_id = 0
-                    if cost_id == 505 or payway in ("gem", "gem_pay"):
-                        state.add_res(d, gem=-gem_cost)
-                    elif cost_id == 506 or payway == "build_coin":
-                        pass       # 电池（buildCoin）由客户端本地扣与持久化
-                    elif cost_id > 0:
-                        state.add_item(d, cost_id, -gem_cost)
-                _grant_report_gift(d, gift_id, num)
-                pkg["gift"] = "%d-%d" % (gift_id, num)
-                row["build_starttime"] = "0"
-                row["build_num"] = "0"
-                row["build_tmp_data"] = None
-        if etype == "101":                    # 人形建造室：取出 _build_pending 的枪
-            for r in rows:
-                slot = str(r.get("room_id") or "")
-                pending = d.get("_build_pending") or {}
-                gid = int(pending.pop(slot, 0) or 0)
-                if gid:
-                    d.setdefault("gun_with_user_info", []).append(
-                        _new_gun_row(d, gid))
-                    _gun_collect_add(d, gid)
-                    pkg["gun_id"] = list(pkg.get("gun_id") or []) + [gid]
-                    acts = d.get("develop_act_info") or []
-                    d["develop_act_info"] = [a for a in acts
-                                             if str(a.get("build_slot")
-                                                    or a.get("slot")) != slot]
-            # 建造列与剩余 act 条数同步（口径同登录对账，避免重登才纠正）
-            _sync_outhouse_build(d, "101")
         pet_ids = _pet_furniture_ids()        # 宠物房：房间行里带宠物家具 id
         # 只在**有未领取产物**（build_tmp_data 非空，形如 "40202,600,600,103,2202"，
         # 首字段 = 该房产物）时才产出；产出成功才清空 → 重复调用不会刷宠物。
@@ -1353,7 +1404,7 @@ def establish_build_finish(uid, req):
             row["build_starttime"] = "0"
             row["build_num"] = "0"
             row["build_tmp_data"] = None
-            # 101/102 的建造列归制造对账管：这里写 0 后立刻按 act 条数纠正，
+            # 102 的建造列归制造对账管：这里写 0 后立刻按 act 条数纠正，
             # 否则登录对账每次都要改回来（无谓写盘），也与 _outhouse_want
             # 的口径打架。
             if etype in OUTHOUSE_DEVELOP_ROOMS:
@@ -3203,6 +3254,18 @@ def index_recover_bp(uid, req):
 BASE_RESOURCE_PERIOD = 180  # 四基础资源自然恢复周期：每 3 分钟 +3/+3/+3/+1
 
 
+def _base_resource_int(raw):
+    """Saved integer, or None when its value cannot safely drive a grant."""
+    if type(raw) not in (int, str, float):
+        return None
+    if isinstance(raw, float) and not raw.is_integer():
+        return None  # includes +/-inf, NaN and fractional JSON numbers
+    try:
+        return int(raw)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _base_resource_caps(u):
     """四基础资源自然恢复软上限：(等级 + 10) × 600。
 
@@ -3211,34 +3274,48 @@ def _base_resource_caps(u):
     误把尚未满的人力当成已超软上限。四项共用同一软上限；已在软上限之上
     的存货（如本档的弹药/口粮/零件）仍不自然增长，也不会被倒扣。
     """
-    try:
-        lv = max(1, int(u.get("lv") or 1))
-    except (TypeError, ValueError):
-        lv = 1
+    lv = max(1, _base_resource_int(u.get('lv')) or 1)
     cap = (lv + 10) * 600
     return cap, cap, cap, cap
 
 
 def _base_resource_due(d, now=None):
-    u = d.get("user_info") or {}
+    raw_u = d.get("user_info") if isinstance(d, dict) else None
+    u = raw_u if isinstance(raw_u, dict) else {}
     ts = state.now() if now is None else int(now)
-    try:
-        base = int(u.get("last_recover_time") or 0)
-    except (TypeError, ValueError):
-        base = 0
+    base = _base_resource_int(u.get('last_recover_time')) or 0
     if base <= 0 or base > ts:
         return True
     return (ts - base) >= BASE_RESOURCE_PERIOD
 
 
+def _repair_base_resource_inputs(d):
+    """Use the surviving wallet mirror; with neither balance known, don't infer idle gains."""
+    u = state.ui(d)
+    ex = d.get('explore_info')
+    ex = ex if isinstance(ex, dict) else {}
+    if 'lv' in u and _base_resource_int(u['lv']) is None:
+        u['lv'] = '1'
+    unknown = set()
+    for key in state.WALLET_KEYS:
+        a = _base_resource_int(u.get(key))
+        b = _base_resource_int(ex.get(key))
+        if ((u.get(key) is not None and a is None)
+                or (ex.get(key) is not None and b is None)):
+            known = b if b is not None else a
+            if known is None:
+                unknown.add(key)
+            balance = str(known if known is not None else 0)
+            u[key] = state.explore_info(d)[key] = balance
+    return unknown
+
+
 def _settle_base_resources(d, now=None):
     """按 last_recover_time 每 180 秒自然恢复四基础资源（不超过软上限，不扣减已超上限资源）。"""
     u = state.ui(d)
+    unknown = _repair_base_resource_inputs(d)
     ts = state.now() if now is None else int(now)
-    try:
-        base = int(u.get("last_recover_time") or 0)
-    except (TypeError, ValueError):
-        base = 0
+    base = _base_resource_int(u.get('last_recover_time')) or 0
     if base <= 0 or base > ts:
         u["last_recover_time"] = str(ts)
         return 0, 0, 0, 0
@@ -3247,15 +3324,11 @@ def _settle_base_resources(d, now=None):
         return 0, 0, 0, 0
     caps = _base_resource_caps(u)
     rates = (3, 3, 3, 1)
-    keys = ("mp", "ammo", "mre", "part")
     deltas = []
     wallet = {}
-    for k, rate, cap in zip(keys, rates, caps):
-        try:
-            cur = int(u.get(k) or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        if cur < cap:
+    for k, rate, cap in zip(state.WALLET_KEYS, rates, caps):
+        cur = _base_resource_int(u.get(k)) or 0
+        if k not in unknown and cur < cap:
             add = min(cap - cur, ticks * rate)
         else:
             add = 0
