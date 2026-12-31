@@ -4063,7 +4063,7 @@ def t_va11_tips_rewards():
         return handlers.index_tips("42", {"tips": value})
     with patch.object(event_control, "load_state", return_value={"campaigns": campaigns}):
         for d in ({}, {}):
-            with _memory_player(d):
+            with _memory_player(d), patch("state.save") as save:
                 campaigns.clear()
                 tips(" item_change:1")
                 eq(common._item_num(d, 8002), 0)
@@ -4073,9 +4073,16 @@ def t_va11_tips_rewards():
                     tips(raw)
                 eq(common._item_num(d, 8002), 0)
                 for step in range(1, 9):
+                    row = {"mission_id": str(10276 + step), "win_counter": "1" if step == 8 else "0"}
+                    d.setdefault("mission_with_user_info", []).append(row)
+                    blocked = tips("item_change:%d" % step)
+                    eq(blocked["__raw_text__"].startswith("error:202|"), True)
+                    eq(common._item_num(d, 8002), (step - 1) * 100)
+                    row["win_counter"] = "2" if step == 8 else "1"
                     for _ in range(2):
                         eq(tips(" item_change:%d" % step), {"__raw_text__": "1"})
                     eq(common._item_num(d, 8002), step * 100)
+                    eq(save.call_count, step)
                 campaigns.clear()
                 tips("item_change:1")
                 campaigns["c_-32"] = "limited"
