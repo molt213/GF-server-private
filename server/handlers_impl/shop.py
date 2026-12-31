@@ -49,33 +49,17 @@ ORG_BOUNTY_MAX_QTY = 9999
 
 
 def _org_bounty_table():
-    """5114 行 → {str(id): {id,org_id,reward,quantity,organization_level}}。"""
+    """5114 已由 _stc_zip_rows 按列命名。坏行或重号不能静默缩减应发集合。"""
     out = {}
     for row in _stc_zip_rows(ORG_BOUNTY_TABLE_ID):
-        if not isinstance(row, dict):
-            continue
-        try:
-            rid = int(row.get("id") or 0)
-            org = int(row.get("org_id") or 0)
-            reward = int(row.get("reward") or 0)
-            qty = int(row.get("quantity") or 1)
-            lv = int(row.get("organization_level") or 0)
-        except (TypeError, ValueError):
-            continue
-        if rid <= 0 or org <= 0:
-            continue
-        out[str(rid)] = {"id": rid, "org_id": org, "reward": reward,
-                         "quantity": max(1, min(qty, ORG_BOUNTY_MAX_QTY)),
-                         "organization_level": lv}
+        if not isinstance(row, dict) or any(
+                type(row.get(k)) is not int or row[k] <= 0
+                for k in ("id", "org_id", "reward", "quantity", "organization_level")):
+            return {}
+        if row["id"] in out:
+            return {}
+        out[row["id"]] = row
     return out
-
-
-def _org_bounty_user_row(d, bounty_id):
-    """L1 org_bounty_with_user 里 org_bounty_id == bounty_id 的行。"""
-    for row in d.get("org_bounty_with_user") or []:
-        if isinstance(row, dict) and str(row.get("org_bounty_id")) == str(bounty_id):
-            return row
-    return None
 
 
 def _org_bounty_claimed(d):
@@ -86,224 +70,276 @@ def _org_bounty_claimed(d):
     RequestFetterBaseInfo::SuccessJsonHandleData（VA 0x2b1cdac）同样；
     两处都**不读 get_time**（整个 .so 元数据里没有代码引用该键）。
     OrganizationSkillsRewardController::InitRewardList（0x2770380）逐行
-    listOrgRewardReceived.Contains(5114.id) 决定 received。所以下发全量 123 行
-    会让每个等级都判成已领；只下发已领行才会让未领等级出现「领取」按钮。
-    L1 本体不动（领奖逻辑仍要按 org_bounty_id 找到未领行）。
+    listOrgRewardReceived.Contains(5114.id) 决定 received。下发全部预置行
+    会把未领等级也判成已领；只下发已领行才会出现「领取」按钮。
+    仅过滤查询结果，L1 中的未领行仍然保留。
     """
     return [r for r in (d.get("org_bounty_with_user") or [])
             if isinstance(r, dict) and str(r.get("get_time") or "0") != "0"]
 
 
+def _org_request_int(req, *keys):
+    """506 请求只收非负整数，别名不能掩盖坏值或互相冲突。"""
+    if not isinstance(req, dict):
+        return None
+    values = [req[k] for k in keys if k in req]
+    if not values or any(type(v) is not int or not 0 <= v <= 2147483647 for v in values):
+        return None
+    return values[0] if len(set(values)) == 1 else None
+
+
 def _org_department_level(d, org_id):
-    """L1 org_department_info 里该部门的当前等级；查不到回 0。"""
-    for row in d.get("org_department_info") or []:
+    """存档兼容十进制字符串。部门缺失、等级损坏或记录互相矛盾时拒领。"""
+    rows = d.get("org_department_info")
+    if not isinstance(rows, list):
+        return 0
+    levels = {_fetter_id(r.get("level")) for r in rows
+              if isinstance(r, dict) and _fetter_id(r.get("department_id")) == org_id}
+    return levels.pop() if len(levels) == 1 else 0
+
+
+def _org_bounty_plan(d, dept_id, level, candidates):
+    """锁内按 ID 汇总历史。空列表可以补行，整块历史缺失时不能推定从未领过。"""
+    cur = _org_department_level(d, dept_id)
+    if cur <= 0 or level > cur:
+        return []
+    # 5184 原始列为 id / department_id / level / exp / ...
+    levels = {r[2] for r in _stc_zip_rows(5184) if len(r) >= 3 and r[1] == dept_id
+              and type(r[2]) is int and r[2] > 0}
+    if cur not in levels or (level and level not in levels):
+        return []
+    history = d.get("org_bounty_with_user")
+    if not isinstance(history, list):
+        return []
+    claimed, pending = set(), {}
+    for row in history:
         if not isinstance(row, dict):
+            return []
+        bid = _fetter_id(row.get("org_bounty_id"))
+        if not bid:
+            return []
+        stamp = row.get("get_time")
+        if stamp == "0" or (type(stamp) is int and stamp == 0):
+            pending.setdefault(bid, row)
+        elif _instance_key(stamp):
+            claimed.add(bid)
+        else:
+            return []
+
+    plan = []
+    for info in sorted(candidates, key=lambda r: (r["organization_level"], r["id"])):
+        bid, tier = info["id"], info["organization_level"]
+        if bid in claimed or tier > cur or (level and tier != level):
             continue
-        if str(row.get("department_id")) != str(org_id):
-            continue
-        try:
-            return int(row.get("level") or 0)
-        except (TypeError, ValueError):
-            return 0
-    return 0
+        if tier not in levels:
+            return []
+        # 单份走 require_full=True 和非空/数量校验。5114 倍率只放大可叠加项。
+        pkg = _prize_for_grant(info["reward"])
+        if not pkg:
+            return []
+        pkg = _scale_package(pkg, min(info["quantity"], ORG_BOUNTY_MAX_QTY))
+        plan.append((bid, pending.get(bid), pkg))
+    return plan
 
 
-def _org_bounty_eligible(d, info):
-    """等级校验：L1 部门等级已知时只发 organization_level <= 当前等级 的行。"""
-    cur = _org_department_level(d, info["org_id"])
-    return cur <= 0 or info["organization_level"] <= cur
+def _claim_org_bounties(uid, dept_id, level, candidates, *, single=False):
+    plan = []
 
+    def validate(d):
+        plan.extend(_org_bounty_plan(d, dept_id, level, candidates))
+        return bool(plan)
 
-def _grant_org_bounty_reward(d, prize_id, quantity):
-    """发一条 5114 奖励，返回用于响应展示的 package。
-
-    quantity = 发放份数：资源/core/gem/道具串等可叠乘量用 _scale_package
-    放大；家具等唯一物保持 1 份（见上方注释）。5079 无行时退回 _grant_prize。
-    """
-    qty = max(1, min(int(quantity or 1), ORG_BOUNTY_MAX_QTY))
-    pkg = _scale_package(_prize_package(prize_id), qty)
-    if (any(pkg.get(k) for k in _PKG_KEYS)
-            or pkg.get("commander_uniform") or pkg.get("equips")):
+    def apply(d):
+        stamp = str(state.now())
+        if not _instance_key(stamp):  # 零时间会在下一次请求中再次判为未领
+            raise ValueError("invalid org bounty timestamp")
+        if single:
+            pkg = plan[0][2]
+        else:
+            pkg = _package()
+            for _, _, part in plan:
+                _merge_package(pkg, part)
         _grant_package(d, pkg)
-    else:
-        _grant_prize(d, prize_id, qty)
-    return pkg
+        for bid, row, _ in plan:
+            if row is None:
+                row = {"user_id": str(uid), "org_bounty_id": str(bid)}
+                d["org_bounty_with_user"].append(row)
+            row["get_time"] = stamp
+        if single:
+            pkg["id"] = plan[0][0]
+            if not pkg["chip"]:
+                pkg["chip"] = ""  # 旧单 ID 沿用 5079 空串，批领的顶层 chip 仍为数组
+            return {"status": 1, "prize": pkg, "id": pkg["id"],
+                    "fetter": d.get("fetter_with_user", []),
+                    "org_bounty_with_user": _org_bounty_claimed(d),
+                    "org_department_info": d["org_department_info"]}
+        return {**_empty_package(), **pkg, "status": 0,
+                "get_org_bounty_ids": [bid for bid, _, _ in plan]}
+
+    route = "Fetter/receiveOrgBounty" if single else "Fetter/receiveAllOrgBounty"
+    try:
+        _, result = state.mutate_if(validate, apply, "%s dept=%d level=%d" % (route, dept_id, level))
+        return result
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        # save 的原子替换未成功时，不能把草稿中的奖包返回给客户端。
+        print(route, "结算失败", type(exc).__name__)
+        return None
 
 
 @handler("Fetter/receiveOrgBounty")
 def fetter_receive_org_bounty(uid, req):
-    """领取单个部门悬赏（请求 {"id": 5114 行 id}）。"""
-    # 客户端实际发的键名在旧日志里是 department_id/level（见 requests.log 的兜底行），
-    # 单条领取没抓到过真实样本，所以三个常见写法都兼容。
-    raw = req.get("id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("bounty_id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("org_bounty_id")
-    try:
-        bounty_id = int(raw or 0)
-    except (TypeError, ValueError):
-        bounty_id = 0
-    if bounty_id <= 0:
+    """旧协议按 5114 ID 单领，成功 status=1，prize.id 为该 ID。"""
+    bid = _org_request_int(req, "org_bounty_id", "bounty_id", "id")
+    info = _org_bounty_table().get(bid) if bid else None
+    if not info:
         return {"status": 0}
-    info = _org_bounty_table().get(str(bounty_id))
-    if info is None:
-        state.log_note("Fetter/receiveOrgBounty 未知 id=%s" % bounty_id)
-        return {"status": 0}
+    return _claim_org_bounties(uid, info["org_id"], info["organization_level"],
+                               [info], single=True) or {"status": 0}
 
-    def apply(d):
-        row = _org_bounty_user_row(d, bounty_id)
-        if row is None or str(row.get("get_time") or "0") != "0":
-            return None
-        if not _org_bounty_eligible(d, info):
-            return None
-        pkg = _grant_org_bounty_reward(d, info["reward"], info["quantity"])
-        pkg["id"] = bounty_id
-        row["get_time"] = str(state.now())
-        # 顶层 id/fetter 是 keyscan 口径（客户端实际只读 status/prize）；
-        # 多给两个 org 块供兜底，形状与 Fetter/orgInfo 同名键一致。
-        return {"status": 1, "prize": pkg, "id": bounty_id,
-                "fetter": d.get("fetter_with_user", []),
-                "org_bounty_with_user": _org_bounty_claimed(d),
-                "org_department_info": d.get("org_department_info", [])}
 
-    resp = state.mutate(apply, "Fetter/receiveOrgBounty id=%d" % bounty_id)
-    if resp is None:
-        state.log_note("Fetter/receiveOrgBounty 拒绝 id=%d（不存在/已领/等级不足）"
-                       % bounty_id)
-        return {"status": 0}
-    state.log_note("Fetter/receiveOrgBounty id=%d reward=%d qty=%d ok"
-                   % (bounty_id, info["reward"], info["quantity"]))
-    return resp
+class _OrgBountyRefusal(dict):
+    """网关 after_request 用 get("result") 判断拒单，单看 status=1 会写成就。
+    只向进程内钩子提供拒绝信号，506 的 JSON 仍严格只有 status 和 ID 空数组。
+    """
+    def get(self, key, default=None):
+        return False if key == "result" else super().get(key, default)
 
 
 @handler("Fetter/receiveAllOrgBounty")
 def fetter_receive_all_org_bounty(uid, req):
-    """一键领取某部门当前等级内全部悬赏（请求 {"id":101-108,"lev":N}）。
-
-    只处理 L1 已存在的行（当前 123 行；5114 比它多 5 行正好是下一级），
-    不自动补行。响应把本次发的奖励合并成一个 package，另带
-    get_org_bounty_ids；status=0 才能让客户端走奖励弹框（见上方契约）。
-    """
-    # 实机抓到客户端发的是 {"department_id":104,"level":0}（requests.log 旧兜底行），
-    # 与类型字段名 id/lev 不同，两种都接受。
-    raw = req.get("id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("department_id")
-    try:
-        dept_id = int(raw or 0)
-    except (TypeError, ValueError):
-        dept_id = 0
-    raw = req.get("lev")
-    if raw in (None, ""):
-        raw = req.get("level")
-    try:
-        lev = int(raw or 0)
-    except (TypeError, ValueError):
-        lev = 0
-    if dept_id <= 0:
-        return {"status": 1, "get_org_bounty_ids": []}
-
-    def apply(d):
-        dept_lv = _org_department_level(d, dept_id)
-        limit = lev if lev > 0 else dept_lv
-        if dept_lv > 0 and limit > 0:
-            limit = min(limit, dept_lv)
-        agg = _package()
-        # receiveAll 的客户端路径是 `new Package(response)` 再
-        # GetPackage('fetterOrg')，先把 _empty_package 的构造器键集补齐
-        # （guns/equips/fairys/gun_with_user_id/...），再叠发奖字段。
-        agg.update(_empty_package())
-        got_ids = []
-        for info in sorted(_org_bounty_table().values(),
-                           key=lambda x: (x["organization_level"], x["id"])):
-            if info["org_id"] != dept_id:
-                continue
-            if limit > 0 and info["organization_level"] > limit:
-                continue
-            row = _org_bounty_user_row(d, info["id"])
-            if row is None or str(row.get("get_time") or "0") != "0":
-                continue
-            pkg = _grant_org_bounty_reward(d, info["reward"], info["quantity"])
-            _merge_package(agg, pkg)
-            row["get_time"] = str(state.now())
-            got_ids.append(info["id"])
-        if not got_ids:
-            return None
-        return agg, got_ids
-
-    res = state.mutate(apply, "Fetter/receiveAllOrgBounty dept=%d lev=%d"
-                             % (dept_id, lev))
-    if res is None:
-        state.log_note("Fetter/receiveAllOrgBounty 无可领 dept=%d lev=%d"
-                       % (dept_id, lev))
-        return {"status": 1, "get_org_bounty_ids": []}
-    agg, got_ids = res
-    state.log_note("Fetter/receiveAllOrgBounty dept=%d -> %s"
-                   % (dept_id, got_ids))
-    resp = dict(agg)
-    # status 必须 !=1：客户端 receiveAll 的 status==1 分支直接 return。
-    resp["status"] = 0
-    resp["get_org_bounty_ids"] = got_ids
-    return resp
+    """506 级别奖励：正数只领指定档，0 一键领本部门所有已达档。"""
+    dept_id = _org_request_int(req, "department_id", "id")
+    level = _org_request_int(req, "level", "lev")
+    denied = _OrgBountyRefusal(status=1, get_org_bounty_ids=[])
+    if not dept_id or level is None:
+        return denied
+    candidates = [r for r in _org_bounty_table().values() if r["org_id"] == dept_id]
+    if not candidates:
+        return denied
+    return _claim_org_bounties(uid, dept_id, level, candidates) or denied
 
 
-def _fetter_bounty_row(d, bounty_id):
-    """L1 fetter_bounty_with_user 里 fetter_bounty_id == bounty_id 的行。"""
-    for row in _rows_of(d, "fetter_bounty_with_user"):
-        if str(row.get("fetter_bounty_id")) == str(bounty_id):
-            return row
-    return None
+# 506 Data.FetterTaskAwardState：只有 win 比对悬赏行的 value。
+# 其余条件可在没有用户悬赏行时达成，不能信任请求中的进度或积分。
+def _fetter_id(value):
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+        return int(value)
+    return 0
+
+
+def _fetter_groups():
+    # 5110: id / name / actor / code / 五对 (累计点数, p:5079 奖品号)
+    groups = {}
+    for row in _stc_zip_rows(5110):
+        if len(row) != 14:
+            continue
+        tiers = []
+        for points, reward in zip(row[4::2], row[5::2]):
+            if points <= 0 or not re.fullmatch(r"p:[0-9]+", reward):
+                break
+            tiers.append((points, int(reward[2:])))
+        if len(tiers) == 5:
+            groups[row[0]] = tiers
+    return groups
+
+
+def _fetter_collected(d):
+    from .factory import _gun_collect_ids
+    # 图鉴保留已退役人形。506 GetGunOrgAndModId 把本体与心智升级视作同一角色。
+    _, ids = _gun_collect_ids(d)
+    ids.update(str(r.get("gun_id")) for r in _rows_of(d, "gun_with_user_info"))
+    return {n - 20000 if n > 20000 else n for n in map(_fetter_id, ids) if n}
+
+
+def _fetter_earned(d, kind, condition, row, collected):
+    from .battle_settle import _gun_battle_level
+    actor, _, threshold = condition.partition(";")
+    need = _fetter_id(threshold)
+    if kind == "win":
+        return need > 0 and _fetter_id(row.get("value")) >= need
+    gun_id = _fetter_id(actor[2:]) if actor.startswith("g:") else 0
+    if not gun_id:
+        return False
+    if kind == "collect":
+        return gun_id in collected
+    if kind == "collect_skin":
+        skins = d.get("skin_with_user_info")
+        return ((isinstance(skins, dict) and str(gun_id) in skins)
+                or any(_fetter_id(r.get("skin_id")) == gun_id
+                       for r in _rows_of(d, "skin_with_user_info")))
+    for gun in _rows_of(d, "gun_with_user_info"):
+        if _fetter_id(gun.get("gun_id")) not in (gun_id, gun_id + 20000):
+            continue
+        if kind == "upgrade_lv" and need and _gun_battle_level(gun) >= need:
+            return True
+        if kind == "upgrade_love" and need and _fetter_id(gun.get("favor")) >= need * 10000:
+            return True
+        if kind == "marry" and str(gun.get("soul_bond")) == "1":
+            return True
+    return False
 
 
 @handler("Fetter/receiveBounty")
 def fetter_receive_bounty(uid, req):
-    """领取单条羁绊悬赏。
-
-    信封：**明文 ack**——客户端 RequestFetterReceiveBounty::SuccessHandleData
-    （midx 109613 / meta 95713）走 WWW::get_text → CheckONE，只认 "[]"，
-    解析不了响应体；故 handler 必须 return []，且路由需登记进
-    server/gfserver.py 的 PLAIN_ACK_ROUTES（gfserver.py:926-…；dispatch 分支
-    gfserver.py:2826-2833），否则会按 '#'+gzip 下发 → 弹「程序运行错误」。
-    写法照抄 Gun/offSpecialEffect（handlers.py:3047-3063）。
-    请求键：**无法确认**——keyscan 109612 --all 只输出
-    '== method 109612 va=0x35b0f24 size=0xa8'，lit_slot --scan 109612/109611
-    均零字面量。按 Fetter/receiveOrgBounty（handlers.py:4518-4531）的宽容
-    策略依次试 fetter_bounty_id / bounty_id / id，取不到就只回 ack。
-    响应键：无（明文 []）。
-    状态：.tmp/dev/l1.json 的 fetter_bounty_with_user 共 37 行，形状
-    {id,user_id,fetter_bounty_id,value,is_received}，当前 37 行 is_received
-    全为 '1'；这里把命中行的 is_received 置 '1'（幂等）。
-    发奖：fetter_bounty 奖励表 id 未反汇编出来（本 ask 只给了 org 侧 5114 表），
-    未确定前**不发奖**，只落领取标记——客户端不解析响应体，不会报错。
-    """
-    raw = req.get("fetter_bounty_id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("bounty_id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("id")
-    try:
-        bounty_id = int(raw or 0)
-    except (TypeError, ValueError):
-        bounty_id = 0
-    if bounty_id <= 0:
+    """506 发送数组，CheckONE 只认明文 []。同批只结算达成且未领的不同项。"""
+    if not isinstance(req, dict):
         return []
-
-    def apply(d):
-        row = _fetter_bounty_row(d, bounty_id)
-        if row is None:
-            return None
-        if str(row.get("is_received") or "0") == "1":
-            return "exists"
-        row["is_received"] = "1"
-        return "set"
-
-    res = state.mutate(apply, "Fetter/receiveBounty id=%d" % bounty_id)
-    if res is None:
-        state.log_note("Fetter/receiveBounty 未知 fetter_bounty_id=%d" % bounty_id)
+    if "fetter_bounty_ids" in req:
+        raw = req["fetter_bounty_ids"]
+        if not isinstance(raw, list):
+            return []
     else:
-        state.log_note("Fetter/receiveBounty id=%d -> %s" % (bounty_id, res))
-    # 明文 ack：客户端 CheckONE 只认 "[]"（见 docstring），不能带别的键
+        raw = [next((req[k] for k in ("fetter_bounty_id", "bounty_id", "id")
+                     if req.get(k) not in (None, "", 0, "0")), None)]
+    ids = set(map(_fetter_id, raw)) - {0}
+    if not ids:
+        return []
+    groups = _fetter_groups()
+    tasks = [r for r in _stc_zip_rows(5112)
+             if len(r) == 7 and r[0] in ids and r[1] in groups and r[4] > 0]
+    if not tasks:
+        return []
+    with state._lock:
+        d = state.load()
+        claims = d.setdefault("fetter_bounty_with_user", [])
+        totals = d.setdefault("fetter_with_user", [])
+        if (not isinstance(claims, list) or not isinstance(totals, list)
+                or any(not isinstance(r, dict) for r in claims + totals)):
+            return []
+        owner = str(state.ui(d)["id"])
+        collected = _fetter_collected(d)
+        by_id = {_fetter_id(r.get("fetter_bounty_id")): r for r in claims}
+        by_group = {_fetter_id(r.get("fetter_id")): r for r in totals}
+        next_id = max((_fetter_id(r.get("id")) for r in claims), default=0)
+        next_group = max((_fetter_id(r.get("id")) for r in totals), default=0)
+        count = 0
+        for bid, gid, kind, condition, points, _, _ in tasks:
+            row = by_id.get(bid)
+            if row is not None and str(row.get("is_received")) != "0":
+                continue
+            if not _fetter_earned(d, kind, condition, row or {}, collected):
+                continue
+            if row is None:
+                next_id += 1
+                row = {"id": str(next_id), "fetter_bounty_id": str(bid), "value": "0"}
+                row["user_id"] = owner
+                claims.append(row)
+                by_id[bid] = row
+            row["is_received"] = "1"
+            if gid not in by_group:
+                next_group += 1
+                total = {"id": str(next_group), "fetter_id": str(gid), "milestone": "0",
+                         "milestone_reward": ",".join("0" for _ in groups[gid])}
+                total["user_id"] = owner
+                totals.append(total)
+                by_group[gid] = total
+            total = by_group[gid]
+            total["milestone"] = str(int(total["milestone"]) + points)
+            count += 1
+        if count:
+            state.save(d, "Fetter/receiveBounty count=%d" % count)
     return []
 
 

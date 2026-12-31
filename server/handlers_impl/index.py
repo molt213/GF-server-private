@@ -1,14 +1,21 @@
 """handlers.py Index 聚合层原文搬运（源：server/handlers.py「载具实例键归一（Index/index）」1911-1970、「GFTool 骨架（2026-11-16 拍板）」12236-12618、「制造状态对账（Index/index 登录结算）」13203-14145（含 13886 资料室「编撰作战报告」子段）、「自己的名片设置」29658-29736、「M31 剩余端点收口」31023-31157、「预设与纪录（2026-10-24，实抓+反汇编定案）」34919-35213、「路由覆盖补齐」37240-37805、「Index 族 28 条补齐（2026-11-19）」39300-40134；区间内混入的「Gun 族 12 条补齐」已归 sangvis.py、「Dorm 族 11 条补齐」已归 social.py、「Targettrain 族 7 条补齐」已归 battle_settle.py、「Commander 族 7 条」暂无归属，均未搬留在原处；跨域引用符号按总规则上提 .common，factory/train 已搬符号直接 import）。"""
 import hashlib
+import math
+from decimal import Decimal, InvalidOperation
+from unicodedata import category as _unicode_category
 import json
 import os
 import random
 import re
 
 import state
-from .common import _rb_tick
+from . import zlsr_event
+from .common import (_rb_tick, _achievement_reply, _achievement_tick, _NoAction, _commit_action,
+                     _develop_number, _develop_reject, _change_locks, _instance_keys,
+                     _worn_equip_ids, _equip_protected)
 
-from .common import _gun_max_hp
+from .common import _gun_max_hp, _prize_for_grant, _grant_prize_assets
+from .shop import _develop_finished, _fetter_id, _fetter_groups, _fetter_collected
 from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _client_mails, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _quest_period_ends, _quest_ensure_period, _quest_tick, _bj_day_start
 
 
@@ -2110,56 +2117,94 @@ def fetter_index(uid, req):
     return fetter_org_info(uid, req)
 
 
+def _fetter_finish(d, prize_id, note):
+    # 506 从 prize.id 查 listPrize，再将同一包交给 GetPackage。
+    # 已读/已领只更新了本次 load 的私有对象，缺奖包或发放失败均不提交。
+    result = {"status": 1}
+    if prize_id:
+        pkg = _prize_for_grant(prize_id)
+        if not pkg:
+            return {"status": 0}
+        _grant_prize_assets(d, pkg)
+        pkg["id"] = prize_id
+        result["prize"] = pkg
+    state.save(d, note)
+    return result
+
+
+def _fetter_read_ids(d):
+    return {_fetter_id(row.get("fetter_story_id"))
+            for row in _rows_of(d, "fetter_story_with_user")}
+
+
+def _fetter_total(d, gid):
+    return next((r for r in _rows_of(d, "fetter_with_user")
+                 if _fetter_id(r.get("fetter_id")) == gid), None)
+
+
 @handler("Fetter/milestone")
 def fetter_milestone(uid, req):
-    """羁绊里程碑总览。
-
-    信封：标准 #+gzip JSON（客户端 RequestFetterMilestone::SuccessJsonHandleData
-    midx 109606 / meta 95706，方法名以 SuccessJsonHandleData 结尾）。
-    请求键：无。keyscan 109606 --all 只输出 '== method 109606 va=0x35b0b34
-    size=0xa8'，GF_META=memfix lit_slot --scan 109606 只打印
-    'relocs in usage range: 249088'，零键名字面量；_dis_va.py 该 VA 整段
-    udf（静态代码被清零），无法反汇编。UI 侧 76080/76079/76055 同样零字面量。
-    响应键：**零键证据**。沿用 Fetter/index（handlers.py:36729-36736）在完全
-    相同处境下的做法——复用 Fetter/orgInfo 的六键返回（handlers.py:4398-4407）：
-    客户端按 Contains 取键，多回同族键无害，少键才会 get_Item 拿到 null。
-    额外把 L1 fetter_with_user 行内**已有**的 milestone / milestone_reward
-    原样直出（.tmp/dev/l1.json 三行分别是 '270'/'80'/'130' 与
-    '0,0,0,0,0'），不构造任何 L1 里没有的值。顶层 milestone/milestone_reward
-    的键名与容器形状未实证（见 open），只是给客户端一个可见入口。
-    """
-    resp = fetter_org_info(uid, req)
-    rows = [r for r in _rows_of(l1(), "fetter_with_user") if isinstance(r, dict)]
-    resp["milestone"] = [{"fetter_id": r.get("fetter_id"),
-                          "milestone": r.get("milestone")} for r in rows]
-    resp["milestone_reward"] = [{"fetter_id": r.get("fetter_id"),
-                                 "milestone_reward": r.get("milestone_reward")}
-                                for r in rows]
-    return resp
+    """506 OnReceiveBtnClicked 发 1 起始档号，要求点数达标且该档故事全部已读。"""
+    if not isinstance(req, dict):
+        return {"status": 0}
+    gid = _fetter_id(req.get("fetter_id"))
+    tier = _fetter_id(req.get("milestone"))
+    tiers = _fetter_groups().get(gid, [])
+    if not 1 <= tier <= len(tiers):
+        return {"status": 0}
+    points, prize_id = tiers[tier - 1]
+    required = {r[0] for r in _stc_zip_rows(5111) if r[1] == gid and r[3] == tier}
+    with state._lock:
+        d = state.load()
+        row = _fetter_total(d, gid)
+        if (not row or _fetter_id(row.get("milestone")) < points
+                or not required or not required <= _fetter_read_ids(d)):
+            return {"status": 0}
+        flags = str(row.get("milestone_reward", "")).split(",")
+        if len(flags) != len(tiers) or set(flags) - {"0", "1"} or flags[tier - 1] == "1":
+            return {"status": 0}
+        flags[tier - 1] = "1"
+        row["milestone_reward"] = ",".join(flags)
+        return _fetter_finish(d, prize_id, "Fetter/milestone group=%d tier=%d" % (gid, tier))
 
 
 @handler("Fetter/readStory")
 def fetter_read_story(uid, req):
-    """羁绊剧情阅读。
-
-    客户端 RequestFetterReadStory::SuccessJsonHandleData（midx 109610，
-    VA 0x35b0dd4，0xa8 字节）在 keyscan 下零键 → 不解析响应体，回 `{}` 即可。
-    已读记录按设备 l1 实证形状写 fetter_story_with_user：
-        {"id": <实例 id>, "user_id": <uid>, "fetter_story_id": <剧情 id>}
-    重复阅读幂等（同 fetter_story_id 已存在就只回 ack）。
-    """
-    sid = str(req.get("fetter_story_id") or req.get("story_id") or "")
-    if not sid:
-        return {}
-    uid_s = str(state.ui(state.load()).get("id") or "")
-
-    def apply(d):
+    """5111 先校验全部角色和累计点数。复读省略 prize，不追补历史档。"""
+    if not isinstance(req, dict):
+        return {"status": 0}
+    sid = _fetter_id(req.get("fetter_story_id", req.get("story_id")))
+    stories = _stc_zip_rows(5111)
+    story = next((r for r in stories if r[0] == sid), None)
+    if not story:
+        return {"status": 0}
+    _, gid, actors, tier, prize_id, _, _ = story
+    tiers = _fetter_groups().get(gid)
+    if not tiers or not 0 <= tier <= len(tiers) + 1:
+        return {"status": 0}
+    with state._lock:
+        d = state.load()
         rows = d.setdefault("fetter_story_with_user", [])
-        if not isinstance(rows, list):
-            rows = d["fetter_story_with_user"] = []
-        for r in rows:
-            if isinstance(r, dict) and str(r.get("fetter_story_id")) == sid:
-                return "exists"
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            return {"status": 0}
+        collected = _fetter_collected(d)
+        if actors and any(not a.startswith("g:") or _fetter_id(a[2:]) not in collected
+                          for a in actors.split(";")):
+            return {"status": 0}
+        read = _fetter_read_ids(d)
+        if tier:
+            row = _fetter_total(d, gid)
+            points = tiers[min(tier, len(tiers)) - 1][0]
+            if not row or _fetter_id(row.get("milestone")) < points:
+                return {"status": 0}
+            # 506 第六档（111）沿用第五档点数，另要求同组所有低档剧情已读。
+            if tier > len(tiers) and any(r[0] not in read for r in stories
+                                         if r[1] == gid and r[3] < tier):
+                return {"status": 0}
+        if sid in read:
+            return {"status": 1}
+        uid_s = str(state.ui(d)["id"])
+        sid = str(sid)
         best = 0
         for r in rows:
             try:
@@ -2168,30 +2213,19 @@ def fetter_read_story(uid, req):
                 continue
         rows.append({"id": str(best + 1), "user_id": uid_s,
                      "fetter_story_id": sid})
-        return "added"
-
-    res = state.mutate(apply, "Fetter/readStory story=%s" % sid)
-    state.log_note("Fetter/readStory %s -> %s" % (sid, res))
-    return {}
+        return _fetter_finish(d, prize_id, "Fetter/readStory story=%s" % sid)
 
 
 @handler("Gun/developLog")
 def gun_develop_log(uid, req):
-    """人形制造日志。
-
-    **响应根必须是数组**（客户端对根做 foreach；回对象会在 LitJson 迭代处
-    抛「Instance of JsonData is not a dictionary」→ 制造记录面板卡死）。
-    本地移植没有存制造日志（历史出货只在客户端会话内可见），回空数组保证
-    「打开记录不弹错」；要显示历史需要在制造成功时落一份日志表。
-    """
-    return []
+    """506 工厂面板读取根对象的 log_list。本地没有持久化的制造历史。"""
+    return {"log_list": []}
 
 
 @handler("Manual/counter")
 def manual_counter(uid, req):
-    """手册计数（RequestManualCounter::SuccessJsonHandleData midx 109858，
-    VA 0x31bc7b0 附近，lit_slot 扫描无键字面量）→ 不解析响应体，回 `{}`。"""
-    return {}
+    """506 读取 manual_counter 中的 manual_id / like，不把已读当作点赞。"""
+    return {"manual_counter": []}
 
 
 @handler("Dorm/receive_favor")
