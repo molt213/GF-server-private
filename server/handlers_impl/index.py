@@ -1423,8 +1423,185 @@ def establish_build_finish(uid, req):
 
 # ---------------------------------------------------------------- 自己的名片设置
 # 506 先校验 CheckONE，再按请求参数更新本地名片。拒绝时不要返回成功 ACK。
+_PROFILE_INT_MAX = 2147483647
+
+
+def _profile_ascii_int(value, allow_sign=False):
+    """ASCII 十进制数字串 → int；非 ASCII 数字（²/①/⁰）/超长串/超范围回 None。
+
+    str.isdigit() 对 Unicode 上标/带圈数字为 True 但 int() 抛 ValueError；
+    Python 3.11+ 对超过 4300 位的 int 字符串也抛 ValueError。两者都会让
+    明文 ack setter 变成 HTTP 500，必须统一转安全 int。
+    """
+    s = str(value).strip()
+    pat = r"^-?[0-9]+$" if allow_sign else r"^[0-9]+$"
+    if not re.fullmatch(pat, s):
+        return None
+    digits = s[1:] if (allow_sign and s.startswith("-")) else s
+    if len(digits) > len(str(_PROFILE_INT_MAX)):
+        return None
+    try:
+        n = int(s)
+    except (TypeError, ValueError):
+        return None
+    return n if abs(n) <= _PROFILE_INT_MAX else None
+
+
+def _utf8_writable(text):
+    """字符串能否按 UTF-8 编码落盘（拒绝孤立代理项，避免 json.dumps/
+    write_text 抛 UnicodeEncodeError 变 HTTP 500）。"""
+    try:
+        text.encode("utf-8")
+        return True
+    except (UnicodeEncodeError, AttributeError):
+        return False
+
+
+def _profile_int_value(req, key):
+    """请求键 → int；缺键/坏值/超范围回 None（0 是合法值，不能用 or 吞掉）。"""
+    if not isinstance(req, dict) or key not in req:
+        return None
+    val = req.get(key)
+    if isinstance(val, bool):
+        # bool 不是整型 id（与 _profile_medal_int 同口径）：拒绝，避免
+        # team_id=True 被当成 team 1 落库。
+        return None
+    if isinstance(val, int):
+        return val if abs(val) <= _PROFILE_INT_MAX else None
+    if isinstance(val, float) and val.is_integer():
+        if abs(val) > _PROFILE_INT_MAX:
+            return None
+        return int(val)
+    if isinstance(val, str):
+        return _profile_ascii_int(val, allow_sign=True)
+    return None
+
+
+def _normalize_user_name(raw):
+    """首次起名和大厅共用原始输入校验；控制字符不能先被 strip 吞掉。"""
+    if (not isinstance(raw, str) or any(_unicode_category(ch) == 'Cc' for ch in raw)
+            or not _utf8_writable(raw)):
+        return None
+    return raw.strip() or None
+
+
+def _valid_user_name(raw):
+    """首次起名另保留离线长度限制；大厅不采用此长度限制。"""
+    name = _normalize_user_name(raw)
+    return name if name is not None and len(name) <= 20 else None
+
+
+def _current_user_name(d):
+    """账号资料优先；仅缺有效旧名时回退到好友资料。"""
+    for key in ('user_info', 'user_friend_info'):
+        row = d.get(key)
+        if isinstance(row, dict):
+            current = row.get('name')
+            if isinstance(current, str) and current.strip():
+                return current.strip()
+    return None
+
+
+def has_user_name(d):
+    return _current_user_name(d) is not None
+
+
+RENAME_CARD_ITEM = "13"
+
+
+def _rename_card_rows(d):
+    """item_with_user_info 中 item_id==13 的行（list 与 dict 坏容器兼容）。"""
+    items = d.get("item_with_user_info")
+    if isinstance(items, dict):
+        items = list(items.values())
+    if not isinstance(items, (list, tuple)):
+        return []
+    return [it for it in items
+            if isinstance(it, dict) and state._normalize_item_id(it.get("item_id"))
+            == RENAME_CARD_ITEM]
+
+
+def _rename_card_count(d):
+    total = 0
+    for it in _rename_card_rows(d):
+        try:
+            n = int(it.get("number") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        total += max(0, n)
+    return total
+
+
+def _deduct_rename_card(d):
+    """扣 1 张改名卡（仅从 number>=1 的行扣，不足回 False，不扣成负数）。"""
+    items = d.get("item_with_user_info")
+    if isinstance(items, dict):
+        state.rows_list(d, "item_with_user_info")
+    rows = _rename_card_rows(d)
+    for idx, it in enumerate(rows):
+        try:
+            n = int(it.get("number") or 0)
+        except (TypeError, ValueError, OverflowError):
+            n = 0
+        if n < 1:
+            continue
+        if idx == 0 and str(it.get('item_id')) == RENAME_CARD_ITEM:
+            # 公共 add_item 精确匹配字符串；前导零旧行直接原位扣。
+            state.add_item(d, 13, -1)
+        else:
+            it["number"] = str(n - 1)
+        return True
+    return False
+
+
+def _gun_favor_needs_migration(raw):
+    """favor 缺失/None/空串/数值 0 → True；已有非零值（含 500000/1000000
+    /2000000 等）→ False。非数字脏值不猜，保持原样。"""
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return False
+    s = str(raw).strip()
+    if not s:
+        return True
+    try:
+        return Decimal(s).is_zero()
+    except InvalidOperation:
+        return False
+
+
+def settle_login_inventory_now():
+    """先修实例编号，再补缺行。已用完的卡和非零好感均保留。"""
+    def repair(d):
+        items = state.rows_list(d, "item_with_user_info")
+        state.battlepass_points(d, merge=True)
+        state.repair_missing_item_ids(d)
+        if not any(str(it.get("item_id")) == "3" for it in items):
+            items.append(dict(id=state._next_item_row_id(d, items), item_id="3",
+                              number="0", last_recover_time="0"))
+        if not _rename_card_rows(d):
+            state.add_item(d, 13, 1)
+        for gun in state.rows_list(d, "gun_with_user_info"):
+            if _gun_favor_needs_migration(gun.get("favor")):
+                gun["favor"] = "500000"
+
+    def due(d):
+        items = d.get("item_with_user_info")
+        guns = d.get("gun_with_user_info")
+        if not isinstance(items, list) or not isinstance(guns, list):
+            return True
+        keys = [state._normalize_item_id(r.get("id")) for r in items if isinstance(r, dict)]
+        if len(set(keys)) != len(items) or None in keys or state.battlepass_points(d)[1]:
+            return True
+        if not _rename_card_rows(d) or not any(str(r.get("item_id")) == "3" for r in items):
+            return True
+        return any(not isinstance(g, dict) or _gun_favor_needs_migration(g.get("favor")) for g in guns)
+
+    return state.mutate_if(due, repair, "login inventory and favor")[0]
+
+
 def _save_profile(route, edit):
-    with state._lock:
+    with state.account_write(), state._lock:
         d = state.load()
         fi = d.get("user_friend_info")
         if not isinstance(fi, dict):
@@ -1438,26 +1615,49 @@ def _save_profile(route, edit):
 
 @handler("Friend/setCard")
 def friend_set_card(uid, req):
-    """头像、名片、主页背景和头像框一起保存，0 是有效选择。"""
+    """5070 当前各类外观均需正数道具。请求中的外观编号 0 表示清除。"""
+    error = "名片外观无效或未拥有。"
+    kinds = {"headpic_id": 1, "card_id": 2, "homebg_id": 3, "frame_id": 4}
+
     def apply(d, fi):
-        for field in ("headpic_id", "card_id", "homebg_id", "frame_id"):
-            value = req.get(field)
-            if field == "card_id" and value is None:
-                value = req.get("card", req.get("id"))
-            if value is not None:
-                fi[field] = str(_fi_int(value, fi.get(field, 0)))
+        if not isinstance(req, dict):
+            return error
+        updates = {}
+        for key, value in req.items():
+            field = "card_id" if key in ("card", "id") else key
+            if field not in kinds:
+                continue
+            if (type(value) is not int or not 0 <= value <= 2147483647
+                    or (field in updates and updates[field] != value)):
+                return error
+            updates[field] = value
+        if not updates:
+            return error
+        if any(updates.values()):
+            items = {(r[0], r[2]): r[1] for r in _stc_zip_rows(5070) if len(r) >= 3}
+            for field, value in updates.items():
+                if value == 0:
+                    continue
+                item = items.get((value, kinds[field]))
+                if type(item) is not int or item <= 0 or _item_num(d, item) <= 0:
+                    return error
+        for field, new in updates.items():
+            if new and new != _fi_int(fi.get(field)) and field in ("card_id", "headpic_id"):
+                _rb_tick(d, "friend_card_change" if field == "card_id" else "friend_headpic_change")
+            fi[field] = str(new)
+
     return _save_profile("Friend/setCard", apply)
 
 
 @handler("Friend/setDorm")
 def friend_set_dorm(uid, req):
     def apply(d, fi):
-        if "dorm_id" in req:
-            fi["dorm_id"] = str(_fi_int(req["dorm_id"], 0))
-        for key in ("homebg_id", "home_bg_id", "bg_id"):
-            if key in req:
-                fi["homebg_id"] = str(_fi_int(req[key], 0))
-                break
+        from .social import DORM_ROOMS
+        room = _profile_int_value(req, "dorm_id")
+        limit = _fi_int(state.ui(d).get("maxdorm"), DORM_ROOMS)
+        if room is None or not 0 <= room <= min(limit, 14):
+            return "请选择有效的宿舍。"
+        fi["dorm_id"] = str(room)
     return _save_profile("Friend/setDorm", apply)
 
 
@@ -1485,6 +1685,13 @@ def friend_set_team(uid, req):
         slots = [_fi_int(g.get("location")) for g in guns]
         if len(set(slots)) != len(slots) or any(not 1 <= i <= 5 for i in slots):
             return "梯队槽位异常，请重新编队。"
+        if guns:
+            for slot in range(1, 6):
+                if slot not in slots:
+                    empty = dict.fromkeys(fields, "0")
+                    empty.update(group_id=str(group), gun_with_user_id="0", location=str(slot),
+                                 position=str(slot), zone_id=str(fi.get("f_zoneid") or "0"))
+                    guns.append(empty)
         guns.sort(key=lambda g: int(g["location"]))
         fairies = [dict(f, group_id=str(group), fairy_with_user_id=str(f["id"]))
                    for f in _rows_of(d, "fairy_with_user_info")
@@ -1513,6 +1720,9 @@ def friend_set_team(uid, req):
             default_group = 2 if key == "sangvis_info" else 1
             fi[key] = [r for r in _rows_of(fi, key)
                        if _fi_int(r.get("group_id"), default_group) != group] + rows
+        event = "sun_friend_team_into" if group == 1 else "night_friend_team_into"
+        if not (d.get("_career_quests", {}).get("events") or {}).get(event):
+            _rb_tick(d, event)
     if "team_id" in req or "group_id" in req:
         return _save_profile("Friend/setTeam", apply)
     # 保留旧成员数组入口。
@@ -1527,8 +1737,9 @@ def friend_set_team(uid, req):
 
 @handler("Friend/setIntro")
 def friend_set_intro(uid, req):
-    text = str(req.get("intro") if req.get("intro") is not None
-               else req.get("comment") or "")
+    text = req.get("intro", req.get("comment")) if isinstance(req, dict) else None
+    if not isinstance(text, str) or not _utf8_writable(text):
+        return {"__raw_text__": "error:202|简介无效。"}
     return _save_profile("Friend/setIntro", lambda d, fi: fi.update(intro=text))
 
 
@@ -1536,7 +1747,12 @@ def friend_set_intro(uid, req):
 def friend_set_medal(uid, req):
     """506 发整数数组，读取名片时需要包含时间和数量的行。"""
     def apply(d, fi):
-        rows = req.get("medal", req.get("medal_list"))
+        rows = req.get("medal_ids_arr", req.get("medal", req.get("medal_list")))
+        if isinstance(rows, str):
+            try:
+                rows = json.loads(rows)
+            except (ValueError, RecursionError):
+                return "请重新选择勋章。"
         if rows is None and len(req) == 1:
             rows = next(iter(req.values()))
         if isinstance(rows, dict):
@@ -1545,14 +1761,25 @@ def friend_set_medal(uid, req):
             return "请重新选择勋章。"
         owned = {_fi_int(r.get("medal_id") or r.get("id")): r
                  for r in _rows_of(d, "medal_with_user_info") + _rows_of(fi, "medal_with_user")}
-        medals = []
+        medals, display = [], []
         for row in rows:
-            if isinstance(row, dict):
-                medals.append(row)
-            elif type(row) is int and row > 0 and row in owned:
-                medals.append(dict(owned[row], id=row))
-            else:
+            value = row.get("medal_id", row.get("id")) if isinstance(row, dict) else row
+            mid = _profile_int_value({"id": value}, "id")
+            if mid == 0:
+                continue
+            if mid is None or mid <= 0 or mid not in owned:
                 return "请重新选择已获得的勋章。"
+            if any(m["id"] == mid for m in medals):
+                continue
+            source = owned[mid]
+            level, num = str(source.get("level", 1)), str(source.get("num", 1))
+            medals.append(dict(id=mid, level=level, num=num))
+            display.append(dict(medal_id=str(mid), level=level, num=num,
+                                user_id=str(fi.get("f_userid") or state.ui(d).get("id") or ""),
+                                first_time=str(source.get("first_time") or ""),
+                                last_time=str(source.get("last_time") or ""),
+                                update_time=str(source.get("update_time") or "0")))
+        fi["medal_with_user"] = display
         fi["medal"] = medals
     return _save_profile("Friend/setMedal", apply)
 
@@ -1602,8 +1829,14 @@ def index_download_success(uid, req):
     """热更资源下载成功回执（r25 实机 2 次落到未注册兜底）。
 
     请求体是资源 hash（可能不是 JSON 对象）；客户端不读响应数据，回
-    空对象 ack 即可。
+    空对象 ack 即可。5069 的唯一条件是 609 首次成功。没有可复用的逐次下载号。
     """
+    with state._lock:
+        d = state.load()
+        if _fi_int((d.get("achievement_progress") or {}).get("download_success")) <= 0:
+            _achievement_tick(d, "download_success", uid=uid)
+            state.save(d, "Index/downloadSuccess")
+            return _achievement_reply({})
     return {}
 
 
@@ -1626,7 +1859,7 @@ def index_rank(uid, req):
     return {"rank_list": [], "count": 0, "rank_count": 0,
             "ranking_onlist_number": 0,
             "refresh_time": int(state.now()) + 7 * 86400,
-            "user_info": me, "rank_info": me}
+            "user_info": me, "rank_info": me, **zlsr_event.rank(d, req)}
 
 
 @handler("Gun/likeList")
@@ -2041,96 +2274,143 @@ def mission_quick_fix_gun(uid, req):
 
 @handler("Explore/career")
 def explore_career(uid, req):
-    """探索履历。RequestExploreCareer::SuccessHandleData（midx 109545，
-    VA 0x35aa300，0x90 字节，keyscan 无键）→ 明文 ack。
-    服务端没有履历表，回 [] 只保证不弹错误；若后续确认客户端要读数，
-    再按探索记录补形状。"""
+    """506 AutoFormation/OnClickEcho 分别提交 career_id=1/2，一次性回执。"""
+    kind = _fi_int(req.get("career_id"))
+    if kind not in (1, 2):
+        return []
+
+    def apply(d):
+        key = "explore_auto_team" if kind == 1 else "explore_replay"
+        if (d.get("_career_quests", {}).get("events") or {}).get(key):
+            return
+        if kind == 1:
+            if not any(_fi_int(g.get("id")) > 0 for g in _rows_of(d, "gun_with_user_info")):
+                return
+        else:
+            ex = d.get("explore_info") or {}
+            if not any(0 < _fi_int(a.get("affair_time")) <= state.now()
+                       for r in _rows_of(ex, "list") for a in _rows_of(r, "affairs")):
+                return
+        _rb_tick(d, key)
+    state.mutate(apply, "Explore/career")
     return []
+
+
+@handler("Index/setFunctionControl")
+def index_set_function_control(uid, req):
+    """506 空请求，按铜章累计已开放的功能表 id。不能采信客户端提供的开关。"""
+    if not isinstance(req, dict):
+        return _develop_reject("解锁请求无效。")
+    rules = {row["function_name"]: row for row in stc("function_control_info")
+             if isinstance(row, dict) and row.get("function_name") in ("spDevelop", "fairy")}
+    if len(rules) != 2 or any(_fi_int(r.get("id")) <= 0 or _fi_int(r.get("need_copper_medal")) <= 0
+                              for r in rules.values()):
+        return _develop_reject("功能开放配置缺失。")
+
+    def apply(d):
+        missions = {str(r["mission_id"]): r for r in _rows_of(d, "mission_with_user_info")
+                    if _fi_int(r.get("mission_id")) > 0 and _fi_int(r.get("is_open", 1)) == 1
+                    and not _fi_int(r.get("is_close"))}
+        medals = sum(_fi_int(r.get("medal1")) > 0 for r in missions.values())
+        level = _fi_int(state.ui(d).get("level"))
+        rec = d.setdefault("user_record", {})
+        if not isinstance(rec, dict):
+            raise _NoAction(_develop_reject("功能记录无效。"))
+        unlocked = {int(v) for v in str(rec.get("function_unlock") or "").split(",")
+                    if len(v) <= 10 and v.isascii() and v.isdigit() and 0 < int(v) <= 2147483647}
+        for rule in rules.values():
+            pre = str(rule.get("pre_mission") or "0")
+            if (_fi_int(rule.get("turn_on")) == 1 and level >= _fi_int(rule.get("need_level"))
+                    and (pre == "0" or pre in missions)
+                    and 0 < int(rule["need_copper_medal"]) <= medals):
+                unlocked.add(int(rule["id"]))
+        value = ",".join(map(str, sorted(unlocked)))
+        result = {"function_unlock": value}
+        if rec.get("function_unlock") == value:
+            raise _NoAction(result)
+        rec["function_unlock"] = value
+        return result
+
+    return _commit_action(apply, "Index/setFunctionControl")
 
 
 @handler("Manual/view")
 def manual_view(uid, req):
-    """手册查看。RequestManualView::SuccessHandleData（midx 109864）→ 明文 ack。"""
+    """506 DelayCountView 只报 manual_id，已读由 Manual/Read 独立上报。"""
     return []
 
 
 @handler("Manual/Read")
 def manual_read(uid, req):
-    """手册条目已读上报（GriffinEntryManualController.RequestSetReadHandler，
-    midx 89114，VA 0x5d4fff8，0x90 字节，无键字面量）→ 明文 ack。
-    已读清单由 Manual/ReadList 提供（目前恒空）；这里保持幂等不落账，
-    与 ReadList 口径一致。"""
+    """506 RequestUnionSetManualRead(string type, int readId)，走 JSON 回调。"""
+    from .quest import _MANUAL_TABLES, _manual_ids
+
+    kind, value = req.get("type"), req.get("read_id")
+    if not isinstance(kind, str) or kind not in _MANUAL_TABLES or type(value) not in (str, int):
+        return []
+    ident = str(value)
+    with state._lock:
+        d = state.load()
+        book = d.setdefault("_manual_read", {})
+        if not isinstance(book, dict):
+            return []
+        valid, seen = _manual_ids(book, kind)
+        if ident in valid and ident not in seen:
+            book[kind] = sorted(seen | {ident}, key=int)
+            state.save(d, "Manual/Read %s %s" % (kind, ident))
     return []
 
 
 @handler("Equip/retire")
 def equip_retire(uid, req):
-    """装备解体。
-
-    客户端 FactoryEquipmentRetireController.RequestRetireEquipment(Handle)
-    （midx 75008/75009，Handle 是普通回调，不是 SuccessJsonHandleData）；
-    同族 Gun/retireGun 的 Handle 走 get_text → CheckONE 已实机实证，装备按
-    同口径回**明文** `[]`。
-
-    请求形态（未实抓）：裸数组 [实例 id,...] 或 {"equip_ids":[...]}。
-    返还：5038 列 28-31 = 四资源量（rank2 [1,0,1,0] → rank5 [4,0,3,2]，
-    见 server/data/stc/5038.json 实测分布）。锁定/在队装备跳过并留痕。
-    """
-    raw = req if isinstance(req, list) else (
-        req.get("equip_ids") or req.get("equip_with_user_id") or [])
-    if isinstance(raw, dict):
-        raw = list(raw.keys())
-    elif not isinstance(raw, list):
-        raw = [raw] if raw else []
-    keys = []
-    for x in raw:
-        k = str(x.get("equip_with_user_id") if isinstance(x, dict) else x)
-        if k and k not in ("", "0") and k not in keys:
-            keys.append(k)
+    """506 两个分解入口都按整批 CheckONE。保护件或缺表时不能确认部分成功。"""
+    raw = req
+    if isinstance(req, dict):
+        if "equips" in req:
+            raw = req["equips"]
+        else:
+            raw = req.get("equip_ids", req.get("equip_with_user_id"))
+            if isinstance(raw, dict):
+                raw = list(raw)
+            elif not isinstance(raw, list):
+                raw = [raw]
+    keys = _instance_keys(raw, "equip_with_user_id")
+    error = _develop_reject("装备不存在、已锁定或正在使用，请重新选择。")
+    if not keys:
+        return error
 
     def apply(d):
-        equips = d.get("equip_with_user_info") or {}
+        equips = d.get("equip_with_user_info")
         if not isinstance(equips, dict):
-            return "no-table"
-        refund = {}
-        removed = 0
-        for k in keys:
-            row = equips.get(k)
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("is_locked") or "0") == "1":
-                state.log_note("Equip/retire 跳过锁定 %s" % k)
-                continue
-            if str(row.get("team_id") or "0") not in ("", "0"):
-                state.log_note("Equip/retire 跳过在队 %s" % k)
-                continue
-            eqid = row.get("equip_id")
-            try:
-                src = _equip_5038_row(int(eqid))
-            except (TypeError, ValueError):
-                src = None
-            if src is not None:
-                for idx, key in zip((28, 29, 30, 31),
-                                    ("mp", "ammo", "mre", "part")):
-                    try:
-                        n = int(src[idx] or 0)
-                    except (IndexError, TypeError, ValueError):
-                        n = 0
-                    if n:
-                        refund[key] = refund.get(key, 0) + n
-            del equips[k]
-            removed += 1
-        if refund:
-            state.add_wallet(d, **refund)
-        if removed:
-            # 任务进度：5188 identity=8「资源回收 N 次」（type=recycle, count=3）。
-            # 与 Gun/retireGun 同键；装备解体也算资源回收。
-            _quest_tick(d, "recycle", n=removed)
-        return "removed=%d %s" % (removed, refund)
+            raise _NoAction(error)
+        retired = d.setdefault("_factory_retired", {})
+        batch = sorted(keys)
+        if retired.get("last_equip") == batch and not any(k in equips for k in keys):
+            raise _NoAction([])
+        worn = _worn_equip_ids(d)
+        refund = dict.fromkeys(("mp", "ammo", "mre", "part"), 0)
+        for key in keys:
+            row = equips.get(key)
+            if (not isinstance(row, dict) or str(row.get("id", key)) != key
+                    or _equip_protected(key, row, worn)):
+                raise _NoAction(error)
+            src = _equip_5038_row(row.get("equip_id"))
+            if not src or len(src) < 32:
+                raise _NoAction(_develop_reject("缺少装备分解配置。"))
+            for name, value in zip(refund, src[28:32]):
+                if type(value) is not int or value < 0:
+                    raise _NoAction(_develop_reject("装备分解配置无效。"))
+                refund[name] += value
+        for key in keys:
+            del equips[key]
+        # 防止删掉最大号后新产物复用该号，被迟到的重发再次分解。
+        retired["equip"] = max(retired.get("equip", 0), max(map(int, keys)))
+        retired["last_equip"] = batch
+        state.add_wallet(d, **refund)
+        _quest_tick(d, "recycle", n=len(keys))
+        return []
 
-    res = state.mutate(apply, "Equip/retire %s" % keys)
-    state.log_note("Equip/retire -> %s" % res)
-    return []
+    return _commit_action(apply, "Equip/retire n=%d" % len(keys))
 
 
 @handler("Fetter/index")
@@ -2295,44 +2575,12 @@ def dorm_receive_favor(uid, req):
 
 @handler("Equip/changeLock")
 def equip_change_lock(uid, req):
-    """装备锁定切换（工厂/仓库装备栏的锁图标）。
-
-    与 Chip/changeLock（handlers.py 上方）同族：字段 equip_with_user_id /
-    equip_id 二选一，切换 is_locked（"1"↔"0"）。响应回装备整表
-    `_equip_result(d)`——装备界面按「整表重建 + add_list」消费，与
-    Equip/eatEquip 等的返回口径一致（客户端回调无键名证据，回整表最稳）。
-    """
-    key = str(req.get("equip_with_user_id") or req.get("equip_id") or "")
-
-    def apply(d):
-        equips = d.get("equip_with_user_info") or {}
-        if not isinstance(equips, dict):
-            return "no-table"
-        row = equips.get(key)
-        if not isinstance(row, dict):
-            return "no-row"
-        row["is_locked"] = "0" if str(row.get("is_locked") or "0") == "1" else "1"
-        return "locked=%s" % row["is_locked"]
-
-    res = state.mutate(apply, "Equip/changeLock equip=%s" % key)
-    state.log_note("Equip/changeLock %s -> %s" % (key, res))
-    return _equip_result(state.load())
+    return _change_locks(req, "equip_with_user_info", legacy=("equip_with_user_id", "equip_id"))
 
 
 @handler("Equip/produceDevelop")
 def equip_produce_develop(uid, req):
-    """装备生产（**客户端不发送此端点**，保留仅为兼容）。
-
-    2026-11-20 反汇编取证（见 docs/CLIENT_FACTORY_LOGIC.md）：客户端里
-    没有任何请求类指向 `produceDevelop` —— 装备批量制造实为
-    `Equip/developMulti`（`RequestBatchDevelopEquipment`，meta 94921），
-    单件是 `Equip/develop`（`DevelopEquipmentController::
-    RequestStartDevelopEquipment`）。设备 requests.log 里 `Equip/produceDevelop`
-    出现 0 次。
-
-    上一版按 `build_slots / recommended_formula_id / if_quick` 实现的批量
-    分支来自误读的日志，已整体删除；本 handler 只做单件透传。
-    """
+    """仅兼容旧单造参数。506 定向批量的 build_slots 不能被当作单造槽 1。"""
     return start_equip_develop(uid, req)
 
 
@@ -2616,21 +2864,28 @@ def _sync_guide(req, route):
             return cur
 
         # 3.0600 上报 221 位。仅兼容已见的初始短档和长档，保留长档尾部。
-        if old and len(old) != len(new) and not (
-                len(new) == 221 and len(old) in (93, 247)):
+        lengths = (93, 221, 247) if not old else (len(old),)
+        if len(old) in (93, 247):
+            lengths = (len(old), 221)
+        if len(new) not in lengths:
             state.log_note("%s 拒绝引导长度 %d -> %d" % (route, len(old), len(new)))
             return cur
+        if len(old) == 247:
+            new = new[:221]
         merged = old + [0] * max(0, len(new) - len(old))
         for i, bit in enumerate(new):
             merged[i] |= bit
         gain = sum(merged) - sum(old)
-        # 按实际新增位计数，防止用回退抵消。即使只差最后一位也拒绝填满。
-        if all(new) or all(merged[:221]) or gain > max(8, len(new) // 3):
+        # 只对旧长档最后一个缺位放行，按 OR 后实际增量防止回退抵消。
+        last = len(old) in (221, 247) and sum(old[:221]) == 220 and gain == 1
+        if ((all(new) or all(merged[:221])) and not last) or gain > max(8, len(new) // 3):
             state.log_note("%s 拒绝异常整组置1 old=%d new=%d gain=%d"
                            % (route, sum(old), sum(new), gain))
             return cur
         if not gain and old:
             return cur
+        if len(old) == 247:
+            merged[221:] = doc["course"][221:]  # 尾部连原有位类型也保留
         doc["course"] = merged
         result = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
         info["user_id"] = info.get("user_id") or state.ui(d).get("id")
@@ -3113,15 +3368,15 @@ def index_mod_name(uid, req):
     506 的 renameCard 枚举值为 13，成功回调扣一张。拒单不进成功回调。
     """
     def apply(d, fi):
-        name = req.get("new_name")
-        if not isinstance(name, str) or not name.strip():
+        name = _valid_user_name(req.get("new_name")) if isinstance(req, dict) else None
+        if name is None:
             return "请输入有效的名称。"
         name = name.strip()
         if name == state.ui(d).get("name"):
             return "名称未变化。"
-        if _item_num(d, 13) < 1:
+        if _rename_card_count(d) < 1:
             return "改名卡不足。"
-        state.add_item(d, 13, -1)
+        _deduct_rename_card(d)
         state.ui(d)["name"] = fi["name"] = name
     return _save_profile("Index/modName", apply)
 
@@ -3418,25 +3673,18 @@ def index_set_mail_lock(uid, req):
 
 @handler("Index/setUserName")
 def index_set_user_name(uid, req):
-    """设置用户名（登录流程内的改名入口）。**最小安全骨架 —— 契约未实证**。
+    name = _valid_user_name(req.get("name")) if isinstance(req, dict) else None
+    if name is None:
+        return {"__raw_text__": "error:9"}
 
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:171 `static+0x560
-        'Index/setUserName'`，紧邻 login @0x568 / getTime @0x578
-        （本轮 grep 实跑）；
-      · 未定位请求类：findmethod RequestSetUserName 0 命中；
-        LoginController::RequestSetUserName（meta 95082 / VA 0x23781c8，
-        size 0x84）过小且 keyscan 无键，疑为转发壳；
-      · 字面量 user_name 存在（litgrep idx 4560），但无类可证它是本路由的
-        请求键。
-    响应：结构合法的空对象 `{}`。**不落库**：真正的改名落账点已在本段的
-    Index/modName（请求键 new_name 有 keyscan 实证），本路由请求键未取证，
-    凭空按 user_name 解析可能把脏值写进名字。实机抓包定键名后再合并到
-    modName 的落账逻辑。
-    """
-    state.log_note("Index/setUserName 收到请求（键名未取证，只回 {}）"
-                   " req=%r" % (str(req)[:200],))
-    return {}
+    def apply(d):
+        state.ui(d)["name"] = name
+        if not isinstance(d.get("user_friend_info"), dict):
+            d["user_friend_info"] = {}
+        d["user_friend_info"]["name"] = name
+
+    ok, _ = state.mutate_if(lambda d: not has_user_name(d), apply, "Index/setUserName")
+    return {"__raw_text__": "1" if ok else "error:9"}
 
 
 @handler("Index/sevenAttendance")
@@ -3474,22 +3722,8 @@ def index_tips(uid, req):
     """
     raw = req.get("tips")
     if isinstance(raw, str) and "item_change:" in raw:
-        # VA-11 限时咖啡厅允许回看剧情。每档每位客人只奖励一次，重试仍回文本 1。
-        import event_control
-        match = re.fullmatch(r"item_change:([1-8])", raw.strip())
-        if not match or event_control.load_state()["campaigns"].get("c_-32") != "limited":
-            return []
-        step = int(match.group(1))
-
-        def apply_va11(d):
-            claimed = d.setdefault("va11_reward_steps", [])
-            if step in claimed:
-                return
-            state.add_item(d, 8002, 100)
-            claimed.append(step)
-
-        state.mutate(apply_va11, "Index/tips VA-11 调酒 step=%d" % step)
-        return {"__raw_text__": "1"}
+        from . import minigame_t2
+        return minigame_t2.va11(raw)
     if isinstance(raw, (list, tuple)):
         value = list(raw)
     elif isinstance(raw, str) and raw:

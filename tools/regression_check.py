@@ -6505,8 +6505,48 @@ def t_batch_gateway():
             _factory_request(state, "developMultiGun", dict(req, build_multi=2), "制造资源不足。")
 
 
+def t_friend_ack_and_guide():
+    """506 申请操作须过 CheckONE。首页和列表仍走 JSON，教学 75 只在提交后生效。"""
+    from handlers_impl import index
+    course = [0] * 221
+    course[12] = 1
+    data = dict(user_info=dict(id="42"), guide_info=dict(guide=json.dumps(dict(course=course))))
+    with _isolated_player(data) as state:
+        # 506 用整数 f_userid，收到的申请为 FriendType.BeAppliedStranger。单机只确认收件。
+        with _no_factory_writes(state):
+            for action, req in (("add", {"f_userid": 810000007, "type": 4}),
+                                ("refuse", {"f_userid": 810000008}), ("refuseall", {})):
+                _gateway_request(state, "Friend/" + action, req, ack=True)
+        for action in ("applylist", "messagelist"):
+            eq(_gateway_request(state, "Friend/" + action, {})["list"], [])
+        home = _gateway_request(state, "Index/home", {})
+        eq((home["friend_messagelist"], home["friend_applylist"]), ([], []))
+        eq(json.loads(state.load()["guide_info"]["guide"])["course"], course)
+        course[75] = 1
+        req = {"guide": json.dumps({"course": course})}
+        with patch.object(state, "save", wraps=state.save) as save:
+            for _ in range(2):
+                reply = handlers.dispatch("Index/guide", "42", req)
+                eq(json.loads(reply["guide"])["course"], course)
+            eq(save.call_count, 1)
+        login = index._login_public_data(state.L1_FILE.read_text("utf8"))
+        eq(json.loads(login["guide_info"]["guide"])["course"], course)
+
+
 def t_profile_ack_and_rename():
     """名片六端点返回 CheckONE，改名卡只在成功时扣一次。"""
+    adjutant = {"single": [{"target_id": "390", "skin_id": "11501"}], "combined": []}
+    for old in (None, {"uid": "42", "other": 7}):
+        with _isolated_player(dict(user_info=dict(id="42"), user_game_setting=old,
+                                   user_adjutant_multi=adjutant)) as state:
+            for settings in ({"sound": 0}, {"sound": 1}):
+                _gateway_request(state, "Index/gameSetting", {"settings": settings}, ack=True)
+                saved = state.load()
+                eq(saved["user_adjutant_multi"], adjutant)
+                eq(saved["user_game_setting"]["uid"], "42")
+                eq(json.loads(saved["user_game_setting"]["settings"]), settings)
+                if old:
+                    eq(saved["user_game_setting"]["other"], 7)
     d = dict(user_info=dict(id="42", name="Old"), item_with_user_info=[dict(item_id="13", number="1")],
              gun_with_user_info=[dict(id="9", gun_id="2", team_id="2", location="1")])
     with _isolated_player(d) as state:
@@ -6525,23 +6565,38 @@ def t_profile_ack_and_rename():
 
 
 def t_blackcard_and_draw_reject():
-    """空数组首兑后保留旧行号，重发不扣片，拒抽不进回归任务。"""
+    """黑卡先入礼物，赠送后才解锁。待送及已拥有时重发都不扣片、不挤占其它行号。"""
     from handlers_impl import social
     d = dict(user_info=dict(id="42"), blackcard_granted=1, skin_with_user_info=[],
+             gun_with_user_info=[dict(id="8", gun_id="20", favor="500000"),
+                                 dict(id="9", gun_id="26", favor="500000")],
              item_with_user_info=[dict(item_id="54", number="100")])
     with _isolated_player(d) as state:
         def stock():
             return {p["item_id"]: p["id"] for p in social._gasha_pools()[1]
                     if p["pool"] == "1" and p["item_type"] == 2}
         ids = stock()
-        a, b = list(ids)[:2]
-        for sid, pieces in ((a, 70), (a, 70), (b, 40)):
-            social.dorm_black_exchange("42", {"id": ids[sid]})
+        eq(list(ids)[:2], [2, 3])
+        for sid, gun, pieces, poster in ((2, 8, 70, 30002), (3, 9, 40, 30003)):
+            request = {"id": ids[sid]}
+            _gateway_request(state, "Dorm/black_exchange", request)
             saved = state.load()
             eq(handlers._item_num(saved, 54), pieces)
+            eq(str(sid) in saved["skin_with_user_info"], False)
+            eq([g["number"] for g in saved["gift_with_user_info"] if str(g["item_id"]) == str(sid)], ["1"])
+            expected = {k: v for k, v in ids.items() if k not in (2, sid)}
+            eq(stock(), expected)
+            with _no_factory_writes(state):
+                _gateway_request(state, "Dorm/black_exchange", request, "黑卡不足、装扮已兑换或奖品已变化。")
+            gift = _gateway_request(state, "Dorm/skinToGun", dict(item_id=sid, num=1, gun_with_user_id=gun))
+            saved = state.load()
+            eq((gift["furniture_id"], gift["skin_add_favor"]), (poster, 50000))
             eq(saved["skin_with_user_info"][str(sid)]["skin_id"], str(sid))
-            if sid == a:
-                eq(stock(), {k: v for k, v in ids.items() if k != a})
+            eq([g["number"] for g in saved["gift_with_user_info"] if str(g["item_id"]) == str(sid)], ["0"])
+            eq((handlers._item_num(saved, 54), handlers._item_num(saved, 43)), (pieces, 0))
+            eq(stock(), expected)
+            with _no_factory_writes(state):
+                _gateway_request(state, "Dorm/black_exchange", request, "黑卡不足、装扮已兑换或奖品已变化。")
         with _no_factory_writes(state), patch.object(social, "_rb_tick") as tick:
             _gateway_request(state, "Dorm/gasha_draw", dict(gasha_id=2025, draw_type=10),
                              "采购币不足或采购池已变化，请确认后再试。")

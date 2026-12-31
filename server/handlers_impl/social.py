@@ -2009,6 +2009,11 @@ _friend_lock = threading.RLock()
 _friend_cache = {"mtime": None, "rows": [], "by_uid": {}}
 
 
+def _reset_friend_cache():
+    with _friend_lock:
+        _friend_cache.update(mtime=None, rows=[], by_uid={})
+
+
 def _friends_load():
     """friends.json → (原顺序行, uid→行)；mtime 热加载。"""
     with _friend_lock:
@@ -2988,6 +2993,7 @@ def _friend_visit_payload(d, fuid, req):
                  "skin": _fi_int(t.get("skin"), 0)}
                 for t in (fr.get("teams") or [])
                 if isinstance(t, dict)
+                and _fi_int(t.get("gun_id"), 0) > 0
                 and _fi_int(t.get("group_id"), 1) == 1]
     sangvis_rows = [{"sangvis_id": _fi_int(s.get("sangvis_id"), 0)}
                     for s in (fr.get("sangvis_info") or [])
@@ -3033,6 +3039,17 @@ def friend_visit(uid, req):
     print("[friend] Friend/visit f_userid=%s 家具=%d 点赞=%s"
           % (fuid, len(out.get("furniture_list") or []),
              out["info"]["is_praise"]), flush=True)
+    if fuid > 0 and not _is_self_uid(d, uid, fuid) and _friend_by_uid(fuid) is not None:
+        def record(player):
+            book = player.setdefault("_career_quests", {})
+            day = _bj_day_start(state.now())
+            if book.get("visit_day") != day:
+                book.update(visit_day=day, visited=[])
+            visited = book["visited"]
+            if fuid not in visited and len(visited) < FRIEND_DAILY_MAX:
+                visited.append(fuid)
+                _rb_tick(player, "friend_visit")
+        state.mutate(record, "Friend/visit")
     return out
 
 
@@ -3092,7 +3109,7 @@ def _friend_state_read():
 
 def _friend_state_write(st):
     """原子写：同目录 tmp + os.replace。调用方必须持有 _friend_lock。"""
-    with _friend_lock:
+    with state.account_write(), _friend_lock:
         os.makedirs(os.path.dirname(FRIEND_STATE_FILE), exist_ok=True)
         tmp = FRIEND_STATE_TMP
         with open(tmp, "w", encoding="utf-8") as f:
@@ -3173,6 +3190,7 @@ def _friend_claim(uid, fuid, kind, battery_amount=0):
                     # 点赞；只在 praise 成功发奖分支记（重复/上限/电池分支
                     # 不会走到这里），Gun/like 是图鉴人形点赞，不记。
                     _quest_tick(dd, "like")
+                    _rb_tick(dd, "friend_praise")
                     return FRIEND_PRAISE_REWARD
                 state.mutate(_grant_praise,
                              "Friend/praise 好友 %s +%d 道具 %d"
@@ -3186,6 +3204,7 @@ def _friend_claim(uid, fuid, kind, battery_amount=0):
                     paid2 = max(0, min(granted, BUILD_COIN_MAX - have2))
                     if paid2:
                         state.add_item(dd, ITEM_BATTERY, paid2)
+                        _rb_tick(dd, "from_friend_build_coin")
                     return paid2
                 paid2 = state.mutate(_grant_battery,
                                      "好友电池 好友 %s 实得 %d"
