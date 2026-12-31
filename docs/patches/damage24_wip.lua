@@ -5,11 +5,7 @@ local function log(s)
  if count>=60 then return end
  count=count+1
  pcall(function()
-  local U=CS.UnityEngine
-  local p=U.Application.persistentDataPath.."/gf_damage24.log"
-  U.Debug.Log("[Damage24] "..s)
-  if count==1 then CS.System.IO.File.WriteAllText(p,s.."\n")
-  else CS.System.IO.File.AppendAllText(p,s.."\n") end
+  CS.UnityEngine.Debug.Log("[Damage24] "..s)
  end)
 end
 local function attempt(label,fn)
@@ -74,6 +70,10 @@ attempt("warehouse",function()
  local function pair(a)
   return a~=nil and a.Length==2 and valid(a[0]) and valid(a[1])
  end
+ local function paired(pic)
+  return pair(pic.arrPic) and pic.arrPic[0]~=pic.arrPic[1] and pair(pic.arrAlphaPic)
+ end
+
  local function displayed(pic)
   if pic.isLive2D==false then return pic.hurt end
   if pic.isLive2D==true then
@@ -98,7 +98,7 @@ attempt("warehouse",function()
    if data and data.showDLive2d==true and pic.isHurt==hurt and valid(pic:GetCurrLive2D()) then
     return pic,self.goLeftSwichPicLive2DBtn
    end
-  elseif pair(pic.arrPic) and pic.arrPic[0]~=pic.arrPic[1] and pair(pic.arrAlphaPic) then
+  elseif paired(pic) then
    -- LoadPic selects the shadow by health. SwitchDamaged may decline that side.
    local alpha=pic.arrAlphaPic[hurt and 1 or 0]
    if self.echelonShadowTexture~=alpha then
@@ -124,7 +124,8 @@ attempt("warehouse",function()
   else
    self:SwichPic(clip)
   end
-  if self.picController==pic and (not preview(self) or self.DmgPic==before) then hide(self) end
+  if self.picController~=pic then return end
+  if not preview(self) or self.DmgPic==before then hide(self) return end
  end
 
  local targets={"SwichPic","SwichPicLive2D","OnClickPic","OnClickReturn","LoadPic"}
