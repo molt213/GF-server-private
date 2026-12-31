@@ -5378,7 +5378,7 @@ __GF_AUDIO_SEED_NAMES__
         1692512,1751104,1292800,1033312,2050592,1395584,1304960,2022112,176480,1533376,1782368,1268736,1339328,1547136,1369824,1755040,2008480,1531424,1216416,1218272,
         1536960,1198080,1198080,1003264,1005280,424256,1232032,1232032,1474976,1710880,2314208,1047712,1736576,2168128,2033568,1569760,2343904,1977408,1953120,1832992,
         1633696,1252192,1172672,1219680,744320,667136,1115424,2325856,1436672,1436800,1849344,1412160,1478560,1861184,1277248,1557344,1977184,1225376,1142848,1707264,
-        1623456,903840,1493824,1413472,1602880,2373504,
+        1623456,903840,1493824,1413472,1602880,2373504,7749600,
     }
     -- 旧标记仅检查文件头，不能证明长度匹配。
     local tag = 'gf_audio_stale_cleanup_v022_sized'
@@ -5441,7 +5441,7 @@ __GF_AUDIO_SEED_NAMES__
             if not ran or not success then failed = failed + 1 end
             if ran and success and valid then ready = ready + 1 end
         end
-        assert(count == 986 and failed == 0)
+        assert(count == 987 and failed == 0)
         -- A missing entry or a removed placeholder may still arrive later.
         -- Only stamp once every entry is recognized at native comparison time.
         if not at_compare or ready ~= count then return 'retry' end

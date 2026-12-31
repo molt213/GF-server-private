@@ -5,8 +5,8 @@
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190331：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
-  * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
+  * 清单 190332：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
+  * 987 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 8 个受审 bundle 的 15 个 exact/resname AB 文件 + 2 个证书（本地与 APK 内 sha256/size）；
   * make_assets / Payload.java CODE_EXTRA 精确一致（24 项）与过滤/脱敏规则；
@@ -89,12 +89,12 @@ from test_copy_runtime import enter_copy, require_copy_module  # noqa: E402
 from test_isolation import linked, plain_path, require_isolated_root  # noqa: E402
 from make_test_isolation import snapshot  # noqa: E402
 
-EXPECTED_VISON = "190331"
+EXPECTED_VISON = "190332"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
 EXPECTED_ADD_LEN = 3146
-EXPECTED_AUDIO_ROWS = 986
+EXPECTED_AUDIO_ROWS = 987
 
 EXPECTED_ENTRIES = {
     "asset_particlesother": {
@@ -123,8 +123,8 @@ EXPECTED_ENTRIES = {
     },
     "asset_textlpatch": {
         "hashString": "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
-        "fileHash": "CD-CD-2E-B6-44-C6-A5-64-5C-39-34-4F-AD-8A-4A-70-BF-C6-BA-A3",
-        "sizeCompress": 1317611,
+        "fileHash": "F8-12-42-30-1A-E8-5C-57-7A-75-FC-E6-CA-4D-F5-06-02-36-E5-39",
+        "sizeCompress": 1317583,
         "resname": "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
     },
     "asset_texttable": {
@@ -556,12 +556,13 @@ def check_audio_cleanup_bundle(*, section_output=None):
                   "pcall(scan, dir .. name .. '.bytes', sizes[count])", 'pcall(inspect, f, expected)',
                   'pcall(os.remove, path)', 'block ~= zeros', 'assert(#block == n)',
                   'not called or not deleted', 'failed == 0', '/Android/New/',
-                  "dir .. name .. '.bytes'", 'Battle.acb', 'P90.acb', 'Agent_buhuo.usm'):
+                  "dir .. name .. '.bytes'", 'Battle.acb', 'P90.acb', 'Agent_buhuo.usm',
+                  'capture0.usm'):
         if token not in cleanup:
             raise AssertionError('音频迁移缺少 ' + token)
     names = re.search(r'local names = \[=\[\n(.*?)\n\]=\]', cleanup, re.S)[1].splitlines()
     seed = json.loads((TOOLS / 'audio_seed_rows.json').read_text('utf-8'))
-    if (len(seed) != 986 or len(names) != 986 or len(set(names)) != 986
+    if (len(seed) != 987 or len(names) != 987 or len(set(names)) != 987
             or set(names) != {r['fileName'] for r in seed}
             or not all(re.fullmatch(r'[\w &()-]+\.(acb|usm)', n) for n in names)):
         raise AssertionError('音频迁移静态名单不符')
@@ -589,7 +590,7 @@ def check_audio_cleanup_bundle(*, section_output=None):
     # 可将已校验片段单独输出给 tools/test_audio_cleanup.lua 的 stdin。
     if section_output is not None:
         section_output.write(cleanup.split('-- <<< gf audio stale cleanup end')[0])
-    return '620 TextAssets, 986 unique names, mounted cleanup matches source'
+    return '620 TextAssets, 987 unique names, mounted cleanup matches source'
 
 
 def check_audio_cleanup_model():
@@ -859,7 +860,7 @@ def check_manifest_audio_rows_shape():
     for r in rows:
         ext = r["fileName"].rsplit(".", 1)[-1].lower()
         exts[ext] = exts.get(ext, 0) + 1
-    return "986 行 fileInABC=0、fileName/resname 无重复（扩展名 %s）" % exts
+    return "987 行 fileInABC=0、fileName/resname 无重复（扩展名 %s）" % exts
 
 
 def _check_one_audio_row(r, problems):
@@ -920,7 +921,7 @@ def check_manifest_audio_rows_dat():
         _check_one_audio_row(r, problems)
     if problems:
         raise AssertionError("；".join(problems[:10]))
-    return ("986 行：.dat size/sha1==清单、zip 两个条目均为真实音频且摘要匹配、"
+    return ("987 行：.dat size/sha1==清单、zip 两个条目均为真实音频且摘要匹配、"
             "裸文件 size/sha1 匹配")
 
 
@@ -947,7 +948,7 @@ def check_audio_index_matches_manifest():
             break
     if problems:
         raise AssertionError("；".join(problems[:8]))
-    return ("audio_index 986 条与清单 fileName/sizeOriginal/fileHash/"
+    return ("audio_index 987 条与清单 fileName/sizeOriginal/fileHash/"
             "datSha1/datSize 精确一致")
 
 
@@ -995,7 +996,7 @@ def check_audio_dat_module_contract():
     if len(seed) != EXPECTED_AUDIO_ROWS:
         raise AssertionError("audio_seed_rows.json 行数 %d != %d"
                              % (len(seed), EXPECTED_AUDIO_ROWS))
-    return "audio_dat 导出 generate/deflate_zeros；零流可解；种子 986 行"
+    return "audio_dat 导出 generate/deflate_zeros；零流可解；种子 987 行"
 
 
 def check_gfserver_audio_dat_path():
@@ -1707,7 +1708,7 @@ def check_private_key_scan_container_limits_fail_closed():
 
 
 def check_apk_no_audio_dat():
-    """APK 内不得含 986 个 .dat（音频按需由设备端生成，不随包膨胀）。"""
+    """APK 内不得含 987 个 .dat（音频按需由设备端生成，不随包膨胀）。"""
     with zipfile.ZipFile(APK) as z:
         names = z.namelist()
         dat = [n for n in names if n.split("/")[-1].endswith(".dat")]
@@ -3153,11 +3154,11 @@ CHECKS = [
     ("清单 resUrl 为本地回环", check_manifest_url),
     ("清单 resHttpsUrl 为空", check_manifest_https_url),
     ("清单 Base/Add 条目数 3175/3146", check_manifest_lists_len),
-    ("清单 986 行音频结构（fileInABC=0/无重复）", check_manifest_audio_rows_shape),
-    ("清单 986 行音频与 .dat/裸文件全量自洽", check_manifest_audio_rows_dat),
-    ("server/audio_index.py 与清单 986 行一致", check_audio_index_matches_manifest),
+    ("清单 987 行音频结构（fileInABC=0/无重复）", check_manifest_audio_rows_shape),
+    ("清单 987 行音频与 .dat/裸文件全量自洽", check_manifest_audio_rows_dat),
+    ("server/audio_index.py 与清单 987 行一致", check_audio_index_matches_manifest),
     ("audio_dat 确定性（样本与本地字节一致）", check_audio_dat_deterministic),
-    ("audio_dat 模块契约 + 种子 986 行", check_audio_dat_module_contract),
+    ("audio_dat 模块契约 + 种子 987 行", check_audio_dat_module_contract),
     ("gfserver .dat 按需生成代码路径", check_gfserver_audio_dat_path),
     ("音频 .dat 并发请求全部成功", lambda: _isolated_audio_check(check_audio_dat_concurrent_requests)),
     ("音频 .dat 去重别名回退", lambda: _isolated_audio_check(check_audio_dat_dedup_alias_fallback)),

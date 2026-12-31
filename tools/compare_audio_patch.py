@@ -38,12 +38,17 @@ def history():
         rows = ast.literal_eval(next(n.value for n in tree.body if isinstance(n, ast.Assign)
                                     and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'AUDIO_ROWS'))
         expected = {r['resname']: (r['fileName'], r['sizeOriginal'], r['fileHash']) for r in seed}
-        if len(seed) != 986 or len(expected) != 986 or expected != {k: v[:3] for k, v in rows.items()}:
+        if len(expected) != len(seed) or expected != {k: v[:3] for k, v in rows.items()}:
+            raise ValueError(f'{ref}: seed/index mismatch')
+        if ref is not None and len(seed) != 986:
+            raise ValueError(f'{ref}: seed/index mismatch')
+        if ref is None and len(seed) != 987:
             raise ValueError(f'{ref}: seed/index mismatch')
         indexes.append(rows)
         seeds.append(seed)
     old, new, current = indexes
-    if not seeds[0] == seeds[1] == seeds[2] or new != current:
+    if (not seeds[0] == seeds[1] or seeds[2][:986] != seeds[0]
+            or any(current.get(k) != v for k, v in new.items())):
         raise ValueError('seed or current index drift')
     sys.path.insert(0, str(root / 'tools'))
     import verify_resource_manifest as verify
@@ -51,7 +56,8 @@ def history():
                            r['fileHashs'][0], r['sizeCompress']) for r in verify._audio_rows()}
     if live != current:
         raise ValueError('live manifest/index mismatch')
-    print('08b95c9 -> 41085da: 986 identical seed identities; current index matches manifest')
+    print('08b95c9 -> 41085da: 986 identical seed identities; current has %d rows '
+          'with the same 986-row prefix and matches manifest' % len(seeds[2]))
     print('changed dat_sha1, dat_size:', [sum(old[k][i] != new[k][i] for k in old) for i in (3, 4)])
 
 
@@ -65,7 +71,7 @@ def snapshot(manifest, bundle):
     sha = patch.sha1_dashed_file(str(bundle))
     if (row['fileHash'] != sha or row['fileHashs'] != [sha] or row['crc'] != 0
             or row['sizeOriginal'] != size or row['sizeCompress'] != size
-            or len(lists['bytes']) != 986 or not 0 < tail < len(raw)
+            or len(lists['bytes']) != 987 or not 0 < tail < len(raw)
             or patch.tm.serialize(header, sc, lists, enc) != raw[:tail]):
         raise ValueError('manifest does not match bundle or failed round trip')
     version = int(sc['resVison'])

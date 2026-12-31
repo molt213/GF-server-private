@@ -13691,7 +13691,7 @@ def t_r28_audio_cleanup_lua(source=None):
             '-- <<< gf audio stale cleanup end', 1)[0]
         rows = json.loads((tools / 'audio_seed_rows.json').read_text(encoding='utf-8'))
         names = [row['fileName'] for row in rows]
-        eq(len(set(names)), 986, 'cleanup fixture whitelist')
+        eq(len(set(names)), 987, 'cleanup fixture whitelist')
         source = source.replace('__GF_AUDIO_SEED_NAMES__', '\n'.join(names))
     vm = LuaRuntime(register_eval=False, register_builtins=False)
     vm.globals().cleanup_fixture_input = source
@@ -13711,7 +13711,7 @@ def t_v023_lua_bundle_patch():
     含欢迎语音对话框（GetCharacterDialog/UpdateDialogText）；PatchList 仍
     挂载 3010/PassBuyPassBoxController 与 3020/CommonCombatSettlementController，
     且 patch3060 表已挂载 CommonCombatSettlement；清单 asset_textlpatch 的
-    fileHash/size 与包体实际字节一致且 resVison=190331（PR #3 客户端 Lua
+    fileHash/size 与包体实际字节一致且 resVison=190332（PR #3 客户端 Lua
     热修已合入 3060/ConnectionController 与 3010/GunData 两个槽）。"""
     import hashlib
     import importlib.util
@@ -14019,7 +14019,7 @@ def t_v023_lua_bundle_patch():
     eq(hashlib.sha256(_tail).hexdigest(),
        '9cec71c0d36fc04eb9306e76acfb9d907a6901f1ce60a11bacd5b2e5c98aa38e',
        'ResData 尾部不得随 Lua 条目更新而变化')
-    eq(str(sc.get("resVison")), "190331", "清单 resVison")
+    eq(str(sc.get("resVison")), "190332", "清单 resVison")
     hits = [(lst, it) for lst in ("Base", "Add") for it in lists[lst]
             if str(it.get("assetBundleName") or "") == "asset_textlpatch"]
     eq(len(hits), 1, "清单 asset_textlpatch 条目数")
@@ -14038,7 +14038,7 @@ def t_v023_lua_bundle_patch():
     with open(bundle, "rb") as fh:
         got_sha256 = hashlib.sha256(fh.read()).hexdigest()
     eq(got_sha256,
-       "6e2f0cd2d15c7e0a98a52ba848b59f2f5938c6c453e186ab359e6184694544a2",
+       "fb6954679f6ff8bf6d9a3c8ebc3fc6684af64f30a77498ca28ff928deeb25f05",
        "活跃 Lua 热修包 sha256（被意外改动？）")
     # 2026-12-24 复核：PatchList.lua 插入行行尾必须与相邻 table.insert 区
     # 一致（LF），不得混用 CRLF 行尾。
@@ -23870,7 +23870,7 @@ CHECKS.extend([
 
 
 def t_pr3_lua_hotfix_active_bundle():
-    """PR #3 客户端 Lua 热修已真正合入活跃 asset_textlpatch（resVison=190331）：
+    """PR #3 客户端 Lua 热修已真正合入活跃 asset_textlpatch（resVison=190332）：
     3060/ConnectionController 槽换为 docs/patches/connection_3060.lua（24,171 B，
     含白天敌方合围补色 gf_enemy_surround / RequestStartTurnHandle / [gf-surround]、
     送礼 gf_gift_after、人形同步 gf_gun_add_list / gf_guide_roster、教学、
@@ -23961,7 +23961,7 @@ def t_pr3_lua_hotfix_active_bundle():
         if needle not in pl:
             raise AssertionError("PatchList.lua 缺少挂载条目 %s" % needle)
 
-    # 清单 resVison=190331 与活跃包字节一致；hashString/resname 未变。
+    # 清单 resVison=190332 与活跃包字节一致；hashString/resname 未变。
     spec = importlib.util.spec_from_file_location(
         "_gf_trim_manifest_pr3",
         os.path.join(ROOT, "tools", "trim_manifest.py"))
@@ -23984,7 +23984,7 @@ def t_pr3_lua_hotfix_active_bundle():
         raise AssertionError("ResConfigLocal 里没有 ResData")
     _head, sc, lists, _enc, tail_offset = tm.parse(res_raw)
     eq(len(res_raw) - tail_offset, 17624, "ResData 尾部长度")
-    eq(str(sc.get("resVison")), "190331", "清单 resVison")
+    eq(str(sc.get("resVison")), "190332", "清单 resVison")
     hits = [(lst, it) for lst in ("Base", "Add") for it in lists[lst]
             if str(it.get("assetBundleName") or "") == "asset_textlpatch"]
     eq(len(hits), 1, "清单 asset_textlpatch 条目数")
@@ -23996,7 +23996,7 @@ def t_pr3_lua_hotfix_active_bundle():
        "asset_textlpatch.resname")
     with open(bundle, "rb") as fh:
         blob = fh.read()
-    eq(len(blob), 1317611, "活跃 Lua 热修包大小")
+    eq(len(blob), 1317583, "活跃 Lua 热修包大小")
     fh1 = tm.sha1_dashed(bundle)
     eq(it.get("fileHash"), fh1, "asset_textlpatch.fileHash 与包体 SHA-1")
     eq(it.get("fileHashs"), [fh1], "asset_textlpatch.fileHashs")
@@ -24009,6 +24009,155 @@ def t_pr3_lua_hotfix_active_bundle():
 
 CHECKS.extend([
     ("pr3-lua-hotfix-active-bundle", t_pr3_lua_hotfix_active_bundle),
+])
+
+
+# ---------------------------------------------------------------- 收归重复 BOSS
+
+def _capture0_gasha_pool():
+    return {
+        "id": 154, "refresh": 259200,
+        "daily_price": "604:1", "author_price": "605:1",
+        "reward_ids": "1541001:1,101:1",
+        "start": "2026-10-01 10:00:00",
+        "end": "2026-10-29 10:00:00",
+    }
+
+
+def _capture0_gasha_rmap():
+    return {
+        "1541001": {"id": "1541001", "reward_type": "1",
+                    "sangvis_id": "1030"},
+        "101": {"id": "101", "reward_type": "5",
+                "sangvis_id": "1001"},
+    }
+
+
+def _capture0_gasha_fake(owned_rows, content):
+    return {
+        "user_info": {"id": "42"},
+        "item_with_user_info": [
+            {"id": "1", "item_id": "604", "number": "10",
+             "last_recover_time": "0"},
+            {"id": "2", "item_id": "605", "number": "10",
+             "last_recover_time": "0"},
+        ],
+        "sangvis_capture_collect_info": [],
+        "sangvis_with_user_info": list(owned_rows),
+        handlers.SANGVIS_GASHA_KEY: {
+            "154": {
+                "content": {str(k): int(v) for k, v in content.items()},
+                "draw_type_count": [0, 0],
+                "area": [],
+                "area_v2": 1,
+                "can_reset": "0",
+                "refreshed": 1,
+                "last_refresh_time": 3000000,
+            },
+        },
+    }
+
+
+def _capture0_run_gasha_draw(fake, pick, pool, rmap):
+    from handlers_impl import activity as activity_mod
+    with (
+        patch.object(activity_mod, "l1", lambda: fake),
+        patch.object(activity_mod.state, "load", lambda: fake),
+        patch.object(activity_mod.state, "mutate",
+                     lambda fn, note="": fn(fake)),
+        patch.object(activity_mod.state, "now", lambda: 3000000),
+        patch.object(activity_mod.state, "log_note", lambda note="": None),
+        patch.object(activity_mod, "_gasha_active_pools",
+                     lambda now: [pool]),
+        patch.object(activity_mod, "sangvis_reward_map", lambda: rmap),
+        patch.object(activity_mod, "_sangvis_success_rate",
+                     lambda rt, dt: 10000),
+        patch.object(activity_mod.random, "choices",
+                     lambda cand, weights=None, k=1: [pick]),
+        patch.object(activity_mod.random, "randint", lambda a, b: 1),
+    ):
+        return handlers.sangvis_gasha_draw(
+            0, {"gasha_id": "154", "draw_type": 2, "draw_param": 1})
+
+
+def t_capture0_dup_boss_reuses_existing_row():
+    """收归十连抽到已拥有 BOSS：复用已有实例行，不新建 sangvis_with_user_info 行。
+
+    实机阻断：服务端曾对每个中奖条目调用 _new_sangvis_row 新建行，响应
+    sangvis_info / sangvisPrize[].sangvisGunInfo 带新实例 id；客户端
+    RequestSangvisGashaDraw.SuccessJsonHandleData 逐行调
+    GameData.GetNewSangvis(row, null, ...)，对已拥有 sangvis_id 的轮次用
+    响应行实例 id 查字典查不到，type==1(BOSS) 分支抛
+    NullReferenceException，演出/视频/结果页都到不了。反汇编确认复用已
+    存在行实例 id 即可命中并走正常重复转化/捕获逻辑。
+    """
+    pool = _capture0_gasha_pool()
+    rmap = _capture0_gasha_rmap()
+
+    # a) 已拥有 BOSS 1030（已有实例行 11808446）：复用旧行，不新建
+    fake = _capture0_gasha_fake(
+        [{"id": "11808446", "user_id": "42", "sangvis_id": "1030",
+          "is_collect": "0", "favor": "7"}],
+        {"1541001": 1, "101": 1})
+    resp = _capture0_run_gasha_draw(fake, "1541001", pool, rmap)
+    rec = fake[handlers.SANGVIS_GASHA_KEY]["154"]
+    eq(len(resp["sangvis_info"]), 1, "已拥有 BOSS 应只回一行 sangvis_info")
+    eq(resp["sangvis_info"][0]["id"], "11808446",
+       "已拥有 BOSS 必须复用已有实例 id")
+    eq(len(resp["sangvisPrize"]), 1, "BOSS 应进 sangvisPrize")
+    eq(resp["sangvisPrize"][0]["sangvisGunInfo"]["id"], "11808446",
+       "sangvisPrize.sangvisGunInfo 必须是复用行")
+    eq(resp["sangvisPrize"][0].get("sangvisBossGunInfoId"), 1030,
+       "sangvisPrize.sangvisBossGunInfoId 应为图鉴 id")
+    rows = [r for r in fake["sangvis_with_user_info"]
+            if str(r.get("sangvis_id")) == "1030"]
+    eq(len(rows), 1, "已拥有 BOSS 不得新增 sangvis_with_user_info 行")
+    eq(rows[0]["id"], "11808446", "既有 BOSS 行 id 不得被改动")
+    eq(rows[0].get("is_collect"), "0", "复用行 is_collect 不得被改动")
+    eq(rows[0].get("favor"), "7", "复用行其它字段不得被改动")
+    eq(rec["can_reset"], "1", "抽到 BOSS 应置 can_reset=1")
+    eq("1030" in fake.get("sangvis_capture_collect_info", []), True,
+       "sangvis_capture_collect_info 应含 1030")
+    eq(rec["content"]["1541001"], 0, "抽中条目箱量应扣到 0")
+    info_ids = [str(u.get("id")) for u in resp["sangvis_info"]]
+    eq(len(info_ids), len(set(info_ids)), "sangvis_info 实例 id 不得重复")
+
+    # b) 未拥有 BOSS 1030：仍新建一行（不能一刀切禁止 BOSS 新建）
+    fake_b = _capture0_gasha_fake(
+        [{"id": "11808446", "user_id": "42", "sangvis_id": "1002"}],
+        {"1541001": 1, "101": 1})
+    resp_b = _capture0_run_gasha_draw(fake_b, "1541001", pool, rmap)
+    eq(len(resp_b["sangvis_info"]), 1, "未拥有 BOSS 应回一行 sangvis_info")
+    new_id = str(resp_b["sangvis_info"][0]["id"])
+    if new_id == "11808446":
+        raise AssertionError("未拥有 BOSS 不应复用无关旧行 id")
+    boss_rows = [r for r in fake_b["sangvis_with_user_info"]
+                 if str(r.get("sangvis_id")) == "1030"]
+    eq(len(boss_rows), 1, "未拥有 BOSS 应新建一行")
+    eq(boss_rows[0]["id"], new_id, "响应行应是新建 BOSS 行")
+    eq(resp_b["sangvisPrize"][0]["sangvisGunInfo"]["id"], new_id,
+       "sangvisPrize.sangvisGunInfo 应是新建 BOSS 行")
+
+    # c) 已拥有普通单位 1001：仍新建一行（不误复用旧行）
+    fake_c = _capture0_gasha_fake(
+        [{"id": "11808446", "user_id": "42", "sangvis_id": "1001"}],
+        {"1541001": 1, "101": 1})
+    resp_c = _capture0_run_gasha_draw(fake_c, "101", pool, rmap)
+    eq(len(resp_c["sangvis_info"]), 1, "普通单位应回一行 sangvis_info")
+    new_c = str(resp_c["sangvis_info"][0]["id"])
+    if new_c == "11808446":
+        raise AssertionError("已拥有普通单位不得复用旧行")
+    rows_c = [r for r in fake_c["sangvis_with_user_info"]
+              if str(r.get("sangvis_id")) == "1001"]
+    eq(len(rows_c), 2, "已拥有普通单位抽中应新建一行（旧行+新行）")
+    eq(any(str(r.get("id")) == new_c for r in rows_c), True,
+       "新行应已 append 到 sangvis_with_user_info")
+    eq(resp_c["sangvisPrize"], [], "普通单位不进 sangvisPrize")
+
+
+CHECKS.extend([
+    ("capture0-dup-boss-reuses-existing-row",
+     t_capture0_dup_boss_reuses_existing_row),
 ])
 
 

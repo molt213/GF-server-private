@@ -77,7 +77,7 @@ def _preflight(work):
 def _audio():
     seed = json.loads(_read('tools/audio_seed_rows.json'))
     names = [r['fileName'] for r in seed]
-    if len(names) != 986 or len(set(names)) != 986:
+    if len(names) != 987 or len(set(names)) != 987:
         _invalid('unexpected audio fixture name list')
     template = _read('tools/_lua_new/commonaudio_pcall.lua').decode('utf-8')
     body = template.split('-- >>> gf audio stale cleanup begin', 1)[1].split('-- <<< gf audio stale cleanup end', 1)[0]

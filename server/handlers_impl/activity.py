@@ -2336,10 +2336,11 @@ def sangvis_gasha_draw(uid, req):
             sid = _gasha_sid(rmap.get(pid) or {})
             if sid and sid not in coll:
                 coll.append(sid)
-        # BOSS 与非 BOSS 都落库（sangvis_with_user_info），并且**每个中奖条目
-        # 只对应一行**：`pairs` 里 (pid, 行, is_boss) 一一对应，响应侧按它
-        # 生成 sangvis_info / sangvisPrize，避免同一个实例 id 在响应里出现
-        # 两次（客户端 tBaseDatas.Add 会抛「数据中存在重复id！」）。
+        # BOSS 与非 BOSS 都落库（sangvis_with_user_info）；普通/未拥有 BOSS
+        # 每个中奖条目新建一行，已拥有的 BOSS 复用已有行（见下方）。`pairs`
+        # 里 (pid, 行, is_boss) 一一对应，响应侧按它生成 sangvis_info /
+        # sangvisPrize；同一复用行在一次抽内重复出现时响应侧按 id 去重，避免
+        # 客户端 tBaseDatas.Add 抛「数据中存在重复id！」。
         units, pairs = [], []
         own = d.setdefault("sangvis_with_user_info", [])
         for pid in won:
@@ -2349,8 +2350,30 @@ def sangvis_gasha_draw(uid, req):
                 continue
             # reward_type=2 的多选池只取第一个 id 落库/展示（选择逻辑未实抓）。
             sid = sids[0]
-            u = _new_sangvis_row(d, sid)
             is_boss = str(row.get("reward_type")) in SANGVIS_BOSS_REWARD_TYPES
+            reused = None
+            if is_boss:
+                # 已拥有的 BOSS 复用 sangvis_with_user_info 中第一行同
+                # sangvis_id 的既有实例（含本次抽内前面刚 append 的行，按
+                # 字符串比较）。实机阻断：若仍调 _new_sangvis_row 造新实例
+                # id，客户端 RequestSangvisGashaDraw.SuccessJsonHandleData
+                # 逐行调 GameData.GetNewSangvis(row, null, ...) 时用响应行
+                # 实例 id 查字典，对已拥有 sangvis_id 的轮次查不到，type==1
+                # (BOSS) 分支直接抛 NullReferenceException（logcat 实证），
+                # 演出/视频/结果页都到不了。复用已有行后客户端能命中并走正常
+                # 的重复转化/捕获逻辑；该行字段保持原样，不 append 新行、不调
+                # _new_sangvis_row/state.next_id。
+                target = str(sid)
+                for old in own:
+                    if isinstance(old, dict) \
+                            and str(old.get("sangvis_id") or "") == target:
+                        reused = old
+                        break
+            if reused is not None:
+                units.append(reused)
+                pairs.append((pid, reused, True))
+                continue
+            u = _new_sangvis_row(d, sid)
             if is_boss:
                 # BOSS 行 is_collect 按图鉴判断（刚落库的 sid 已在 coll_set）。
                 u["is_collect"] = "1" if sid in coll_set else "0"
@@ -2411,7 +2434,17 @@ def sangvis_gasha_draw(uid, req):
     #   同时出现在 sangvis_info 与 prize_info 会让客户端 tBaseDatas.Add
     #   抛「数据中存在重复id！」（2026-10-20 19:10 crashlog 实证）。
     #   sangvisPrize 的 BOSS 演出字段保持不变。
-    info = [u for _pid, u, _is_boss in pairs]
+    # 极端情况下同一复用行在一次抽内出现多次（当前 5099 各池 BOSS 箱量均为
+    # 1，正常不会重复）：按实例 id 去重只保留第一次出现，避免客户端
+    # tBaseDatas.Add 因重复实例 id 抛「数据中存在重复id！」。
+    info, seen_info_ids = [], set()
+    for _pid, u, _is_boss in pairs:
+        uid_key = str((u or {}).get("id") or "")
+        if uid_key and uid_key in seen_info_ids:
+            continue
+        if uid_key:
+            seen_info_ids.add(uid_key)
+        info.append(u)
     state.log_note("Sangvis/gashaDraw gasha=%s type=%d num=%d -> won=%s "
                    "failed=%s units=%s can_reset=%s"
                    % (gid, draw_type, num,

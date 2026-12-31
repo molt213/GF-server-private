@@ -160,9 +160,9 @@ def verify_pair(bundle_name, bundle_data, manifest_data):
             or row['crc'] != 0 or row['sizeOriginal'] != len(bundle_data)
             or row['sizeCompress'] != len(bundle_data)):
         raise ValueError('活跃 Lua 包与清单不属于同一代')
-    if (not 0 < tail < len(raw) or len(lists['bytes']) != 986
+    if (not 0 < tail < len(raw) or len(lists['bytes']) != 987
             or tm.serialize(head, sc, lists, enc) != raw[:tail]):
-        raise ValueError('活跃 Lua 清单尾部、986 项音频或往返序列化检查失败')
+        raise ValueError('活跃 Lua 清单尾部、987 项音频或往返序列化检查失败')
     return sc['resVison']
 
 
@@ -576,7 +576,7 @@ def patch_bundle(a):
             rows = json.loads(pathlib.Path(BASE, 'audio_seed_rows.json').read_text('utf-8'))
             names = [r['fileName'] for r in rows]
             section = text[bi:ei + len(end)]
-            if (len(names) != 986 or len(set(names)) != 986
+            if (len(names) != 987 or len(set(names)) != 987
                     or sum(n.endswith('.acb') for n in names) != 954
                     or not all(re.fullmatch(r'[\w &()-]+\.(acb|usm)', n) for n in names)
                     or section.count('__GF_AUDIO_SEED_NAMES__') != 1):

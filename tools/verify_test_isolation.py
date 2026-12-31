@@ -645,11 +645,11 @@ PUBLICATION_REVIEW = {
         'module initialization': 'b5711a612ca30bad3800f17f53b36c9314623c7491b404c25ed4387af0b2a632',
         'read_candidate_pair': 'fc8e520d8ab0fd76640fd3e50f2e5aac5d5fd3fc83e459c47cc43557093bdaa6',
         'verify_pair find_resdata find_manifest_entry sha1_dashed_bytes':
-            '0df2ef427158826ccf0cc4a95e9caf4289b8c224ecfdffdfe68cc98908fb3151',
+            'ee714d563f5f2119f6ecd974f2754f905872828563716c6bbf322d0ba8c6aed5',
         'atomic_publish pair_writer': '36ba64984b06e5b2766060d4fdf2a60f4fd95a62a4c3bde139d8200497f86d10',
         'publish_pair recover_pair finish_pair pair_sha256 sha256_hex':
             '909f7753dddbfb2475e9104665b463fa3b51dfea37a79fa41f3b74addafdac0d',
-        'patch_bundle': '97689dd9b7330e13a128f8515f8fac2e710b75c8537c563108913c40f750193e',
+        'patch_bundle': '9cb6968233446d450ccf0a742a917cdc9dc026e31932617541d342908f4148e9',
         'load_source parse_targets find_container_map snapshot_text_assets ensure_patchlist_mount '
         'read_text_raw plain_from_raw raw_from_plain xor_stream log':
             'f345896ae803e60c1e89c5dd6bbb28b71bd41122b8daaa384be61af22d071006',
@@ -850,7 +850,7 @@ def host_resource_boundary(sources, trees):
     # Fixed ordered HEAD baseline, with only the manifest label updated to 190327.
     baseline = json.dumps(registry[:1] + registry[2:], ensure_ascii=False, separators=(',', ':'))
     need(hashlib.sha256(baseline.encode('utf-8')).hexdigest() ==
-         '7810ba86ca4f41cd819f580a1c96339fb78c76e35f8545d018672028576b5ad5',
+         '1abaf1efa5ff64c37627ed9fa8da7a78c90327db2ec07f6bb7689371a845b506',
          'original resource registry changed')
     for name, digest in HOST_REVIEW.items():
         fn = functions[name]

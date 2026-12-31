@@ -7,7 +7,7 @@ CDN_INPUTS = {
     f'{CDN_DIR}/00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab': 'verify_plan2.py:3511-3521',
     f'{CDN_DIR}/00a0cd67eb68e1fd3818369331bf65adassettextlpatch.ab.pre_opspv.bak': 'verify_plan2.py:3511-3521',
     f'{CDN_DIR}/eEDfVllLejFKXxMxbrOjP4JZWzbEUxn5aBmtTI2u21OhRMTAKbuHdW7DvVzl3Y4Ricoacb3060':
-        'verify_resource_manifest.py:953-955,986,1044; least sizeOriginal in audio_seed_rows.json',
+        'verify_resource_manifest.py:954-956,987,1045; least sizeOriginal in audio_seed_rows.json',
 }
 GATE_INPUTS = {
     '.tmp/dev_l1_20261215.json': 'regression_check.py:4036-4049 and 41085da7 regression_check.py:1968',
