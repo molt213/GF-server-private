@@ -9,7 +9,16 @@ dist/
 dist-phone/
 repack/
 apk_cn/
-android-server/
+# Android 宿主只公开已复核的启动器源码。构建产物和其他输入仍排除。
+android-server/**
+!android-server/**/
+!android-server/app/src/main/java/com/gfserver/phone/AppLog.java
+!android-server/app/src/main/java/com/gfserver/phone/LauncherDiag.java
+!android-server/app/src/main/java/com/gfserver/phone/LauncherStart.java
+!android-server/app/src/main/java/com/gfserver/phone/LauncherTimeout.java
+!android-server/app/src/main/java/com/gfserver/phone/MallLimits.java
+!android-server/app/src/main/java/com/gfserver/phone/Payload.java
+!android-server/app/src/main/java/com/gfserver/phone/ServerService.java
 *.apk
 *.zip
 *.exe

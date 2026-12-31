@@ -360,29 +360,46 @@ def admin_mall_state():
     current = mall_store.load_mall([])
     if not isinstance(current, list):
         current = []
-    current_ids = {str(r.get("id")) for r in current if isinstance(r, dict)}
+    current = mall_store.active_rows(current)
+    selected = {str(r["id"]): r for r in current}
+    extension = mall_store.extension()
     labels = mall_store.load_labels({})
     if not isinstance(labels, dict):
         labels = {}
     mall_labels = labels.get("mall") if isinstance(labels.get("mall"), dict) else {}
     items = []
     counts = {}
+    try:
+        ab_policy = handlers._mall_ab_policy() if rows else None
+    except (ValueError, RecursionError):
+        # 诊断配置无法解析时，管理页沿用母表原价和原分类。
+        ab_policy = None
     for row in rows:
         if not isinstance(row, dict):
             continue
         hidden = str(row.get("type")) == "9"
-        try:
-            eff = dict(row) if hidden else handlers._gem_convert(dict(row))
-        except Exception:
-            eff = dict(row)
+        eff = dict(row)
+        if not hidden and isinstance(ab_policy, dict):
+            eff = handlers._gem_convert(eff, ab_policy)
         rid = str(row.get("id") or "")
         page = str(eff.get("classification_id") or "")
         price = str(eff.get("gemprice") or "0")
         name = str(mall_labels.get(str(row.get("giftbag_name") or "")) or "")
+        name = extension.get("labels", {}).get(rid, name)
+        rule = mall_store.policy(row)
+        chosen = selected.get(rid, {})
+        reason = mall_store.fixed_reason(row)
+        quota = int(row.get("quota") or 0)
+        daily = int(row.get("daily_quota") or 0) or int(quota == 1)
+        default = ("每日 %d" % daily if daily else
+                   "总限 %d" % (quota - 2000) if 2000 < quota < 3000 else "不限购")
         items.append({"id": rid, "name": name, "page": page,
+                      "fixed": reason, "default_limit": default,
+                      "limit": 1 if reason else chosen.get("_mall_limit"),
+                      "features": rule.get("features", []),
                       "price": price, "type": str(row.get("type") or ""),
                       "origin": str(row.get("_origin") or "official"),
-                      "in_current": rid in current_ids})
+                      "in_current": rid in selected})
         counts[page] = counts.get(page, 0) + 1
     pages = _admin_pages(labels)
     known = {p["id"] for p in pages}
@@ -396,7 +413,7 @@ def admin_mall_state():
             "full_available": isinstance(mall_store.load_full(None), list)}
 
 
-def admin_mall_apply(keep, force=False, dry_run=False):
+def admin_mall_apply(keep, force=False, dry_run=False, limits=None):
     """按 keep 从全集取行（官方全集 + 自定义母表），已删除商品也能加回。
 
     keep 里 catalog 不存在的 id 直接忽略。dry_run 只计算行数，不落盘、
@@ -407,6 +424,10 @@ def admin_mall_apply(keep, force=False, dry_run=False):
     if len(keep) > 50000:
         raise AdminError("keep 过大")
     keep_ids = {str(x) for x in keep if isinstance(x, (str, int))}
+    if limits is None:
+        limits = {}
+    if not isinstance(limits, dict) or not limits.keys() <= keep_ids:
+        raise AdminError("请先勾选要设置限购的商品")
     with _ADMIN_LOCK:
         catalog = mall_store.load_catalog()
         if not isinstance(catalog, list) or not catalog:
@@ -414,15 +435,23 @@ def admin_mall_apply(keep, force=False, dry_run=False):
         rows = mall_store.load_mall([])
         if not isinstance(rows, list):
             rows = []
+        selected = {str(r["id"]): r for r in mall_store.active_rows(rows)}
+        if not limits.keys() <= {str(r["id"]) for r in catalog}:
+            raise AdminError("商品不存在，请刷新后重试")
         new_rows = []
         for row in catalog:
-            if not isinstance(row, dict):
+            mid = str(row["id"])
+            if mid not in keep_ids:
                 continue
-            if str(row.get("id")) not in keep_ids:
-                continue
-            item = dict(row)
-            item.pop("_origin", None)
-            new_rows.append(item)
+            if mid in limits and mall_store.fixed_reason(row):
+                raise AdminError("商品 %s 不可调整购买次数" % mid)
+            value = limits.get(mid, selected.get(mid, {}).get("_mall_limit"))
+            try:
+                new_rows.append(mall_store.limit_row(row, value))
+            except ValueError as exc:
+                raise AdminError("商品 %s 的%s" % (mid, exc)) from exc
+        if new_rows and mall_store.extension():
+            new_rows[0]["_mall_saved"] = 1
         if not new_rows and rows and not force:
             raise AdminError("拒绝把商城清空：keep 为空但当前表有 %d 行"
                              % len(rows))
@@ -448,9 +477,7 @@ def admin_mall_restore():
         for row in catalog:
             if not isinstance(row, dict):
                 continue
-            item = dict(row)
-            item.pop("_origin", None)
-            rows.append(item)
+            rows.append(mall_store.limit_row(row))
         if not rows:
             raise AdminError("商城全集不存在或格式错误")
         mall_store.snapshot("restore")
@@ -2581,6 +2608,7 @@ class Handler(BaseHTTPRequestHandler):
                                               "error": "请求必须是对象"})
             try:
                 res = admin_mall_apply(req.get("keep"),
+                                       limits=req.get("limits"),
                                        force=req.get("force") is True,
                                        dry_run=req.get("dry_run") is True)
             except AdminError as e:
