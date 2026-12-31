@@ -4,7 +4,7 @@
     python -X utf8 -I tools/verify_self_update.py
 
 覆盖：
-  * build.gradle versionCode==4 / versionName=="0.2.2"；
+  * build.gradle versionCode==5 / versionName=="0.2.3"；
   * AndroidManifest：REQUEST_INSTALL_PACKAGES、UpdateApkProvider（applicationId
     占位符 authorities / exported=false / grantUriPermissions=true）；
   * UpdateApkProvider / SelfUpdate 的安装契约（只读 provider、签名比对、
@@ -73,11 +73,11 @@ def check_gradle_version(gradle_path=None):
     from gen_latest_json import read_version
 
     code, name = read_version(gradle_path or GRADLE)
-    if code != 4:
-        raise AssertionError("build.gradle versionCode 不是 4")
-    if name != '0.2.2':
-        raise AssertionError('build.gradle versionName 不是 "0.2.2"')
-    return "versionCode 4 / versionName 0.2.2"
+    if code != 5:
+        raise AssertionError("build.gradle versionCode 不是 5")
+    if name != '0.2.3':
+        raise AssertionError('build.gradle versionName 不是 "0.2.3"')
+    return "versionCode 5 / versionName 0.2.3"
 
 
 def check_manifest():
@@ -1022,8 +1022,8 @@ def check_noncommercial_license(*, readme_path=None):
             ("README.md", readme_path),
             ("LICENSE", ROOT_LICENSE),
             ("CHANGELOG.md", ROOT / "CHANGELOG.md"),
-            ("docs/RELEASE-NOTES-v0.2.2.md",
-             ROOT / "docs" / "RELEASE-NOTES-v0.2.2.md")):
+            ("docs/RELEASE-NOTES-v0.2.3.md",
+             ROOT / "docs" / "RELEASE-NOTES-v0.2.3.md")):
         if not path.exists():
             raise AssertionError("缺少 %s" % label)
         if "私服" in _read(path):
@@ -1795,8 +1795,8 @@ def check_gen_latest_json():
         raise AssertionError("gen_latest_json 未提供 build_manifest")
     manifest = gen.build_manifest(APK)
     version_code, version_name = gen.read_version()
-    if version_code != 4 or version_name != "0.2.2":
-        raise AssertionError("gen_latest_json 读到的版本不是 4 / 0.2.2")
+    if version_code != 5 or version_name != "0.2.3":
+        raise AssertionError("gen_latest_json 读到的版本不是 5 / 0.2.3")
     digest = hashlib.sha256()
     with APK.open('rb') as fp:
         for block in iter(lambda: fp.read(1 << 20), b''):
@@ -1808,7 +1808,7 @@ def check_gen_latest_json():
         raise AssertionError("清单 size 与 APK 不一致")
     if manifest["apk"] != "app-debug.apk":
         raise AssertionError("清单 apk 字段不是 app-debug.apk")
-    if manifest["versionCode"] != 4 or manifest["versionName"] != "0.2.2":
+    if manifest["versionCode"] != 5 or manifest["versionName"] != "0.2.3":
         raise AssertionError("清单版本字段错误")
     if not manifest["notes"].strip():
         raise AssertionError("默认 notes 为空")
@@ -1991,14 +1991,14 @@ def _check_local_release(fixture, actual):
         if paths[0] != fixture:
             paths[0].write_bytes(bodies[name])
     with patch.multiple(release, LOCAL_SOURCES=local,
-                        _gh_api_json=lambda endpoint: dict(tag_name='v0.2.2', assets=assets),
+                        _gh_api_json=lambda endpoint: dict(tag_name='v0.2.3', assets=assets),
                         _gh_api_bytes=lambda repo, ident: bodies[ident],
                         _gh_api_download=lambda repo, ident, dest: dest.write(bodies[ident])):
         for expected in (0, 1):
             if expected:
                 local['GFSaveExport.exe'][0].write_bytes(b'X' * len(bodies['GFSaveExport.exe']))
             with redirect_stdout(StringIO()) as output:
-                status = release.main(['--tag', 'v0.2.2'])
+                status = release.main(['--tag', 'v0.2.3'])
             message = output.getvalue()
             if (status != expected or ('%d PASS, %d FAIL' % (6 - expected, expected)) not in message
                     or expected and '本地 GFSaveExport.exe SHA-256 与 Release 资产不一致' not in message):
@@ -2024,14 +2024,14 @@ def check_release_version_negative_cases(*, apk_path=None, temp_root=None):
     with tempfile.TemporaryDirectory(dir=temp_root or ROOT / '.tmp') as temp:
         gradle = Path(temp) / 'build.gradle'
         original = _read(GRADLE)
-        later = original.replace('versionCode 4', 'versionCode 5', 1).replace(
-            'versionName "0.2.2"', 'versionName "0.2.3"', 1)
-        gradle.write_text('// versionCode 4\n/* versionName "0.2.2" */\n' + later, encoding='utf-8')
-        if read_version(gradle) != (5, '0.2.3'):
+        later = original.replace('versionCode 5', 'versionCode 6', 1).replace(
+            'versionName "0.2.3"', 'versionName "0.2.4"', 1)
+        gradle.write_text('// versionCode 5\n/* versionName "0.2.3" */\n' + later, encoding='utf-8')
+        if read_version(gradle) != (6, '0.2.4'):
             raise AssertionError('注释内的旧版本覆盖了实际版本')
-        reject(lambda: check_gradle_version(gradle), '不是 4')
-        for field, duplicate in (('versionCode 4', 'versionCode 5'),
-                                 ('versionName "0.2.2"', 'versionName "0.2.3"')):
+        reject(lambda: check_gradle_version(gradle), '不是 5')
+        for field, duplicate in (('versionCode 5', 'versionCode 6'),
+                                 ('versionName "0.2.3"', 'versionName "0.2.4"')):
             changed = original.replace(field, field + '\n        ' + duplicate, 1)
             if changed == original:
                 raise AssertionError('重复版本声明反例没有生效：' + field)
@@ -2049,11 +2049,11 @@ def check_release_version_negative_cases(*, apk_path=None, temp_root=None):
         _check_local_release(fixture, actual)
         asset = {'name': actual['apk'], 'size': actual['size'], 'digest': 'sha256:' + actual['sha256']}
         with fixture.open('rb') as apk_file:
-            check_latest_apk(actual, asset, apk_file, (4, '0.2.2'))
+            check_latest_apk(actual, asset, apk_file, (5, '0.2.3'))
         gradle.write_text(later, encoding='utf-8')
-        reject(lambda: build_manifest(fixture, gradle_path=gradle), '与 build.gradle 5/0.2.3 不一致')
+        reject(lambda: build_manifest(fixture, gradle_path=gradle), '与 build.gradle 6/0.2.4 不一致')
         # Mismatch either field independently, keeping all asset bytes/hashes valid.
-        for wrong in ((5, '0.2.2'), (4, '0.2.3')):
+        for wrong in ((6, '0.2.3'), (5, '0.2.4')):
             shifted = dict(actual, versionCode=wrong[0], versionName=wrong[1])
             with fixture.open('rb') as apk_file:
                 reject(lambda: check_latest_apk(shifted, asset, apk_file, wrong), '与实际 APK')
@@ -2061,7 +2061,7 @@ def check_release_version_negative_cases(*, apk_path=None, temp_root=None):
 
 
 CHECKS = [
-    ("build.gradle 版本 0.2.2 / versionCode 4", check_gradle_version),
+    ("build.gradle 版本 0.2.3 / versionCode 5", check_gradle_version),
     ("交付版本声明与 APK/latest 反例", check_release_version_negative_cases),
     ("AndroidManifest 安装权限与 provider", check_manifest),
     ("UpdateApkProvider 只读契约", check_provider_contract),

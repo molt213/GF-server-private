@@ -16,6 +16,9 @@
   6) 本地源文件与 Release 记录逐字节一致（可用 --no-local 跳过）。
      --candidate-v022 仅将服务端 APK 的对照路径固定为 .tmp/v022-candidate/app-debug.apk。
 
+访问 GitHub 默认清除 HTTP(S)_PROXY/ALL_PROXY/NO_PROXY 后直连；如需走发布代理，
+设置环境变量 GF_RELEASE_PROXY，API 与资产下载统一使用该代理。
+
 用法：
     python -X utf8 -I tools/verify_release_assets.py [--repo molt213/GF-server]
                                   [--tag v0.2.0] [--no-local | --candidate-v022]
@@ -56,10 +59,13 @@ _SUM_LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
 def _gh_api(args, stdout=subprocess.PIPE):
-    # GitHub 和下载重定向都必须走发布专用代理；不继承可能绕过代理的 NO_PROXY。
+    # GitHub API 与资产下载（含重定向）默认直连：清除继承的代理变量与 NO_PROXY，
+    # 避免环境代理干扰；设置 GF_RELEASE_PROXY 时统一走该代理。
     env = {key: value for key, value in os.environ.items() if key.upper() not in
            ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')}
-    env.update(HTTP_PROXY='http://127.0.0.1:12001', HTTPS_PROXY='http://127.0.0.1:12001')
+    proxy = (os.environ.get('GF_RELEASE_PROXY') or '').strip()
+    if proxy:
+        env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
     proc = subprocess.run(['gh', 'api', *args], env=env, stdin=subprocess.DEVNULL,
                           stdout=stdout, stderr=subprocess.PIPE)
     if proc.returncode != 0:
