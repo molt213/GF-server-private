@@ -1775,22 +1775,20 @@ def equip_eat_equip(uid, req):
     （0x3994f74，5038 powerup_* × base）在 apply 内原子扣除，资源不足同样
     整单拒绝。响应仍是 int 的 cost_item50_num / equip_add_exp。
     """
-    target_key = str(req.get("equip_with_user_id") or "")
-    try:
-        capsules = max(0, int(req.get("cost_item50_num") or 0))
-    except (TypeError, ValueError):
-        capsules = 0
-    raw = req.get("food")
+    rejected = {"result": False, "cost_item50_num": 0, "equip_add_exp": 0}
+    if not isinstance(req, dict):
+        return rejected
+    target_key = _instance_key(req.get("equip_with_user_id"))
+    capsules = _develop_number(req, "cost_item50_num", default=0)
+    raw = req.get("food", [])
     if isinstance(raw, dict):
-        raw = list(raw.keys())
+        raw = list(raw)
     elif not isinstance(raw, list):
-        raw = [raw] if raw else []
-    keys = []
-    for x in raw:
-        k = str(x.get("equip_with_user_id") if isinstance(x, dict) else x)
-        if k and k not in ("", "0") and k not in keys:
-            keys.append(k)
-    keys = keys[:EQUIP_STRENGTHEN_FOOD_MAX]
+        raw = [raw]
+    keys = _instance_keys(raw, "equip_with_user_id")
+    if (not target_key or capsules is None or keys is None
+            or len(keys) > EQUIP_STRENGTHEN_FOOD_MAX):
+        return rejected
 
     def apply(d):
         equips = d.get("equip_with_user_info") or {}
@@ -1801,6 +1799,11 @@ def equip_eat_equip(uid, req):
             return {"add": 0, "cost": 0, "why": "no-target"}
         if not keys and capsules <= 0:
             return {"add": 0, "cost": 0, "why": "no-material"}
+        limit = _game_config_int("equip_lv_limit", EQUIP_LV_LIMIT_DEFAULT)
+        old_level = _fi_int(target.get("equip_level"))
+        if old_level >= limit:
+            return {"add": 0, "cost": 0, "why": "full"}
+        worn = _worn_equip_ids(d)
         foods = []
         for k in keys:
             row = equips.get(k)
@@ -1808,10 +1811,8 @@ def equip_eat_equip(uid, req):
                 return {"add": 0, "cost": 0, "why": "self-food"}
             if not isinstance(row, dict):
                 return {"add": 0, "cost": 0, "why": "missing-food:%s" % k}
-            if str(row.get("is_locked") or "0") == "1":
-                return {"add": 0, "cost": 0, "why": "locked-food:%s" % k}
-            if str(row.get("team_id") or "0") not in ("", "0"):
-                return {"add": 0, "cost": 0, "why": "team-food:%s" % k}
+            if str(row.get("id", k)) != k or _equip_protected(k, row, worn):
+                return {"add": 0, "cost": 0, "why": "protected-food:%s" % k}
             foods.append(row)
         # 胶囊按**实扣数**折经验，不是请求数：不足时点到为止（见下），若按请求
         # 数折算就成了「扣 1 个胶囊发 N 个的经验」——拿 cost_item50_num=1000 配
@@ -1838,11 +1839,6 @@ def equip_eat_equip(uid, req):
         paid_powerup = _pay_wallet(d, powerup)
         total = int(target.get("equip_exp") or 0) + gain
         old_exp = int(target.get("equip_exp") or 0)
-        try:
-            old_level = int(target.get("equip_level") or 0)
-        except (TypeError, ValueError):
-            old_level = 0
-        limit = _game_config_int("equip_lv_limit", EQUIP_LV_LIMIT_DEFAULT)
         # 按曲线**加**等级，不重算绝对等级：客户端是
         # `level + GetLevelToBeAdded(v)`（0x399796c 起）的增量语义，而 L1 实测
         # 有 22/559 行的 equip_level 低于曲线值（多为 is_locked=1 且带校准历史的
@@ -1861,13 +1857,17 @@ def equip_eat_equip(uid, req):
         return {"add": gain, "cost": paid, "why": "",
                 "powerup": paid_powerup, "level": target["equip_level"]}
 
-    res = state.mutate(apply, "Equip/eatEquip target=%s food=%s capsule=%d"
-                             % (target_key, keys, capsules))
-    if not isinstance(res, dict):
-        res = {"add": 0, "cost": 0, "why": "err"}
-    if res.get("why"):
-        state.log_note("Equip/eatEquip 未落账 target=%s food=%s capsule=%d 原因=%s"
-                       % (target_key, keys, capsules, res["why"]))
+    def commit(d):
+        result = apply(d)
+        if result["why"]:
+            raise _NoAction(result)
+        return result
+
+    res = _commit_action(commit, "Equip/eatEquip target=%s food=%s capsule=%d"
+                         % (target_key, keys, capsules))
+    if res["why"]:
+        # 保留旧回调的零增量，并让网关跳过拒单后的成就写回。
+        return rejected
     print("[equip] eatEquip target=%s food=%s capsule=%d -> add_exp=%s cost=%s "
           "powerup=%s level=%s %s"
           % (target_key, keys, capsules, res.get("add"), res.get("cost"),
@@ -2072,6 +2072,16 @@ def equip_adjust(uid, req):
                                         separators=(",", ":"))
         row["adjust_count"] = str(count + 1)
         _quest_tick(d, "adjust_equip")
+        complete = paid == voucher and all(paid_cost.get(k, 0) >= v for k, v in cost.items())
+        if complete and rolled:
+            _rb_tick(d, "paid_adjust_equip")
+        if (complete and rolled and not all(before[a] == EQUIP_ADJUST_RAW_MAX for a in attrs)
+                and all(int(row.get(a) or 0) == EQUIP_ADJUST_RAW_MAX for a in attrs)):
+            # 同一实例恢复后再校准仍只算一件。
+            done = d.setdefault("_career_quests", {}).setdefault("calibrated", {})
+            if key not in done:
+                done[key] = 1
+                _rb_tick(d, "adjust_equip_attr_100")
         return {"rolled": rolled, "paid": paid, "why": "",
                 "cost": cost, "paid_cost": paid_cost, "voucher": voucher}
 
@@ -2854,33 +2864,47 @@ def _apply_fairy_skill_act(d, act):
     return True
 
 
+def _sangvis_skill_field(skill):
+    return "skill_advance" if skill == 4 else "skill%d" % skill
+
+
 def _apply_sangvis_skill_act(d, act):
-    """把一条融合势力技能训练 act 结算落账（skillN = to_level）。"""
-    key = str(act.get("sangvis_with_user_id") or "")
-    row = None
-    for r in d.get("sangvis_with_user_info") or []:
-        if str(r.get("id")) == key:
-            row = r
-            break
-    if row is None:
+    """显式完成与自动结算共用。无 type 的旧行可省略目标等级。"""
+    from .sangvis import _sangvis_row, _sangvis_star, _sangvis_type_row
+    row = _sangvis_row(d, _instance_key(act.get("sangvis_with_user_id")))
+    skill = _develop_number(act, "skill", minimum=1, maximum=4)
+    owner = (d.get("user_info") or {}).get("id")
+    if (not row or not skill or str(act.get("user_id", owner)) != str(owner)
+            or not _develop_number(act, "upgrade_slot", minimum=1)
+            or _develop_number(act, "timed", default=0) is None
+            or not _develop_number(act, "end_time", minimum=1)
+            or any(str(act.get(k, 0)) != "0" for k in ("gun_with_user_id", "fairy_with_user_id"))):
         return False
-    try:
-        skill = int(act.get("skill") or 1)
-        to_level = int(act.get("to_level") or 0)
-    except (TypeError, ValueError):
+    sid = row.get("sangvis_id")
+    if skill == 4:
+        kind = _sangvis_type_row(sid)
+        star = _develop_number(row, "sangvis_advance", default=0, maximum=5)
+        if not kind or star is None or max(_sangvis_star(sid), star) < kind[12]:
+            return False
+    field = _sangvis_skill_field(skill)
+    cur = _develop_number(row, field, default=0)
+    if cur is None:
         return False
-    field = "skill%d" % skill
-    try:
-        cur = int(row.get(field) or 0)
-    except (TypeError, ValueError):
-        cur = 0
-    if to_level <= 0:
-        to_level = cur + 1
-    cap = _sangvis_skill_max(row.get("sangvis_id"), skill)
-    row[field] = str(max(cur, min(to_level, cap)))
-    # 任务进度：融合势力技能升级同记 upgrade / upgrade_skill。
+    cur = max(1, cur)
+    default = cur + 1 if act.get("type") in (None, "") else None
+    target = _develop_number(act, "to_level", default=default, minimum=cur + 1)
+    if not target or target > _sangvis_skill_max(sid, skill):
+        return False
+    row[field] = str(target)
     _quest_tick(d, "upgrade", "upgrade_skill")
     return True
+
+
+def _guard_sangvis_slot(d, slot):
+    """人形、妖精开训也不能清掉已付费的融合队列。"""
+    for a in d.get(UPGRADE_ACT_KEY) or []:
+        if _upgrade_act_type(a) == "3" and _fi_int(a.get("upgrade_slot")) == slot:
+            raise _NoAction(_develop_reject("该训练槽已有融合势力任务。"))
 
 
 def _upgrade_act_type(a):
@@ -2915,11 +2939,11 @@ def _upgrade_act_type(a):
     return None
 
 
-def settle_gun_upgrade(d):
+def settle_gun_upgrade(d, *, sangvis_only=False):
     """把**到点**的技能训练结算掉（人形 type=1 / 妖精 type=2 / 融合势力
     type=3 共用 upgrade_act_info），返回结算条数。幂等。
 
-    G5/G8：type=2 写 fairy.skill_lv，type=3 写 sangvis.skillN；到点才结算，
+    G5/G8：type=2 写 fairy.skill_lv，type=3 写 skill1..3 或 skill_advance；到点才结算，
     未到点的行原样保留。2026-12-15：缺 type 的旧格式残留行经
     `_upgrade_act_type` 按非零 id 推断类型后同样结算并移除。
     """
@@ -2932,7 +2956,7 @@ def settle_gun_upgrade(d):
         if not isinstance(a, dict):
             continue
         typ = _upgrade_act_type(a)
-        if typ not in ("1", "2", "3"):
+        if typ not in ("1", "2", "3") or (sangvis_only and typ != "3"):
             continue
         try:
             due = int(a.get("end_time") or 0)
@@ -2945,13 +2969,17 @@ def settle_gun_upgrade(d):
         elif typ == "2":
             _apply_fairy_skill_act(d, a)
         else:
-            _apply_sangvis_skill_act(d, a)
+            slot = _develop_number(a, "upgrade_slot", minimum=1)
+            if not slot or sum(_develop_number(other, "upgrade_slot") == slot for other in acts) != 1:
+                continue
+            if not _apply_sangvis_skill_act(d, a):
+                continue
         acts.remove(a)
         n += 1
     return n
 
 
-def settle_gun_upgrade_now():
+def settle_gun_upgrade_now(*, sangvis_only=False):
     """登录/进主界面路径的到点结算（没到点不写盘）。
 
     G5/G8 扩展：type 1/2/3（人形/妖精/融合势力）都在这里结算，避免到点训练
@@ -2965,7 +2993,8 @@ def settle_gun_upgrade_now():
     for a in acts:
         if not isinstance(a, dict):
             continue
-        if _upgrade_act_type(a) not in ("1", "2", "3"):
+        typ = _upgrade_act_type(a)
+        if typ not in ("1", "2", "3") or (sangvis_only and typ != "3"):
             continue
         try:
             if int(a.get("end_time") or 0) <= now:
@@ -2975,8 +3004,17 @@ def settle_gun_upgrade_now():
             continue
     if not due:
         return 0
-    return state.mutate(settle_gun_upgrade,
-                        "settleGunUpgrade: 到点技能训练结算(人形/妖精/融合势力)")
+
+    def apply(d):
+        count = settle_gun_upgrade(d, sangvis_only=sangvis_only)
+        if not count:
+            raise _NoAction(0)
+        return count
+
+    try:
+        return state.mutate(apply, "settleGunUpgrade: 到点技能训练结算(人形/妖精/融合势力)")
+    except _NoAction:
+        return 0
 
 
 @handler("Gun/combineGun")
@@ -2994,70 +3032,49 @@ def gun_combine(uid, req):
         列表 CanShowInMaterialList 已按这两项过滤，服务端补齐对称）；
       · 副本带的装备先解绑回仓库；
       · 目标 number 非数字（脏数据）**拒绝整单**；缺字段/空串按 1 处理。"""
-    gun_key = str(req.get("gun_with_user_id") or "")
-    combine = req.get("combine", [])
-    if not isinstance(combine, list):
+    if not isinstance(req, dict):
+        return {"_combine_error": "materials"}
+    gun_key = _instance_key(req.get("gun_with_user_id"))
+    raw = req.get("combine", [])
+    combine = _instance_keys(raw)
+    if not gun_key:
+        return {"_combine_error": "no-gun"}
+    if combine is None or len(combine) != len(raw):
         return {"_combine_error": "materials"}
 
     def apply(d):
         gun = _gun_row_by_id(d, gun_key)
         if gun is None:
-            return "no-gun"
+            raise _NoAction({"_combine_error": "no-gun"})
         raw_num = gun.get("number")
         if raw_num in (None, ""):
             cur = 1
         else:
-            try:
-                cur = int(raw_num)
-            except (TypeError, ValueError):
-                state.log_note("Gun/combineGun number 非法，拒绝 gun=%s number=%r"
-                               % (gun_key, raw_num))
-                return "bad-number"
-        if cur < 1:
-            return "bad-number"
+            cur = _develop_number(gun, "number", minimum=1)
+        if cur is None:
+            raise _NoAction({"_combine_error": "bad-number"})
         if cur >= GUN_LINK_MAX:
-            state.log_note("Gun/combineGun 已满编 gun=%s number=%d"
-                           % (gun_key, cur))
-            return "full"
-        # 先收集有效副本（同名/未锁/不在队，与客户端材料列表过滤对称）
+            raise _NoAction({"_combine_error": "full"})
+        if _fi_int(gun.get("gun_level")) < GUN_COMBINE_LEVEL_REQ[cur]:
+            raise _NoAction({"_combine_error": "level"})
+        if len(combine) > GUN_COMBINE_MULT[cur]:
+            raise _NoAction({"_combine_error": "materials"})
         valid = []
         for cid in combine:
-            row = _gun_row_by_id(d, str(cid))
-            if row is None or row is gun:
-                continue
-            if str(row.get("gun_id")) != str(gun.get("gun_id")):
-                continue
-            if str(row.get("is_locked") or "0") not in ("", "0"):
-                state.log_note("Gun/combineGun 跳过锁定副本 %s" % cid)
-                continue
-            if str(row.get("team_id") or "0") not in ("", "0"):
-                state.log_note("Gun/combineGun 跳过在队副本 %s" % cid)
-                continue
-            if row not in valid:
-                valid.append(row)
+            row = _gun_row_by_id(d, cid)
+            if (row is None or row is gun or str(row.get("gun_id")) != str(gun.get("gun_id"))
+                    or str(row.get("is_locked") or "0") != "0"
+                    or str(row.get("team_id") or "0") != "0"):
+                raise _NoAction({"_combine_error": "materials"})
+            valid.append(row)
         star = _gun_rank_of(gun.get("gun_id"))
-        req_level = GUN_COMBINE_LEVEL_REQ.get(cur, 0)
-        try:
-            gun_level = int(gun.get("gun_level") or 0)
-        except (TypeError, ValueError):
-            gun_level = 0
-        if req_level and gun_level < req_level:
-            state.log_note("Gun/combineGun 等级不足（客户端应已拦）gun=%s lv=%s<%s"
-                           % (gun_key, gun_level, req_level))
-            return "level"
-        if len(valid) != len(combine) or len(valid) > GUN_COMBINE_MULT[cur]:
-            return "materials"
         need = _combine_core_cost(star, cur, len(valid))
         wallet = state.ui(d)
         if len(valid) < GUN_COMBINE_MULT[cur] and need <= 0:
-            return "missing-cost"
-        try:
-            have = int(wallet.get("core") or 0)
-        except (TypeError, ValueError):
-            return "no-core"
-        if need > have:
-            state.log_note("Gun/combineGun insufficient core gun=%s need=%d have=%d" % (gun_key,need,have))
-            return "no-core"
+            raise _NoAction({"_combine_error": "missing-cost"})
+        have = _develop_number(wallet, "core", default=0)
+        if have is None or need > have:
+            raise _NoAction({"_combine_error": "no-core"})
         if need:
             wallet["core"] = str(have - need)
         rows = d.setdefault("gun_with_user_info", [])
@@ -3071,14 +3088,9 @@ def gun_combine(uid, req):
         previous_hp = _gun_max_hp(gun)
         gun["number"] = str(cur + 1)
         _adjust_gun_hp(gun, previous_hp)
-        return "ok star=%s cost=%d dupes=%d" % (star, need, len(valid))
-
-    res = state.mutate(apply, "Gun/combineGun gun=%s combine=%s"
-                       % (gun_key, combine))
-    if isinstance(res, str) and res.startswith("ok"):
-        state.log_note("Gun/combineGun -> %s" % res)
         return []
-    return {"_combine_error": str(res)}
+
+    return _commit_action(apply, "Gun/combineGun gun=%s combine=%s" % (gun_key, combine))
 
 
 @handler("Gun/eatGunIndex")
@@ -3239,6 +3251,7 @@ def gun_retire(uid, req):
             state.add_wallet(d, **total)
         if total_core:
             state.add_res(d, core=total_core)
+            _rb_tick(d, "retire_gun_core", n=total_core)
         if removed:
             # retire_gun 是 41 键里的历史键，5188/5189 两张表都没有任何行引用
             # 它（对比 _quest_type_keys(5188/5189) 全集）；每日任务 identity=8

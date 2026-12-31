@@ -30,6 +30,7 @@ game_config_info.json（fix_* 参数）。表缺失时返回 None，调用方退
 """
 import json
 import math
+import re
 import threading
 from pathlib import Path
 
@@ -46,6 +47,35 @@ _lock = threading.Lock()
 _cache = {}
 
 
+def _positive_id(value, maximum=2147483647):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+        value = int(value)
+    return value if type(value) is int and 1 <= value <= maximum else None
+
+
+def _gun_row_index(cols, source):
+    if not isinstance(cols, list) or not isinstance(source, list):
+        return {}
+    try:
+        type_col, ratio_col = cols.index("type"), cols.index("ratio_life")
+    except ValueError:
+        return {}
+    rows = {}
+    for row in source:
+        if not isinstance(row, (list, tuple)) or len(row) <= max(type_col, ratio_col):
+            continue
+        gun_id = _positive_id(row[0])
+        kind = _positive_id(row[type_col], maximum=6)
+        ratio = row[ratio_col]
+        try:
+            valid_ratio = not isinstance(ratio, bool) and 0 < float(ratio) <= 2147483647
+        except (TypeError, ValueError, OverflowError):
+            valid_ratio = False
+        if gun_id is not None and kind is not None and valid_ratio:
+            rows[gun_id] = dict(zip(cols, row))
+    return rows
+
+
 def _load():
     """惰性装载三张表；失败返回 None（调用方退化）。"""
     with _lock:
@@ -56,9 +86,7 @@ def _load():
             cols = gun.get("columns")
             if cols is None:
                 cols = json.loads(GUN_COLUMNS.read_text(encoding="utf-8"))
-            rows = {}
-            for r in gun["rows"]:
-                rows[int(r[0])] = dict(zip(cols, r))
+            rows = _gun_row_index(cols, gun["rows"])
             types = {int(t["id"]): t
                      for t in json.loads(TYPE_TABLE.read_text(encoding="utf-8"))}
             cfg = {}

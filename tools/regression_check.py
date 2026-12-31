@@ -3790,13 +3790,12 @@ def t_upgrade_act_type_infer():
 
 def t_settle_gun_upgrade_legacy_row():
     """B2.2/B3.1：缺 type 的旧人形行到点结算 skill1+1（或 to_level）、
-    行移除；新格式行/未到点行不动；幂等；快照 RFB 9→10。"""
-    import copy
+    行移除；新格式行/未到点行不动；幂等。合成场景与历史摘录独立。"""
     fmod = sys.modules[handlers.settle_gun_upgrade.__module__]
     saved_state = fmod.state
     try:
         old_due = {
-            "user_id": "u1", "gun_with_user_id": "185661043",
+            "user_id": "u1", "gun_with_user_id": "100",
             "sangvis_with_user_id": "0", "skill": "1",
             "upgrade_slot": "1", "fairy_with_user_id": "0",
             "end_time": "1795038699"}  # 无 type / to_level / timed
@@ -3819,7 +3818,7 @@ def t_settle_gun_upgrade_legacy_row():
         d = {
             "user_info": {"id": "u1"},
             "gun_with_user_info": [
-                {"id": "185661043", "gun_id": "172",
+                {"id": "100", "gun_id": "172",
                  "skill1": "9", "skill2": "0", "skill3": "0"},
                 {"id": "200", "gun_id": "172",
                  "skill1": "3", "skill2": "0", "skill3": "0"},
@@ -3831,12 +3830,10 @@ def t_settle_gun_upgrade_legacy_row():
             "upgrade_act_info": [old_due, old_due_to_level,
                                  old_not_due, new_fmt],
         }
-        synthetic = copy.deepcopy({"user_info": d["user_info"], "gun_with_user_info": d["gun_with_user_info"][:1],
-                                   "upgrade_act_info": [old_due]})
         fmod.state = _upgrade_fake_state(d, now=1797306059)
         eq(handlers.settle_gun_upgrade(d), 2, "旧人形两行到点应结算")
         guns = {str(g["id"]): g for g in d["gun_with_user_info"]}
-        eq(guns["185661043"]["skill1"], "10", "缺 to_level 旧行按 cur+1")
+        eq(guns["100"]["skill1"], "10", "缺 to_level 旧行按 cur+1")
         eq(guns["200"]["skill1"], "7", "旧行带 to_level 按其值结算")
         eq(guns["300"]["skill1"], "4", "未到点旧行不得提前结算")
         eq(guns["400"]["skill1"], "5", "新格式未到点行不动")
@@ -3844,37 +3841,41 @@ def t_settle_gun_upgrade_legacy_row():
            "已结算旧行移除；未到点/新格式行原样保留")
         # 幂等：第二次不再结算/不再变化。
         eq(handlers.settle_gun_upgrade(d), 0, "第二次 settle 返回 0")
-        eq(guns["185661043"]["skill1"], "10", "重复结算不再加级")
+        eq(guns["100"]["skill1"], "10", "重复结算不再加级")
         eq(d["upgrade_act_info"], [old_not_due, new_fmt],
            "重复结算不破坏剩余行")
-
-        # 设备快照（深拷贝模拟，不落真实 L1）：RFB 实例 185661043 9→10。
-        snap = os.path.join(ROOT, ".tmp", "dev_l1_20261215.json")
-        if os.path.exists(snap):
-            with open(snap, encoding="utf-8") as f:
-                data = json.load(f)
-        else:
-            # 离线回归包只含源码和静态表，单独回放上面的合成旧行。
-            print("RFB 旧行使用合成夹具，未回放设备快照")
-            data = synthetic
-        snap_acts = data.get("upgrade_act_info") or []
-        rfb_rows = [a for a in snap_acts
-                    if str(a.get("gun_with_user_id")) == "185661043"]
-        eq(len(rfb_rows), 1, "快照应有 1 条 RFB 旧格式训练行")
-        eq("type" in rfb_rows[0], False, "快照旧行应缺 type")
-        fmod.state = _upgrade_fake_state(data, now=1797306059)
-        n = handlers.settle_gun_upgrade(data)
-        eq(n >= 1, True, "快照旧行应被结算")
-        rfb = [g for g in data["gun_with_user_info"]
-               if str(g.get("id")) == "185661043"]
-        eq(len(rfb), 1, "快照应有 RFB 实例 185661043")
-        eq(rfb[0].get("skill1"), "10", "快照 RFB skill1 应由 9→10")
-        eq([a for a in (data.get("upgrade_act_info") or [])
-            if str(a.get("gun_with_user_id")) == "185661043"], [],
-           "快照 upgrade_act_info 不再含 RFB 旧行")
-        eq(handlers.settle_gun_upgrade(data), 0, "快照重复结算幂等")
     finally:
         fmod.state = saved_state
+
+
+# BATTLE_ENEMY_CAPTURE_AND_TRAIN_ACT_SPEC.md §B1 的七字段旧行。
+# 替换账号与实例号，保留原字段类型。关联人形仅按 §B1 的最小上下文构造。
+_RFB_LEGACY_ROW = {
+    "user_id": "1", "gun_with_user_id": "101", "sangvis_with_user_id": "0",
+    "skill": "1", "upgrade_slot": "1", "fairy_with_user_id": "0", "end_time": "1795038699",
+}
+
+
+def t_settle_gun_upgrade_history():
+    """§B1 历史摘录。独立验证旧行确实缺 type、到点只结算一次。"""
+    row = _RFB_LEGACY_ROW
+    fields = ("user_id", "gun_with_user_id", "sangvis_with_user_id",
+              "skill", "upgrade_slot", "fairy_with_user_id", "end_time")
+    eq(isinstance(row, dict) and set(row) == set(fields), True, "RFB 历史行缺失或字段不符")
+    if tuple(row[k] for k in fields) != ("1", "101", "0", "1", "1", "0", "1795038699"):
+        raise AssertionError("RFB 历史行内容或类型不符")
+    data = {
+        "user_info": {"id": "1"},
+        "gun_with_user_info": [{"id": "101", "gun_id": "172", "skill1": "9"}],
+        "upgrade_act_info": [dict(row)],
+    }
+    fmod = sys.modules[handlers.settle_gun_upgrade.__module__]
+    with patch.object(fmod, "state", _upgrade_fake_state(data, now=1797306059)):
+        for count in (1, 0):
+            eq(handlers.settle_gun_upgrade(data), count, "RFB 历史行结算次数")
+            eq(data["upgrade_act_info"], [], "已到期的旧行必须移除")
+            eq(data["gun_with_user_info"], [{"id": "101", "gun_id": "172", "skill1": "10"}],
+               "RFB skill1 从 9 升至 10，重放不变")
 
 
 def t_settle_legacy_fairy_sangvis_upgrade():
@@ -4131,7 +4132,8 @@ def t_upgrade_entry_filters_legacy_rows():
         patch(smod, "state", _upgrade_fake_state(sdata2, now=1000))
         patch(smod, "_sangvis_in_team", lambda d, key: False)
         patch(smod, "_sangvis_skill_max", lambda sid, skill=1: 10)
-        patch(smod, "_sangvis_skill_plan", lambda cur, to: (36000, 1, {}))
+        patch(smod, "_sangvis_skill_plan", lambda sid, skill, cur, to: (36000, 1, {}))
+        patch(sys.modules["handlers_impl.common"], "state", smod.state)
         handlers.sangvis_skill_upgrade(
             "u1", {"sangvis_with_user_id": "9002", "skill": 2,
                    "upgrade_slot": 1, "to_level": 5, "if_quick": 0})
