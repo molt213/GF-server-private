@@ -13,12 +13,13 @@ GF_PUBLIC_ADDR / GF_PUBLIC_HOST / GF_CERT / GF_KEY / GF_CERT_DIR），默认值�
   /index.php/<wid>/Index/*                  游戏网关（版本闸门等；队列协议在 M2）
   其余                                      记日志 + 404
 
-每次请求全量落盘到 logs/requests.log（表单体前 8KB 内嵌日志），M1 的验收就是
-靠这份日志复盘客户端的完整启动序列。
+请求日志只记录路径、状态与长度，不写身份、会话或请求正文。
 """
+import errno
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -30,15 +31,27 @@ import time
 import traceback
 import urllib.parse
 import zipfile
+import zlib
+from contextlib import contextmanager
+from uuid import uuid4
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import state
+
+# battle 等模块在导入时会恢复未完事务，必须在这之前处理上次被中断的换档。
+state.recover_account_swap()
+_ACCOUNT_GENERATION = state.account_generation()
+if _ACCOUNT_GENERATION:
+    # Android 先完成冷换盘；在处理器启动副作用之前再验证整组归属。
+    state.validate_account_files(state.account_files(os.path.dirname(os.path.abspath(__file__))))
+
 import handlers  # 业务接口注册表（server/handlers.py）
+import event_control
 import mall_admin_store as mall_store  # /admin 商城管理的落盘层（固定路径）
 
 import audio_dat as audio_dat  # 音频 .dat 确定性配方（与 host 工具共用）
 import gfcrypto
-import state  # 单一时钟源（GF_CLIENT_NOW 测试钩子，默认关闭）
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CDN_DIR = os.path.join(BASE, "data", "cdn")
@@ -57,16 +70,237 @@ STC_VERSION_FILE = os.path.join(CDN_DIR, "stc_version.json")
 DEFAULT_DATA_VERSION = "b2e71f94c05d8a3f6d9c4a8e1f7b3d50"
 
 
-def data_version():
-    """当前 stc 包版本（stc_version.json 优先，坏文件回默认值）。"""
+def _current_stc_version():
     try:
         with open(STC_VERSION_FILE, encoding="utf-8") as f:
-            v = json.load(f).get("data_version")
-        if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{32}", v):
-            return v
-    except (OSError, ValueError):
-        pass
-    return DEFAULT_DATA_VERSION
+            return event_control.read_stc_version(f)
+    except FileNotFoundError:
+        return DEFAULT_DATA_VERSION
+
+
+def data_version():
+    """读取同一次提交的版本。随包初始状态可以没有版本文件。"""
+    with event_control.locked_events():
+        version = _current_stc_version()
+        if version is None:
+            raise OSError("invalid STC version record")
+        return version
+
+
+def _stc_name(version):
+    return "stc_" + version + hashlib.md5(version.encode("ascii")).hexdigest() + ".zip"
+
+
+def _previous_stc(name):
+    # 只读取指定的 STC 成员，绝不将撤销包自身暴露给客户端。
+    try:
+        with zipfile.ZipFile(event_control.previous_stc_file()) as previous:
+            version = DEFAULT_DATA_VERSION
+            if "stc_version.json" in previous.namelist():
+                with previous.open("stc_version.json") as f:
+                    version = event_control.read_stc_version(f)
+            if version and name == _stc_name(version) and "stc_package.zip" in previous.namelist():
+                return previous.read("stc_package.zip")
+    except FileNotFoundError:
+        return None
+    return None
+
+
+# ---------------------------------------------------------------- 切档写入生命周期
+class AccountDrainBusy(Exception):
+    """准入已关闭，或工作属于上一个存档代次。"""
+
+
+class AccountSwapRecoveryError(OSError):
+    """本地换盘未能回退，不得向不完整存档重开写入。"""
+
+
+_ACCOUNT_COND = threading.Condition()
+_ACCOUNT_WRITERS = 0
+_ACCOUNT_SCOPE = threading.local()
+_ACCOUNT_DRAIN = None
+_ACCOUNT_TICKETS = set()  # Android tickets are single-use for this process.
+_ACCOUNT_STOP = threading.Event()
+_LOCAL_DRAIN_TIMEOUT = 10.0
+
+
+def _admit_account_write(generation=None):
+    global _ACCOUNT_WRITERS
+    with _ACCOUNT_COND:
+        if _ACCOUNT_DRAIN is not None or generation not in (None, _ACCOUNT_GENERATION):
+            raise AccountDrainBusy("正在切换存档，请稍后重试或重新登录")
+        _ACCOUNT_WRITERS += 1
+
+
+def _finish_account_write():
+    global _ACCOUNT_WRITERS
+    with _ACCOUNT_COND:
+        _ACCOUNT_WRITERS -= 1
+        if not _ACCOUNT_WRITERS:
+            _ACCOUNT_COND.notify_all()
+
+
+@contextmanager
+def _account_write(generation=None):
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        if generation not in (None, _ACCOUNT_GENERATION):
+            raise AccountDrainBusy("工作属于已经换下的存档")
+        yield
+        return
+    _admit_account_write(generation)
+    _ACCOUNT_SCOPE.active = True
+    try:
+        yield
+    finally:
+        _ACCOUNT_SCOPE.active = False
+        _finish_account_write()
+
+
+state.account_write = _account_write
+
+
+def _start_account_worker(target, **thread_options):
+    global _ACCOUNT_WRITERS
+    # Reserve before starting the thread so there is no uncounted hand-off gap.
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        with _ACCOUNT_COND:
+            _ACCOUNT_WRITERS += 1  # continuation of an already admitted operation
+    else:
+        _admit_account_write()
+
+    def worker():
+        _ACCOUNT_SCOPE.active = True
+        try:
+            target()
+        finally:
+            _ACCOUNT_SCOPE.active = False
+            _finish_account_write()
+
+    try:
+        threading.Thread(target=worker, daemon=True, **thread_options).start()
+    except BaseException:
+        _finish_account_write()
+        raise
+
+
+def _release_account_drain(owner):
+    global _ACCOUNT_DRAIN
+    if _ACCOUNT_DRAIN is not owner:
+        return False
+    _ACCOUNT_DRAIN = None
+    _ACCOUNT_COND.notify_all()
+    return True
+
+
+def _begin_account_drain(owner, timeout_s):
+    global _ACCOUNT_DRAIN
+    if getattr(_ACCOUNT_SCOPE, "active", False):
+        return False  # never wait for this thread's own write reservation
+    deadline = time.monotonic() + timeout_s
+    with _ACCOUNT_COND:
+        ticket = owner.get("ticket")
+        if _ACCOUNT_DRAIN is not None or ticket in _ACCOUNT_TICKETS:
+            return False
+        if ticket is not None:
+            _ACCOUNT_TICKETS.add(ticket)
+        _ACCOUNT_DRAIN = owner
+        _ACCOUNT_COND.notify_all()
+        try:
+            while _ACCOUNT_DRAIN is owner:
+                left = deadline - time.monotonic()
+                if not _ACCOUNT_WRITERS:
+                    if timeout_s == 0 or left >= 0:
+                        if ticket is not None:
+                            # 在原代次核销待确认战斗，Java 只能接手已排空的九项。
+                            if not state._lock.acquire(blocking=False):
+                                return False
+                            try:
+                                _settle_battle_files()
+                            except (OSError, ValueError, KeyError, TypeError):
+                                return False
+                            finally:
+                                state._lock.release()
+                            if timeout_s and time.monotonic() > deadline:
+                                return False
+                        owner["drained"] = True
+                        return True
+                    break
+                if left <= 0:
+                    break
+                _ACCOUNT_COND.wait(left)
+        finally:
+            if not owner.get("drained"):
+                _release_account_drain(owner)
+        return False
+
+
+def _drain_deadline_input(timeout_s):
+    timeout_s = float(timeout_s)
+    if not math.isfinite(timeout_s) or not 0 <= timeout_s <= threading.TIMEOUT_MAX:
+        raise ValueError("invalid drain timeout")
+    return timeout_s
+
+
+def begin_account_drain(ticket, timeout_s):
+    """Android：关闭准入并等待本进程已接纳的写入，成功后不自动开门。"""
+    if not isinstance(ticket, str) or not re.fullmatch(r"[0-9a-f]{32}", ticket):
+        return False
+    try:
+        timeout_s = _drain_deadline_input(timeout_s)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return _begin_account_drain({"ticket": ticket}, timeout_s)
+
+
+def cancel_account_drain(ticket):
+    with _ACCOUNT_COND:
+        owner = _ACCOUNT_DRAIN
+        if (owner is None or not isinstance(ticket, str) or owner.get("ticket") != ticket
+                or _ACCOUNT_STOP.is_set()):
+            return False
+        return _release_account_drain(owner)
+
+
+def wait_account_drain_started(timeout_s):
+    try:
+        timeout_s = _drain_deadline_input(timeout_s)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    with _ACCOUNT_COND:
+        return _ACCOUNT_COND.wait_for(lambda: _ACCOUNT_DRAIN is not None, timeout_s)
+
+
+def stop_after_account_drain(ticket):
+    """仅在 Java 已提交同票据的停写确认后调用；停止一旦接收不可取消。"""
+    with _ACCOUNT_COND:
+        owner = _ACCOUNT_DRAIN
+        if (owner is None or not isinstance(ticket, str) or owner.get("ticket") != ticket
+                or not owner.get("drained")):
+            return False
+        _ACCOUNT_STOP.set()
+        return True
+
+
+@contextmanager
+def _local_account_swap():
+    owner = {}  # 管理端本地所有者没有 Android 票据，不能被 Android 取消或确认。
+    if not _begin_account_drain(owner, _LOCAL_DRAIN_TIMEOUT):
+        raise AccountDrainBusy("已有存档切换或写入排空超时，请稍后重试")
+    recoverable = True
+    try:
+        with _ADMIN_LOCK, state._lock:
+            _ACCOUNT_SCOPE.exclusive = True
+            try:
+                yield
+            finally:
+                _ACCOUNT_SCOPE.exclusive = False
+    except AccountSwapRecoveryError:
+        recoverable = False
+        raise
+    finally:
+        if recoverable:
+            with _ACCOUNT_COND:
+                _release_account_drain(owner)
 
 
 # ---------------------------------------------------------------- 管理接口
@@ -113,7 +347,7 @@ def _admin_pages(labels):
 
 
 def admin_mall_state():
-    """GET /admin/api/state 的数据：页签 + 全集商品（type=9 隐藏行也列出）。
+    """GET /admin/api/state 的数据：页签 + 可展示的去重商品。
 
     page/price 用 _gem_convert 后的**运行时口径**（活动页代币价搬去 3001
     后用户看到的就是这个），这样页签计数与商店里实际显示一致。
@@ -272,17 +506,7 @@ _ADMIN_UPLOAD_MAX = 64 * 1024 * 1024
 _ADMIN_BACKUP_UPLOADS = os.path.join(BASE, "data", "backup_uploads")
 _ADMIN_SAVE_BACKUP_ROOT = os.path.join(BASE, "backup")
 _ADMIN_STAMP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}$")
-_ADMIN_SAVE_FILES = (
-    "content/player/l1.json",
-    "content/player/mail.json",
-    "content/player/mission_reward_ledger.json",
-    "data/battle_state.json",
-    "data/career_claim_ledger.json",
-    "data/daily_quest_state.json",
-    "data/quest_claim_ledger.json",
-    "data/friend_state.json",
-    "data/friends.json",
-)
+_ADMIN_SAVE_FILES = state.ACCOUNT_FILES
 _ADMIN_RESERVED_NAMES = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
     + ["COM%d" % i for i in range(1, 10)]
@@ -443,6 +667,15 @@ def _admin_copy_backup(src, rel, root):
     return dst
 
 
+def _check_resource_write(target):
+    # 资源管理不得用单文件覆盖或删除绕过整档校验、排空与代次推进。
+    path = Path(target).resolve()
+    protected = _ADMIN_SAVE_FILES + tuple(
+        "data/battle_state." + ext for ext in ("contact", "reinforce", "reset"))
+    if any(path == Path(BASE, rel).resolve() for rel in protected):
+        raise AdminError("账号文件必须通过完整存档切换")
+
+
 def _admin_upload_file(rel, body):
     norm = rel.replace("\\", "/") if isinstance(rel, str) else ""
     parts = norm.split("/")
@@ -454,6 +687,7 @@ def _admin_upload_file(rel, body):
     target = os.path.realpath(os.path.join(base_real, norm))
     if os.path.commonpath([root_real, target]) != root_real:
         raise AdminError("上传目标经解析后越出白名单")
+    _check_resource_write(target)
     if os.path.isdir(target):
         raise AdminError("目标是目录，不能上传")
     if os.path.exists(target) and not os.path.isfile(target):
@@ -480,6 +714,7 @@ def _admin_upload_file(rel, body):
 
 def _admin_delete_file(rel):
     full, norm = _admin_sandbox_path(rel)
+    _check_resource_write(full)
     if os.path.isdir(full):
         raise AdminError("不允许删除目录")
     if not os.path.isfile(full):
@@ -629,90 +864,109 @@ def _admin_next_backup_stamp(exclude=None):
     raise AdminError("备份目录名冲突，请稍后重试")
 
 
+def _settle_battle_files():
+    from handlers_impl import battle
+    battle._recover_reset()
+    battle._recover_contact()
+    battle._recover_contact(reinforce=True)
+
+
 def _admin_swap_save(items, exclude=None):
-    """契约文件替换共享件（r47 拆自 _admin_restore_save，apply/restore 共用）：
-    先把 BASE 下现存的契约文件逐个备份到 backup/<新 stamp>（新备份 stamp；
-    exclude 传调用方正在读取的 stamp，防同秒目录名撞车），再逐文件
-    copy2→*.restore.tmp→os.replace 原子替换（失败 unlink tmp 重抛）。
-    items = [(rel, 源文件绝对路径)]。返回 {'backup_stamp': now}。
-    并发口径：业务写盘走 state.save 的 tmp+replace，备份读到的要么是完整
-    旧档要么是完整新档，不撕裂；备份完成到替换完成之间的游戏写入会丢
-    （人在回路操作，可接受）。"""
-    now = _admin_next_backup_stamp(exclude=exclude)
-    backup_dir = os.path.join(_ADMIN_SAVE_BACKUP_ROOT, now)
+    """已持有独占屏障。九项先暂存，推进代次后才动现场，提交点是清除回退日志。"""
+    if not getattr(_ACCOUNT_SCOPE, "exclusive", False):
+        raise AccountDrainBusy("换档未排空")
+    files = dict(items)
+    if not files.keys() <= set(_ADMIN_SAVE_FILES):
+        raise AdminError("存档包含契约外文件")
+    files.setdefault("content/player/mail.json", b"[]")
+    files.setdefault("data/friends.json", b"[]")
+    stamp = _admin_next_backup_stamp(exclude=exclude)
+    backup = Path(_ADMIN_SAVE_BACKUP_ROOT, stamp)
+    # 半成品备份不能出现在可恢复目录列表中。
+    pending = backup.with_name(".pending-" + uuid4().hex)
+    pending.mkdir(parents=True)
+    present = []
     for rel in _ADMIN_SAVE_FILES:
-        cur = os.path.join(BASE, rel)
-        if not os.path.isfile(cur):
-            continue
-        dst = os.path.join(backup_dir, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(cur, dst)
-    for rel, src_path in items:
-        # rel 来自 _ADMIN_SAVE_FILES 固定白名单；单参 join 同 export 口径。
-        dst = os.path.join(BASE, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        tmp = dst + ".restore.tmp"
+        current = Path(BASE, rel)
+        if current.is_file():
+            dest = pending / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(current, dest)
+            present.append(rel)
+    pending.rename(backup)
+    staged = {}
+    try:
+        for rel, raw in files.items():
+            dst = Path(BASE, rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_suffix(".restore.tmp")
+            staged[rel] = tmp
+            with tmp.open("wb") as out:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            if exclude and Path(_ADMIN_SAVE_BACKUP_ROOT, exclude, rel).is_file():
+                shutil.copystat(Path(_ADMIN_SAVE_BACKUP_ROOT, exclude, rel), tmp)
+        _advance_account_generation()
         try:
-            shutil.copy2(src_path, tmp)
-            os.replace(tmp, dst)
-            if rel == "content/player/l1.json":
-                # copy2 保留旧时间戳。换档后不能让等时旧档命中登录或业务缓存。
-                from handlers_impl import common
-                with common._lock:
-                    common._cache.pop("l1", None)
-                with _L1_LOCK:
-                    _L1_CACHE.update(mtime=None, text=None)
-                with _UID_LOCK:
-                    _UID_CACHE.update(mtime=None, uid=None)
+            state.start_account_swap(stamp, backup, present)
+            for rel in _ADMIN_SAVE_FILES:
+                dst = Path(BASE, rel)
+                if rel in staged:
+                    os.replace(staged[rel], dst)
+                    del staged[rel]
+                else:
+                    dst.unlink(missing_ok=True)
+            _reset_account_caches()
+            state.finish_account_swap()
         except BaseException:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                state.recover_account_swap()
+                _reset_account_caches()
+            except BaseException as exc:
+                raise AccountSwapRecoveryError("换档回退失败，保留备份并关闭写入") from exc
             raise
-    return {"backup_stamp": now}
+    except BaseException as failure:
+        for tmp in staged.values():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                # 回退失败必须原样传播，让上层保持拒写。
+                failure.add_note("清理换档暂存文件失败：" + type(exc).__name__)
+        raise
+    return {"backup_stamp": stamp}
 
 
 def _admin_restore_save(stamp):
     if not isinstance(stamp, str) or not _ADMIN_STAMP_RE.fullmatch(stamp):
         raise AdminError("stamp 必须匹配 yyyyMMdd-HHmmss")
-    src = os.path.join(_ADMIN_SAVE_BACKUP_ROOT, stamp)
-    if not os.path.isdir(src):
-        raise AdminError("备份不存在: %s" % stamp)
-    src_real = os.path.realpath(src)
-    items = []
-    for rel in _ADMIN_SAVE_FILES:
-        real = os.path.realpath(os.path.join(src_real, *rel.split("/")))
-        if real != src_real and not real.startswith(src_real + os.sep):
-            raise AdminError("备份内路径越界: %s" % rel)
-        if os.path.isfile(real):
-            items.append((rel, real))
-    if not items:
-        raise AdminError("备份里没有可恢复的契约文件")
-    res = _admin_swap_save(items, exclude=stamp)
-    logline("admin/save restore stamp=%s files=%d backup=%s"
-            % (stamp, len(items), res["backup_stamp"]))
-    return {"ok": True, "restored": [rel for rel, _ in items],
-            "backup_stamp": res["backup_stamp"]}
+    with _local_account_swap():
+        src = Path(_ADMIN_SAVE_BACKUP_ROOT, stamp)
+        if not src.is_dir() or src.is_symlink() or src.resolve().parent != Path(_ADMIN_SAVE_BACKUP_ROOT).resolve():
+            raise AdminError("备份不存在或越界")
+        files = state.account_files(src)
+        state.validate_account_files(files)
+        _settle_battle_files()
+        res = _admin_swap_save(files.items(), exclude=stamp)
+        return {"ok": True, "restored": list(files), "backup_stamp": res["backup_stamp"]}
 
 
 def _admin_export_zip():
+    # 自动槽已处于切号屏障内。在线导出只冻结取数，压缩和网络传输不占屏障。
+    if getattr(_ACCOUNT_SCOPE, "exclusive", False):
+        files = state.account_files(BASE)
+    else:
+        with _local_account_swap():
+            _settle_battle_files()
+            files = state.account_files(BASE)
+    player = state.validate_account_files(files)
     buf = io.BytesIO()
-    included = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for rel in _ADMIN_SAVE_FILES:
-            # rel 来自 _ADMIN_SAVE_FILES 固定白名单（无目录上跳成分、无盘符）；
-            # 单参 join 在 Windows 下生成混合分隔符路径，isfile/写入均可用。
-            full = os.path.join(BASE, rel)
-            if not os.path.isfile(full):
-                continue
-            zf.write(full, rel)
-            included.append(rel)
-    uid = _admin_save_current().get("uid")
-    uid = re.sub(r"[^0-9A-Za-z_-]", "", str(uid)) if uid is not None else ""
-    name = "save-%s-%s.gfsave.zip" % (uid or "unknown",
-                                      time.strftime("%Y%m%d"))
-    return name, buf.getvalue(), included
+        for rel, raw in files.items():
+            zf.writestr(rel, raw)
+    safe = re.sub(r"[^0-9A-Za-z_-]", "", str(player))
+    name = "save-%s-%s.gfsave.zip" % (safe or "unknown", time.strftime("%Y%m%d"))
+    return name, buf.getvalue(), list(files)
 
 
 def _admin_slot_path(name):
@@ -781,110 +1035,82 @@ def _admin_list_slots():
     return out
 
 
-def _admin_capture_slot(name):
-    """POST /admin/api/slots/capture：当前存档打成一个槽。口径永远与导出
-    按钮一致（整体复用 _admin_export_zip）。isfile 即拒——不许静默覆盖同名
-    槽（槽不在 backup/ 体系内，一次误点就把好槽冲掉且无兜底；覆盖先 delete）。"""
-    path = _admin_slot_path(name)          # realpath 复核过在 saves 根内
-    if os.path.isfile(path):
-        raise AdminError("槽已存在: %s" % name)
+def _publish_slot(name, payload):
+    """调用方持有管理锁。先独占创建，所有冲突（含历史自动槽）都交给调用方。"""
+    path = _admin_slot_path(name)
     os.makedirs(_ADMIN_SLOT_ROOT, exist_ok=True)
-    _name, payload, included = _admin_export_zip()
     fd, tmp = tempfile.mkstemp(dir=_ADMIN_SLOT_ROOT, suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-        os.replace(tmp, path)
-    except BaseException:
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP,
+                                 errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
+                raise
+            # Android 外置存储可能禁用硬链接。调用方持有 _ADMIN_LOCK，串行判重和发布。
+            if os.path.exists(path):
+                raise FileExistsError(path) from exc
+            os.replace(tmp, path)
+    finally:
         try:
             os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    logline("admin/slot capture name=%s files=%d bytes=%d"
-            % (name, len(included), len(payload)))
-    return {"ok": True, "name": name, "bytes": len(payload),
-            "included": included}
+        except FileNotFoundError:
+            pass  # replace 已移走临时文件
+
+
+def _admin_capture_slot(name):
+    path = _admin_slot_path(name)
+    if os.path.exists(path):
+        raise AdminError("同名槽已存在")
+    generation = _ACCOUNT_GENERATION
+    _, payload, included = _admin_export_zip()
+    with _account_write(generation), _ADMIN_LOCK:
+        try:
+            _publish_slot(name, payload)
+        except FileExistsError as exc:
+            raise AdminError("同名槽已存在") from exc
+    return {"ok": True, "name": name, "bytes": len(payload), "included": included}
+
+
+def _backup_prior_slot(prior):
+    _, payload, _ = _admin_export_zip()
+    with zipfile.ZipFile(io.BytesIO(payload)) as snap:
+        old = json.loads(snap.read("content/player/l1.json"))["user_info"]
+        if str(old["id"]) != prior or snap.testzip() is not None:
+            raise AdminError("自动备份失败，未切档")
+    # 兼容旧管理端的首次名称，重名时另建带唯一区分码的版本，绝不替换。
+    stem = "Auto_" + re.sub(r"[^0-9A-Za-z_-]", "_", prior)
+    try:
+        _publish_slot(stem[:40], payload)
+    except FileExistsError:
+        _publish_slot(stem[:23] + "_" + uuid4().hex[:16], payload)
 
 
 def _admin_apply_slot(name):
-    """POST /admin/api/slots/apply：先备份现档再套用槽。成员名与
-    _ADMIN_SAVE_FILES 做**白名单交集**（只收契约内成员），提取用
-    zf.extract（zipfile 内建 zip-slip 防护）；'content/player/l1.json'
-    必须在内（同 SaveImport.java REQUIRED 口径），缺了回 400 而不是只换
-    可选文件——账号身份不明的档不许顶掉现档。从槽内 l1.json 读新 uid 回
-    给 UI。不做身份归一——槽是本服务端导出的档，SaveImport.normalizeIdentity
-    只针对外部包。切档后新 uid 要等客户端重新登录走 issue_session 注册
-    （_ACCOUNT_UID/SESSIONS 是 import 期求值），UI 文案必须写明。"""
-    path = _admin_slot_path(name)          # realpath 复核过在 saves 根内
-    if not os.path.isfile(path):
-        raise AdminError("槽不存在: %s" % name)
-    items = []
-    new_uid = None
-    res = None
-    with zipfile.ZipFile(path) as zf:
-        member_names = set(zf.namelist())
-        allowed = [rel for rel in _ADMIN_SAVE_FILES if rel in member_names]
-        if "content/player/l1.json" not in allowed:
-            raise AdminError("槽里没有 l1.json，不是合法存档")
+    with _local_account_swap():
+        path = _admin_slot_path(name)
         try:
-            data = json.loads(zf.read("content/player/l1.json")
-                              .decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise AdminError("槽内 l1.json 不是合法 JSON")
-        info = data.get("user_info") if isinstance(data, dict) else None
-        if not isinstance(info, dict) or info.get("id") in (None, ""):
-            raise AdminError("槽内 l1.json 缺 user_info.id")
-        new_uid = info.get("id")
-        os.makedirs(_ADMIN_SLOT_ROOT, exist_ok=True)
-        tmpdir = tempfile.mkdtemp(dir=_ADMIN_SLOT_ROOT)
-        try:
-            for rel in allowed:
-                dest = zf.extract(rel, tmpdir)   # zipfile 内建 zip-slip 防护
-                items.append((rel, dest))
-            # Legacy saves predate mail.json. Seed an empty, account-local inbox.
-            if "content/player/mail.json" not in allowed:
-                mail_file = os.path.join(tmpdir, "content", "player", "mail.json")
-                with open(mail_file, "w", encoding="utf-8") as inbox:
-                    inbox.write("[]")
-                items.append(("content/player/mail.json", mail_file))
-            with state._lock:
-                prior_uid = str(account_uid())
-                # 自动备份适用于任意正式账号，不再对默认号/历史测试号设白名单。
-                if prior_uid and prior_uid != str(new_uid):
-                    autoslot = _admin_slot_path("Auto_" + prior_uid)
-                    _, payload, _ = _admin_export_zip()
-                    with zipfile.ZipFile(io.BytesIO(payload)) as snap:
-                        oldinfo = json.loads(snap.read("content/player/l1.json"))["user_info"]
-                        if str(oldinfo["id"]) != prior_uid or snap.testzip() is not None:
-                            raise AdminError("自动备份失败，未切档")
-                    with open(autoslot + ".writing", "wb") as out:
-                        out.write(payload)
-                    os.replace(autoslot + ".writing", autoslot)
-                res = _admin_swap_save(items)
-                # The previous slot has just been backed up. Never inherit
-                # its optional state when the selected slot omits a ledger.
-                selected = {rel for rel, _ in items}
-                for rel in _ADMIN_SAVE_FILES:
-                    if rel not in selected:
-                        path = os.path.join(BASE, rel)
-                        if os.path.isfile(path):
-                            os.remove(path)
-                try:
-                    from handlers_impl.battle import _BATTLE, _load_battle_state, BATTLE_AP_PER_TURN
-                    _BATTLE.clear()
-                    _BATTLE.update(mission_id=0, spot_id=0, spot_act_info=[], belong=None,
-                                   turn=1, ap=BATTLE_AP_PER_TURN, seed=0, pending_spot_change=[],
-                                   turn_ended=0, support_limit=-1, support_team_ids=[], support_result={})
-                    _load_battle_state()
-                except Exception:
-                    logline("slot: restart for battle cache refresh")
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    logline("admin/slot apply name=%s files=%d backup=%s"
-            % (name, len(items), res["backup_stamp"]))
-    return {"ok": True, "applied": [rel for rel, _ in items],
-            "backup_stamp": res["backup_stamp"], "uid": new_uid}
+            with zipfile.ZipFile(path) as zf:
+                members = zf.namelist()
+                if len(members) != len(set(members)):
+                    raise AdminError("槽内存在重名文件")
+                files = {rel: zf.read(rel) for rel in _ADMIN_SAVE_FILES if rel in members}
+        except (FileNotFoundError, zipfile.BadZipFile, RuntimeError, zlib.error) as exc:
+            raise AdminError("存档槽不存在或损坏") from exc
+        player = state.validate_account_files(files)
+        _settle_battle_files()
+        prior = _read_uid_or_none(L1_FILE) or str(account_uid())
+        if prior and prior != str(player):
+            _backup_prior_slot(prior)
+        res = _admin_swap_save(files.items())
+        return {"ok": True, "applied": list(files),
+                "backup_stamp": res["backup_stamp"], "uid": player}
 
 
 def _admin_delete_slot(name):
@@ -894,7 +1120,7 @@ def _admin_delete_slot(name):
     if not os.path.isfile(path):
         raise AdminError("槽不存在: %s" % name)
     os.remove(path)
-    logline("admin/slot delete name=%s" % name)
+    logline("admin/slot delete")
     return {"ok": True, "name": name}
 
 
@@ -1323,22 +1549,24 @@ _L1_LOCK = threading.Lock()
 _L1_CACHE = {"mtime": None, "text": None}
 
 
-def load_l1_text():
-    """按 mtime 缓存读取 L1 JSON；改文件后无需重启服务端。"""
+def load_l1_text(*, for_projection=False):
+    """缓存公开 L1。需要原始投影值时从同一份文件同时生成公开与本次请求的副本。"""
     path = os.path.realpath(L1_FILE)
     if not path.startswith(os.path.realpath(PLAYER_DIR) + os.sep):
         return None
     with _L1_LOCK:
         try:
-            mtime = os.path.getmtime(path)
+            stat = os.stat(path)
+            stamp = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
         except OSError:
             return None
-        if _L1_CACHE["mtime"] != mtime:
+        if (_L1_CACHE["mtime"] != stamp or
+                (for_projection and _L1_CACHE.get("dynamic"))):
             try:
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
             except (OSError, ValueError):
-                # getmtime 之后文件被删/被锁（并发导入存档）/编码坏：本次回
+                # stat 之后文件被删/被锁（并发导入存档）/编码坏：本次回
                 # None（Index/index 回 error:0 而不是 500），缓存原样保留，
                 # mtime 变化后下次重试。
                 return None
@@ -1352,18 +1580,26 @@ def load_l1_text():
             try:
                 _obj = json.loads(text)
             except ValueError:
-                _obj = None
-            if isinstance(_obj, dict) and isinstance(
-                    _obj.get("org_bounty_with_user"), list):
+                return None
+            if not isinstance(_obj, dict):
+                return None
+            from handlers_impl.index import _login_cache_data
+            inputs, dynamic = _login_cache_data(_obj)
+            filter_bounty = isinstance(
+                _obj.get("org_bounty_with_user"), list)
+            if filter_bounty:
                 _obj["org_bounty_with_user"] = [
                     r for r in _obj["org_bounty_with_user"]
                     if isinstance(r, dict)
                     and str(r.get("get_time") or "0") != "0"
                 ]
-                text = json.dumps(_obj, ensure_ascii=False,
-                                  separators=(",", ":"))
-            _L1_CACHE["text"] = text
-            _L1_CACHE["mtime"] = mtime
+            # 缓存只接收清理后重新序列化的公开对象，不缓存原文或投影依赖。
+            text = json.dumps(_obj, ensure_ascii=False, allow_nan=False,
+                              separators=(",", ":"))
+            _L1_CACHE.update(text=text, mtime=stamp, dynamic=dynamic)
+            if for_projection and inputs:
+                _obj.update(inputs)
+                return json.dumps(_obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         return _L1_CACHE["text"]
 
 
@@ -1435,34 +1671,65 @@ def _openid_for(uid):
     return "loc_openid_" + uid
 
 
+_SESSION_LOCK = threading.Lock()
+
+
+def _advance_account_generation():
+    global _ACCOUNT_GENERATION, _ACCOUNT_UID, _ACCOUNT_OPENID, LOCAL_SIGN
+    value = state.advance_generation()
+    with _ACCOUNT_COND, _SESSION_LOCK:
+        _ACCOUNT_GENERATION = value
+        SESSIONS.clear()
+        _ACCOUNT_UID = _ACCOUNT_OPENID = LOCAL_SIGN = None
+
+
+def _reset_account_caches():
+    from handlers_impl import battle, battle_settle, common, sangvis, social
+
+    # state.load 每次重读磁盘，不能只依赖 mtime 刷新其余投影。
+    common._reset_player_cache()
+    with _L1_LOCK:
+        _L1_CACHE.clear()
+        _L1_CACHE.update(mtime=None, text=None)
+    with _UID_LOCK:
+        _UID_CACHE.update(mtime=None, uid=None)
+    social._reset_friend_cache()
+    chess = sys.modules.get("chess_gateway")
+    if chess is not None:
+        chess._L1_CACHE.clear()
+    sangvis._SANGVIS_ADVANCE_LAST.clear()
+    battle_settle._LAST_MISSION_RESULT.clear()
+    battle._reset_account_battle()
+
+
+def _session_sign(openid):
+    if _ACCOUNT_GENERATION:
+        return sign_for("account-generation:" + _ACCOUNT_GENERATION + ":" + openid)
+    return sign_for(openid)
+
+
 _ACCOUNT_UID = account_uid()
 _ACCOUNT_OPENID = _openid_for(_ACCOUNT_UID)
-# LOCAL_SIGN 旧名保留：tools/_m33verify/s2_equip_dryrun.py 引用 gfserver.LOCAL_SIGN。
-# 存档 id 仍为 9900001 时，openid 与 sign 的取值和历史完全一致。
-LOCAL_SIGN = sign_for(_ACCOUNT_OPENID)
+LOCAL_SIGN = _session_sign(_ACCOUNT_OPENID)
 SESSIONS = {_ACCOUNT_UID: {"openid": _ACCOUNT_OPENID, "sign": LOCAL_SIGN}}
 
 
 def issue_session(openid):
-    """给 openid 签发（或复用）uid+sign。uid 跟随存档（account_uid）。"""
-    uid = account_uid()
-    local_openid = _openid_for(uid)
-    if openid in ("", local_openid):
-        sign = sign_for(local_openid)
-        SESSIONS[uid] = {"openid": local_openid, "sign": sign}
-        return uid, sign
-    for u, rec in SESSIONS.items():
-        if u == uid and rec.get("openid") == openid:
-            return u, rec["sign"]
-    sign = sign_for(openid)
-    SESSIONS[uid] = {"openid": openid, "sign": sign}
-    return uid, sign
+    """只签发当前代次的会话。嵌套在网关准入内时不重复计数。"""
+    global _ACCOUNT_UID, _ACCOUNT_OPENID, LOCAL_SIGN
+    with _account_write(), _SESSION_LOCK:
+        player = account_uid()
+        identity = openid or _openid_for(player)
+        proof = _session_sign(identity)
+        _ACCOUNT_UID, _ACCOUNT_OPENID, LOCAL_SIGN = player, identity, proof
+        SESSIONS[player] = {"openid": identity, "sign": proof}
+        return player, proof
 
 
 def sign_of(uid):
-    """按 uid 取会话 sign；未知 uid 回 None。"""
-    rec = SESSIONS.get(uid)
-    return rec["sign"] if rec else None
+    with _SESSION_LOCK:
+        rec = SESSIONS.get(uid)
+        return rec["sign"] if rec else None
 
 
 _log_lock = threading.Lock()
@@ -1780,7 +2047,12 @@ def admin_android_dedup_scan():
             with _DEDUP_LOCK:
                 _DEDUP_RUNNING[0] = False
 
-    threading.Thread(target=worker, name="gf-dedup", daemon=True).start()
+    try:
+        _start_account_worker(worker, name="gf-dedup")
+    except BaseException:
+        with _DEDUP_LOCK:
+            _DEDUP_RUNNING[0] = False
+        raise
     return True
 
 
@@ -2123,6 +2395,16 @@ class Handler(BaseHTTPRequestHandler):
             logline("   -> 403 admin denied from %s" % (self.client_address,))
             return self._admin_json(403, {"ok": False,
                                           "error": "admin 只允许本机回环访问"})
+        if path == "/admin/api/ping" and method == "GET":
+            return self._admin_json(200, {"ok": True, "port": self.server.server_port})
+        account_swap = method == "POST" and path in (
+            "/admin/api/save/restore", "/admin/api/slots/apply")
+        # launcher.runpy 注入本进程的票据桥；原生 Android Python 也禁用原地换档。
+        if account_swap and (callable(globals().get("_register_live_runtime"))
+                             or sys.platform == "android" or hasattr(sys, "getandroidapilevel")):
+            self.close_connection = True  # 直接拒绝，不读取尚未消费的 POST 正文。
+            return self._admin_json(409, {"ok": False,
+                                          "error": "Android 不支持通过此接口原地换档，请使用应用内管理台恢复备份或切换存档。"})
         limit = _ADMIN_JSON_LIMITS.get(path.rstrip("/"))
         if method == "POST" and limit is not None:
             if self.headers.get("X-GF-Admin") != "1":
@@ -2138,6 +2420,7 @@ class Handler(BaseHTTPRequestHandler):
             if size > limit:
                 return self._admin_json(413, {"ok": False, "error": "请求体过大"})
             body = self.rfile.read(size)
+            self._body_consumed = len(body) == size
             if len(body) != size:
                 return self._admin_json(400, {"ok": False, "error": "请求体不完整"})
             try:
@@ -2146,6 +2429,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._admin_json(400, {"ok": False, "error": str(exc)})
         else:
             body = self._read_body() if method == "POST" else b""
+            req = None
+        exclusive = account_swap or (method == "POST" and path in (
+            "/admin/api/slots/capture", "/admin/api/save/export"))
+        try:
+            if exclusive:
+                return self._serve_admin_request(method, path, body, req)
+            with _account_write():
+                return self._serve_admin_request(method, path, body, req)
+        except AccountDrainBusy as exc:
+            return self._admin_json(409, {"ok": False, "error": str(exc)})
+
+    def _serve_admin_request(self, method, path, body, req):
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         if path in ("/admin/rate", "/admin/rate/", "/admin/api/outfit-rate"):
             from handlers_impl import social as procurement
@@ -2190,12 +2485,12 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/admin/api/events", "/admin/api/events/"):
             import event_control
             if method == "GET":
-                return self._admin_json(200, {
-                    "ok": True,
-                    "state": event_control.load_state(),
-                    "overrides": event_control.active_override_count(),
-                    "data_version": data_version(),
-                })
+                with event_control.locked_events():
+                    current = event_control.load_state()
+                    result = {"ok": True, "state": current,
+                              "overrides": event_control.active_override_count(current),
+                              "data_version": data_version()}
+                return self._admin_json(200, result)
             if method != "POST":
                 return self._admin_json(405, {"ok": False})
             try:
@@ -2330,7 +2625,7 @@ class Handler(BaseHTTPRequestHandler):
                             + traceback.format_exc())
                     return self._admin_json(500, {"ok": False,
                                                   "error": "内部错误"})
-                logline("   -> 200 admin player uid=%s" % data.get("uid"))
+                logline("   -> 200 admin player")
                 return self._admin_json(200, data)
             if method != "POST":
                 return self._admin_json(405, {"ok": False,
@@ -2466,7 +2761,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 req = _admin_json_body(body)
                 res = _admin_restore_save(req.get("stamp"))
-            except AdminError as e:
+            except AccountDrainBusy:
+                raise
+            except (AdminError, state.AccountFormatError) as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:
                 logline("!! admin save restore error\n" + traceback.format_exc())
@@ -2481,11 +2778,14 @@ class Handler(BaseHTTPRequestHandler):
                                               "error": "method not allowed"})
             try:
                 name, payload, included = _admin_export_zip()
+            except AccountDrainBusy:
+                raise
+            except (AdminError, state.AccountFormatError) as exc:
+                return self._admin_json(400, {"ok": False, "error": str(exc)})
             except Exception:
                 logline("!! admin save export error\n" + traceback.format_exc())
                 return self._admin_json(500, {"ok": False, "error": "内部错误"})
-            logline("   -> 200 admin save export %s (%dB, %d files)"
-                    % (name, len(payload), len(included)))
+            logline("   -> 200 admin save export (%dB, %d files)" % (len(payload), len(included)))
             return self._send(200, payload, "application/zip",
                               {"Content-Disposition":
                                'attachment; filename="%s"' % name,
@@ -2508,15 +2808,15 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 req = _admin_json_body(body)
                 name = req.get("name")
-                with _ADMIN_LOCK:
-                    res = _admin_capture_slot(name)
-            except AdminError as e:
+                res = _admin_capture_slot(name)
+            except AccountDrainBusy:
+                raise
+            except (AdminError, state.AccountFormatError) as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:
                 logline("!! admin slot capture error\n" + traceback.format_exc())
                 return self._admin_json(500, {"ok": False, "error": "内部错误"})
-            logline("   -> 200 admin slot capture name=%s bytes=%d"
-                    % (res.get("name"), res.get("bytes")))
+            logline("   -> 200 admin slot capture bytes=%d" % res.get("bytes"))
             return self._admin_json(200, res)
         if path == "/admin/api/slots/apply":
             if method != "POST":
@@ -2525,16 +2825,15 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 req = _admin_json_body(body)
                 name = req.get("name")
-                with _ADMIN_LOCK:
-                    res = _admin_apply_slot(name)
-            except AdminError as e:
+                res = _admin_apply_slot(name)
+            except AccountDrainBusy:
+                raise
+            except (AdminError, state.AccountFormatError) as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except Exception:
                 logline("!! admin slot apply error\n" + traceback.format_exc())
                 return self._admin_json(500, {"ok": False, "error": "内部错误"})
-            logline("   -> 200 admin slot apply name=%s files=%d backup=%s"
-                    % (res.get("name"), len(res.get("applied") or []),
-                       res.get("backup_stamp")))
+            logline("   -> 200 admin slot apply files=%d" % len(res.get("applied") or []))
             return self._admin_json(200, res)
         if path == "/admin/api/slots/delete":
             if method != "POST":
@@ -2550,7 +2849,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 logline("!! admin slot delete error\n" + traceback.format_exc())
                 return self._admin_json(500, {"ok": False, "error": "内部错误"})
-            logline("   -> 200 admin slot delete name=%s" % res.get("name"))
+            logline("   -> 200 admin slot delete")
             return self._admin_json(200, res)
         if path == "/admin/api/logs":
             if method != "GET":
@@ -2996,7 +3295,7 @@ class Handler(BaseHTTPRequestHandler):
                     "uid": uid,
                     "token": "loc" + now + "t" + account[:8],
                     "long_token": "locL" + now}
-            logline("   -> 200 passport login user=%r uid=%s" % (account, uid))
+            logline("   -> 200 passport login")
             return self._send(200, json.dumps(resp))
         if path.rstrip("/").endswith(("cnLogin", "cnTokenRf")):
             # MicaSDK 账号登录 / 长令牌自动登录（JSON 体）。响应由 Gson 直接按
@@ -3027,13 +3326,19 @@ class Handler(BaseHTTPRequestHandler):
                 "pi": "",
                 "guest_name": "",
             }
-            logline("   -> 200 passport %s user=%r open_id=%s"
-                    % (path.rsplit("/", 1)[-1], account, open_id))
+            logline("   -> 200 passport local")
             return self._send(200, json.dumps(resp))
-        logline("   -> 200 passport generic c=%s a=%s (empty)" % (c, a))
+        logline("   -> 200 passport generic (empty)")
         self._send(200, json.dumps({"Err_No": "0", "Err_Msg": ""}))
 
     def serve_gateway(self, path, qs, body):
+        try:
+            with _account_write():
+                return self._serve_gateway(path, qs, body)
+        except AccountDrainBusy as exc:
+            return self._send(423, "error:0|%s。\n" % exc, "text/plain")
+
+    def _serve_gateway(self, path, qs, body):
         """游戏网关 /index.php/<wid>/<Ctl>/<Act>。版本闸门是明文 JSON（M3 实测
         样本）；其余动作 M2 才实现，先用网关原生错误格式回。"""
         parts = [p for p in path.split("/") if p]  # ['index.php', wid, Ctl, Act]
@@ -3457,7 +3762,7 @@ class GfServer(ThreadingHTTPServer):
     # 默认 backlog 只有 5。客户端热更时 DownLoadThread 会同时开 20+ 条连接，
     # 超出部分的 SYN 直接被 RST，.NET 侧报 ConnectFailure (Connection refused)，
     # 表现为「检测到有资源需要更新」却永远下不下来。设备上 ss -lnt 实测 Send-Q=5。
-    request_queue_size = 128
+    request_queue_size = 256
     # 平台差异：
     # - Windows 的 SO_REUSEADDR 允许第二个进程绑定已被占用的端口，两个 gfserver
     #   会同时监听 80/443、各写各的 l1.json。关掉复用，让重复启动在 bind 阶段失败。
@@ -3502,13 +3807,80 @@ def _sni_log(sslsoc, sni, ctx):
 # TIME_WAIT（或刚被系统回收），bind 会短暂失败；原来一次失败就 sys.exit(2)，
 # 用户看到的就是 Chaquopy 抛的 "SystemExit: 2"。最多试 3 次、每次间隔 2 秒，
 # 仍失败才按原样报错退出。
-BIND_ATTEMPTS = 3
-BIND_RETRY_DELAY = 2.0
+BIND_ATTEMPTS = 12
+BIND_RETRY_DELAY = 0.4
+
+
+# 兵棋 socket 网关（同进程本地化）：默认只监听本机回环，客户端同机连
+# 127.0.0.1:19711；可用 GF_CHESS_GATEWAY_HOST / GF_CHESS_GATEWAY_PORT 覆盖，
+# GF_CHESS_GATEWAY_DISABLE=1 可跳过（测试/排障用）。
+CHESS_GATEWAY_HOST = "127.0.0.1"
+CHESS_GATEWAY_PORT = 19711
+
+
+def _chess_gateway_target():
+    """兵棋网关监听目标 (host, port)；禁用时返回 None。"""
+    if os.environ.get("GF_CHESS_GATEWAY_DISABLE") == "1":
+        return None
+    host = os.environ.get("GF_CHESS_GATEWAY_HOST") or CHESS_GATEWAY_HOST
+    port = _env_int("GF_CHESS_GATEWAY_PORT", CHESS_GATEWAY_PORT, 1, 65535)
+    return host, port
+
+
+def _chess_admission_generation():
+    with _ACCOUNT_COND:
+        return _ACCOUNT_GENERATION if _ACCOUNT_DRAIN is None else None
+
+
+def _bind_chess_settlement(generation, settle):
+    def write(*keys):
+        with _account_write(generation):
+            return settle(*keys)
+
+    return write
+
+
+def _run_chess_gateway(host, port):
+    """在 daemon 线程里跑 chess_gateway.serve（asyncio.run 建新 loop）。
+
+    缺依赖 / 端口已占用 / 运行异常都只 logline 记一行并返回；绝不退出
+    进程，绝不阻断主 HTTP 服务。
+    """
+    try:
+        import asyncio
+        import chess_gateway
+    except Exception:
+        logline("!! chess_gateway 不可用（主服务继续）：%s"
+                % traceback.format_exc()[-400:])
+        return
+    try:
+        gw = chess_gateway.Gateway(tick=1.0, turn_timeout=8.0,
+                                   max_rounds=5, speed=1.0,
+                                   bind_settlement=_bind_chess_settlement, account_write=_account_write)
+        asyncio.run(chess_gateway.serve(host, port, gw, _chess_admission_generation))
+    except OSError as exc:
+        logline("!! chess_gateway 启动失败 %s:%d: %s（主服务继续）"
+                % (host, port, exc))
+    except Exception:
+        logline("!! chess_gateway 异常（主服务继续）：\n"
+                + traceback.format_exc()[-800:])
+
+
+def start_chess_gateway():
+    """起兵棋网关 daemon 线程（name="chess-gateway"）；禁用/失败不影响主服务。"""
+    target = _chess_gateway_target()
+    if target is None:
+        logline("chess_gateway 已禁用（GF_CHESS_GATEWAY_DISABLE=1）")
+        return None
+    host, port = target
+    th = threading.Thread(target=_run_chess_gateway, args=(host, port),
+                          name="chess-gateway", daemon=True)
+    th.start()
+    return th
 
 
 def main():
     os.makedirs(LOG_DIR, exist_ok=True)
-    refresh_cdn_index()
     load_content_keys()
     load_dedup_alias()
     # 两个端口都绑成功后才起服务线程：https 失败时先把已建好的 httpd 关掉
@@ -3541,12 +3913,20 @@ def main():
         print("已有 gfserver 在运行？先执行 stop_server.bat 再启动。",
               file=sys.stderr, flush=True)
         sys.exit(2)
+    # 重复启动被端口绑定拦下，不能让第二个进程撤销正在运行的服务的提交。
+    with event_control.locked_events():
+        try:
+            event_control.ensure_recharge_art()
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+            logline("!! 首充图检查失败，未发布新版本：" + str(exc))
+        refresh_cdn_index()
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     print("gfserver http  %s (bind %s:%d)" % (PUBLIC_BASE, BIND_HOST, PORT_HTTP), flush=True)
 
     httpsd.daemon_threads = True
-    httpsd.socket = make_tls_context().wrap_socket(httpsd.socket, server_side=True)
+    httpsd.socket = make_tls_context().wrap_socket(
+        httpsd.socket, server_side=True, do_handshake_on_connect=False)
     t2 = threading.Thread(target=httpsd.serve_forever, daemon=True)
     t2.start()
     print("gfserver https https://%s:%d (self-signed, bind %s:%d)"
@@ -3555,15 +3935,31 @@ def main():
     if sys.platform.startswith("linux") or hasattr(sys, "getandroidapilevel"):
         try:
             import local_ui
-            local_ui.install()
+            local_ui.install(_account_write, _start_account_worker, AccountDrainBusy)
         except Exception:
             logline("native settings unavailable " + traceback.format_exc()[-600:])
 
     try:
-        while True:
-            time.sleep(3600)
+        start_chess_gateway()
+    except Exception:
+        logline("!! chess_gateway 启动线程失败（主服务继续）：%s"
+                % traceback.format_exc()[-600:])
+
+    register = globals().get("_register_live_runtime")
+    if register is not None:
+        register(begin_account_drain, cancel_account_drain, wait_account_drain_started,
+                 stop_after_account_drain)
+    try:
+        _ACCOUNT_STOP.wait()
     except KeyboardInterrupt:
         print("bye", flush=True)
+    finally:
+        for listener, worker in ((httpd, t), (httpsd, t2)):
+            listener.shutdown()
+            listener.server_close()
+            worker.join()
+        # The Android owner exits the process after run() returns; the old gate
+        # stays closed, including for already-connected daemon request threads.
 
 
 if __name__ == "__main__":

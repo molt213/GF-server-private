@@ -439,6 +439,8 @@ def pb_fields(data):
 
 def fmt_proto(pid, body):
     name = PROTO_NAMES.get(pid, "?")
+    if pid == P_C_VERIFY_SESSION:
+        return "%s(%d) %dB" % (name, pid, len(body))
     if not body:
         return "%s(%d) body=空" % (name, pid)
     fields, err = pb_fields(body)
@@ -1118,7 +1120,8 @@ class ChessRoom:
     """
 
     def __init__(self, room_id, mission_id, tick=1.0, turn_timeout=8.0, max_rounds=10,
-                 seed=None, speed=1.0):
+                 seed=None, speed=1.0, settle=None):
+        self.settle = _quest_tick_local if settle is None else settle
         self.room_id = room_id
         self.mission_id = mission_id
         self.tick = tick
@@ -1647,18 +1650,20 @@ class ChessRoom:
         self.say("对局结束：winner=%s rank=%s" % (self.winner.uid if self.winner else "-", rank))
         # 任务进度（5189 chess「兵棋对局」）：账本在 L1 的 quest_progress，
         # 与 handlers._quest_tick 同一形状（day/week 两个周期 epoch + daily/
-        # weekly 两个 {type: n} 桶）。网关是**独立进程**，这里刻意不 import
-        # handlers —— 那会触发它的模块级副作用（_load_battle_state /
-        # _clear_stale_resume_on_startup 可能写 L1，与 gfserver 的战斗态打架）。
+        # weekly 两个 {type: n} 桶）。同进程模式通过创建房间时绑定的回调结算，
+        # 独立运行保持原本地记账，无需导入 handlers 或创建第二个服务实例。
         try:
-            _quest_tick_local("chess")
+            self.settle("chess")
         except Exception as e:  # noqa: BLE001
             log("任务进度 chess 记账失败：%r" % (e,))
 
 
 # ---------------------------------------------------------------- 网关
 class Gateway:
-    def __init__(self, tick=1.0, turn_timeout=8.0, max_rounds=5, seed=None, speed=1.0):
+    def __init__(self, tick=1.0, turn_timeout=8.0, max_rounds=5, seed=None, speed=1.0,
+                 bind_settlement=None, account_write=None):
+        self.account_write = account_write
+        self.bind_settlement = bind_settlement
         self.sessions = {}          # uid -> Session
         self.rooms = {}             # room_id -> ChessRoom
         self.next_room = 1001
@@ -1671,10 +1676,10 @@ class Gateway:
     def room_for_session(self, sess):
         """会话当前所在房间：优先用会话上记的 room_id（8010 会换新房）。"""
         rid = getattr(sess, "room_id", None)
-        if rid is not None and rid in self.rooms:
+        if rid is not None and rid in self.rooms and self.rooms[rid].generation == sess.generation:
             return self.rooms[rid]
         for room in self.rooms.values():
-            if sess.uid in room.sessions:
+            if room.generation == sess.generation and sess.uid in room.sessions:
                 sess.room_id = room.room_id
                 return room
         return None
@@ -1699,9 +1704,11 @@ class Gateway:
         """8010 建房 / 需要重开一局时：一律新建（旧房间留着不影响）。"""
         rid = self.next_room
         self.next_room += 1
+        settle = self.bind_settlement(sess.generation, _quest_tick_local) if self.bind_settlement else None
         room = ChessRoom(rid, mission_id or 1, tick=self.tick,
                          turn_timeout=self.turn_timeout, max_rounds=self.max_rounds,
-                         seed=self.seed, speed=self.speed)
+                         seed=self.seed, speed=self.speed, settle=settle)
+        room.generation = sess.generation
         room.setup(sess.uid, human_name="", human_num=user_num)
         room.sessions[sess.uid] = sess
         self.rooms[rid] = room
@@ -1723,7 +1730,8 @@ class Gateway:
 class Session:
     """一条 socket 连接（大厅 + 对局共用同一条，实测日志：6001 → 8150 → 7230 同连接）。"""
 
-    def __init__(self, writer, peer, gw):
+    def __init__(self, writer, peer, gw, generation=None):
+        self.generation = generation
         self.writer = writer
         self.peer = peer
         self.gw = gw
@@ -1751,7 +1759,7 @@ class Session:
             self.session_key = key
             self.verified = True
             self.gw.sessions[uid] = self
-            log("   握手: uid=%r sessionKey=%r → 回空 S_VerifySession" % (uid, key))
+            log("   握手 → 回空 S_VerifySession")
             self.send(P_S_VERIFY_SESSION)
         elif pid == P_C_HEARTBEAT:
             self.send(P_S_HEARTBEAT)
@@ -1829,7 +1837,11 @@ class Session:
         try:
             while True:
                 pid, body = await read_frame(reader)
-                await self.handle(pid, body)
+                if self.gw.account_write is None:
+                    await self.handle(pid, body)
+                else:
+                    with self.gw.account_write(self.generation):
+                        await self.handle(pid, body)
                 await self.writer.drain()
         except (asyncio.IncompleteReadError, ConnectionResetError):
             log("连接关闭 peer=%s (收 %d 帧)" % (self.peer, self.n))
@@ -1843,11 +1855,15 @@ class Session:
                 pass
 
 
-async def serve(host, port, gw):
+async def serve(host, port, gw, account_generation=None):
     async def on_conn(reader, writer):
+        generation = account_generation() if account_generation else None
+        if account_generation and generation is None:
+            writer.close()
+            return
         peer = writer.get_extra_info("peername")
         log("新连接 peer=%s" % (peer,))
-        await Session(writer, peer, gw).run(reader)
+        await Session(writer, peer, gw, generation=generation).run(reader)
 
     server = await asyncio.start_server(on_conn, host, port)
     addrs = ", ".join(str(s.getsockname()) for s in server.sockets)

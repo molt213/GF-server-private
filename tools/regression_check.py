@@ -5882,6 +5882,130 @@ def t_admin_slot_backup_any_account():
         eq(result["uid"], new_uid, "切档结果应返回新账号")
 
 
+def t_admin_slot_no_hardlinks():
+    """外置存储拒绝硬链接时，捕获完整 ZIP，重复发布不能覆盖已有槽。"""
+    import errno
+    import tempfile
+    import zipfile
+    from pathlib import Path
+    from unittest import TestCase
+    import gfserver
+
+    case = TestCase()
+    with tempfile.TemporaryDirectory() as td, patch.object(gfserver, "BASE", td), \
+            patch.object(gfserver, "_ADMIN_SLOT_ROOT", os.path.join(td, "saves")):
+        main = Path(td, "content/player/l1.json")
+        main.parent.mkdir(parents=True)
+        main.write_bytes(b'{"user_info":{"id":"42"}}')
+        slot = Path(gfserver._admin_slot_path("manual"))
+        with patch.object(os, "link", side_effect=PermissionError(errno.EPERM, "FUSE no hardlink")) as link:
+            eq(gfserver._admin_capture_slot("manual")["ok"], True)
+            eq(list(slot.parent.iterdir()), [slot])
+            saved = slot.read_bytes()
+            with zipfile.ZipFile(slot) as archive:
+                eq(archive.read("content/player/l1.json"), main.read_bytes())
+            with gfserver._ADMIN_LOCK, case.assertRaises(FileExistsError):
+                gfserver._publish_slot("manual", b"conflict")
+            with case.assertRaises(gfserver.AdminError):
+                gfserver._admin_capture_slot("manual")
+            eq(link.call_count, 2)
+            eq(slot.read_bytes(), saved)
+        for failure in (FileExistsError("collision"), OSError(errno.EIO, "disk failure")):
+            with gfserver._ADMIN_LOCK, patch.object(os, "link", side_effect=failure), \
+                    case.assertRaises(type(failure)) as error:
+                gfserver._publish_slot("other", b"unpublished")
+            case.assertIs(error.exception, failure)
+        eq(list(slot.parent.iterdir()), [slot])
+
+
+def t_account_mail_owners():
+    """广播信允许无主，显式档主和任务账本不能借用广播哨兵。"""
+    from unittest import TestCase
+    import state
+
+    def validate(data, path="content/player/mail.json"):
+        return state.validate_account_files({
+            "content/player/l1.json": b'{"user_info":{"id":42}}',
+            path: json.dumps(data).encode(),
+        })
+
+    case = TestCase()
+    empty = (None, "", "0", 0)
+    for key in ("user_id", "uid"):
+        broadcast = {"type": "6", key: "0"}
+        eq(validate([{"type": "6", key: v} for v in (*empty, "42", 42)]), 42)
+        for bad in ("999999", 999999, True, False, [], {}, 0.0, " "):
+            with case.assertRaises(state.AccountFormatError, msg=f"{key}={bad!r}"):
+                validate([broadcast, {key: bad}])
+        for owner in ("owner_uid", "owner_id"):
+            for bad in (*empty, "999999", False):
+                with case.assertRaises(state.AccountFormatError):
+                    validate([{**broadcast, owner: bad}])
+    for path in ("content/player/mission_reward_ledger.json", "data/daily_quest_state.json"):
+        for invalid in ({"0": {}}, {"999999": {}}):
+            with case.assertRaises(state.AccountFormatError):
+                validate(invalid, path)
+        for key in ("uid", "user_id", "owner_uid", "owner_id"):
+            for bad in (*empty, "999999", False):
+                with case.assertRaises(state.AccountFormatError):
+                    validate({key: bad}, path)
+
+
+def t_account_battle_owners():
+    """仅空闲战场可保留空身份，接敌前原战局等嵌套记录也要逐项核对。"""
+    from unittest import TestCase
+    import state
+    from handlers_impl import battle
+
+    def validate(record):
+        return state.validate_account_files({
+            "content/player/l1.json": b'{"user_info":{"id":"42"}}',
+            "data/battle_state.json": json.dumps(record).encode(),
+        })
+
+    case = TestCase()
+    eq(validate(battle._EMPTY_BATTLE), "42")
+    eq(validate(dict(battle._EMPTY_BATTLE, reset_empty=True, last_result=None)), "42")
+    for path in ((), ("last_result",), ("reset_empty",), ("contact_tx",), ("contact_tx", "origin")):
+        idle = dict(battle._EMPTY_BATTLE)
+        row = idle
+        for part in path:
+            row = row.setdefault(part, {})
+        for key in ("uid", "user_id", "owner_uid", "owner_id"):
+            for value in (None, "", "0", 0):
+                row[key] = value
+                if key in ("uid", "user_id"):
+                    eq(validate(idle), "42")
+                else:
+                    with case.assertRaises(state.AccountFormatError):
+                        validate(idle)
+                with case.assertRaises(state.AccountFormatError):
+                    validate(dict(idle, mission_id=5))
+            for bad in ("999999", 999999, True, False, [], {}, 0.0, " "):
+                row[key] = bad
+                with case.assertRaises(state.AccountFormatError, msg=f"{path}.{key}={bad!r}"):
+                    validate(idle)
+            row[key] = 42
+            eq(validate(dict(idle, mission_id=5)), "42")
+
+
+def t_account_official_initial():
+    """只读核对外置 OfficialInitial-sanitized.gfsave.zip，直接校验未改写的成员字节。"""
+    import hashlib
+    import zipfile
+    import state
+
+    with open(os.environ["GF_OFFICIAL_INITIAL_ZIP"], "rb") as source:
+        eq(hashlib.file_digest(source, "sha256").hexdigest(),
+           "82187bbf535300d42233e9a57d516b43680edd7349da163c7f85aecaf3508b0f")
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            files = {name: archive.read(name) for name in state.ACCOUNT_FILES if name in archive.namelist()}
+    rows = json.loads(files["content/player/mail.json"])
+    eq(sum(row["type"] == "6" and row["user_id"] == "0" for row in rows), 29)
+    eq(state.validate_account_files(files), json.loads(files["content/player/l1.json"])["user_info"]["id"])
+
+
 def t_gift_effects_contract():
     """枪械送礼按5087全量生效：所有type3经验书+全部favor档位，并回实时刷新字段。
 

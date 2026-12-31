@@ -1,6 +1,5 @@
 """Android-only settings buttons on the GF server home screen (Procurement + Event Control)."""
 import os
-import threading
 import traceback
 
 
@@ -12,7 +11,7 @@ def error():
         pass
 
 
-def install():
+def install(account_write, start_account_worker, drain_busy):
     from java import dynamic_proxy, jclass
     from android.os import Handler, Looper
     from android.widget import TextView, EditText, FrameLayout, LinearLayout, Toast
@@ -262,12 +261,16 @@ def install():
 
         def confirm(_):
             try:
-                pt.make_banner(selected[0])
-            except Exception:
-                error()
-                Toast.makeText(ctx, '主题标题生成失败，将使用备用横幅', 0).show()
-            try:
-                save_outfit_rate(str(edit.getText().toString()).strip(), tuple(selected))
+                with account_write():
+                    try:
+                        pt.make_banner(selected[0])
+                    except Exception:
+                        error()
+                        Toast.makeText(ctx, '主题标题生成失败，将使用备用横幅', 0).show()
+                    save_outfit_rate(str(edit.getText().toString()).strip(), tuple(selected))
+            except drain_busy as exc:
+                edit.setError(str(exc))
+                return
             except ValueError:
                 edit.setError('输入 0 至 100，最多两位小数')
                 return
@@ -646,7 +649,14 @@ def install():
 
                 main.post(Run(finish))
 
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                start_account_worker(worker, name='gf-native-events')
+            except Exception as exc:
+                busy[0] = False
+                save_btn.setEnabled(True)
+                reset_btn.setEnabled(True)
+                save_btn.setText('保存并生效')
+                Toast.makeText(ctx, '保存失败：' + str(exc), 1).show()
 
         save_btn = action(panel, '保存并生效', lambda _: run_apply(False), True)
         reset_btn = action(panel, '一键恢复全部默认', lambda _: run_apply(True), False)
@@ -662,7 +672,8 @@ def install():
 
         def pick(bid):
             try:
-                chosen = lbg.set_selected(bid)
+                with account_write():
+                    chosen = lbg.set_selected(bid)
                 btn.setText(bg_label())
                 Toast.makeText(ctx, '已切换登录背景：%s（完全退出重开游戏生效）' % chosen['name'], 0).show()
             except Exception as ex:
