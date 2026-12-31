@@ -648,11 +648,11 @@ def _admin_content_type(name):
     return "application/octet-stream"
 
 
-def _admin_parse_range(value, size):
+def _parse_single_range(value, size):
     """单段 Range → (start, end) 闭区间；不支持/非法回 None（回 200 全量）。"""
-    if not value:
+    if not value or size <= 0:
         return None
-    m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", value)
+    m = re.fullmatch(r"\s*bytes=([0-9]{0,20})-([0-9]{0,20})\s*", value, re.I)
     if not m:
         return None
     first, last = m.group(1), m.group(2)
@@ -1764,6 +1764,8 @@ _log_lock = threading.Lock()
 # CDN 缓存白名单：名字 -> 绝对路径。由目录枚举生成，请求里的路径字符串只用于
 # 查这张表，从不参与磁盘路径拼接（杜绝穿越）。
 _CDN_FILES = {}
+_CDN_STAMP = None
+_CDN_INDEX_LOCK = threading.Lock()
 
 # 热更资源包（/android3060/*.ab）白名单，同上：按 basename 查表。
 # 客户端请求名 = <62字符hash前缀><内容名>.ab（前缀来自其内置 ResConfig），
@@ -1773,15 +1775,14 @@ _CDN_FILES = {}
 ANDROID_DIR = os.path.join(CDN_DIR, "android3060")
 
 ANDROID_KEYS_FILE = os.path.join(BASE, "data", "android_keys.json")
-_ANDROID_FILES = {}
-_ANDROID_KEYS = []
+_ANDROID_SNAPSHOT = ({}, {}, {}, {}, {})
 _ANDROID_STAMP = None
 _CONTENT_KEYS = []
-# 目录索引整体发布锁。客户端首次下载会并发几十个请求，同时每个 .dat 生成又
-# 会改变目录 mtime；若一边 clear 原字典、一边 os.scandir，其他线程会看到
-# “空洞”，把明明存在的裸音频报成 missing。扫描完成后只做一次引用替换，读
-# 者永不看见半成品；生成后的补登记也在本锁内完成。
+_CONTENT_BY_TAIL = {}
+# 同一轮目录变动只扫描一次。无变化时把并发 miss 合并到一次强制复查。
 _ANDROID_INDEX_LOCK = threading.RLock()
+_ANDROID_MISSES = set()
+_ANDROID_MISS_UNTIL = 0.0
 
 # 音频 .dat 索引：resname -> (fileName, sizeOriginal, fileHash, dat_sha1,
 # dat_size)，由 tools/regen_audio_dat.py 写入 server/audio_index.py（随
@@ -1806,7 +1807,9 @@ def load_audio_index():
 
 # 每条音频 .dat 一把锁：客户端热更会开 20+ 连接，同一条 .dat 被并发请求时
 # 若都去生成会争用临时文件/替换目标（Windows 上 os.replace 抛 WinError 32/5）。
-# 锁只覆盖「校验/生成/原子替换/取最终路径」，不覆盖向 socket 写出。
+# 同名锁只覆盖校验、生成、发布和打开句柄。不同名的冷生成也要给 RPC 留余量。
+_AUDIO_GENERATORS = threading.BoundedSemaphore(2)
+_AUDIO_FILES = {}  # 仅记录已通过验证的清单行和句柄身份，每个索引名至多一项
 _AUDIO_DAT_LOCKS = {}
 _AUDIO_DAT_LOCKS_GUARD = threading.Lock()
 
@@ -1846,90 +1849,119 @@ def _norm_key(s):
 
 
 def load_content_keys():
-    global _CONTENT_KEYS
+    global _CONTENT_KEYS, _CONTENT_BY_TAIL, _ANDROID_STAMP
     try:
         with open(ANDROID_KEYS_FILE, encoding="utf-8") as f:
-            keys = json.load(f)
-        _CONTENT_KEYS = sorted(keys, key=len, reverse=True)
+            keys = sorted(json.load(f), key=len, reverse=True)
     except (OSError, ValueError):
-        _CONTENT_KEYS = []
+        keys = []
+    # 原规则忽略不足 6 字符的键。尾六位分桶，桶内仍按最长优先。
+    by_tail = {}
+    for key in keys:
+        if len(key) >= 6:
+            by_tail.setdefault(key[-6:], []).append(key)
+    with _ANDROID_INDEX_LOCK:
+        _CONTENT_KEYS = keys
+        _CONTENT_BY_TAIL = by_tail
+        _ANDROID_STAMP = None
 
 
-def refresh_android_index():
-    global _ANDROID_STAMP, _ANDROID_FILES, _ANDROID_KEYS
+def _directory_stamp(directory):
     try:
-        st = os.stat(ANDROID_DIR)
-        stamp = (st.st_mtime_ns, st.st_size)
+        st = os.stat(directory)
+        return st.st_mtime_ns, st.st_size
     except OSError:
-        stamp = None
-    if stamp == _ANDROID_STAMP:
+        return None
+
+
+def refresh_android_index(force=False):
+    global _ANDROID_STAMP, _ANDROID_SNAPSHOT, _ANDROID_MISS_UNTIL
+    if not force and _directory_stamp(ANDROID_DIR) == _ANDROID_STAMP:
         return
     with _ANDROID_INDEX_LOCK:
-        # 等锁期间可能已有别的线程完成同版本扫描；进来的线程不得重建。
-        try:
-            st = os.stat(ANDROID_DIR)
-            stamp = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            stamp = None
-        if stamp == _ANDROID_STAMP:
+        stamp = _directory_stamp(ANDROID_DIR)
+        if not force and stamp == _ANDROID_STAMP:
             return
         files = {}
-        keys = []
-        if os.path.isdir(ANDROID_DIR):
+        matches = {}
+        if stamp is not None:
             with os.scandir(ANDROID_DIR) as it:
                 for entry in it:
                     if not entry.is_file():
                         continue
                     name = entry.name
                     files[name] = entry.path
-                    # .dat 是服务端按需生成的派生包（大小通常与任何 .ab 都不同），
-                    # 只参与精确名查找，不进内容名兜底表：否则 .ab 请求的
-                    # endswith 兜底可能误命中 <resname>.dat。
-                    if name.endswith(".dat") or name.endswith(".part"):
+                    # 旧目录内的 DAT 只供音频校验，绝不能混入 AB 后缀候选。
+                    if name.endswith((".dat", ".part")):
                         continue
-                    key = _norm_key(name[:-3] if name.endswith(".ab") else name)
-                    keys.append((key, name))
-        # 原子发布完整快照；旧读者持有的旧 dict 仍保持完整可读。
-        _ANDROID_FILES = files
-        _ANDROID_KEYS = keys
+                    norm = _norm_key(name[:-3] if name.endswith(".ab") else name)
+                    for key in _CONTENT_BY_TAIL.get(norm[-6:], ()):
+                        if norm.endswith(key):
+                            matches.setdefault(key, []).append(entry.path)
+        # 候选直接存枚举得到的路径，不跨版本回查另一个字典。
+        # 单次发布文件、别名、后缀桶和本代缓存。旧读者只能写旧缓存。
+        _ANDROID_SNAPSHOT = files, _DEDUP_ALIAS, _CONTENT_BY_TAIL, matches, {}
+        _ANDROID_MISSES.clear()
+        _ANDROID_MISS_UNTIL = 0.0
         _ANDROID_STAMP = stamp
 
 
 def lookup_android(name):
-    """精确名 -> 去重别名 -> 内容名兜底（返回 (路径, 是否间接命中)）。"""
-    full = _ANDROID_FILES.get(name)
+    """精确名 -> 去重别名 -> 最长内容名（歧义时仍按当前文件大小判定）。"""
+    files, aliases, buckets, matches, cache = _ANDROID_SNAPSHOT
+    full = files.get(name)
     if full is not None:
         return full, False
-    keep = _DEDUP_ALIAS.get(name)
-    if keep is not None:
-        path = _ANDROID_FILES.get(keep)
-        if path is not None:          # 资源被重新拉回来后别名会指向不存在的
-            return path, True         # 文件，这种情况退回后面的兜底
+    keep = aliases.get(name)
+    if keep is not None and keep in files:
+        return files[keep], True
     req = _norm_key(name[:-3] if name.endswith(".ab") else name)
-    for key in _CONTENT_KEYS:                 # 长 -> 短，取最长匹配
-        if len(key) >= 6 and req.endswith(key):
-            hits = [fn for k, fn in _ANDROID_KEYS if k.endswith(key)]
-            if len(hits) == 1:
-                return _ANDROID_FILES[hits[0]], True
-            # 同名多份（清单命名 32hex 前缀 / 客户端命名 62 字符前缀）：
-            # 大小全等 => 同一 bundle，任取；否则宁可 404 也不喂错包。
-            if len(hits) > 1:
-                try:
-                    sizes = {os.path.getsize(_ANDROID_FILES[fn]) for fn in hits}
-                except OSError:
-                    sizes = None
-                if sizes is not None and len(sizes) == 1:
-                    return _ANDROID_FILES[hits[0]], True
-            return None, False
+    if req in cache:
+        return cache[req], True
+    for key in buckets.get(req[-6:], ()):
+        if not req.endswith(key):
+            continue
+        hits = matches.get(key, ())
+        if len(hits) == 1:
+            if len(cache) < 4096 and len(req) <= 255:
+                cache[req] = hits[0]
+            return hits[0], True
+        if hits:
+            try:
+                if len({os.path.getsize(path) for path in hits}) == 1:
+                    return hits[0], True
+            except OSError:
+                pass
+        return None, False  # 最长键无候选或有歧义时，不能退回更短键
     return None, False
 
 
-def refresh_cdn_index():
-    _CDN_FILES.clear()
-    with os.scandir(CDN_DIR) as it:
-        for entry in it:
-            if entry.is_file():
-                _CDN_FILES[entry.name] = entry.path
+def _retry_android_miss(name):
+    global _ANDROID_MISS_UNTIL
+    with _ANDROID_INDEX_LOCK:
+        if time.monotonic() >= _ANDROID_MISS_UNTIL:
+            refresh_android_index(force=True)
+            _ANDROID_MISS_UNTIL = time.monotonic() + 1.0
+        elif name in _ANDROID_MISSES:
+            return None, False
+        full, via_suffix = lookup_android(name)
+        if full is None and len(name) <= 255 and len(_ANDROID_MISSES) < 256:
+            _ANDROID_MISSES.add(name)
+        return full, via_suffix
+
+
+def refresh_cdn_index(force=True):
+    global _CDN_FILES, _CDN_STAMP
+    if not force and _directory_stamp(CDN_DIR) == _CDN_STAMP:
+        return
+    with _CDN_INDEX_LOCK:
+        stamp = _directory_stamp(CDN_DIR)
+        if not force and stamp == _CDN_STAMP:
+            return
+        with os.scandir(CDN_DIR) as it:
+            files = {entry.name: entry.path for entry in it if entry.is_file()}
+        _CDN_FILES = files
+        _CDN_STAMP = stamp
 
 
 # ---------------------------------------------------------------- 重复资源去重
@@ -2167,16 +2199,16 @@ _COMIC_FILES = {}
 
 
 def refresh_comic_index():
-    _COMIC_FILES.clear()
-    if not os.path.isdir(COMIC_DIR):
-        return
+    global _COMIC_FILES
+    files_by_path = {}
     for root, _dirs, files in os.walk(COMIC_DIR):
         for name in files:
             if not name.lower().endswith((".jpg", ".jpeg", ".png")):
                 continue
             full = os.path.join(root, name)
             rel = os.path.relpath(full, COMIC_DIR).replace(os.sep, "/")
-            _COMIC_FILES[rel] = full
+            files_by_path[rel] = full
+    _COMIC_FILES = files_by_path
 
 
 def logline(s):
@@ -2186,39 +2218,161 @@ def logline(s):
             f.write(s + "\n")
 
 
-def log_crash(plain):
-    """crashLog 的完整上下文落盘（requests.log 里只留 160 字节摘要）。"""
-    if not plain:
+_STATIC_LOCK = threading.Lock()
+_STATIC_COUNT = 0
+_STATIC_BYTES = 0
+
+
+def _static_error(handler, code, detail, body="missing\n"):
+    # 和原访问日志保持相同顺序，在一次写入中保留请求行和错误结果。
+    request = getattr(handler, "_pending_get", None)
+    handler._pending_get = None
+    prefix = request + "\n" if request else ""
+    logline("%s   -> %d %s" % (prefix, code, detail))
+    handler._stream_started = True
+    return handler._send(code, body, "text/plain")
+
+
+def _static_success(label, size, started):
+    """只合并成功的静态 GET。累计值单独加锁，绝不持锁记磁盘日志。"""
+    global _STATIC_COUNT, _STATIC_BYTES
+    if started is None:
+        logline("   -> 200 %s (%dB)" % (label, size))
         return
+    elapsed = (time.monotonic() - started) * 1000
+    with _STATIC_LOCK:
+        _STATIC_COUNT += 1
+        _STATIC_BYTES += size
+        count, total = _STATIC_COUNT, _STATIC_BYTES
+    if count % 128 == 0:
+        logline("   -> 200 static GET count=%d bytes=%d" % (count, total))
+    if elapsed >= 1000:
+        logline("   -> 200 static slow %s sent=%d ms=%.1f" % (label, size, elapsed))
+
+
+def _session_payload(source, proof):
+    if not source:
+        return b""
     try:
-        ctx = json.loads(plain.decode("utf-8", "replace")).get("context", "")
-    except ValueError:
-        ctx = plain.decode("utf-8", "replace")
-    with _log_lock:
-        with open(CRASH_LOG, "a", encoding="utf-8") as f:
-            f.write("[%s]\n%s\n%s\n" % (
-                time.strftime("%Y-%m-%d %H:%M:%S"), ctx, "-" * 60))
+        return gfcrypto.decode(source, proof)
+    except (ValueError, EOFError, zlib.error):
+        return b""
+
+
+def log_crash(plain):
+    """不把客户端上下文（可能含完整 URL、账号及票据）写入日志。"""
+    if plain:
+        with _log_lock, open(CRASH_LOG, "a", encoding="utf-8") as out:
+            out.write("[%s] crashLog %dB\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), len(plain)))
+
+
+KEEPALIVE_TIMEOUT = 15
+KEEPALIVE_MAX = 200
+
+
+def _should_keep_alive(version, connection_header, served=0,
+                       max_served=KEEPALIVE_MAX,
+                       body_consumed=True, must_close=False):
+    """HTTP 连接复用判定（纯函数，便于回归门单测）。
+
+    * 请求头带 Connection: close / 请求体没读完 / 标记必须关 → 关；
+    * HTTP/1.0 且没有 Connection: keep-alive → 关；
+    * HTTP/1.1 默认复用；其它版本保守关；
+    * served（含当前响应的本连接已服务计数）达到 max_served → 关
+      （第 200 个响应发完即关，符合 Keep-Alive: max=200 语义）。
+    """
+    if must_close or not body_consumed:
+        return False
+    tokens = {t.strip().lower()
+              for t in (connection_header or "").split(",") if t.strip()}
+    if "close" in tokens:
+        return False
+    ver = (version or "").upper()
+    if ver == "HTTP/1.0":
+        if "keep-alive" not in tokens:
+            return False
+    elif ver != "HTTP/1.1":
+        return False
+    if served >= max_served:
+        return False
+    return True
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "gfserver/0.1"
+    # 空闲连接读超时（StreamRequestHandler.setup 会把 timeout 应用到 socket；
+    # handle_one_request 捕获 TimeoutError 后置 close_connection=True）。
+    timeout = KEEPALIVE_TIMEOUT
+
+    def setup(self):
+        self._served = 0
+        self._must_close = False
+        self._body_consumed = True
+        super().setup()
 
     # ---------- 基础设施 ----------
+    def _keep_alive_now(self):
+        """每次发响应前调用一次：计数 + 决定本响应是否复用连接。"""
+        self._served = getattr(self, "_served", 0) + 1
+        ka = _should_keep_alive(
+            getattr(self, "request_version", "HTTP/1.1"),
+            ", ".join(self.headers.get_all("Connection", [])),
+            served=self._served,
+            body_consumed=getattr(self, "_body_consumed", True),
+            must_close=getattr(self, "_must_close", False),
+        )
+        self.close_connection = not ka
+        return ka
+
+    def _send_connection_headers(self, keep_alive):
+        if keep_alive:
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", "timeout=%d, max=%d"
+                             % (KEEPALIVE_TIMEOUT, KEEPALIVE_MAX))
+        else:
+            # BaseHTTPRequestHandler.send_header("Connection", "close") 会把
+            # self.close_connection 置 True，与 _keep_alive_now 的判定一致。
+            self.send_header("Connection", "close")
+
     def _read_body(self):
+        if self.headers.get("Transfer-Encoding"):
+            # 未实现 chunked 解码：请求体没读完，不能复用连接。
+            self._must_close = True
+            self._body_consumed = False
+            return b""
+        raw_len = self.headers.get("Content-Length")
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = int(raw_len or 0)
         except ValueError:
-            n = 0
-        return self.rfile.read(n) if n > 0 else b""
+            self._must_close = True
+            self._body_consumed = False
+            return b""
+        if n < 0:
+            self._must_close = True
+            self._body_consumed = False
+            return b""
+        if n <= 0:
+            self._body_consumed = True
+            return b""
+        body = self.rfile.read(n)
+        if len(body) < n:
+            self._must_close = True
+            self._body_consumed = False
+        else:
+            self._body_consumed = True
+        if not self._body_consumed:
+            raise ConnectionResetError("incomplete body")
+        return body
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
+        ka = self._keep_alive_now()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        self._send_connection_headers(ka)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -2228,6 +2382,7 @@ class Handler(BaseHTTPRequestHandler):
         """分块（64KB）流式输出文件，避免把大文件整份读进内存。"""
         with open(full, "rb") as f:
             size = os.fstat(f.fileno()).st_size
+            rng = _parse_single_range(rng[0], size) if len(rng) == 1 else None
             if rng is None:
                 code, start, length = 200, 0, size
                 headers = {"Accept-Ranges": "bytes"}
@@ -2242,7 +2397,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(length))
-            self.send_header("Connection", "close")
+            self._stream_started = True
+            self._send_connection_headers(self._keep_alive_now())
             self.send_header("Cache-Control", "no-store")
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -2254,17 +2410,31 @@ class Handler(BaseHTTPRequestHandler):
             while remaining > 0:
                 chunk = f.read(min(65536, remaining))
                 if not chunk:
+                    self.close_connection = True
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
     def _route(self, method):
+        self._pending_get = None
+        self._stream_started = False
+        lengths = self.headers.get_all("Content-Length", [])
+        self._body_consumed = not lengths or lengths == ["0"]
+        if (self.headers.get_all("Transfer-Encoding") or len(lengths) > 1
+                or (lengths and not re.fullmatch(r"[0-9]{1,18}", lengths[0]))):
+            self._must_close = True
+            return self._send(400, b"invalid framing")
         try:
             self._do_route(method)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.close_connection = True
         except Exception:
+            if self._pending_get:
+                logline(self._pending_get)
             logline("!! handler error\n" + traceback.format_exc())
+            if self._stream_started:
+                self.close_connection = True
+                return
             try:
                 self._send(500, json.dumps({"Err_No": "-1", "Err_Msg": "gfserver internal"}))
             except Exception:
@@ -2286,12 +2456,15 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         body = self._read_body() if method == "POST" else b""
         form = urllib.parse.parse_qs(body.decode("utf-8", "replace")) if body else {}
-        logline("%s %s http://%s%s  body=%dB [local=%s tls=%s]" % (
-            method, host, host, self.path, len(body),
-            self.connection.getsockname()[1], isinstance(self.connection, ssl.SSLSocket)))
-        if body:
-            logline("   body: %s" % urllib.parse.unquote_plus(
-                body[:8192].decode("utf-8", "replace")))
+        request_line = "%s %s http://%s%s  body=%dB [local=%s tls=%s]" % (
+            method, host, host, path, len(body),
+            self.connection.getsockname()[1], isinstance(self.connection, ssl.SSLSocket))
+        if method == "GET":
+            # 静态路由在业务分派之前。暂缓一行，错误仍按原请求记录。
+            self._pending_get = request_line
+            self._static_start = time.monotonic()
+        else:
+            logline(request_line)
 
         # newserverList 的查询参数实际走 POST body（实测），query 形式也保留兼容
         a_vals = (qs.get("a") or []) + (form.get("a") or [])
@@ -2332,12 +2505,16 @@ class Handler(BaseHTTPRequestHandler):
             # 官方 CDN 仍在发真件，本地缓存 + 按需回源，见 serve_comic。
             return self.serve_comic(path)
         if path.startswith("/android3060/"):
+            # Some requests populate the shared on-disk resource cache.
+            if urllib.parse.unquote(path).endswith(".dat"):
+                try:
+                    with _account_write():
+                        return self.serve_android_file(path)
+                except AccountDrainBusy as exc:
+                    return self._send(503, str(exc), "text/plain; charset=utf-8")
             return self.serve_android_file(path)
         if path.startswith("/data/stc_") and path.endswith(".zip"):
-            # STC 静态表包：客户端按 stc_<data_version><md5(data_version)>.zip 取名
-            # （M5 实证）。data_version 见 data_version()；任何版本都回同一份
-            # 当前包（tools/build_stc_5209.py 重建 5209 后写 stc_version.json）。
-            return self.serve_cdn_file("/stc_package.zip")
+            return self.serve_cdn_file(path)
         # 改包后的新 OSS 主机名与旧 aliyuncs 域名同样走 OSS 配置表路由
         # （2026-11-06：只认旧名时 oss-gfcn-beijing.molt213.top 的配置表请求落 404，
         #  客户端弹「数据配置获取失败 190110__102」）。
@@ -2349,10 +2526,17 @@ class Handler(BaseHTTPRequestHandler):
                       "127.0.0.1"))
                 and (path.startswith("/android/") or path.endswith(".txt"))):
             return self.serve_oss(path)
+        if method == "GET":
+            logline(request_line)
+            self._pending_get = None
         if "newserverList" in a_vals and "game" in c_vals:
             return self.serve_serverlist()
         if path.startswith("/passport/"):
-            return self.serve_passport(path, qs, body)
+            try:
+                with _account_write():
+                    return self.serve_passport(path, qs, body)
+            except AccountDrainBusy as exc:
+                return self._send(423, json.dumps({"Err_No": "-1", "Err_Msg": str(exc)}))
         if path.startswith("/index.php"):
             return self.serve_gateway(path, qs, body)
         logline("   -> 404 (unrouted)")
@@ -2693,20 +2877,21 @@ class Handler(BaseHTTPRequestHandler):
                 full, norm = _admin_sandbox_path(_admin_q(qs, "path"))
                 if not os.path.isfile(full):
                     raise AdminError("文件不存在: %s" % norm)
-                size = os.path.getsize(full)
-                rng = _admin_parse_range(self.headers.get("Range"), size)
+                rng = self.headers.get_all("Range", [])
             except AdminError as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
             except OSError as e:
                 return self._admin_json(400, {"ok": False, "error": str(e)})
-            logline("   -> 200 admin resource %s (%dB%s)"
-                    % (norm, size, "" if rng is None else ", range"))
+            logline("   -> admin resource %s%s" % (norm, " range" if rng else ""))
             try:
                 return self._admin_send_file(full, _admin_content_type(norm),
                                              rng)
             except (BrokenPipeError, ConnectionResetError):
                 raise
             except OSError as e:
+                if self._stream_started:
+                    self.close_connection = True
+                    return
                 logline("!! admin resource read error: %s" % e)
                 return self._admin_json(500, {"ok": False, "error": "读取失败"})
         if path == "/admin/api/resource/upload":
@@ -2980,21 +3165,41 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_cdn_file(self, path):
         """只服务白名单里的缓存文件；请求路径只做表查找，不拼磁盘路径。"""
-        refresh_cdn_index()
         name = os.path.basename(path)
+        if path.startswith("/data/stc_") or name in ("stc_package.zip", "stc_version.json"):
+            # 在活动锁内选定同一版的文件句柄或旧包字节，实际发送不占锁。
+            current = previous = None
+            with event_control.locked_events():
+                if name == "stc_version.json":
+                    current = STC_VERSION_FILE
+                elif name == "stc_package.zip":
+                    current = event_control.STC_ZIP
+                else:
+                    version = _current_stc_version()
+                    if version and name == _stc_name(version):
+                        current = event_control.STC_ZIP
+                    else:
+                        previous = _previous_stc(name)
+                stream = open(current, "rb") if current and os.path.isfile(current) else None
+            if stream is not None:
+                ctype = "application/zip" if name.endswith(".zip") else "text/plain; charset=utf-8"
+                return self._serve_local_file(stream, "cdn " + name[-70:], ctype)
+            if previous is not None:
+                return self._send(200, previous, "application/zip")
+            return _static_error(self, 404, "stc version unavailable")
+        refresh_cdn_index(force=False)
         full = _CDN_FILES.get(name)
+        if full is None:
+            refresh_cdn_index()  # 目录时间戳粒度较粗时也要感知新资源
+            full = _CDN_FILES.get(name)
         if full is None and path.startswith("/cartoon/"):
             # 加载屏四格漫画（/cartoon/<n>.jpg，1..19 缺 3）：真件已从官方
             # CDN 取回放 data/cdn/，这里只是缺号（如 3.jpg）的兜底占位。
             full = _CDN_FILES.get("background20220825.png")
             if full is not None:
-                logline("   -> 200 cdn %s -> cartoon fallback (%dB)"
-                        % (name, os.path.getsize(full)))
+                name += " -> cartoon fallback"
         if full is None:
-            logline("   -> 404 cdn miss %s (not in whitelist)" % path)
-            return self._send(404, "missing\n", "text/plain")
-        with open(full, "rb") as f:
-            data = f.read()
+            return _static_error(self, 404, "cdn miss %s (not in whitelist)" % path)
         if full.endswith(".png"):
             ctype = "image/png"
         elif full.endswith((".jpg", ".jpeg")):
@@ -3003,8 +3208,7 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "application/zip"
         else:
             ctype = "text/plain; charset=utf-8"
-        logline("   -> 200 cdn %s (%dB)" % (name, len(data)))
-        self._send(200, data, ctype)
+        self._serve_local_file(open(full, "rb"), "cdn " + name[-70:], ctype)
 
     def serve_comic(self, path):
         """咖啡厅漫画柜：/comic/<chapter>/<page>.jpg。
@@ -3018,13 +3222,9 @@ class Handler(BaseHTTPRequestHandler):
         rel = rel.lstrip("/")
         full = _COMIC_FILES.get(rel)
         if full is None or ".." in rel:
-            logline("   -> 404 comic miss %s (not in whitelist)" % path)
-            return self._send(404, "missing\n", "text/plain")
-        with open(full, "rb") as f:
-            data = f.read()
+            return _static_error(self, 404, "comic miss %s (not in whitelist)" % path)
         ctype = "image/png" if full.lower().endswith(".png") else "image/jpeg"
-        logline("   -> 200 comic %s (%dB)" % (rel, len(data)))
-        self._send(200, data, ctype)
+        self._serve_local_file(open(full, "rb"), "comic " + rel[-70:], ctype)
 
     def serve_notice(self, path):
         """系统公告页（UniWebView 打开）：server/content/notice/<name>。
@@ -3036,10 +3236,8 @@ class Handler(BaseHTTPRequestHandler):
         full = os.path.abspath(os.path.join(root, name))
         if os.path.dirname(full) != os.path.abspath(root) or not os.path.isfile(full):
             full = os.path.join(root, "index.html")
-        with open(full, "rb") as f:
-            data = f.read()
-        logline("   -> 200 notice %s (%dB)" % (os.path.basename(full), len(data)))
-        self._send(200, data, "text/html; charset=utf-8")
+        self._serve_local_file(open(full, "rb"), "notice " + os.path.basename(full),
+                               "text/html; charset=utf-8")
 
     def serve_android_file(self, path):
         """热更资源包 /android3060/<hash><name>.ab（M4：PC 资源重打包后放这里）。
@@ -3066,129 +3264,137 @@ class Handler(BaseHTTPRequestHandler):
                 return resp
         full, via_suffix = lookup_android(name)
         if full is None:
-            # 索引静默过期（目录 mtime 粒度问题）→ 强制重扫一次再查
-            global _ANDROID_STAMP
-            _ANDROID_STAMP = None
-            refresh_android_index()
-            full, via_suffix = lookup_android(name)
+            full, via_suffix = _retry_android_miss(name)
         if full is None:
-            logline("   -> 404 android3060 miss %s" % name[-70:])
-            return self._send(404, "missing\n", "text/plain")
-        with open(full, "rb") as f:
-            data = f.read()
-        logline("   -> 200 android3060 %s%s (%dB)"
-                % (name[-70:], " [suffix]" if via_suffix else "", len(data)))
-        self._send(200, data, "application/octet-stream")
+            return _static_error(self, 404, "android3060 miss %s" % name[-70:])
+        label = "android3060 %s%s" % (name[-70:], " [suffix]" if via_suffix else "")
+        try:
+            stream = open(full, "rb")
+        except FileNotFoundError:
+            return _static_error(self, 404, "android3060 vanished " + name[-70:])
+        self._serve_local_file(stream, label)
 
     def _serve_audio_dat(self, name):
-        """音频 .dat 按需生成/校验。返回 (是否已处理, 响应)。
-
-        name 是 basename（已 unquote，必然以 .dat 结尾）。命中索引的音频行：
-          1. 目录里已有 <name> 且 size/sha1 与索引一致 → 直接 200；
-          2. 否则用裸文件 <resname>（去重后的别名会先解析到真实保留者）按
-             确定性配方生成、原子替换、再 200；
-          3. 裸文件缺失/不符 → 404 + 日志。
-        索引缺失或本行不在索引里 → 404：.dat 只可能是音频派生包，绝不把
-        目录里残留的旧配方 .dat 当作 200 下发（那会让客户端摘要不符、反复
-        重下）。并发请求同一 .dat 时用每名一把锁串行「校验/生成/替换」。
-        """
+        """索引裁决所有 DAT。锁只保护准备阶段，包括最终打开，绝不在锁内回包。"""
         index = load_audio_index()
-        resname = name[:-4]                  # 去掉 ".dat"
+        resname = name[:-4]
         meta = index.get(resname)
+        label = "audio dat " + name[-70:]
         if meta is None:
-            logline("   -> 404 audio dat %s (%s)"
-                    % (name[-70:],
-                       "audio index unavailable" if not index
-                       else "not an indexed audio row"))
-            return True, self._send(404, "missing\n", "text/plain")
+            reason = "not an indexed audio row" if index else "audio index unavailable"
+            return True, _static_error(self, 404, "%s (%s)" % (label, reason))
         file_name, size_orig, file_hash, dat_sha1, dat_size = meta
-        with _audio_dat_lock(name):
-            existing = _ANDROID_FILES.get(name)
-            if existing is not None:
+
+        def prepare():
+            # 仅使用索引中已命中且复核为单一文件名的键。离线工具直接调用时
+            # 沿用其指定的输出目录；HTTP 服务把派生文件放到原始 CDN 树之外。
+            audio_dat.ensure_plain_name(name)
+            server = getattr(self, "server", None)
+            cache = getattr(server, "audio_cache_dir", ANDROID_DIR)
+            target = os.path.join(cache, name)
+            files, aliases = _ANDROID_SNAPSHOT[:2]
+            legacy = files.get(name)
+            candidates = (target, legacy) if legacy and legacy != target else (target,)
+            for path in candidates:
                 try:
-                    ok = (os.path.getsize(existing) == dat_size
-                          and audio_dat.sha1_dashed_file(existing) == dat_sha1)
-                except OSError:
-                    ok = False
-                if ok:
-                    logline("   -> 200 audio dat %s (%dB, cached)"
-                            % (name[-70:], dat_size))
-                    return self._serve_local_file(existing, dat_size, "audio dat"
-                                                   " %s (cached)" % name[-70:])
-                logline("   -> audio dat %s stale (size/sha1 != index), "
-                        "regenerate" % name[-70:])
-            # 裸文件：去重可能删掉裸 resname、只留下同内容的保留者（别名表里
-            # 指向它）。先按精确名取，取不到再解析别名，避免去重后永久 404。
-            bare = _ANDROID_FILES.get(resname)
+                    f, identity = audio_dat.open_verified(path, meta, _AUDIO_FILES.get(name))
+                except FileNotFoundError:
+                    continue
+                except (OSError, audio_dat.DatMismatch):
+                    # stale：不动旧目录，检查其它候选或由裸文件重新生成。
+                    _AUDIO_FILES.pop(name, None)
+                    continue
+                _AUDIO_FILES[name] = identity
+                return f, "cached"
+
+            bare = files.get(resname)
             if bare is None:
-                keep = _DEDUP_ALIAS.get(resname)
-                if keep is not None:
-                    bare = _ANDROID_FILES.get(keep)
-                    if bare is not None:
-                        logline("   -> audio dat %s bare via dedup alias %s"
-                                % (name[-70:], keep[-50:]))
+                bare = files.get(aliases.get(resname))
             if bare is None:
-                logline("   -> 404 audio dat %s (bare %s missing)"
-                        % (name[-70:], resname[-50:]))
-                return True, self._send(404, "missing\n", "text/plain")
-            try:
-                bare_size = os.path.getsize(bare)
-                if (bare_size != size_orig
+                return None, "bare missing"
+            with _AUDIO_GENERATORS:
+                if (os.path.getsize(bare) != size_orig
                         or audio_dat.sha1_dashed_file(bare) != file_hash):
-                    logline("   -> 404 audio dat %s (bare size/sha1 != manifest:"
-                            " %d/%s)" % (name[-70:], bare_size, file_hash[:11]))
-                    return True, self._send(404, "missing\n", "text/plain")
-                try:
-                    gen_size, gen_sha = audio_dat.generate(
-                        ANDROID_DIR, os.path.basename(bare), file_name,
-                        size_orig, ANDROID_DIR, name)
-                except OSError as exc:       # 并发下的 replace 竞争等，退避重试
-                    logline("   -> audio dat %s generate OSError (%s), retry"
-                            % (name[-70:], exc))
-                    time.sleep(0.05)
-                    gen_size, gen_sha = audio_dat.generate(
-                        ANDROID_DIR, os.path.basename(bare), file_name,
-                        size_orig, ANDROID_DIR, name)
-                if (gen_size != dat_size) or (gen_sha != dat_sha1):
-                    logline("   -> 500 audio dat %s (generated size/sha1 != "
-                            "index: %d/%s != %d/%s)"
-                            % (name[-70:], gen_size, gen_sha[:11], dat_size,
-                               dat_sha1[:11]))
-                    return True, self._send(500, "audio dat mismatch\n",
-                                            "text/plain")
-            except Exception as exc:         # noqa: BLE001 - 生成失败不得喂错字节
-                logline("   -> 500 audio dat %s (generate failed: %s)"
-                        % (name[-70:], exc))
-                return True, self._send(500, "audio dat failed\n",
-                                        "text/plain")
-            target = os.path.join(ANDROID_DIR, name)
-            with _ANDROID_INDEX_LOCK:
-                _ANDROID_FILES[name] = target
-        logline("   -> 200 audio dat %s (generated %dB from bare %s)"
-                % (name[-70:], dat_size, resname[-40:]))
-        return self._serve_local_file(target, dat_size, "audio dat %s"
-                                      % name[-70:])
+                    return None, "bare size/sha1 != manifest"
+                os.makedirs(cache, exist_ok=True)
+                for attempt in range(2):
+                    try:
+                        audio_dat.generate(ANDROID_DIR, os.path.basename(bare), file_name,
+                                           size_orig, cache, name, expected=(dat_size, dat_sha1))
+                        break
+                    except OSError:
+                        if attempt:
+                            raise
+                        time.sleep(0.05)
+                # 即使路径在发布后被替换，也只发送同一已校验句柄。
+                f, identity = audio_dat.open_verified(target, meta, None)
+                _AUDIO_FILES[name] = identity
+                return f, "generated"
 
-    def _serve_local_file(self, full, size, label):
-        """流式下发本地文件（不整份读入内存），返回 (True, None)。
-
-        音频 .dat 最大约 45 MB，客户端热更 20+ 并发；整块 f.read() 再写会让
-        设备进程瞬时占用数百 MB。这里按 256 KB 分块直写 socket。
-        """
-        with open(full, "rb") as f:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            remaining = size
-            while remaining > 0:
-                chunk = f.read(min(262144, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        try:
+            with _audio_dat_lock(name):
+                f, result = prepare()
+        except audio_dat.DatMismatch as exc:
+            return True, _static_error(self, 500, "%s (%s)" % (label, exc),
+                                       "audio dat mismatch\n")
+        except Exception as exc:
+            return True, _static_error(self, 500, "%s (generate failed: %s)" % (label, exc),
+                                       "audio dat failed\n")
+        if f is None:
+            return True, _static_error(self, 404, "%s (%s)" % (label, result))
+        self._serve_local_file(f, "%s (%s)" % (label, result), expected_size=dat_size)
         return True, None
+
+    def _serve_local_file(self, f, label, ctype="application/octet-stream", expected_size=None):
+        """接管已打开的句柄，用它取长度并发送。发头后失败只能关闭此连接。"""
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            if expected_size is not None and size != expected_size:
+                return _static_error(self, 500, label + " (size changed)", "audio dat mismatch\n")
+            headers = getattr(self, "headers", None)
+            ranges = headers.get_all("Range", []) if hasattr(headers, "get_all") else []
+            value = ranges[0].strip().lower() if len(ranges) == 1 else ""
+            # 客户端清空热更临时文件后仍会请求 0-，此时必须按完整文件处理。
+            if value == "bytes=0-" and "/android3060/" in getattr(self, "path", ""):
+                value = ""
+            rng = _parse_single_range(value, size)
+            start, end = rng or (0, size - 1)
+            length = end - start + 1
+            if start:
+                f.seek(start)
+            sent = 0
+            self._stream_started = True
+            try:
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                if rng:
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+                self._send_connection_headers(self._keep_alive_now())
+                self.end_headers()
+                # 默认无缓冲，直接按 send 的返回值累计，断管也保留最后一次短写。
+                if getattr(self, "wbufsize", None) == 0 and hasattr(self, "connection"):
+                    write = self.connection.send
+                else:
+                    write = self.wfile.write
+                while sent < length:
+                    chunk = f.read(min(256 * 1024, length - sent))
+                    if not chunk:
+                        raise EOFError("short read")
+                    pending = memoryview(chunk)
+                    while pending:
+                        n = write(pending)
+                        if not n:
+                            raise BrokenPipeError("short write")
+                        sent += n
+                        pending = pending[n:]
+            except (OSError, EOFError) as exc:
+                self.close_connection = True
+                logline("   static abort %s sent=%d/%d reason=%s"
+                        % (label, sent, length, type(exc).__name__))
+                return
+        _static_success(label, sent, getattr(self, "_static_start", None))
 
     def serve_oss(self, path):
         """OSS 配置表域名。配置表 URL 是哈希文件名（随 ab_version 变化，无法
@@ -3199,20 +3405,13 @@ class Handler(BaseHTTPRequestHandler):
         if name == "HomePage.txt":
             fp = _CDN_FILES.get("HomePage.txt")
             if fp:
-                with open(fp, "rb") as f:
-                    data = f.read()
-                logline("   -> 200 oss HomePage.txt (%dB)" % len(data))
-                return self._send(200, data, "text/plain; charset=utf-8")
+                return self._serve_local_file(open(fp, "rb"), "oss HomePage.txt",
+                                              "text/plain; charset=utf-8")
         if path.endswith(".txt"):
             fp = _CDN_FILES.get(MANIFEST_NAME)
             if fp:
-                with open(fp, "rb") as f:
-                    data = f.read()
-                logline("   -> 200 oss config %s -> %s (%dB)"
-                        % (name[:24], MANIFEST_NAME, len(data)))
-                return self._send(200, data, "application/octet-stream")
-        logline("   -> 404 oss %s" % path)
-        self._send(404, "not found\n", "text/plain")
+                return self._serve_local_file(open(fp, "rb"), "oss config " + name[:24])
+        return _static_error(self, 404, "oss %s" % path, "not found\n")
 
     def serve_serverlist(self):
         """transit 的 newserverList —— **XML** 格式（反汇编实证：
@@ -3253,7 +3452,8 @@ class Handler(BaseHTTPRequestHandler):
             # 不要把它和清单版本对齐。
             ("ab_version", "190110"),
             ("is_check", "0"),
-            ("naive_switch", "0"),
+            # 506 ResCenter.get_NORMAL：1 仍取本机开关，2 直接选原版，无需改写 setting.txt。
+            ("naive_switch", "2"),
             # 系统公告（UniWebView）：客户端拿这个 URL 开 WebView，空串 = 白板
             # （用户报「系统公告显示有误」，2026-10-10 实机复现 + 反汇编定案）。
             # 指向本机服务器上我们自己写的公告页（/notice/ 路由）。
@@ -3801,6 +4001,11 @@ class GfServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     # SO_REUSEPORT 两边都必须关：它才真会让两个进程同时监听同一端口。
     allow_reuse_port = False
+    _handshakes = threading.BoundedSemaphore(32)
+
+    @property
+    def audio_cache_dir(self):
+        return os.path.join(BASE, "data", "audio_dat_cache")
 
     def get_request(self):
         try:
@@ -3808,6 +4013,26 @@ class GfServer(ThreadingHTTPServer):
         except OSError as e:
             logline("!! accept aborted: %r" % (e,))
             raise
+
+    def process_request_thread(self, request, client_address):
+        # 监听线程只 accept。尚未发送 ClientHello 的连接不能堵住后面的下载。
+        if isinstance(request, ssl.SSLSocket):
+            if not self._handshakes.acquire(blocking=False):
+                self.shutdown_request(request)
+                logline("!! TLS handshake limit reached")
+                return
+            try:
+                timeout = request.gettimeout()
+                request.settimeout(5.0)
+                request.do_handshake()
+                request.settimeout(timeout)
+            except OSError as exc:
+                self.shutdown_request(request)
+                logline("!! TLS handshake failed: %s" % type(exc).__name__)
+                return
+            finally:
+                self._handshakes.release()
+        super().process_request_thread(request, client_address)
 
     def handle_error(self, request, client_address):
         logline("!! server-side error %s\n%s" % (client_address, traceback.format_exc()))
