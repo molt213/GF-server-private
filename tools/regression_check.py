@@ -745,6 +745,127 @@ def t_battle_finish_has_battle_rank():
             "battleFinish 败场没有给 battle_rank=1（客户端会落默认图以外的分支）")
 
 
+def t_commander_exp_boundaries():
+    """506 指挥官累计阈值与旧档。缺字段、已入账和来源不明的旧字段分开处理。"""
+    from handlers_impl import common as c
+    for lv, start, threshold in ((1, 0, 100), (24, 27600, 30000),
+                                 (25, 30000, 32500), (26, 32500, 35200),
+                                 (99, 1281600, 1320800)):
+        for delta in (-1, 0, 1):
+            data = {"user_info": dict(lv=str(lv), experience=str(start))}
+            gain = threshold - start + delta
+            eq(c.add_commander_experience(data, gain), gain)
+            eq(data["user_info"], dict(lv=str(lv + (delta >= 0)),
+                                       experience=str(threshold + delta)))
+    for u in ({"lv": "20"}, {"lv": "20", "experience": "0"}):
+        eq(c.add_commander_experience({"user_info": u}, "100"), 100)
+        eq(u, {"lv": "20", "experience": "19100"})
+    for before, expected in (
+        ({"user_exp": "300"}, {"lv": "3", "experience": "300"}),
+        ({"lv": "1", "experience": "0", "user_exp": "99"}, {"lv": "1", "experience": "99"}),
+        ({"lv": "30"}, {"lv": "30", "experience": "44500"}),
+        ({"lv": "20", "experience": "0", "user_exp": "50"},
+         {"lv": "20", "experience": "19000", "user_exp": "50"}),
+    ):
+        data = {"user_info": before}
+        eq(c.migrate_buggy_commander_experience(data), True)
+        eq(c.migrate_buggy_commander_experience(data), False)
+        eq(data["user_info"], expected)
+    for u in ({"lv": "20", "experience": "100"}, {"lv": "101", "experience": "0"},
+              {"lv": "3", "experience": "300", "user_exp": "300"},
+              *({"user_exp": v} for v in (None, 0, 100, -1, True, "bad", "2147483648"))):
+        original = dict(u)
+        eq(c.migrate_buggy_commander_experience({"user_info": u}), False)
+        eq(u, original)
+    for lv, start in (("20", "100"), ("101", "1500000")):
+        u = dict(lv=lv, experience=start)
+        eq(c.add_commander_experience({"user_info": u}, 5), 5)
+        eq(u, dict(lv=lv, experience=str(int(start) + 5)))
+
+
+def t_commander_exp_commit():
+    """首页迁移和发奖使用同一笔提交。替换失败保留旧档，重跑和并发不丢增量。"""
+    import achievement_system as ach
+    from pathlib import Path
+    from handlers_impl import common as c
+    seed = dict(user_info=dict(id="83", lv="1", user_exp="295"))
+    with _isolated_player(seed) as state:
+        with patch.object(Path, "replace", side_effect=OSError("replace failed")):
+            try:
+                ach.on_home("83")
+            except OSError:
+                pass
+            else:
+                raise AssertionError("迁移写失败仍成功")
+        eq(state.load(), seed)
+        ach.on_home("83")
+        migrated = state.load()
+        eq(migrated["user_info"], dict(id="83", lv="2", experience="295"))
+        ach.on_home("83")
+        eq(state.load(), migrated)
+        with patch.object(state, "save", wraps=state.save) as save:
+            for bad in (True, False, -1, 1.5, "1.5", 2**31, 2147483647):
+                try:
+                    state.mutate(lambda d: c._grant_package(d, dict(gem=2, user_exp=bad)))
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("非法奖包经验 %r 仍成功" % (bad,))
+            eq(save.call_count, 0)
+            eq(state.load(), migrated)
+        def grant(amount):
+            state.mutate(lambda d: c._grant_package(d, dict(user_exp=amount)))
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(grant, ("5", 7)))
+        eq(state.load()["user_info"], dict(id="83", lv="3", experience="307"))
+
+
+def t_commander_exp_mail():
+    """一键领取允许跳过坏信，坏经验不能让同封其它资产先落账。"""
+    from handlers_impl import common
+    for raw in (False, True, -1, 1.5, "bad", "2147483648", "100"):
+        seed = dict(user_info=dict(id="83", lv="20", experience="0", gem="1"))
+        mails = [dict(id="1", type="10", if_received="0", user_exp=raw, gem="7"),
+                 dict(id="2", type="1", if_received="0", gem="3")]
+        with _isolated_player(seed, mails) as state:
+            for _ in range(2):
+                handlers.dispatch("Index/quickGetResourceInMails", "83", {})
+                common._cache.clear()
+                u = state.load()["user_info"]
+                eq((u["gem"], u["experience"], common.mails_content()[0]["if_received"]),
+                   ("11", "19100", "1") if raw == "100" else ("4", "0", "0"), raw)
+
+
+def t_commander_exp_automission():
+    """5039 普通 1-1 每批 5，跨 3 级与同量战斗一致，重复结算不叠加。"""
+    from handlers_impl import battle_settle as bs, common, quest
+    row = next(x for x in quest._career_quest_rows() if x["id"] == 21)
+    eq(row["unlock_lv"], "3")
+    seed = dict(user_info=dict(id="83", lv="2", experience="295"))
+    eq(quest._career_unlocked(seed, row, quest._career_progress_index(seed), set()), False)
+    act = dict(id="1", auto_mission_id="5", team_ids="1", number="1", end_time="1")
+    with _isolated_player(dict(seed, auto_mission_act_info=[act])) as state:
+        def finish():
+            return handlers.dispatch("Automission/finishAutomission", "83", {"auto_mission_id": 5})
+        first = finish()
+        eq((first["success_number"], first["add_user_exp"], first["free_exp"]), (1, 5, 2))
+        eq((type(first["add_user_exp"]), type(first["free_exp"])), (int, int))
+        saved = state.load()
+        eq(saved["auto_mission_act_info"], [])
+        eq(common._item_num(saved, 507), 2)
+        eq(first["user_info"], saved["user_info"])
+        eq((saved["user_info"]["lv"], saved["user_info"]["experience"]), ("3", "300"))
+        eq(quest._career_unlocked(saved, row, quest._career_progress_index(saved), set()), True)
+        eq(finish()["add_user_exp"], 0)
+        eq(state.load(), saved)
+    with _isolated_player(seed) as state, patch.dict(bs._BATTLE, seed=83, turn=1, clear=True):
+        def win():
+            return bs._credit_battle_exp(5, {"user_exp": 5}, [], None, 90, True, "team")
+        eq(win()["user"], 5)
+        eq(win()["user"], 0)
+        eq(state.load()["user_info"], dict(id="83", lv="3", experience="300"))
+
+
 def t_battle_finish_user_exp_ledger():
     """单场指挥官经验必须「逐场入账 + 下发」两层一致（第 8 轮账本裁定）。
 
@@ -3422,7 +3543,7 @@ def t_main_mail_claim_once():
         legacy = {"id": "3", "type": "1", "remark": "local_main_3", "if_received": 1}
         mails = [main, normal, legacy]
         d = {"user_info": {}}
-        def grant(data, mail):
+        def grant(data, mail, *, receipt=None):
             mail["if_received"] = "1"
             return True
         with (_isolated_player(d, mails),
@@ -3480,7 +3601,7 @@ def t_claimed_medal_mail_is_removed():
     normal = make_mail()
     normal.update({"id": "2", "type": "14"})
     mails = [medal, normal]
-    def grant(d, x):
+    def grant(d, x, *, receipt=None):
         x["if_received"] = "1"
         x["if_read"] = "1"
         return True
@@ -3531,10 +3652,303 @@ def t_guide_build_rewards():
         with patch.object(ach, "_sync") as sync:
             ach.after_request(route, "42", {}, response)
             sync.assert_not_called()
+    # 旧用例把模拟回包本身当开工。按相同八种口径走真实业务，再回放原包和伪造的旧包。
+    from handlers_impl import factory, index
     for route, response, expected in cases:
-        with patch.object(ach, "_sync") as sync:
-            ach.after_request(route, "42", {}, response)
-            eq(sync.call_args.args[2].get("develop_gun", 0), expected, route)
+        req = dict(mp=100, ammo=400, mre=400, part=200, build_slot=3)
+        data = _factory_player()
+        if route == "Gun/developGun" and not response["gun_id"]:
+            data = _factory_player(contracts=0)
+        elif route in ("Gun/quickDevelop", "Gun/finishDevelop"):
+            req = {"build_slot": 1}
+            data["_build_pending"]["1"] = "5"
+            data["develop_act_info"][0].update(gun_id="5", start_time=0)
+        elif route == "Gun/developMulti":
+            req["developNum"] = 2
+        elif route == "Gun/developMultiGun":
+            req.update(build_multi=1, build_quick=int(isinstance(response, list)))
+        elif route == "Gun/wishGunDevelop":
+            req = dict(_WISH_SEVEN, build_slots=[3])
+        with (_factory_case(data) as state, patch.object(index, "roll_gun", return_value=5),
+              patch.object(factory, "roll_gun", side_effect=[5, 9])):
+            reply = handlers.dispatch(route, "42", req)
+            eq(_achievement_count(state, "develop_gun"), expected, route + " 同次开工")
+            if route == "Gun/quickDevelop":
+                eq((reply, handlers._item_num(state.load(), 3)), ([], 7))
+            elif route == "Gun/finishDevelop":
+                eq(state.load()["gun_with_user_info"][-1]["gun_id"], "5")
+            elif route == "Gun/developMulti":
+                eq(reply["gun_ids"], [5, 9])
+            elif route == "Gun/developMultiGun":
+                eq((len(reply), reply[0]["gun_with_user_add"]["gun_id"]) if isinstance(reply, list)
+                   else (len(reply["gun_ids"]), str(reply["gun_ids"][0]["id"])), (1, "5"))
+            elif route == "Gun/wishGunDevelop":
+                eq([r["gun_id"] for r in reply["develop_result"]], [5])
+            else:
+                eq(reply["gun_id"], response["gun_id"])
+            for packet in (reply, reply, response):
+                ach.after_request(route, "42", req, packet)
+                eq(_achievement_count(state, "develop_gun"), expected, route + " 回包不再计次")
+
+
+def _achievement_count(state, name):
+    return int(state.load().get("achievement_progress", {}).get(name, 0))
+
+
+def t_achievement_factory_reject():
+    """拒绝占槽重发、伪快造及会覆盖旧库存的交付，保留数字串和空列表。"""
+    from handlers_impl import common, index
+
+    with _factory_case(_factory_player()) as state, patch.object(index, "roll_gun", return_value=5):
+        req = dict(mp="30", ammo="30", mre="30", part="30", build_slot="3")
+        _factory_request(state, "developGun", req)
+        with _no_factory_writes(state):
+            _factory_request(state, "developGun", req, "制造栏位不可用。")
+            _factory_request(state, "developGun", dict(req, build_slot=True), "制造参数无效。")
+            _factory_request(state, "developMulti", dict(req, developNum=1), "无法制造，请检查栏位、资源与契约。")
+        eq((_achievement_count(state, "develop_gun"), common._item_num(state.load(), 1)), (1, 8))
+
+    for count_key, costs in (("build_multi", {"mp": "30"}), ("developNum", [{"mp": 30}])):
+        with _factory_case(_factory_player()) as state, patch.object(index, "roll_gun", return_value=5):
+            req = dict(mp="99", ammo=30, mre=30, part=30, costs=costs, build_quick="0")
+            req[count_key] = "2"
+            _factory_request(state, "developMultiGun", req)
+            eq((_achievement_count(state, "develop_gun"), state.load()["user_info"]["mp"]), (2, "14698"))
+
+    for old in ([], [{"id": "60000089", "equip_id": "77"}]):
+        data = dict(_player(), _equip_build_pending={"1": "77"}, equip_with_user_info=old)
+        with _isolated_player(data) as state:
+            with _no_factory_writes(state):
+                for bad in (True, -1, 2, 0.5, "x"):
+                    _gateway_request(state, "Equip/finishAllDevelop", {"if_quick": bad}, "制造参数无效。")
+                if old:
+                    _gateway_request(state, "Equip/finishAllDevelop", {}, "装备库存格式异常，请检查存档。")
+            eq(state.load(), data)
+            if not old:
+                _gateway_request(state, "Equip/finishDevelop", {"build_slot": "1", "if_quick": "0"})
+                eq(_achievement_count(state, "develop_equip"), 1)
+    with _isolated_player(dict(_player(), _equip_build_pending={"6": "77", "7": "77"})) as state:
+        _gateway_request(state, "Equip/finishAllDevelop", {"is_cost_item3": "0"})
+        eq((_achievement_count(state, "develop_equip"), state.load()["_equip_build_pending"]), (1, {"7": "77"}))
+    with _isolated_player(dict(_player(), _equip_build_pending={"1": True})) as state:
+        with _no_factory_writes(state):
+            _gateway_request(state, "Equip/finishAllDevelop", {}, "当前没有可领取的装备。")
+
+
+def t_achievement_equipment_commit():
+    """同款的不同实例分别计件。旧档、未完成、快造和并发重发不能按响应行数累计。"""
+    import achievement_system as ach
+    from handlers_impl import common, train
+
+    def equipment(*times):
+        data = _player()
+        data["develop_equip_act_info"] = [
+            dict(build_slot=i, equip_id="77", start_time=t) for i, t in enumerate(times, 1)]
+        return data
+
+    for route in ("Equip/finishDevelop", "Equip/FinishDevelopEquip"):
+        with _isolated_player(equipment(0)) as state:
+            reply = _gateway_request(state, route, {"build_slot": 1})
+            eq(reply["equip_with_user"]["id"], "60000001")
+            eq(_achievement_count(state, "develop_equip"), 1)
+            _gateway_request(state, route, {"build_slot": 1}, "当前栏位没有可领取的装备。")
+            eq(_achievement_count(state, "develop_equip"), 1)
+
+    with (_isolated_player(equipment(0, 0, 1798134753)) as state,
+          patch.object(state, "now", return_value=1798134753), ThreadPoolExecutor(2) as pool):
+        routes = ["Equip/finishAllDevelop", "Equip/FinishAllDevelopEquip"]
+        replies = list(pool.map(lambda name: handlers.dispatch(name, "42", {}), routes))
+        rows = [reply["equip_with_user_add_list"] for reply in replies]
+        eq(sorted(map(len, rows)), [0, 4])
+        full = next(r for r in rows if r)
+        eq([r["equip_with_user"]["id"] for r in full[::2]], ["60000001", "60000002"])
+        eq(full[1::2], [{"equip_id": 77, "build_slot": 1}, {"equip_id": 77, "build_slot": 2}])
+        eq(_achievement_count(state, "develop_equip"), 2)
+        eq(list(state.load()["develop_equip_act_info"]), ["3"])
+        # 成功后丢响应，空领不能代替首页投递旧待发信。
+        with (patch.object(state, "save", wraps=state.save) as save,
+              patch.object(common, "_save_mails", wraps=common._save_mails) as mail):
+            _gateway_request(state, "Equip/finishDevelop", {"build_slot": 1}, "当前栏位没有可领取的装备。")
+            _gateway_request(state, routes[1], {})
+            eq((save.call_count, mail.call_count), (0, 0))
+        common._cache.clear()
+        ach.on_home("42")
+        eq([m["sub_id"] for m in common.mails_content()].count("187"), 1)
+        _gateway_request(state, "Equip/quickDevelop", {"build_slot": 3}, ack=True)
+        eq(_achievement_count(state, "develop_equip"), 2)
+        _gateway_request(state, routes[1], {})
+        eq((_achievement_count(state, "develop_equip"), handlers._item_num(state.load(), 3)), (3, 4))
+
+    for quick, route in ((0, "Equip/developMulti"), (1, "Equip/developMulti"), (1, "Equip/developEquip")):
+        data = _equip_order_seed(5)
+        data["_fairy_build_pending"] = {"3": "21"}
+        with (_isolated_player(data) as state, patch.object(train, "roll_equip_id", return_value=1)):
+            req = dict(mp=10, ammo=20, mre=30, part=0, build_multi=5, build_quick=quick)
+            with _no_factory_writes(state):
+                _gateway_request(state, route, req, "无法制造，请检查栏位、资源与契约。")
+            eq(_achievement_count(state, "develop_equip"), 0)
+            reply = _gateway_request(state, route, dict(req, build_multi=2))
+            eq(_achievement_count(state, "develop_equip"), 2 * quick)
+            if quick:
+                eq([bool(row) for row in reply], [True, True])
+            else:
+                eq([row["slot"] for row in reply["equip_ids"]], [1, 5])
+                _gateway_request(state, "Equip/finishAllDevelop", {"if_quick": 1})
+            eq(_achievement_count(state, "develop_equip"), 2)
+            eq(state.load()["_fairy_build_pending"], {"3": "21"})
+
+
+def t_achievement_mail_recovery():
+    """计数 / 玩家替换 / 邮箱替换 / 已写信未签收 / 领后删除依次中断。"""
+    from pathlib import Path
+    from handlers_impl import common, battle_settle
+    import achievement_system as ach
+
+    def fail(call):
+        try:
+            call()
+        except OSError as exc:
+            eq(str(exc), "injected")
+        else:
+            raise AssertionError("故障没有抵达提交点")
+
+    data = dict(user_info={"id": "42"}, _equip_build_pending={"1": "77"})
+    with _isolated_player(data) as state:
+        def claim():
+            return handlers.dispatch("Equip/finishDevelop", "42", {"build_slot": 1})
+        for obj, method in ((ach, "_apply_increments"), (Path, "replace")):
+            with patch.object(obj, method, side_effect=OSError("injected")):
+                fail(claim)
+            eq((state.load(), common.mails_content()), (data, []))
+        claim()
+        with patch.object(common, "_save_mails", side_effect=OSError("injected")):
+            fail(lambda: ach.on_home("42"))
+        eq((common.mails_content(), json.loads(common._MAIL_PATH.read_text("utf8"))), ([], []))
+        eq(_achievement_count(state, "develop_equip"), 1)
+        common._cache.clear()
+        ach.on_home("42")
+        eq([m["sub_id"] for m in common.mails_content()].count("187"), 1)
+
+    pending = dict(user_info={"id": "42"},
+                   achievement_progress={"accomplish_achievement_ids": "", "develop_gun": "1"})
+    for bulk in (False, True):
+        with _isolated_player(pending) as state:
+            original = state.save
+
+            def interrupt(d, note=""):
+                if "97" in d["_achievement_meta"]["rewarded_ids"]:
+                    raise OSError("injected")
+                original(d, note)
+
+            with patch.object(state, "save", side_effect=interrupt):
+                fail(lambda: ach.on_home("42"))
+            common._cache.clear()
+            mail, = common.mails_content()
+            eq((mail["type"], mail["sub_id"], mail["gun_id"]), ("2", "97", "25"))
+            eq(state.load()["_achievement_meta"]["rewarded_ids"], [])
+            route = "Index/quickGetResourceInMails" if bulk else "Index/getResourceInMail"
+            req = {"mail_with_user_id": mail["id"]}
+            with patch.object(battle_settle, "_save_mails", side_effect=OSError("injected")):
+                fail(lambda: handlers.dispatch(route, "42", req))
+            common._cache.clear()
+            handlers.dispatch("Index/getMailResource", "42", req)
+            for _ in range(2):
+                ach.on_home("42")
+                handlers.dispatch("Index/achievement", "42", {})
+            eq([g["gun_id"] for g in state.load()["gun_with_user_info"]], ["25"])
+            eq([m["sub_id"] for m in common.mails_content()].count("97"), 0)
+            eq(state.load()["_achievement_meta"]["paid_ids"], ["97"])
+
+    old = dict(type="2", id="11", user_id="42", sub_id="97", if_received="1", gun_id="25")
+    duplicate = dict(old, id="12", if_received="0")
+    with _isolated_player(pending, [old, duplicate]) as state:
+        with patch.object(state, "save", side_effect=OSError("injected")):
+            fail(lambda: handlers.dispatch("Index/deleteMails", "42", {"mail_ids": ["11"]}))
+        eq(common.mails_content(), [old, duplicate])
+        handlers.dispatch("Index/quickGetResourceInMails", "42", {})
+        common._cache.clear()
+        ach.on_home("42")
+        eq((state.load().get("gun_with_user_info", []), common.mails_content()), ([], []))
+
+    legacy = dict(user_info={"id": "42"}, achievement_progress={"accomplish_achievement_ids": "97"},
+                  _achievement_meta={"rewarded_ids": []})
+    with _isolated_player(legacy, [dict(type="2", user_id="84", id="10", sub_id="97")]) as state:
+        table = ach._table()
+        with patch.object(ach, "_table", return_value=[r for r in table if r[0] != 97]):
+            ach.on_home("42")
+            eq(state.load()["_achievement_meta"]["rewarded_ids"], [])
+        ach.on_home("42")
+        eq([(m["user_id"], m["id"]) for m in common.mails_content()], [("84", "10"), ("42", "11")])
+        with patch.object(state, "save", wraps=state.save) as save:
+            ach.on_home("42")
+            handlers.dispatch("Index/achievement", "42", {})
+            eq(save.call_count, 0)
+
+
+def t_achievement_activity_commit():
+    """下载、采购、自律、移到随机点及主动接战都在网关回包前留有持久依据。"""
+    import achievement_system as ach
+    from handlers_impl import battle_settle as bs, social
+
+    with _isolated_player({"user_info": {"id": "42"}}) as state:
+        for _ in range(2):
+            _gateway_request(state, "Index/downloadSuccess", {})
+        eq(_achievement_count(state, "download_success"), 1)
+
+    data = dict(user_info={"id": "42"}, item_with_user_info=[dict(item_id="41", number="200")])
+    pool = ([{"id": 2025}], [dict(id=1, item_type=1, item_id=1, pool=2025)], {})
+    with (_isolated_player(data) as state, patch.object(social, "_gasha_pools", return_value=pool),
+          patch.object(social, "_extra_gasha_skins", return_value=set())):
+        req = {"gasha_id": 2025, "draw_type": 10}
+        for total in (11, 22):
+            reply = handlers.dispatch("Dorm/gasha_draw", "42", req)
+            eq((_achievement_count(state, "gasha_count"), len(reply["furniture"])), (total, 11))
+            ach.after_request("Dorm/gasha_draw", "42", req, reply)
+            ach.after_request("Dorm/gasha_draw", "42", req, reply)
+        eq([handlers._item_num(state.load(), i) for i in (41, 42)], [0, 22])
+
+    for route in ("Automission/finishAutomission", "Automission/quickAutoMission", "Automission/quickAutomission"):
+        data = dict(user_info={"id": "42"}, item_with_user_info=[dict(item_id="525", number="20")],
+                    auto_mission_act_info=[dict(auto_mission_id="5", number="2", team_ids="", end_time="1")])
+        with _isolated_player(data) as state:
+            result = handlers.dispatch(route, "42", {"auto_mission_id": 5})
+            eq((result["success_number"], _achievement_count(state, "auto_mission")), (2, 2))
+            ach.after_request(route, "42", {}, result)
+            eq(_achievement_count(state, "auto_mission"), 2)
+
+    for event in (None, {"mp": 10}, {"enemy_team_id": 3}):
+        with (_enemy_contact_case(level_two=True) as (b, state),
+              patch.object(b, "_random_event_for_spot", return_value=event)):
+            b._BATTLE.update(turn_ended=0, ap=4)
+            req = dict(person_id=1, from_spot_id=2, to_spot_id=1)
+            reply = handlers.dispatch("Mission/teamMove", "77", req)
+            eq(reply["ap"], 3)
+            eq(_achievement_count(state, "teammove_random"), int(bool(event)))
+            ach.after_request("Mission/teamMove", "77", req, reply)
+            handlers.dispatch("Mission/teamMove", "77", req)
+            eq(_achievement_count(state, "teammove_random"), int(bool(event)))
+            if event == {"mp": 10}:
+                eq(state.load()["explore_info"]["mp"], "10")
+
+    for won in (False, True):
+        with _enemy_contact_case(level_two=True) as (b, state):
+            handlers.dispatch("Mission/startEnemyTurn", "77", {})
+            req = dict(spot_id=2, if_enemy_die=won, mvp=701, current_time=123, guns=[dict(id=701, life=41)])
+            if won:
+                rows = ach._stc_zip_rows
+                before = state.load()
+                with patch.object(ach, "_stc_zip_rows", side_effect=lambda k: [] if k == 5003 else rows(k)):
+                    eq("__raw_text__" in handlers.dispatch("Mission/battleFinish", "77", req), True)
+                eq(state.load(), before)
+            first = handlers.dispatch("Mission/battleFinish", "77", req)
+            # 5003 编队 3 的起始批是第 5/6/7 行，每行 1 个单位。
+            eq(_achievement_count(state, "enemy_die"), 3 if won else 0)
+            b._BATTLE.clear()
+            b._load_battle_state()
+            again = handlers.dispatch("Mission/battleFinish", "77", req)
+            eq(again, first)
+            ach.after_request("Mission/battleFinish", "77", req, again)
+            eq(_achievement_count(state, "enemy_die"), 3 if won else 0)
 
 
 def t_achievement_engine_official_flow():
@@ -4035,7 +4449,7 @@ def t_exact_rank_achievements():
 
 
 def t_guide_progress():
-    """两个引导路由只能按位推进，拒绝整组、超限和合并后全满，旧档保留尾部。"""
+    """两个引导路由只能按位推进，拒绝批量填满，仅放行最后一步，旧档保留尾部。"""
     def course(n, bits):
         return [int(i in bits) for i in range(n)]
 

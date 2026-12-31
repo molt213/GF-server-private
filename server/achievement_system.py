@@ -9,8 +9,8 @@
   * 该样本 accomplish 的 22 个 ID 与 ``计数>=target`` 的全部 5069 行完全一致。
 
 状态写在 L1 顶层 ``achievement_progress``。它是独立记录，不往既有官方字段里
-硬塞新语义；Index/index 多带这一键客户端会忽略。奖励发放标记写
-``_achievement_meta.rewarded_ids``，保证删掉已领奖励邮件后也不会重复发。
+硬塞新语义。完成 ID 减去 _achievement_meta.rewarded_ids 即待发信意图。
+发信只处理已提交的意图，附件与 paid_ids 同笔入账。
 """
 from __future__ import annotations
 
@@ -65,6 +65,8 @@ def _enemy_team_unit_count(team_id):
         return 0
     rows = _stc_zip_rows(5003)
     source, counts = _ENEMY_COUNTS
+    if not rows:
+        raise ValueError("敌军编制表 5003 不可用")
     if rows is not source:  # 包更新时 _stc_zip_rows 按 mtime 换表
         counts = {}
         for r in rows:
@@ -72,7 +74,9 @@ def _enemy_team_unit_count(team_id):
             if len(r) >= 10 and r[1] > 0 and r[9] == 0:
                 counts[r[1]] = counts.get(r[1], 0) + r[6]
         _ENEMY_COUNTS = rows, counts
-    return counts.get(team_id, 1)
+    if team_id not in counts:
+        raise ValueError("5003 缺少敌队初始编制")
+    return counts[team_id]
 
 
 def _guns():
@@ -196,10 +200,36 @@ def _apply_increments(p, increments):
     return changed
 
 
+def mission_achievements(condition, mid):
+    """5069.c22 指定单关目标，不把关号当作通关次数。"""
+    if condition not in ("c_mission", "c_no_skip_activity"):
+        raise ValueError("无效的关卡成就条件")
+    return [str(r[C_ID]) for r in _table() if r[C_COND] == condition
+            and r[C_TARGET] == 1 and str(r[22]) == str(mid)]
+
+
+def record_mission(d, uid, condition, mid):
+    """只处理新事件，不从历史胜场推断。"""
+    matches = mission_achievements(condition, mid)
+    if not matches:
+        return False
+    p, _ = _ensure_progress(d, uid)
+    done = _ids(p)
+    added = [rid for rid in matches if rid not in done]
+    if not added:
+        return False
+    values = [v for v in str(p.get(condition) or "").split(",") if v and v != "0"]
+    p[condition] = ",".join(dict.fromkeys(values + [str(mid)]))
+    p["accomplish_achievement_ids"] = ",".join(done + added)
+    return True
+
+
 def _thresholds(p):
     done = []
     for r in _table():
         k, target = r[C_COND], _int(r[C_TARGET])
+        if k in ("c_mission", "c_no_skip_activity"):
+            continue  # 关号不是次数，例如 11916 绝不能达成所有目标为 1 的关卡成就。
         if _int(p.get(k)) >= target:
             done.append(str(r[C_ID]))
     return done
@@ -228,217 +258,135 @@ def _new_mail(r, uid, now, nid):
     }
 
 
-def _sync(uid, trigger="", increments=None, save=True):
-    """同步一次。返回 (progress, newly_completed_rows, saved)。"""
-    with state._lock:  # 和 state.mutate 共用可重入锁，避免加载和保存间覆盖其他请求
+def _advance(d, uid, increments=None):
+    """只更新调用方持有的 L1 草稿。任何异常都交给同一业务事务回滚。"""
+    p, changed = _ensure_progress(d, uid)
+    meta = d[META_KEY]
+    if _apply_increments(p, increments):
+        changed = True
+
+    # 2) 从持久状态派生的聚合值：只增不减（achievement progress 是历史最大值）
+    for k, v in snapshot_counters(d).items():
+        if v > _int(p.get(k)):
+            p[k] = str(v)
+            changed = True
+
+    # 3) 历史通关场次：由 mission_with_user_info.win_counter 增量推导
+    cur_wins = sum(max(0, _int(row.get("win_counter")))
+                   for row in (d.get("mission_with_user_info") or [])
+                   if isinstance(row, dict))
+    seen_wins = _int(meta.get("mission_win_seen"))
+    if "mission_win_seen" not in meta:
+        # 已有官方进度账号迁移：把当前快照作为基线，不能再把历史胜利加一遍
+        meta["mission_win_seen"] = cur_wins
+        changed = True
+    elif cur_wins > seen_wins:
+        p["mission_win"] = str(_int(p.get("mission_win")) + cur_wins - seen_wins)
+        meta["mission_win_seen"] = cur_wins
+        changed = True
+    elif cur_wins < seen_wins:
+        # 新档/切号/结算重置：仅重置基线，不回退已完成计数
+        meta["mission_win_seen"] = cur_wins
+        changed = True
+
+    # 3b) 任务行里可直接累计的勋章/最佳评级。官方进度记录也存在少量
+    # 与导出存档不同的偏移（例如 medal1 官方2、导出任务行合计1），所以
+    # 这里用「观察到的增量」加到持久进度，不能用当前合计覆盖历史值。
+    # 迁移首轮只建立 seen 基线，绝不把存量进度再加一遍。
+    missions = [r for r in (d.get("mission_with_user_info") or [])
+                if isinstance(r, dict)]
+    played = [r for r in missions if _int(r.get("win_counter")) > 0]
+    aggregates = {
+        "mission_medal1": sum(_int(r.get("medal1")) for r in played),
+        "mission_medal4": sum(_int(r.get("medal4")) for r in played),
+        "mission_bestrank5": sum(
+            1 for r in played if _int(r.get("bestrank")) >= 5),
+    }
+    seen_agg = meta.get("metric_seen")
+    if not isinstance(seen_agg, dict):
+        seen_agg = {}
+        meta["metric_seen"] = seen_agg
+        changed = True
+    for key, cur in aggregates.items():
+        if key not in seen_agg:
+            seen_agg[key] = cur
+            changed = True
+        elif cur > _int(seen_agg.get(key)):
+            p[key] = str(_int(p.get(key)) + cur - _int(seen_agg.get(key)))
+            seen_agg[key] = cur
+            changed = True
+        elif cur < _int(seen_agg.get(key)):
+            # 切档或任务重置：基线归零，历史成就计数不回退
+            seen_agg[key] = cur
+            changed = True
+
+    # 4) 官方判定：所有目标达到阈值的定义即完成；完成 ID 累积不回退
+    old_ids = _ids(p)
+    old_set = set(old_ids)
+    ordered = list(old_ids)
+    added = []
+    for rid in _thresholds(p):
+        if rid not in old_set:
+            ordered.append(rid)
+            added.append(rid)
+    if added:
+        p["accomplish_achievement_ids"] = ",".join(ordered)
+        changed = True
+
+    return p, added, changed
+
+
+def _sync(uid, trigger=""):
+    """从持久状态同步聚合值。先落 L1，发信失败由下次同步恢复。"""
+    from handlers_impl.common import (_achievement_player, _issue_achievement_mails,
+                                      migrate_buggy_commander_experience)
+    with state._lock:
         d = state.load()
-        exp_fixed = False
-        try:
-            from handlers_impl.common import migrate_buggy_commander_experience
-            exp_fixed = migrate_buggy_commander_experience(d)
-        except Exception:
-            state.log_note("commander exp migration failed")
-        p, created = _ensure_progress(d, uid)
-        meta = d.setdefault(META_KEY, {})
-        changed = bool(created) or exp_fixed
-
-        # 1) 事件增量（只在路由明确成功时由 after_request 传入）
-        if _apply_increments(p, increments):
-            changed = True
-
-        # 2) 从持久状态派生的聚合值：只增不减（achievement progress 是历史最大值）
-        for k, v in snapshot_counters(d).items():
-            if v > _int(p.get(k)):
-                p[k] = str(v)
-                changed = True
-
-        # 3) 历史通关场次：由 mission_with_user_info.win_counter 增量推导
-        cur_wins = sum(max(0, _int(row.get("win_counter")))
-                       for row in (d.get("mission_with_user_info") or [])
-                       if isinstance(row, dict))
-        seen_wins = _int(meta.get("mission_win_seen"))
-        if "mission_win_seen" not in meta:
-            # 已有官方进度账号迁移：把当前快照作为基线，不能再把历史胜利加一遍
-            meta["mission_win_seen"] = cur_wins
-            changed = True
-        elif cur_wins > seen_wins:
-            p["mission_win"] = str(_int(p.get("mission_win")) + cur_wins - seen_wins)
-            meta["mission_win_seen"] = cur_wins
-            changed = True
-        elif cur_wins < seen_wins:
-            # 新档/切号/结算重置：仅重置基线，不回退已完成计数
-            meta["mission_win_seen"] = cur_wins
-            changed = True
-
-        # 3b) 任务行里可直接累计的勋章/最佳评级。官方进度记录也存在少量
-        # 与导出存档不同的偏移（例如 medal1 官方2、导出任务行合计1），所以
-        # 这里用「观察到的增量」加到持久进度，不能用当前合计覆盖历史值。
-        # 迁移首轮只建立 seen 基线，绝不把存量进度再加一遍。
-        missions = [r for r in (d.get("mission_with_user_info") or [])
-                    if isinstance(r, dict)]
-        played = [r for r in missions if _int(r.get("win_counter")) > 0]
-        aggregates = {
-            "mission_medal1": sum(_int(r.get("medal1")) for r in played),
-            "mission_medal4": sum(_int(r.get("medal4")) for r in played),
-            "mission_bestrank5": sum(
-                1 for r in played if _int(r.get("bestrank")) >= 5),
-        }
-        seen_agg = meta.get("metric_seen")
-        if not isinstance(seen_agg, dict):
-            seen_agg = {}
-            meta["metric_seen"] = seen_agg
-            changed = True
-        for key, cur in aggregates.items():
-            if key not in seen_agg:
-                seen_agg[key] = cur
-                changed = True
-            elif cur > _int(seen_agg.get(key)):
-                p[key] = str(_int(p.get(key)) + cur - _int(seen_agg.get(key)))
-                seen_agg[key] = cur
-                changed = True
-            elif cur < _int(seen_agg.get(key)):
-                # 切档或任务重置：基线归零，历史成就计数不回退
-                seen_agg[key] = cur
-                changed = True
-
-        # 4) 官方判定：所有目标达到阈值的定义即完成；完成 ID 累积不回退
-        old_ids = _ids(p)
-        old_set = set(old_ids)
-        ordered = list(old_ids)
-        added = []
-        for rid in _thresholds(p):
-            if rid not in old_set:
-                ordered.append(rid)
-                added.append(rid)
-        if added:
-            p["accomplish_achievement_ids"] = ",".join(ordered)
-            changed = True
-
-        # 5) 为每个「刚达到阈值且从未发过奖」的成就生成一封 type2 奖励邮件。
-        #    已导入进度的既有完成项在 meta.rewarded_ids 中，绝不重复发。
-        rewarded = meta.setdefault("rewarded_ids", [])
-        rewarded_set = set(rewarded)
-        reward_new = [rid for rid in ordered if rid not in rewarded_set]
-        added_rows = []
-        mails_added = []
-        if added or reward_new:
-            byid = {str(r[C_ID]): r for r in _table()}
-            added_rows = [byid[rid] for rid in added]
-        if reward_new:
-            # lazy import：避免 handlers 包初始化与 achievement_system 循环
-            from handlers_impl.common import mails_content, _save_mails
-            mails = mails_content(for_update=True)
-            maxid = 0
-            present = set()
-            for m in mails:
-                maxid = max(maxid, _int(m.get("id")))
-                if str(m.get("type")) == "2":
-                    present.add(str(m.get("sub_id")))
-            now = state.now()
-            for rid in reward_new:
-                if rid in present:  # 上次已写邮件但未落 rewarded 的崩溃恢复
-                    rewarded.append(rid)
-                    changed = True
-                    continue
-                r = byid.get(str(rid))
-                if r is None:
-                    rewarded.append(rid)
-                    changed = True
-                    continue
-                maxid += 1
-                mail = _new_mail(r, uid, now, maxid)
-                mails.append(mail)
-                mails_added.append(mail)
-                rewarded.append(rid)
-                changed = True
-            if mails_added:
-                _save_mails()
-
-        if changed and save:
-            state.save(d, "achievement sync %s %s%s" % (
-                trigger, "+".join(added), " mails=%d" % len(mails_added) if mails_added else ""))
-        return p, added_rows, bool(changed)
+        exp_fixed = migrate_buggy_commander_experience(d)
+        p, added, changed = _advance(d, _achievement_player(d, uid))
+        if changed or exp_fixed:
+            state.save(d, "achievement sync %s %s" % (trigger, "+".join(added)))
+        issued = _issue_achievement_mails(d, uid)
+        by_id = {str(r[C_ID]): r for r in _table()} if added else {}
+        return p, [by_id[rid] for rid in added], bool(changed or exp_fixed or issued)
 
 
-def sync(uid, trigger="", increments=None):
-    """供业务 handler 调用：先记账再返回最新进度副本。"""
-    p, added, _ = _sync(uid, trigger, increments)
+def sync(uid, trigger=""):
+    """返回已提交的最新进度副本。"""
+    p, _, _ = _sync(uid, trigger)
     return copy.deepcopy(p)
 
 
 def on_home(uid):
-    """回主界面：强制结算待完成成就 -> 生成 type2 邮件。"""
+    """回主界面时恢复待发的成就邮件。"""
     p, added, _ = _sync(uid, "Index/home")
     return p, added
 
 
 def after_request(key, uid, req, resp):
-    """统一请求后置钩子。只对明确的成功行为记增量，失败响应不记。
-
-    这里覆盖的是当前服务端真正实现的玩法动作；静态聚合与历史最大值由
-    snapshot_counters 负责。未实现玩法不会在这里凭空增加。
-    """
-    # 快速多造返回数组，失败槽位的 gun_id 为 0。
-    if key == "Gun/developMultiGun" and isinstance(resp, list):
-        n = sum(_int((r.get("gun_with_user_add") or {}).get("gun_id")) > 0
-                for r in resp if isinstance(r, dict))
-        if n:
-            _sync(uid, key, {"develop_gun": n})
-        return
-    if not isinstance(resp, dict):
-        return
-    if (resp.get("result") is False or "_wish_error" in resp or "_combine_error" in resp
-            or "__raw_text__" in resp or resp.get("status") in (0, "0")):
-        return
+    """后置只投递已提交的成就，或观察可从 L1 复算的聚合值。回包不提供增量。"""
     if key in ("Index/home", "Index/achievement", "Index/index"):
         return
-    inc = {}
-    if key == "Index/downloadSuccess":
-        inc["download_success"] = 1
-    if key in ("Automission/finishAutomission", "Automission/quickAutoMission",
-               "Automission/quickAutomission"):
-        n = _int(resp.get("success_number"))
-        if n > 0:
-            inc["auto_mission"] = n
-    # 局内事件：这两类此前完全没接，导致新号即使真实打赢1-1也拿不到
-    # 「消灭敌人/踩随机点」的早期成就与它们发放的人形。只在本次响应确实
-    # 证实事件发生时记一次，失败/无事件响应不记。
-    if key in ("Mission/battleFinish", "Mission/accountBattleFinish"):
-        # 只读本次清敌前随响应暂存的属性，不信请求或整关结算的统计。
-        delta = getattr(resp, "ach_enemy_die", 0)
-        if delta:
-            del resp.ach_enemy_die
-            if "mission_lose_result" not in resp:
-                inc["enemy_die"] = delta
-    if key == "Mission/teamMove":
-        # battle_settle 的随机地格分支在响应根上追加事件键：战斗随机点给
-        # enemy_team_id，资源随机点给 mp/ammo/mre/part 之一；普通移动
-        # 只有 ap/type5_score/spot_act_info（夜战另有 night_spots）。
-        if any(k in resp for k in ("enemy_team_id", "mp", "ammo", "mre", "part")):
-            inc["teammove_random"] = 1
-    # 与任务账本一致，已扣费并开工就记数。官方首张建造单仍在计时，
-    # 已达成 97 并领到 MP40。加速、领取或重试不应再记一次。
-    if key == "Gun/developGun" and _int(resp.get("gun_id")) > 0:
-        inc["develop_gun"] = 1
-    elif key in ("Gun/developMultiGun", "Gun/developMulti", "Gun/wishGunDevelop"):
-        rows = resp.get("develop_result" if key == "Gun/wishGunDevelop" else "gun_ids") or []
-        n = sum(_int(r.get("id", r.get("gun_id")) if isinstance(r, dict) else r) > 0
-                for r in rows)
-        if n:
-            inc["develop_gun"] = n
-    # 装备制造：以领取响应中真实新增行为准（quick 同样不记，finish 才记）。
-    if key in ("Equip/finishDevelop", "Equip/FinishDevelopEquip"):
-        got = resp.get("equip_with_user_add_list") or []
-        if isinstance(got, list) and got:
-            inc["develop_equip"] = len(got)
-    # 家具采购：响应 num 是本次成功完成抽数的数量；失败/余额不足不会返回它。
-    if key in ("Dorm/gasha_draw", "Dorm/gashaDraw"):
-        n = _int(resp.get("num"))
-        if n > 0:
-            inc["gasha_count"] = n
-    # 其余能由快照/请求结果可靠归因的事件在下方逐类接入。没有可靠证据的
-    # 条件不伪造增量；其进度保持，直到对应玩法接入或状态聚合可证明。
-    # 即使本次没有显式事件增量，也要在成功操作后运行一次状态推导同步：
-    # 领奖/建造等会改变库存，进而改变 different_gun 等快照计数；只在家
-    # 首页同步会让中间状态滞后甚至漏掉连续的奖励→再达成链条。
-    _sync(uid, key, inc)
+    if isinstance(resp, dict) and (
+            resp.get("result") is False or "__raw_text__" in resp
+            or "_wish_error" in resp or "_combine_error" in resp
+            or "_multi_develop_error" in resp or resp.get("status") in (0, "0")):
+        return
+    if getattr(resp, "achievement_pending", False):
+        # 只消费本次业务的投递提示。提示丢失或发信中断仍可从 L1 恢复。
+        resp.achievement_pending = False
+        _sync(uid, key)
+    elif key in ("Index/downloadSuccess", "Gun/developGun", "Gun/developMultiGun",
+                 "Gun/developMulti", "Gun/wishGunDevelop", "Gun/finishDevelop",
+                 "Gun/finishDevelopGun", "Gun/getAllDevelopGun", "Gun/finishAllDevelop",
+                 "Gun/finishAllDevelopGun", "Equip/finishDevelop", "Equip/FinishDevelopEquip",
+                 "Equip/finishAllDevelop", "Equip/FinishAllDevelopEquip", "Equip/developMulti",
+                 "Equip/developEquip", "Dorm/gasha_draw", "Automission/finishAutomission",
+                 "Automission/quickAutoMission", "Automission/quickAutomission",
+                 "Mission/teamMove", "Mission/battleFinish", "Mission/coinBattleFinish",
+                 "Mission/vehicleBattleFinish", "Mission/vehicleRangeAtkFinish", "Mission/sangvisBattleFinish",
+                 "Index/getMailResource", "Index/getResourceInMail", "Index/quickGetResourceInMails"):
+        # 以上路由只由提交点唤醒。空领、失败、已消费的回执不得产生额外写入。
+        return
+    elif isinstance(resp, dict):
+        _sync(uid, key)
