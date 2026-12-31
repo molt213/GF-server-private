@@ -1245,7 +1245,10 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     "Fairy/teamFairy",
                     "Gun/fixGuns", "Gun/fixFinish", "Gun/quickFix",
                     "Gun/like",
-                    "Equip/gunEquip",
+                    "Equip/gunEquip", "Equip/retire", "Equip/changeLock", "Chip/changeLock",
+                    "Sangvis/skillUpgrade", "Sangvis/finishUpgrade",
+                    "Sangvis/developChip", "Sangvis/equipChip",
+                    "Squad/quickFix",
                     # 【实现 Squad/ 族时的硬约束，2026-10-12 G-S13 复核】
                     # 待实现的 Squad/fixFinish 与 Squad/researchUp 也是**明文 ack**：
                     # RequestSquadFinishFix::SuccessHandleData / RequestSquadResearchUp::
@@ -1468,10 +1471,7 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     #                           → get_text(0x2820060) →
                     #                           CheckONE(0x2820094)
                     # 漏注册 = '#'+gzip 信封解出非 "[]" → CheckONE 失败 →
-                    # 弹「程序运行错误！请重新登录！」。注意 Vehicle/fix
-                    # **不在**本集合：RequestVehicleStartFix::Request 构造
-                    # 的是 JsonWWWResultHandler（0x27b4620），走标准
-                    # '#'+gzip 信封，响应是 JSON 数组（handlers.vehicle_fix）。
+                    # 弹「程序运行错误！请重新登录！」。Vehicle/fix 仅快修走 CheckONE。
                     "Vehicle/setDormVehicle", "Vehicle/fixFinish",
                     "Vehicle/setVisit", "Vehicle/unlockTechTree",
                     "Vehicle/changeComponentLock",
@@ -1492,7 +1492,7 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     "Dorm/squadGuideFinish",
                     # Equip/ 装备研发采集
                     "Equip/developCollectDel", "Equip/developLogCollect",
-                    "Equip/quickDevelop",
+                    "Equip/quickDevelop", "Equip/QuickEquipDevelop",
                     # Fetter/ 好感度
                     "Fetter/receiveBounty",
                     # Gun/ 人形
@@ -1507,6 +1507,8 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     # 506 的名片保存回调均走 CheckONE，读取名片仍走 JSON。
                     "Friend/setTeam", "Friend/setCard", "Friend/setIntro",
                     "Friend/setMedal", "Friend/setMedalIsVisible", "Friend/setDorm",
+                    # 506 同意、拒绝、全部拒绝在 CheckONE 成功后才移除本地申请。
+                    "Friend/add", "Friend/refuse", "Friend/refuseall",
                     "Index/setMailLock", "Index/tips", "Index/transferZone",
                     # Outhouse/ 后勤建筑
                     "Outhouse/establish_upgrade",
@@ -1519,11 +1521,8 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     "Sangvis/setPosition", "Sangvis/setSign", "Sangvis/trans",
                     # Squad/ 重装部队（见上方 2026-10-12 硬约束条目）
                     "Squad/fixFinish", "Squad/researchUp",
-                    # Targettrain/ 靶场训练
-                    "Targettrain/addCollect", "Targettrain/battleLog",
-                    "Targettrain/career", "Targettrain/delCollect",
-                    "Targettrain/endBattle", "Targettrain/lockCollect",
-                    "Targettrain/log",
+                    # 506 战斗追踪 CheckONE。收藏和个人成绩走 raw，endBattle 走 JSON。
+                    "Targettrain/battleLog", "Targettrain/career",
                     # Theater/ 战区
                     "Theater/abortExercise", "Theater/finishExercise",
                     "Theater/makeConstruction", "Theater/startTheaterBattle",
@@ -3606,14 +3605,12 @@ class Handler(BaseHTTPRequestHandler):
             # 回 "#" + AuthCode 信封（固定密钥 yundoudou），载荷是 gzip 的
             # {"uid","sign","is_username_exist"}（SDKAdapter::RequestGetUIDWithTokenHandle 实证）。
             openid = (form.get("openid") or [""])[0]
-            sid = (form.get("sid") or [""])[0]
             uid, sign = issue_session(openid)
             # is_username_exist=true 表示"老号"：客户端跳过起名流程直接进主数据。
             payload = json.dumps({"uid": uid, "sign": sign,
-                                  "is_username_exist": True})
+                                  "is_username_exist": handlers.has_user_name(state.load())})
             body_out = "#" + gfcrypto.encode_json_text(payload, gfcrypto.QUEUE_KEY)
-            logline("   -> 200 getUidEnMicaQueue openid=%r sid=%r -> uid=%s sign=%s…"
-                    % (openid, sid[:16], uid, sign[:8]))
+            logline("   -> 200 getUidEnMicaQueue")
             return self._send(200, body_out)
         if key == "Index/index":
             # 主数据：请求 outdatacode = AuthCode(会话 sign)，响应同 sign 封 L1 JSON。
@@ -3621,15 +3618,21 @@ class Handler(BaseHTTPRequestHandler):
             uid = (form.get("uid") or [""])[0]
             sign = sign_of(uid)
             if not sign:
-                logline("   -> 200 gw index 未知 uid=%r（无会话，回 error:0）" % uid)
+                logline("   -> 200 gw index 无会话")
                 return self._send(200, "error:0|票据错误，请重新登录。\n",
                                   "text/plain")
             req = form.get("outdatacode", [""])[0]
-            plain = gfcrypto.decode(req, sign) if req else b""
-            logline("   -> 200 gw index uid=%s req=%r"
-                    % (uid, plain[:200].decode("utf-8", "replace")))
+            if _ACCOUNT_GENERATION and not _session_payload(req, sign):
+                return self._send(200, "error:0|票据错误，请重新登录。\n", "text/plain")
             # 登录结算：到期的修复把生命补满（本地移植没有常驻定时器，见
             # handlers.settle_fixes）。没到期项时不写盘。
+            try:
+                handlers.settle_gun_upgrade_now(sangvis_only=True)
+                handlers.settle_theater_now()
+            except (OSError, ValueError):
+                return self._send(200, "error:202|登录结算异常，请重新登录。", "text/plain")
+            handlers.settle_login_inventory_now()
+            handlers.settle_monthly_cards_now()
             settled = handlers.settle_fixes_now()
             if settled:
                 logline("   -> 登录结算：到期修复补满 %d 件" % settled)
@@ -3733,12 +3736,18 @@ class Handler(BaseHTTPRequestHandler):
             dr = handlers.settle_develop_reconcile_now()
             if dr:
                 logline("   -> 登录结算：制造 act/pending 对账 %d 处" % dr)
-            text = load_l1_text()
+            try:
+                from handlers_impl.index import _login_public_data
+                # 登录回包带全额钱包，不能再把同一笔物资增量交给首页。
+                handlers.take_monthly_card2_delivery_now()
+                text = load_l1_text(for_projection=True)
+            except Exception as exc:
+                logline("   !! index L1 projection input failed: " + type(exc).__name__)
+                return self._send(200, "error:0|L1 数据错误。\n", "text/plain")
             if text is None:
                 logline("   !! content/player/l1.json 缺失，回 error:0")
                 return self._send(200, "error:0|L1 数据缺失。\n", "text/plain")
             try:
-                import event_control
                 text = event_control.patch_l1_for_response(text, now=state.now())
                 from handlers_impl.sangvis import prepare_wish_login
                 text = prepare_wish_login(text, state.now())
@@ -3750,14 +3759,21 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 logline("   !! adjutant overlay failed\n" + traceback.format_exc()[-500:])
             try:
-                text = handlers.prepare_battlepass_login(text)
-            except Exception:
-                logline("   !! battlepass overlay failed\n" + traceback.format_exc()[-500:])
-            try:
                 from handlers_impl.index import prepare_attendance_login
                 text = prepare_attendance_login(text)
             except Exception:
                 logline("   !! attendance overlay failed\n" + traceback.format_exc()[-500:])
+            try:
+                # 协议投影会清理私有字段，须等签到用完上次领取的年月和日期。
+                text = handlers.prepare_battlepass_login(text)
+            except Exception:
+                logline("   !! battlepass overlay failed\n" + traceback.format_exc()[-500:])
+            try:
+                text = json.dumps(_login_public_data(text), ensure_ascii=False, allow_nan=False,
+                                  separators=(",", ":"))
+            except Exception as exc:
+                logline("   !! index L1 output filter failed: " + type(exc).__name__)
+                return self._send(200, "error:0|L1 数据错误。\n", "text/plain")
             body_out = "#" + gfcrypto.encode_json_text(text, sign)
             logline("   -> index 响应 L1 JSON %d 字节（信封 %d 字节）"
                     % (len(text), len(body_out)))
@@ -3768,30 +3784,25 @@ class Handler(BaseHTTPRequestHandler):
         sign = sign_of(uid)
         req_code = (form.get("outdatacode") or [""])[0]
         signcode = (form.get("signcode") or [""])[0]
+        if _ACCOUNT_GENERATION and (uid or req_code or signcode) and not (sign and (req_code or signcode)):
+            return self._send(200, "error:0|票据错误，请重新登录。\n", "text/plain")
         if sign and (req_code or signcode):
             # downloadSuccess 的 signcode 解出来就是会话 sign（客户端自证），
             # 其它接口是 outdatacode 信封。
-            plain = gfcrypto.decode(req_code or signcode, sign)
+            plain = _session_payload(req_code or signcode, sign)
+            if _ACCOUNT_GENERATION and not plain:
+                return self._send(200, "error:0|票据错误，请重新登录。\n", "text/plain")
             req_obj = {}
             if plain:
                 try:
                     req_obj = json.loads(plain.decode("utf-8"))
                 except ValueError:
                     req_obj = {}
-            if key in ("Index/modName", "Friend/setIntro"):
-                plain = b""  # 已解析为 req_obj，日志不保留昵称或签名。
+            if key in ("Friend/setTeam", "Friend/setCard", "Friend/setDorm", "Friend/setIntro",
+                       "Friend/setMedal", "Friend/setMedalIsVisible") and not isinstance(req_obj, dict):
+                return self._send(200, "error:202|名片参数无效。", "text/plain")
             if act == "crashLog":
                 log_crash(plain)
-            elif plain and not key.startswith("Index/"):
-                # 逆向下用：requests.log 只留 160 字节摘要，gw 业务请求全量
-                # 落盘（battleFinish 结算请求 1KB+、编成类请求都在这里抓全）。
-                with _log_lock:
-                    with open(os.path.join(LOG_DIR, "mission_bodies.log"),
-                              "a", encoding="utf-8") as f:
-                        f.write("[%s] %s %dB\n%s\n%s\n" % (
-                            time.strftime("%m-%d %H:%M:%S"), key,
-                            len(plain), plain.decode("utf-8", "replace"),
-                            "-" * 60))
             # 回归活动 PV 跳过（2026-11-13 实机 crashlog 309-313 行）：
             # 客户端收到 getReturnInfo 的 200 后**无条件**调用
             # PlayerReturnPVCtrl.StartPlayPV()（0x22959c0），后者又无条件加载
@@ -3814,7 +3825,36 @@ class Handler(BaseHTTPRequestHandler):
                 resp = {"null": None, "array": [], "object": {}}.get(mode, None)
                 logline("   -> 200 gw %s [skip-pv] mode=%s" % (key, mode))
             else:
-                resp = handlers.dispatch(key, uid, req_obj)
+                if key == "Index/getEventInfo":
+                    with event_control.prize_snapshot():
+                        resp = handlers.dispatch(key, uid, req_obj)
+                elif key in ("Dorm/skinToGun", "Dorm/skinToNpc", "Dorm/black_exchange",
+                              "Dorm/gasha_draw", "Dorm/gasha_exchange", "Dorm/squadGuideFinish",
+                              "Squad/addSquadProgress", "Mission/simulation", "Index/gameSetting", "Mall/buyUniform",
+                              "Equip/retire", "Equip/changeLock", "Chip/changeLock", "Equip/eatEquip",
+                              "Equip/develop", "Equip/startDevelop", "Equip/StartEquipDevelop",
+                              "Equip/developMulti", "Equip/developEquip", "Gun/quickDevelop",
+                              "Equip/quickDevelop", "Equip/QuickEquipDevelop", "Fairy/develop", "Fairy/finishDevelop",
+                              "Equip/produceDevelop", "Equip/spProduceDevelop", "Index/setFunctionControl",
+                              "Automission/startAutoMission", "Automission/startAutomission",
+                              "Automission/quickAutoMission", "Automission/quickAutomission",
+                              "Fairy/retireFairy", "Fairy/setCollect", "Fairy/changeLock", "Fairy/eatFairy",
+                              "Sangvis/changeLock", "Sangvis/changeSkin", "Sangvis/advance",
+                              "Sangvis/developChip", "Sangvis/equipChip", "Sangvis/finishDevelop",
+                              "Sangvis/skillUpgrade", "Sangvis/resolution",
+                              "Sangvis/finishUpgrade", "Sangvis/quickUpgrade",
+                              "Theater/data", "Theater/balance", "Theater/vote", "Theater/constructionCurPt",
+                              "Theater/startTheaterExercise", "Theater/startTheaterBattle",
+                              "Theater/withdrawExercise", "Theater/finishExercise", "Theater/abortExercise",
+                              "Squad/fixSquads", "Squad/quickFix", "Vehicle/fix",
+                              "Gun/getAllDevelopGun", "Gun/finishAllDevelop", "Gun/finishAllDevelopGun"):
+                    try:
+                        resp = handlers.dispatch(key, uid, req_obj)
+                    except (OSError, ValueError) as exc:
+                        logline("!! %s transaction failed: %s" % (key, type(exc).__name__))
+                        return self._send(200, "error:202|结算异常，请重新登录确认库存。", "text/plain")
+                else:
+                    resp = handlers.dispatch(key, uid, req_obj)
                 if key == "Gun/combineGun" and isinstance(resp, dict) and "_combine_error" in resp:
                     reason = resp["_combine_error"]
                     message = {"no-core":"替代核心不足", "full":"人形已满编", "level":"人形等级不足",
@@ -3824,7 +3864,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(resp, dict):
                     if "__raw_text__" in resp and str(resp["__raw_text__"]).startswith("error:"):
                         raw_out = str(resp["__raw_text__"])
-                        logline("   -> 200 gw %s [raw] resp=%r" % (key, raw_out))
+                        logline("   -> 200 gw %s [raw] rejected" % key)
                         return self._send(200, raw_out, "text/plain")
                     message = None
                     if key in ("Gun/eatGun", "Gun/setWishGun", "Gun/wishGunDevelop"):
@@ -3842,6 +3882,10 @@ class Handler(BaseHTTPRequestHandler):
                     elif key in ("Dorm/giftToGun", "Dorm/giftToSangvis") and resp.get("status") == 0:
                         # 506 成功回调不查 status，直接扣本地礼物。
                         message = "赠送失败，请检查目标的好感、经验上限和礼物数量。"
+                    elif key in ("Dorm/skinToGun", "Dorm/skinToNpc") and resp.get("status") == 0:
+                        message = "装扮赠送失败，请检查赠送对象和礼物库存。"
+                    elif key == "Dorm/black_exchange" and resp.get("status") == 0:
+                        message = "黑卡不足、装扮已兑换或奖品已变化。"
                     elif key == "Dorm/gasha_draw" and resp.get("num") == 0:
                         message = "采购币不足或采购池已变化，请确认后再试。"
                     elif key == "Dorm/gasha_exchange" and not (resp.get("dorm_with_user_id") or resp.get("exchange_skin")):
@@ -3858,27 +3902,33 @@ class Handler(BaseHTTPRequestHandler):
                             }.get(reason, "操作失败，请稍后重试。")
                     if message:
                         return self._send(200, "error:202|" + message, "text/plain")
-                # 统一成就后置：必须在成功 handler 已落 L1 后、响应返回客户端前。
-                # 事件增量只由 achievement_system.after_request 的明确路由表决定，
-                # 业务 handler 零散改动不会漏掉 home/任务等下一次快照同步。
+                # 业务增量已随 L1 提交。这里只唤醒可重试的成就发信与快照同步。
                 if resp is not None:
                     try:
                         import achievement_system as _ach
                         _ach.after_request(key, uid, req_obj, resp)
-                    except Exception:
+                    except (OSError, ValueError):
                         logline("!! achievement after_request failed %s\n%s"
                                 % (key, traceback.format_exc()[-900:]))
             if isinstance(resp, dict) and "__raw_text__" in resp:
                 raw_out = str(resp["__raw_text__"])
-                logline("   -> 200 gw %s [raw] req=%r resp=%r"
-                        % (key, plain[:160].decode("utf-8", "replace"), raw_out))
+                logline("   -> 200 gw %s [raw] resp=%dB" % (key, len(raw_out)))
                 return self._send(200, raw_out, "text/plain")
             unhandled = resp is None and not skip_pv
             if unhandled:
                 # 诊断用：未注册端点把自身名字回给客户端，弹窗/日志即可定位。
                 resp = {"gfserver_unhandled": key}
-            payload = json.dumps(resp, ensure_ascii=False)
-            if key in PLAIN_ACK_ROUTES:
+            # 成就回执已处理。仅在编码副本隐藏旧档玩家字段，保留奖励、邮件的 user_exp。
+            public = resp
+            user = resp.get("user_info") if isinstance(resp, dict) else None
+            if isinstance(user, dict) and "user_exp" in user:
+                public = dict(resp, user_info=dict(user))
+                del public["user_info"]["user_exp"]
+            payload = json.dumps(public, ensure_ascii=False)
+            # 506 关卡引导和浏览回 WWW 确认，旧 Mission/guide 的 course 仍回 JSON。
+            # 两种修理只有快修成功返回 []。普通修理必有逐件数组，拒单已走 error:202。
+            if key in PLAIN_ACK_ROUTES or (resp == [] and key in (
+                    "Mission/guide", "Manual/view", "Squad/fixSquads", "Vehicle/fix")):
                 # 明文 ack 端点：响应载荷**不 gzip 且不带 '#' 前缀**。
                 # 客户端这些端点的 SuccessHandleData 用 AC.AuthCode::Decode
                 # （不剥 '#'、不解压）校验「解密结果 == "[]"」
@@ -3887,31 +3937,8 @@ class Handler(BaseHTTPRequestHandler):
                 body_out = gfcrypto.encode_bytes(payload, sign)
             else:
                 body_out = "#" + gfcrypto.encode_json_text(payload, sign)
-            logline("   -> 200 gw %s [%s] req=%r resp=%dB"
-                    % (key, "未注册兜底" if unhandled else "handler",
-                       plain[:160].decode("utf-8", "replace"), len(body_out)))
-            if key.startswith("Gun/") or key.startswith("Fairy/"):
-                # 编成类端点的响应原文落盘（CheckONE 校验「解密结果=="[]"」的
-                # 逐字节比对用；body 含 '#' 前缀，正是客户端 WWW.text 收到的）。
-                with _log_lock:
-                    with open(os.path.join(LOG_DIR, "mission_bodies.log"),
-                              "a", encoding="utf-8") as f:
-                        f.write("[resp %s] %s\n%s\n%s\n" % (
-                            time.strftime("%m-%d %H:%M:%S"), key, body_out,
-                            "-" * 60))
-            if key.startswith("Mission/") and '"win_type_ids"' in payload:
-                # 验收取证（第 65 轮）：此前 mission_bodies.log 只落 Gun/Fairy
-                # 响应，验收员无法从该文件复核判胜/判负的顶层 win_type_ids
-                # （实测 grep 'resp=' / 'win_type_ids' 均为 0，只能回退到
-                # stdout）。这里补落「载荷里真的带判胜字段」的 Mission/* 响应
-                # 原文（明文 payload，便于 grep）；普通 startTurn/endTurn/
-                # teamMove 响应不满足条件，日志体积可控。
-                with _log_lock:
-                    with open(os.path.join(LOG_DIR, "mission_bodies.log"),
-                              "a", encoding="utf-8") as f:
-                        f.write("[resp %s] %s\n%s\n%s\n" % (
-                            time.strftime("%m-%d %H:%M:%S"), key, payload,
-                            "-" * 60))
+            logline("   -> 200 gw %s [%s] resp=%dB"
+                    % (key, "未注册兜底" if unhandled else "handler", len(body_out)))
             return self._send(200, body_out)
         if (form.get("a") or [""])[0] in ("bannerAndSpot", "banner", "spot"):
             # 首页「小电视」横幅 + 据点图位（transit 域，明文表单）。数据在
@@ -3967,8 +3994,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(payload, ensure_ascii=False))
         if (form.get("a") or [""])[0] == "heartBeatPacket":
             # 登录后的心跳（transit 域，c=user&a=heartBeatPacket&zone_id&user_id&update_time）
-            logline("   -> 200 heartBeatPacket user_id=%s"
-                    % (form.get("user_id") or [""])[0])
+            logline("   -> 200 heartBeatPacket")
             return self._send(200, json.dumps({"Err_No": "0", "Err_Msg": ""}))
         if (qs.get("c") or form.get("c") or [""])[0] == "micasdk":
             # SDK 支付商品列表（打开商城时拉取，GET 走 query）。响应内容放

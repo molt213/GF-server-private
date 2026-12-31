@@ -6117,6 +6117,242 @@ def _isolated_player(data, mails=()):
             yield state
 
 
+def _targettrain_request(elapsed=12.350000381469727, score=12.35, win=1, **fields):
+    # 506 演习标靶 170202，敌人是 5118 的行号，不是 5035 的敌队号。
+    row = dict(statisticDataType=0, dynamicID=1, infoid=1, level=12, skinId=0, soulbond=False,
+               resolutionLevel=0, advance=0, prefixName="", qualityLevel=2, rawDamageTotal=3000,
+               shieldDamageTotal=0, takeDamageTotal=1, shieldTakeDamageTotal=0, defBreakTotal=0,
+               maxHealth=100)
+    log = dict(Timestamp=1798358400, BattleTime=elapsed, RecordType=2, isNight=False, DifficultLevel=2,
+               DodgeLevel=1, ArmorLevel=1, ShieldLevel=1, ForcefieldLevel=1, ForcefieldPercent=100,
+               IsLifeInfi=False, IsEnemyFullMember=False, IsDamageOn=True, enemyID=20201, fightType=1,
+               fightTypeCoef="", environmentCoef="", TotalDamage=3000, TotalTakeDamage=1,
+               TotalDefBreak=0, TotalTakeDamagePercent=0.01, UseFairySkill=False, StatisticData=[row])
+    log.update(fields)
+    return dict(mission_id=170202, score=score, is_win=win, log_data=json.dumps(log, separators=(",", ":")))
+
+
+def _targettrain_call(action, body):
+    return handlers.dispatch("Targettrain/" + action, "42", body)
+
+
+def _targettrain_roundtrip(packet, best, qualified):
+    from handlers_impl import quest
+    seed = dict(user_info=dict(id="42", lv="12"))
+    with _isolated_player(seed) as state, patch.object(state, "now", return_value=1798358400):
+        eq(_targettrain_call("battleLog", {"mission_id": 1702}), [])
+        with _no_factory_writes(state):
+            eq(_targettrain_call("career", {"career_code": 10002}), [])
+            eq(_targettrain_call("log", {"mission_id": 170202}), {"__raw_text__": "0"})
+        with patch.object(state, "save", wraps=state.save) as save:
+            eq(_targettrain_call("endBattle", packet), {})
+            eq(save.call_count, 1)
+        with _no_factory_writes(state):
+            eq(_targettrain_call("endBattle", packet), {})
+            eq(_targettrain_call("log", {"mission_id": 170202}), {"__raw_text__": best})
+            row = next(r for r in quest._career_quest_rows() if r["id"] == 255)
+            eq(row["type"], "targettrain_paas_2")
+            eq(quest._career_actual(row, quest._career_progress_index(state.load())), qualified)
+
+
+def t_targettrain_clock():
+    """506 在 SaveRecordToLocal 前舍入，BattleTime 是百分秒再转 float32 的数值。"""
+    for packet, best, qualified in (
+            (_targettrain_request(12.34, 12.34), "12.34", 1),
+            (_targettrain_request(12.34000015258789, 12.34), "12.34", 1),
+            (_targettrain_request(), "12.35", 1),
+            (_targettrain_request(12.119999885559082, 12.12), "12.12", 1),
+            (_targettrain_request(299.989990234375, 299.99), "299.99", 1),
+            (_targettrain_request(300.0, 300.0), "300.0", 1),
+            (_targettrain_request(0.0, 0.0, win=0), "0", 0),
+            (_targettrain_request(win=0), "0", 0),
+            (_targettrain_request(IsLifeInfi=True), "0", 0),
+            (_targettrain_request(IsDamageOn=False), "12.35", 0)):
+        _targettrain_roundtrip(packet, best, qualified)
+
+
+def t_targettrain_retry():
+    """拒单和替换前故障保留本局。丢回执并发重发只落一次，旧战报不能消耗下一局。"""
+    from pathlib import Path
+    reject = {"__raw_text__": "error:202|靶机训练数据无效，请重新选择。"}
+    valid = _targettrain_request()
+    with (_isolated_player(dict(user_info=dict(id="42", lv="12"))) as state,
+          patch.object(state, "now", return_value=1798358400) as clock):
+        eq(_targettrain_call("battleLog", {"mission_id": 1702}), [])
+        with _no_factory_writes(state):
+            for packet in (dict(valid, log_data='{"RecordType":2,"DifficultLevel":2}', score=12.5),
+                           _targettrain_request(12.344, 12.34), _targettrain_request(12.345, 12.35),
+                           _targettrain_request(12.346, 12.35), _targettrain_request(0, 0),
+                           _targettrain_request(300.00001, 300), _targettrain_request(300.01, 300.01),
+                           _targettrain_request(float("inf")), _targettrain_request(float("nan")),
+                           _targettrain_request(True, 1), _targettrain_request("12.35"),
+                           _targettrain_request(score=12.34), _targettrain_request(score=12.350001),
+                           _targettrain_request(enemyID=950002), _targettrain_request(StatisticData={}),
+                           _targettrain_request(Timestamp=1798358398), _targettrain_request(Timestamp=1798358402)):
+                eq(_targettrain_call("endBattle", packet), reject)
+        before = state.load()
+        with patch.object(Path, "replace", side_effect=OSError("target commit failed")):
+            try:
+                _targettrain_call("endBattle", valid)
+            except OSError as exc:
+                eq(str(exc), "target commit failed")
+            else:
+                raise AssertionError("靶机替换失败仍结算")
+        eq(state.load(), before)
+        with patch.object(state, "save", wraps=state.save) as save, ThreadPoolExecutor(2) as pool:
+            eq(list(pool.map(lambda req: _targettrain_call("endBattle", req), [valid, valid])), [{}, {}])
+            eq(save.call_count, 1)
+        clock.return_value += 1
+        eq(_targettrain_call("battleLog", {"mission_id": 1702}), [])
+        with _no_factory_writes(state):
+            eq(_targettrain_call("endBattle", valid), {})
+            eq(_targettrain_call("endBattle", dict(valid, is_win=0)), reject)
+        fresh = _targettrain_request(12.34, 12.34, Timestamp=1798358401)
+        eq(_targettrain_call("endBattle", fresh), {})
+        with _no_factory_writes(state):
+            eq(_targettrain_call("endBattle", valid), reject)
+            eq(_targettrain_call("log", {"mission_id": 170202}), {"__raw_text__": "12.34"})
+
+
+@contextmanager
+def _battlepass_shop(gem=100, *, expired="0"):
+    from handlers_impl import shop
+    data = dict(user_info={"gem": str(gem)}, battlepass_pt_item={"10606": "60"},
+                battlepass_with_user=[dict(battlepass_id="45", free_bonus="", paid_bonus="",
+                                           extra_bonus="0", is_expired=expired)])
+    with patch.dict(os.environ, GF_BP_NOW="2026-12-24 12:00:00"), _isolated_player(data) as state:
+        path = state.L1_FILE.with_name("battlepass.json")
+        # 只在此模拟旧版价格来源，旧实现必须在同一组输入上失败。
+        with patch.object(shop, "BP_PRICE_FILE", path, create=True):
+            yield state, path
+
+
+def _pass_request(kind, param, season=45):
+    return handlers.dispatch("Battlepass/getBonus", "42",
+                             dict(battlepass_id=season, type=kind, param=param))
+
+
+def t_battlepass_fixed_price():
+    """两按钮都标 30。旧版价格文件即使异常，也只能扣一次 30 钻。"""
+    for raw in (None, "{", "[]", "null", "{}",
+                *(json.dumps({"price_gem": p}) for p in
+                  (50, 0, -1, False, True, 1.6, "50", 2**31))):
+        with _battlepass_shop() as (state, path), patch.object(state, "save", wraps=state.save) as save:
+            if raw is not None:
+                path.write_text(raw, encoding="utf8")
+            eq(handlers.bp_price(), 30, raw)
+            reply = _pass_request(99, 1)
+            eq(reply, {"bonus": {}, "battlepass_id": 45, "unlock_items": [140089, 140090],
+                  "gf_wallet_revision": 1, "gf_bp": {"battlepass_id": 45, "gem": 70, "purchased": 1}}, raw)
+            eq(all(type(v) is int for v in reply["gf_bp"].values()), True)
+            saved = state.load()
+            eq(saved["user_info"]["gem"], "70")
+            eq([handlers._item_num(saved, i) for i in (140085, 140089, 140090)], [0, 1, 1])
+            eq(saved["battlepass_with_user"], [dict(battlepass_id="45", free_bonus="", paid_bonus="",
+                                                    extra_bonus="1", is_expired="0")])
+            eq(saved["battlepass_pt_item"], {"10606": "60"})
+            eq(save.call_count, 1)
+
+
+def t_battlepass_purchase_guard():
+    """缺期、过期、关闭、余额不足或误用回执参数时连空写都不允许。"""
+    import event_control
+    from handlers_impl import shop
+    denied = {"status": 0}
+    with _battlepass_shop() as (state, path), _no_factory_writes(state):
+        for value in (None, True, False, "1", 1.0, -1, 2, 30, 2**31, {}, []):
+            eq(_pass_request(99, value), denied)
+        for season in (None, True, False, "45", 45.0, 0, -1, 44, 46, 2**31, [], {}):
+            eq(_pass_request(99, 1, season), denied)
+        for req in (dict(type=99, param=1), dict(type=99, battlepass_id=45),
+                    dict(type=True, param=1, battlepass_id=45),
+                    dict(type=99.0, param=1, battlepass_id=45),
+                    dict(type="99", param=1, battlepass_id=45),
+                    dict(type=99.1, param=1, battlepass_id=45)):
+            eq(handlers.dispatch("Battlepass/getBonus", "42", req), denied)
+        with patch.object(event_control, "battlepass_override", return_value="off"):
+            eq(_pass_request(99, 1), denied)
+        # 选期允许空档取最近一期；购买必须是真正生效的那一期。
+        cfg = {"45": dict(id=45, start="2026-11-23 00:00:00", end="2026-12-27 23:59:59")}
+        with patch.object(shop, "battlepass_rewards", return_value=cfg):
+            for when in ("2026-11-22 23:59:59", "2026-12-28 00:00:00"):
+                with patch.dict(os.environ, GF_BP_NOW=when):
+                    eq(_pass_request(99, 1), denied)
+        with patch.object(shop, "BP_REWARD_FILE", path.with_name("missing.json")):
+            eq(_pass_request(99, 1), denied)
+    for gem, expired in ((29, "0"), (100, "1"), ("bad", "0"), (2**31, "0")):
+        with _battlepass_shop(gem, expired=expired) as (state, _), _no_factory_writes(state):
+            eq(_pass_request(99, 1), denied)
+    # 活动管理手动开启会同步重写客户端的 5187 时间窗，保留有效覆盖。
+    with (_battlepass_shop() as (state, _), patch.dict(os.environ, GF_BP_NOW="2026-12-28 00:00:00"),
+          patch.object(event_control, "battlepass_override", return_value=45)):
+        eq(_pass_request(99, 0), {"bonus": {}})
+        eq(state.load()["user_info"]["gem"], "70")
+
+
+def t_battlepass_purchase_replay():
+    """两个按钮竞争、丢回包与跨秒重试仅保存一次，付费与免费领取仍各自结算。"""
+    from threading import Barrier
+    ready = Barrier(4, timeout=10)
+
+    def buy(_):
+        ready.wait()
+        return _pass_request(99, 1)
+
+    with _battlepass_shop(30) as (state, _), patch.object(state, "save", wraps=state.save) as save:
+        with ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(buy, range(4)))
+        first = {"bonus": {}, "battlepass_id": 45, "unlock_items": [140089, 140090],
+                  "gf_wallet_revision": 1, "gf_bp": {"battlepass_id": 45, "gem": 0, "purchased": 1}}
+        replay = {"bonus": {}, "battlepass_id": 45, "unlock_items": [140089, 140090],
+                  "gf_wallet_revision": 1, "gf_bp": {"battlepass_id": 45, "gem": 0, "purchased": 0}}
+        eq(replies.count(first), 1)
+        eq(replies.count(replay), 3)
+        eq(save.call_count, 1)
+        saved = state.load()
+        eq(saved["user_info"]["gem"], "0")
+        eq([handlers._item_num(saved, i) for i in (140085, 140089, 140090)], [0, 1, 1])
+        eq(saved["battlepass_with_user"][0]["extra_bonus"], "1")
+        with patch.dict(os.environ, GF_BP_NOW="2026-12-25 12:00:00"), _no_factory_writes(state):
+            eq(_pass_request(99, 1), replay)
+            eq(_pass_request(99, 0), {"bonus": {}})
+        eq(_pass_request(1, 1), {"bonus": {"1": ["1:110001"]}})
+        eq(_pass_request(2, 1), {"bonus": {"1": ["1:120001"]}})
+        eq(_pass_request(1, 1), {"bonus": {}})
+        eq(_pass_request(2, 1), {"bonus": {}})
+        saved = state.load()
+        eq(saved["gift_with_user_info"], [{"item_id": "200001", "number": "220"}])
+        eq(saved["user_info"]["coin1"], "100")
+        eq(saved["battlepass_with_user"][0]["paid_bonus"], "1")
+        eq(saved["battlepass_with_user"][0]["free_bonus"], "1")
+
+
+def t_battlepass_purchase_failure():
+    """替换前失败不得扣款。替换后丢回执必须可按已购状态恢复。"""
+    from pathlib import Path
+    with _battlepass_shop() as (state, _):
+        before = state.load()
+        with patch.object(Path, "replace", side_effect=OSError("replace failed")) as replace:
+            try:
+                _pass_request(99, 1)
+            except OSError as exc:
+                eq(str(exc), "replace failed")
+            else:
+                raise AssertionError("替换失败却回成功")
+        eq(replace.call_count, 1)
+        eq(state.load(), before)
+        eq(state.L1_LOG.exists(), False)
+        eq(_pass_request(99, 0), {"bonus": {}})
+        with _no_factory_writes(state):
+            eq(_pass_request(99, 1),
+               {"bonus": {}, "battlepass_id": 45, "unlock_items": [140089, 140090],
+                  "gf_wallet_revision": 1, "gf_bp": {"battlepass_id": 45, "gem": 70, "purchased": 0}})
+        saved = state.load()
+        eq(saved["user_info"]["gem"], "70")
+        eq([handlers._item_num(saved, i) for i in (140085, 140089, 140090)], [0, 1, 1])
+        eq(saved["battlepass_with_user"][0]["extra_bonus"], "1")
+
+
 def t_battlepass_delta():
     """协议一键领只返回本次发放的奖包，单领重试不携带等级键。"""
     data = dict(user_info={"gem": "100"}, battlepass_pt_item={"10606": "60"},
@@ -6552,7 +6788,7 @@ def _factory_request(state, action, req, error=""):
     return _gateway_request(state, "Gun/" + action, req, error)
 
 
-def _gateway_request(state, action, req, error="", *, ack=False):
+def _gateway_request(state, action, req, error="", *, ack=False, raw=None):
     """用一次性会话走真实网关，拒单必须走 506 的提示分支，不能回成功信封。"""
     from urllib.parse import urlencode
     import gfserver
@@ -6565,12 +6801,18 @@ def _gateway_request(state, action, req, error="", *, ack=False):
     with (patch.multiple(gfserver, LOG_DIR=str(state.L1_FILE.parent), sign_of=lambda uid: session),
           patch.object(achievement_system, "after_request", wraps=achievement_system.after_request) as after,
           patch.object(gfserver, "logline") as log):
-        code, body, ctype = h.serve_gateway("/index.php/1000" + action, {}, form.encode())
+        path = "/index.php/1000" + (action if "/" in action else "/" + action)
+        code, body, ctype = h.serve_gateway(path, {}, form.encode())
     eq(code, 200)
     eq(any("achievement after_request failed" in str(c) for c in log.call_args_list), False)
+    if raw is not None:
+        eq((ctype, body), ("text/plain", raw), action)
+        return
     if error:
         eq(body.startswith("#"), False, action + " 拒单误回成功信封")
-        eq((ctype, body), ("text/plain", "error:202|" + error), action)
+        eq(body.startswith("error:"), True, action + " 拒单误回 ACK")
+        expected = "error:1|" + error + "\n" if action == "Gun/combineGun" else "error:202|" + error
+        eq((ctype, body), ("text/plain", expected), action)
         after.assert_not_called()
         return
     after.assert_called_once()
@@ -6596,6 +6838,338 @@ def _no_factory_writes(state):
     for path, old in zip(files, before):
         eq(snapshot(path) == old, True, path.name + " inode/mtime/内容")
     eq(state.L1_TMP.exists(), False)
+
+
+def t_chip_strengthen_cost():
+    """负数曾反向加道具。两项投入先整单校验，拒单不写档也不写变更日志。"""
+    from handlers_impl import shop
+    d = _player()
+    d["chip_with_user_info"] = {"11010": dict(chip_id="11010", chip_exp="0", chip_level="1")}
+    d["item_with_user_info"] = [dict(item_id="14", number="10"), dict(item_id="15", number="2")]
+    route = "Chip/strengthen"
+    # 506 单材料强化时，另一项会显式发 0。未用道具无需库存，也不能查扣。
+    for n14, n15, item, exp in ((1, 0, 14, 10), (0, 1, 15, 100)):
+        seed = dict(d, item_with_user_info=[dict(item_id=str(item), number="1")])
+        with (_isolated_player(seed) as state,
+              patch.object(shop, "_item_num", wraps=shop._item_num) as balance,
+              patch.object(state, "add_item", wraps=state.add_item) as debit):
+            req = dict(chip_id=11010, item_14_num=n14, item_15_num=n15)
+            out = _gateway_request(state, route, req)
+            eq([c.args[1:] for c in balance.call_args_list], [(item,)])
+            eq([c.args[1:] for c in debit.call_args_list], [(item, -1)])
+            saved = state.load()
+            eq(saved["item_with_user_info"], [dict(item_id=str(item), number="0")])
+            eq(out["item_with_user_info"], saved["item_with_user_info"])
+            eq(out["chip_with_user_info"], saved["chip_with_user_info"])
+            eq((out["chip_add_exp"], saved["chip_with_user_info"]["11010"]["chip_exp"]), (exp, str(exp)))
+    with _isolated_player(d) as state:
+        with _no_factory_writes(state):
+            _gateway_request(state, route, {}, "芯片或强化材料无效。")
+        for bad in (dict(item_14_num=-1), dict(item_15_num=-2), {}, dict(item_14_num=0),
+                    dict(item_15_num=0), dict(item_14_num=0, item_15_num=0), dict(item_15_num=True),
+                    dict(item_14_num=1, item_15_num=False), dict(item_14_num=0.0, item_15_num=1),
+                    dict(item_14_num="0", item_15_num=1), dict(item_14_num=2147483648),
+                    dict(item_14_num=1.5), dict(item_14_num="2"),
+                    dict(item_14_num=11), dict(item_14_num=1, item_15_num=3),
+                    dict(item_14_num=1, item_15_num=-1), dict(item_15_num=2**40),
+                    dict(chip_id=False, item_14_num=1), dict(chip_id=7, item_14_num=1)):
+            with _no_factory_writes(state):
+                _gateway_request(state, route, dict({"chip_id": 11010}, **bad), "芯片或强化材料无效。")
+        out = _gateway_request(state, route, dict(chip_id=11010, item_14_num=10, item_15_num=2))
+        saved = state.load()
+        eq([handlers._item_num(saved, k) for k in (14, 15)], [0, 0])
+        eq(out["item_with_user_info"], saved["item_with_user_info"])
+        eq(out["chip_with_user_info"], saved["chip_with_user_info"])
+        eq((out["chip_add_exp"], out["chips"][0]["chip_exp"], out["chips"][0]["chip_level"]),
+           (300, "300", "4"))
+        with _no_factory_writes(state):
+            _gateway_request(state, route, dict(chip_id=11010, item_15_num=1), "芯片或强化材料无效。")
+
+
+def t_squad_chip_materials():
+    """锁片、占用、重复、缺片或道具不足时连同合法材料一起保留。"""
+    d = _player()
+    chips = d["chip_with_user_info"] = {
+        str(i): dict(chip_id=str(i), is_locked="0", chip_level="1", chip_exp="0")
+        for i in range(1, 9)}
+    chips["2"]["is_locked"] = "1"
+    chips["4"]["squad_with_user_id"] = "9"
+    chips["6"]["squad_id"] = "1"
+    d["squad_with_user_info"] = {"9": dict(squad_id="1", chip_ids=[7]),
+                                 "10": dict(squad_id="2", chips=[dict(chip_with_user_id="8")])}
+    d["item_with_user_info"] = [dict(item_id="16", number="3")]
+    route = "Squad/SquadChipStrengthen"
+    with _isolated_player(d) as state:
+        for bad in ([2], [3, 4], [6], [7], [8], [3, "3"], [1], [3, 1], [99], [3, 99], [3, 2],
+                    [], [True], [3.0], [0], [-1]):
+            with _no_factory_writes(state):
+                _gateway_request(state, route, dict(chip_with_user_id=1, foods=bad), "重装芯片或强化材料无效。")
+        req = dict(chip_with_user_id=1, foods=[3, "5"])
+        for cost in (4, -1, True, 1.5):
+            with _no_factory_writes(state):
+                _gateway_request(state, route, dict(req, cost_item16_num=cost), "重装芯片或强化材料无效。")
+        with _no_factory_writes(state):
+            _gateway_request(state, route, dict(req, is_cost_item16=True), "重装芯片或强化材料无效。")
+        out = _gateway_request(state, route, dict(req, is_cost_item16=True, cost_item16_num=2))
+        saved = state.load()
+        eq((out["foods"], out["is_cost_item16"], out["cost_item16_num"]), (["3", "5"], True, 2))
+        eq(handlers._item_num(saved, 16), 1)
+        eq(out["item_with_user_info"], saved["item_with_user_info"])
+        eq(out["chip_with_user_info"], saved["chip_with_user_info"])
+        eq(sorted(out["chip_with_user_info"]), ["1", "2", "4", "6", "7", "8"])
+        eq(out["lock_chips"], ["2"])
+        target = out["chip_with_user_info"]["1"]
+        # 3、5 异色，(100 + 300) × 0.8，目标 1 的倍率为 1。
+        eq((target["chip_exp"], target["chip_level"], out["chip_add_exp"]), ("320", "4", 320))
+        eq(saved["_career_quests"]["events"]["squad_eat_chip_num"], 2)
+        eq(saved["quest_progress"]["daily"]["squad_eat_chip"], 1)
+        with _no_factory_writes(state):
+            _gateway_request(state, route, req, "重装芯片或强化材料无效。")
+
+
+def t_save_commit_boundary():
+    """仅变更日志故障可以降级。真正写入或替换失败仍抛出，旧档不变。"""
+    import io
+    from pathlib import Path
+    from unittest.mock import mock_open
+
+    with _isolated_player(_player()) as state:
+        original = Path.open
+        log = mock_open()
+
+        def open_path(path, *args, **kwargs):
+            if path == state.L1_LOG:
+                return log(*args, **kwargs)
+            return original(path, *args, **kwargs)
+
+        def charge(data):
+            state.add_res(data, core=-1)
+            return data["user_info"]["core"]
+
+        d = state.load()
+        d["user_info"]["core"] = "3"
+        with patch.object(Path, "open", open_path), patch.object(sys, "stderr", io.StringIO()) as err:
+            log.side_effect = PermissionError("append")
+            eq(state.save(d, "save"), None)
+            eq(state.load(), d)
+            log.side_effect = None
+            log.return_value.write.side_effect = OSError("write")
+            eq(state.mutate(charge, "charge"), "2")
+            eq(state.load()["user_info"]["core"], "2")
+            eq(len(err.getvalue().splitlines()), 2, "两次日志失败均须警告")
+        before = state.L1_FILE.read_bytes()
+        for method in ("write_text", "replace"):
+            state.L1_TMP.write_bytes(b"partial")
+            with patch.object(Path, method, side_effect=PermissionError(method)):
+                try:
+                    state.mutate(charge, "refused")
+                except PermissionError as exc:
+                    eq(str(exc), method)
+                else:
+                    raise AssertionError(method + " 未传播提交失败")
+            eq(state.L1_FILE.read_bytes(), before)
+            eq(state.L1_TMP.exists(), False)
+            eq(state.L1_LOG.exists(), False)
+
+
+def t_operation_due_by_team():
+    """同任务两队不能按首行猜。部分领取保留剩余秒数，重发不多发一轮。"""
+    d = _player()
+    d["gun_with_user_info"] = [dict(id="1", gun_id="2", team_id="2")]
+    d["explore_info"] = {k: "5000" for k in ("mp", "ammo", "mre", "part")}
+    start, finish, abort = ("Operation/" + a + "Operation" for a in ("start", "finish", "abort"))
+    t0 = 1798044364
+    one = [{"item_id": "0", "big_success": 0}]
+    team = dict(operation_id=5, team_id=2)
+    with _isolated_player(d) as state, patch.object(state, "now", return_value=t0) as now:
+        def wallets(delta):
+            saved = state.load()
+            for name in ("user_info", "explore_info"):
+                eq([int(saved[name][k]) for k in state.WALLET_KEYS],
+                   [5000 + delta * n for n in (10, 30, 15, 0)], name)
+
+        first = _gateway_request(state, start, dict(operation_id=5, team_id=1, exec_num=3))
+        other = first["operation_act_info"][0]
+        second = _gateway_request(state, start, dict(team, exec_num=2))
+        row = second["operation_act_info"][1]
+        with _no_factory_writes(state):
+            eq(_gateway_request(state, finish, team), [], "同秒未到期")
+            now.return_value += 899
+            eq(_gateway_request(state, finish, team), [])
+            _gateway_request(state, start, dict(team, exec_num=1), "梯队已在执行后勤。")
+        now.return_value = t0 + 937
+        with _no_factory_writes(state):
+            for route in (finish, abort):
+                for req in (dict(operation_id=5), dict(team, team_id=3),
+                            dict(team, operation_act_id=other["id"]), dict(team, team_id=False)):
+                    eq(_gateway_request(state, route, req), [])
+        eq(_gateway_request(state, finish, team), one)
+        wallets(1)
+        saved = state.load()
+        eq(saved["operation_act_info"], [other, dict(row, start_time=str(t0 + 900), exec_num="1")])
+        eq(saved["_career_quests"]["events"]["operation_5"], 1)
+        with _no_factory_writes(state):
+            eq(_gateway_request(state, finish, team), [])
+            now.return_value = t0 + 1799
+            eq(_gateway_request(state, finish, team), [])
+        now.return_value += 1
+        eq(_gateway_request(state, finish, dict(operation_id=5, operation_act_id=row["id"])), one)
+        wallets(2)
+        saved = state.load()
+        eq(saved["operation_act_info"], [other])
+        eq(saved["_career_quests"]["events"]["operation_5"], 2)
+        eq(saved["quest_progress"]["daily"]["operation"], 1)
+        with _no_factory_writes(state):
+            eq(_gateway_request(state, finish, team), [])
+            eq(_gateway_request(state, abort, team), [])
+        prev = _gateway_request(state, start, team)["operation_act_info"][-1]
+        eq(_gateway_request(state, abort, team), [])
+        eq(state.load()["operation_act_info"], [other])
+        wallets(2)
+        # 同秒中止又派遣：旧实例的迟到请求不能清掉新一轮。
+        _gateway_request(state, start, team)
+        with _no_factory_writes(state):
+            eq(_gateway_request(state, abort, dict(team, operation_act_id=prev["id"])), [])
+        eq(_gateway_request(state, abort, team), [])
+        eq(_gateway_request(state, abort, dict(operation_id=5)), [])
+        wallets(4)
+        eq(state.load()["operation_act_info"], [])
+        eq(state.load()["quest_progress"]["daily"]["operation"], 1)
+
+
+def t_establish_gun_due():
+    """101 室与普通收枪共用到点判断。混槽不提前收，快造标志不能绕过。"""
+    d = _player()
+    now = 1798044364
+    d["outhouse_establish_info"] = [
+        dict(establish_type="101", room_id=k, build_tmp_data="slot" + k) for k in ("1", "2")]
+    fresh = dict(build_slot="1", gun_id="1", start_time=str(now))
+    d["develop_act_info"] = [fresh, dict(build_slot="2", gun_id="2", start_time=str(now - 1200))]
+    d["_build_pending"] = {"1": 1, "2": 2}
+    route = "Outhouse/establish_build_finish"
+    req = dict(establish_type=101, is_quick=False)
+    with _isolated_player(d) as state, patch.object(state, "now", return_value=now) as clock:
+        out = _gateway_request(state, route, req)
+        eq(out["EstablishBuild"]["gun_id"], [2])
+        saved = state.load()
+        eq(saved["develop_act_info"], [fresh])
+        eq(saved["_build_pending"], {"1": 1})
+        eq([g["gun_id"] for g in saved["gun_with_user_info"]], ["2"])
+        rooms = saved["outhouse_establish_info"]
+        eq([r["build_tmp_data"] for r in rooms], ["slot1", None])
+        eq((rooms[0]["build_num"], rooms[0]["build_starttime"]), ("1", str(now)))
+        eq(out["outhouse_establish_info"], rooms[:1])
+        with _no_factory_writes(state):
+            for quick in (False, True):
+                _gateway_request(state, route, dict(req, is_quick=quick), "暂无已完成的人形建造。")
+        clock.return_value += 3000
+        eq(_gateway_request(state, route, req)["EstablishBuild"]["gun_id"], [1])
+        eq(state.load()["develop_act_info"], [])
+        eq(handlers._item_num(state.load(), 3), 5)
+        with _no_factory_writes(state):
+            _gateway_request(state, route, req, "暂无已完成的人形建造。")
+
+    # 101 也可能只有一行设施，导入的另一个槽只有 act、没有 pending。
+    d["outhouse_establish_info"] = d["outhouse_establish_info"][:1]
+    d["develop_act_info"][1]["start_time"] = "0"
+    del d["_build_pending"]["2"]
+    with _isolated_player(d) as state, patch.object(state, "now", return_value=now):
+        with _no_factory_writes(state):
+            _gateway_request(state, route, dict(req, build_slot=1), "暂无已完成的人形建造。")
+        eq(_gateway_request(state, route, req)["EstablishBuild"]["gun_id"], [2])
+        eq(state.load()["develop_act_info"], [fresh])
+
+    # 旧行若只有计时、产物只在 pending，不能以 gun_id=0 查出零时长。
+    d["develop_act_info"] = [dict(build_slot="1", start_time=str(now))]
+    with _isolated_player(d) as state, patch.object(state, "now", return_value=now) as clock:
+        with _no_factory_writes(state):
+            _gateway_request(state, route, req, "暂无已完成的人形建造。")
+        clock.return_value += 3000
+        eq(_gateway_request(state, route, req)["EstablishBuild"]["gun_id"], [1])
+
+
+def t_combine_and_upgrade_reject():
+    """CheckONE 成功会改本地库存。扩编或设施前置拒单必须早于提交和成功回调。"""
+    d = _player()
+    d["user_info"].update(core="0", coin1="74")
+    d["gun_with_user_info"] = [dict(id="1", gun_id="2", number="1", gun_level="10"),
+                               dict(id="2", gun_id="2", number="1", gun_level="9")]
+    d["outhouse_establish_info"] = [dict(establish_type="101", establish_id="10101", establish_lv="1")]
+    upgrade = "Outhouse/establish_upgrade"
+    req = dict(establish_type=101)
+    with _isolated_player(d) as state:
+        with _no_factory_writes(state):
+            for gun, msg in ((99, "扩编失败，请重新选择人形"), (1, "替代核心不足"), (2, "人形等级不足")):
+                _gateway_request(state, "Gun/combineGun", dict(gun_with_user_id=gun, combine=[]), msg)
+        with _no_factory_writes(state):
+            _gateway_request(state, upgrade, req, "设施升级前置条件不足。")
+        d["outhouse_establish_info"].extend([dict(establish_type=k, establish_lv="1") for k in ("102", "103")])
+        state.save(d)
+        with _no_factory_writes(state):
+            for route in (upgrade, "EstablishUpgradeStart"):
+                _gateway_request(state, route, req, "电池不足。")
+        d["user_info"].update(core="1", coin1="75")
+        state.save(d)
+        _gateway_request(state, "Gun/combineGun", dict(gun_with_user_id=1, combine=[]), ack=True)
+        _gateway_request(state, upgrade, req, ack=True)
+        saved = state.load()
+        eq(saved["gun_with_user_info"][0]["number"], "2")
+        eq([saved["user_info"][k] for k in ("core", "coin1")], ["0", "0"])
+        eq(saved["outhouse_establish_info"][0]["upgrade_establish_id"], "10102")
+        with _no_factory_writes(state):
+            _gateway_request(state, upgrade, req, "设施当前无法升级。")
+
+    # 同名副本抵扣核心，装备解绑回仓。锁定或在队的材料不能被吃掉。
+    material = d["gun_with_user_info"][1]
+    material.update(equip1="7", is_locked="1")
+    d["equip_with_user_info"] = {"7": dict(gun_with_user_id="2", is_locked="1")}
+    combine = dict(gun_with_user_id=1, combine=[2])
+    with _isolated_player(d) as state:
+        for lock, team in (("1", "0"), ("0", "1")):
+            material.update(is_locked=lock, team_id=team)
+            state.save(d)
+            with _no_factory_writes(state):
+                _gateway_request(state, "Gun/combineGun", combine, "扩编材料已变化")
+        material["team_id"] = "0"
+        state.save(d)
+        _gateway_request(state, "Gun/combineGun", combine, ack=True)
+        saved = state.load()
+        eq(saved["user_info"]["core"], "1")
+        eq([g["id"] for g in saved["gun_with_user_info"]], ["1"])
+        eq(saved["equip_with_user_info"]["7"], dict(gun_with_user_id="0", is_locked="1"))
+
+
+def t_card_ownership():
+    """5070 外观 ID、种类与对应道具须同时匹配。不能先给合法字段记进度。"""
+    from handlers_impl import index
+    d = _player()
+    d["item_with_user_info"] = [dict(item_id=str(k), number="1") for k in (1001, 1021, 1083, 200001)]
+    d["item_with_user_info"].append(dict(item_id="1022", number="0"))
+    route = "Friend/setCard"
+    owned = dict(headpic_id=1, card_id=21, homebg_id=83, frame_id=100001)
+    with _isolated_player(d) as state:
+        rows = index._stc_zip_rows(5070)
+        eq(len(rows), 1823)
+        eq(all(type(r[1]) is int and r[1] > 0 for r in rows), True, "5070 新增非正解锁道具须复核")
+        items = {(r[0], r[2]): r[1] for r in rows}
+        eq(items.get((999999, 4)), None)
+        eq(items[(22, 2)], 1022)
+        with _no_factory_writes(state), patch.object(index, "_rb_tick", wraps=index._rb_tick) as tick:
+            for bad in (dict(card_id=-1), {}, dict(card_id=None), dict(headpic_id=True),
+                        dict(card_id=21.0), dict(card_id="21"), dict(frame_id="1.5"), dict(homebg_id=-1),
+                        dict(card_id=2**40), dict(frame_id=999999), dict(headpic_id=2),
+                        dict(card_id=22), dict(card_id=1), dict(card=21, id=22),
+                        dict(owned, frame_id=100002), dict(owned, frame_id=999999)):
+                _gateway_request(state, route, bad, "名片外观无效或未拥有。")
+            tick.assert_not_called()
+        _gateway_request(state, route, owned, ack=True)
+        eq(state.load()["user_friend_info"], {k: str(v) for k, v in owned.items()})
+        _gateway_request(state, route, owned, ack=True)
+        _gateway_request(state, route, dict.fromkeys(owned, 0), ack=True)
+        saved = state.load()
+        eq(saved["user_friend_info"], dict.fromkeys(owned, "0"))
+        events = saved["_career_quests"]["events"]
+        eq([events[k] for k in ("friend_card_change", "friend_headpic_change")], [1, 1])
 
 
 def t_batch_gateway():

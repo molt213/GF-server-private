@@ -42,9 +42,10 @@ local function installGuide()
    end
   end
  end
- -- 原生商店先发本地奖励、扣款，返回后只补服务端新建的人形。
+ -- 506 的原生奖包负责收集、自动锁和演出。只有旧回包需要补名单。
  local function syncMall(data)
   if not data or not data:Contains("gf_gun_add_list") then return end
+  if data:Contains("prize") or data:Contains("guns") then return end
   if data:GetValue("status").Int~=1 then return end
   updateGuns(data:GetValue("gf_gun_add_list"))
   D.UpdateTeamList()
@@ -79,7 +80,7 @@ local function installGuide()
 
  local function receive(req,www)
   local data=req:GetJson(www.text)
-  if data and data:Contains('gun_with_user_add_list') then
+  if data and data:Contains('gun_with_user_add_list') and not data:Contains('guns') then
    updateGuns(data:GetValue('gun_with_user_add_list'))
    D.UpdateTeamList()
   end
@@ -201,18 +202,13 @@ end
 
 -- 只消费后端返回的已解锁关卡。不根据关卡号猜下一关，不替换原生签到回调。
 do
--- 独立于 Unity 日志回调。仅记录本次补丁的固定事件与关卡编号。
+-- 只记录本次补丁的固定事件与关卡编号，避免结算回调同步写盘。
 local remaining=64
 local function note(msg)
  if remaining<=0 then return end
  remaining=remaining-1
- local ok=pcall(function()
-  local path=CS.UnityEngine.Application.persistentDataPath.."/gf_progress_190314.log"
-  local file=CS.System.IO.File
-  if remaining==63 then file.WriteAllText(path,msg.."\n")
-  else file.AppendAllText(path,msg.."\n") end
- end)
- if not ok then pcall(print,"[gf-progress] "..msg) end
+ local ok=pcall(function() CS.UnityEngine.Debug.Log("[gf-progress] "..msg) end)
+ if not ok then pcall(print,msg.."\n") end
 end
 local function guarded(f,...)
  if not pcall(f,...) then note("callback failed") end
@@ -246,10 +242,24 @@ local function syncRow(row)
   if count then guarded(function() m.counter=math.max(m.counter,count) end) end
  end
 end
+local function syncZlsr(updates)
+ for i=0,updates.Count-1 do
+  local row=updates[i]
+  local num=row:GetValue('number').Int
+  if row:Contains('key_id') then
+   local id=row:GetValue('key_id').Int
+   local keys=CS.GameData.missionKeyNum
+   if keys:ContainsKey(id) then keys[id]=num else keys:Add(id,num) end
+  else
+   CS.GameData.SetItem(row:GetValue('item_id').Int,num)
+  end
+ end
+end
 local function sync(data)
  -- 回合、移动、撤退及补投共用根响应。兼容直接传入胜利对象的调用。
  if data:Contains('mission_lose_result') then return end
  if data:Contains('mission_win_result') then data=data:GetValue('mission_win_result') end
+ if data:Contains('gf_zlsr_after') then guarded(syncZlsr,data:GetValue('gf_zlsr_after')) end
  if not data:Contains('gf_story_rows') then return end
  local rows=data:GetValue('gf_story_rows')
  note("rows "..rows.Count)
@@ -333,7 +343,17 @@ do
    for i=0,a.Length-1 do
     if not a[i] and not delta[i] then spare=true break end
    end
-   if not spare then return end
+   -- _sync_guide accepts a full 221-bit course only from 220. If several
+   -- bits remain, keep the active step for the native response continuation.
+   local last
+   if not spare then
+    local first=next(delta)
+    if not first or a.Length~=221 then return end
+    if next(delta,first) then
+     last=delta[k] and k or first
+     delta[last]=nil
+    end
+   end
    -- Native Skip iterates the current array, sets currentAction and requests once.
    -- Give just that synchronous call an empty buffer and defer its request.
    local empty=CS.System.Array.CreateInstance(typeof(CS.System.Boolean),0)
@@ -353,7 +373,27 @@ do
     return
    end
    for i in pairs(delta) do a[i]=true end
-   if not pcall(function() c:RequestSetGuideInfo() end) then
+   local function send()
+    if last then
+     local finish,handled=c.currentAction,false
+     -- 506 SetGuideHandle invokes currentAction. Keep native cleanup for
+     -- the second response and never submit the two snapshots in parallel.
+     c.currentAction=function()
+      if handled or C.Instance~=c or c.arrGuideStatus~=a or id(c.currentGuide)~=k then return end
+      handled=true
+      c.currentAction=finish
+      if a[last] then return finish() end
+      a[last]=true
+      if not pcall(function() c:RequestSetGuideInfo() end) then
+       a[last]=false
+       c.currentAction=previous
+       print("[guide] final send failed")
+      end
+     end
+    end
+    c:RequestSetGuideInfo()
+   end
+   if not pcall(send) then
     for i in pairs(delta) do a[i]=false end
     c.currentAction=previous
     print("[guide] skip send failed")
@@ -369,7 +409,7 @@ do
    end
    return self:RequestSetGuideInfo()
   end)
-  -- Mirror the seven 190314 groups by enum name. GoHome is shared by several flows.
+  -- Mirror native groups by enum name. GoHome is shared by several flows.
   local function group(...)
    local list={}
    for i=1,select("#",...) do list[i]=id(select(i,...)) end
@@ -384,6 +424,7 @@ do
   group(G.isHomeToQuest,G.isQuest2)
   group(G.isHomeToAutoMission,G.isAutoMission)
   group(G.isHomeToOperation,G.isOperation)
+  group(G.isHomeToDormNew,G.isDormToDataAnalysisNew)
   local routes={
    ["Gun/developGun"]=groups[id(G.isFactoryBuild)],
    ["Gun/teamGun"]=groups[id(G.isFormation2)],
@@ -617,6 +658,387 @@ do
  if not pcall(install) then print("[returnback] PV hook unavailable") end
 end
 
+-- 506 opens Friend before its five-page guide can run. Only correct the
+-- premature Show, synchronously after the native Home handler has finished.
+do
+ local H=CS.HomeController
+ local function refresh(self,result)
+  if not result or result.isExistsNew~=false or self:Equals(nil) or self~=H.Instance then return end
+  local switch=CS.GameFunctionSwitch
+  if not switch.GetGameFunctionOpen(switch.GameFunction.friend) then return end
+  local guide=CS.CommonGuideController.Instance
+  if guide:CheckGuide(CS.GuideType.isFriend)
+     or guide:CheckCampaignRank(2,1,CS.Rank.B,CS.MissionType.normal) then return end
+  local list=CS.GameData.listFriendApply
+  local badge=CS.Badge.BadgeType
+  local kind=list and list.Count>0 and badge.ExistsFriendApply or badge.Close
+  self.btnFriend:SetBadge(kind,CS.UnityEngine.Vector2(20,20))
+ end
+ local function handle(self,result)
+  xlua.hotfix(H,"RequestHomeDataHandler",nil)
+  local ok,err=pcall(self.RequestHomeDataHandler,self,result)
+  xlua.hotfix(H,"RequestHomeDataHandler",handle)
+  if not ok then error(err,0) end
+  if not pcall(refresh,self,result) then print("[Home] friend badge refresh failed") end
+ end
+ xlua.private_accessible(H)
+ xlua.private_accessible(CS.RequestHomeData)
+ if not H.__Hotfix0_RequestHomeDataHandler then
+  xlua.hotfix(H,"RequestHomeDataHandler",handle)
+ end
+end
+
+-- Home portrait lifetime (506). Leave ShowUI, the shared loader and the randomizer installed as shipped.
+if CS.Live2DModelController then
+ local H,C,D=CS.HomeController,CS.HomeAdjutantController,CS.GameData
+ local U,R=CS.UnityEngine,CS.ResManager
+ local login,view,pending
+ local coldSkins={[11201]=true,[11301]=true,[11406]=true,[11501]=true,[11603]=true,[11609]=true,
+                  [2205]=true,[2402]=true,[4501]=true}
+ -- Default Mod outfits share skin 0. NPCs and the nested AK12Mod prefab
+ -- also cannot be identified by appending a numeric skin to a gun code.
+ local coldModels={ak12mod=true,ak15mod=true,an94mod=true,["m4 sopmod iimod"]=true,
+                   npc_kalina_211=true,npc_kalina_212=true,npc_kalina_213=true,npc_kalina_214=true,
+                   william_1=true}
+ local function alive(o)
+  return o~=nil and not o:Equals(nil)
+ end
+ local function removeEdge(v)
+  if alive(v.edge) then
+   v.edge:SetActive(false)
+   U.Object.Destroy(v.edge)
+  end
+  v.edge,v.image=nil,nil
+ end
+ local function forget()
+  local old=view
+  view=nil
+  if old then removeEdge(old) end
+ end
+ local function selected(h,includeNpc)
+  local r=D.userRecord
+  if not r or not r.adjutantGroup then return end
+  local i=r.homeAdjutantIndex
+  if i<0 or i>=4 or i>=r.adjutantGroup.Length then return end
+  local a=r.adjutantGroup[i]
+  if a and a.isSingle and (a.gunInfo or (includeNpc and a.npcInfo)) then
+   return {home=h,ctrl=h.adjutantController,record=r,index=i,info=a,skin=a.skinid,hurt=a.isDamage}
+  end
+ end
+ local function current(v)
+  local h,r,a=v.home,v.record,v.info
+  return CS.Utility.loadedLevelName=="Home" and alive(h) and H.Instance==h and h.gameObject.activeInHierarchy
+     and alive(v.ctrl) and h.adjutantController==v.ctrl and D.userRecord==r
+     and r.homeAdjutantIndex==v.index and r.adjutantGroup and v.index<r.adjutantGroup.Length
+     and r.adjutantGroup[v.index]==a
+     and a.isSingle and a.skinid==v.skin and a.isDamage==v.hurt
+ end
+ local function attached(v)
+  return view==v and current(v) and v.ctrl.adjutantInfo==v.info and not v.ctrl.adjutantInfo2
+     and alive(v.holder) and v.ctrl.btnPicHolder==v.holder and v.holder.gameObject.activeInHierarchy
+ end
+ local function dual()
+  local slots=D.userRecord and D.userRecord.adjutantGroup
+  if not slots then return false end
+  local count=0
+  for i=0,slots.Length-1 do
+   local a=slots[i]
+   if a then
+    if i>=4 or not a.isSingle or not a.gunInfo then return false end
+    count=count+1
+   end
+  end
+  return count==2
+ end
+ local function enter(h)
+  -- isLogin can be cleared by the mail response while the same Home is still visible.
+  if login and login.home==h and current(login) then return end
+  login=nil
+  pending=H.isLogin and h or nil
+  if not H.isLogin or CS.Utility.loadedLevelName~="Home" or h~=H.Instance or not dual() then
+   return h:UpdateAdjutant()
+  end
+  if h:IsAdjutantFriendShopReturn() then return end
+  h:HideDialogue()
+  D.RandomHomeAdjutant()
+  local first=selected(h)
+  if not first then return h:UpdateAdjutant() end
+  login=first
+  first.ctrl:UpdateHomeBG(first.info.homeBgId)
+  -- Mirror DelayUpdateAdjutant, but bind its continuation to this selection, even across A -> B -> A.
+  CS.CommonController.Invoke(function()
+   if login~=first or not current(first) then return end
+   first.ctrl:UpdateHomeAdjutant(true)
+   if login==first and current(first) then first.ctrl:InitAdjutant() end
+  end,0.01,h,false)
+ end
+
+ local function coldTarget(v)
+  local p=v.ctrl.picController
+  if alive(p) and p.isLive2D then
+   local go=p:GetCurrLive2D()
+   local m=alive(go) and go:GetComponent(typeof(CS.Live2DModelController)) or nil
+   if alive(m) and m.live2DPath and m.prefabName then
+    local code=m.live2DPath:lower():match("^live2dnew/gun/([^/]+)/")
+    if coldModels[code] or coldSkins[v.skin] then
+     v.modelPath=m.live2DPath.."/"..m.prefabName
+     return true
+    end
+   end
+  end
+  return v.regular and coldSkins[v.skin]
+ end
+ local function visible(v)
+  local p=v.ctrl.picController
+  if not alive(p) or not p.gameObject.activeInHierarchy or not p.transform:IsChildOf(v.holder.transform) then
+   return false
+  end
+  if p.isLive2D then
+   local go=p:GetCurrLive2D()
+   if not alive(go) or not go.activeInHierarchy then return false end
+   local model=go:GetComponent(typeof(CS.Live2DModelController))
+   if not alive(model) or not alive(model.model) then return false end
+   if not v.cold or v.retried or p.isHurt~=v.hurt
+      or (not v.hurt and p:GetCurrLive2DType()~=0) then return true end
+   -- InitModel publishes the model before OnDynamicDrawableData supplies
+   -- the first meshes. Neither that reference nor the black edge is a frame.
+   local render=model._renderController
+   if alive(render) and render.Opacity>0 then
+    local list=render.Renderers
+    for i=0,(list and list.Length or 0)-1 do
+     local part=list[i]
+     if alive(part) and part._opacity>0 then
+      local mesh=part.MeshRenderer
+      if alive(mesh) and mesh.enabled and mesh.isVisible then
+       local material=mesh.sharedMaterial
+       if alive(material) and alive(material.shader) then return true end
+      end
+     end
+    end
+   end
+   return false,model.model
+  end
+  -- Keep a working static fallback. A holder with no sprite is not a rendered fallback.
+  local image=p.imagePic
+  return alive(image) and image.isActiveAndEnabled and alive(image.sprite)
+ end
+ local function prefab(path)
+  local paths=R.path_ResData
+  local key="Assets/Resources/DaBao/"..path..".prefab"
+  if not paths:ContainsKey(key) then return end
+  local ab=paths:get_Item(key).abName
+  local center=CS.ResCenter
+  if not center.name_resname:ContainsKey(ab) then return end
+  local file=center.name_resname:get_Item(ab)
+  if center.isDownloading(file) or center.isUnCompressing(file) then return nil,true end
+  local obj=R.GetObjectByPath(path,".prefab",nil,false)
+  if alive(obj) then return obj end
+  return nil,center.isDownloading(file) or center.isUnCompressing(file)
+ end
+ local function ready(v)
+  if not v.modelPath then
+   local code=v.info:GetCode(v.skin).."_"..v.skin
+   local entry,waiting=prefab("Pics/Guns/"..code.."/"..code.."_big_New_Live2D")
+   if not entry then return nil,waiting end
+   local m=entry:GetComponent(typeof(CS.Live2DModelController))
+   if not alive(m) then return end
+   v.modelPath=m.live2DPath.."/"..m.prefabName
+  end
+  return prefab(v.modelPath)
+ end
+ local function collapsed(t)
+  local scale=t.localScale
+  return scale.x==0 or scale.y==0
+ end
+ local function restore(v)
+  local t=v.holder.transform
+  if collapsed(t) then t.localScale=U.Vector3.one end
+  local p=v.ctrl.picController
+  if alive(p) and p.isLive2D and p.transform:IsChildOf(t) then
+   -- Saved scale is on the wrapper. SetScenePosNew only initializes its model child.
+   if collapsed(p.transform) then p.transform.localScale=U.Vector3.one end
+   local go=p:GetCurrLive2D()
+   if alive(go) and collapsed(go.transform) then p:SetScenePosNew() end
+  end
+  local group=t:GetComponent(typeof(U.CanvasGroup))
+  if not alive(group) or group.alpha~=0 then return end
+  local fade=t:GetComponent(typeof(CS.TweenFade))
+  if alive(fade) and (fade.to==0 or (fade.Tween and CS.DG.Tweening.TweenExtensions.IsPlaying(fade.Tween))) then
+   return
+  end
+  group.alpha=1
+ end
+
+ -- 190323 normal login: layer 0, AnimationEvent instance -5068208, ParamBLACK1 -> ArtMesh114.
+ local function curtain(v)
+  local p=v.ctrl.picController
+  if v.skin~=11501 or v.hurt or not alive(p) or not p.isLive2D or p.isHurt
+     or p:GetCurrLive2DType()~=0 or not p.gameObject.activeInHierarchy then return end
+  local go=p:GetCurrLive2D()
+  if not alive(go) or not go.activeInHierarchy then return end
+  local m=go:GetComponent(typeof(CS.Live2DModelController))
+  if not alive(m) or not alive(m.model) or m:CheckMotionFinsh(-5068208) then return end
+  local canvas=v.home.transformLive2dRoot
+  if not alive(canvas) or v.holder.transform.parent~=canvas then return end
+  if not v.renderer then
+   local d=m.model.Drawables[100]
+   if not alive(d) or d.Id~="ArtMesh114" then return end
+   v.renderer=d:GetComponent(typeof(CS.Live2D.Cubism.Rendering.CubismRenderer))
+   v.model=m.model
+  end
+  if v.model~=m.model or not alive(v.renderer) then return end
+  local rect=canvas.rect
+  -- Opaque right edge at +1075 for (-150,235), scale 85, model root 18.
+  -- Transform the measured point, including the user's saved translation and zoom.
+  local edge=m.model.transform:TransformPoint(U.Vector3(1225/(85*18),0,0))
+  local gap=rect.xMax-canvas:InverseTransformPoint(edge).x
+  local alpha=v.renderer._opacity
+  if rect.width*9<=rect.height*16 or gap<=0 or gap>=rect.width or alpha<=0 then
+   if alive(v.edge) then v.edge:SetActive(false) end
+   return true
+  end
+  if not alive(v.edge) then
+   local edgeObject=U.GameObject("HomeLoginEdge",typeof(U.RectTransform))
+   v.edge=edgeObject
+   edgeObject:SetActive(false)
+   edgeObject.layer=canvas.gameObject.layer
+   local rt=edgeObject.transform
+   rt:SetParent(canvas,false)
+   rt:SetSiblingIndex(v.holder.transform:GetSiblingIndex())
+   rt.anchorMin,rt.anchorMax=U.Vector2(1,0),U.Vector2(1,1)
+   rt.pivot,rt.anchoredPosition=U.Vector2(1,0.5),U.Vector2.zero
+   -- Cubism uses MeshRenderers, so sibling order alone does not sort against the model.
+   local layer=edgeObject:AddComponent(typeof(U.Canvas))
+   local mesh=v.renderer.MeshRenderer
+   layer.overrideSorting=true
+   layer.sortingLayerID=mesh.sortingLayerID
+   layer.sortingOrder=mesh.sortingOrder-1
+   v.image=edgeObject:AddComponent(typeof(U.UI.Image))
+   v.image.raycastTarget=false
+  end
+  v.edge.transform.sizeDelta=U.Vector2(gap,0)
+  v.image.color=U.Color(0,0,0,alpha)
+  v.edge:SetActive(true)
+  return true
+ end
+ local function defer(v,fn,delay)
+  CS.CommonController.Invoke(function()
+   if view~=v then return end
+   if not attached(v) then forget() return end
+   if not pcall(fn,v) then
+    if view==v then forget() end
+    print("[Home] portrait check failed")
+   end
+  end,delay,v.home,false)
+ end
+ local function follow(v)
+  if U.Time.time<v.untilTime and curtain(v) then defer(v,follow,0) else forget() end
+ end
+ local function check(v)
+  if not v.checked then
+   v.checked=true
+   v.cold=v.cold and coldTarget(v)
+   if not v.regular and not v.cold then forget() return end
+   if not pcall(restore,v) then print("[Home] portrait state unavailable") end
+  end
+  local shown,blank=visible(v)
+  if not shown and not v.retried then
+   if blank then
+    if v.blank and v.blank~=blank then forget() return end
+    local t=v.holder.transform
+    local group=t:GetComponent(typeof(U.CanvasGroup))
+    if alive(group) and group.alpha==0 then
+     local fade=t:GetComponent(typeof(CS.TweenFade))
+     if alive(fade) and fade.to==0 then forget() return end
+     if alive(fade) and fade.Tween and CS.DG.Tweening.TweenExtensions.IsPlaying(fade.Tween) then
+      if U.Time.time<v.untilTime then defer(v,check,0.1) else forget() end
+      return
+     end
+     restore(v)
+    end
+    if not v.blank then
+     v.blank=blank
+     defer(v,check,0.1)
+     return
+    end
+    if not v.forced then
+     v.forced=true
+     blank:ForceUpdateNow()
+     defer(v,check,0.1)
+     return
+    end
+   end
+   local model,waiting=ready(v)
+   if waiting and U.Time.time<v.deadline then defer(v,check,0.25) return end
+   if not model or not attached(v) or visible(v) then
+    if view==v then forget() end
+    return
+   end
+   v.retried=true
+   -- Same controller, same pose. Never call ShowUI, RandomHomeAdjutant or replay the login voice.
+   v.ctrl:UpdateAdjutant(v.info,v.pos,true)
+   return
+  end
+  if v.skin==11501 then follow(v) else forget() end
+ end
+ local function draw(self,a,pos,live)
+  local h=CS.Utility.loadedLevelName=="Home" and H.Instance or nil
+  if alive(h) and h.adjutantController==self then
+   local cold=pending==h
+   local v=selected(h,cold)
+   pending=nil
+   local retry=view and view.retried and view.info==a and current(view)
+   forget()
+   if v and v.info==a and current(v) then
+    if login and login.home==h and not current(login) then login=v end
+    v.regular=a.gunInfo~=nil and v.skin>0 and not v.hurt
+    if live and (v.regular or cold) then
+     v.holder=self.btnPicHolder
+     v.cold=cold
+     v.pos,v.retried=pos,retry
+     v.deadline,v.untilTime=U.Time.time+60,U.Time.time+11
+     view=v
+     defer(v,check,0.01)
+    end
+   end
+  end
+  self:UpdateAdjutant(a,pos,live)
+ end
+ local function leave(self)
+  if pending==self then pending=nil end
+  if login and login.home==self then login=nil end
+  if view and view.home==self then forget() end
+ end
+ local function install()
+  xlua.private_accessible(H)
+  xlua.private_accessible(C)
+  xlua.private_accessible(CS.CommonLive2DController)
+  xlua.private_accessible(CS.Live2DModelController)
+  xlua.private_accessible(CS.TweenFade)
+  xlua.private_accessible(CS.Live2D.Cubism.Rendering.CubismRenderer)
+  -- The selection must never outlive its cleanup hooks. Preserve an existing owner's whole chain.
+  if H.__Hotfix0_OnDisable or H.__Hotfix0_OnDestroy or H.__Hotfix0_UpdateAdjutant
+     or C.__Hotfix0_UpdateAdjutant then
+   print("[Home] portrait hook occupied")
+   return
+  end
+  local function bind(t,k,f)
+   local function invoke(...)
+    xlua.hotfix(t,k,nil)
+    local ok,err=pcall(f,...)
+    xlua.hotfix(t,k,invoke)
+    if not ok then error(err,0) end
+   end
+   xlua.hotfix(t,k,invoke)
+  end
+  bind(H,"OnDisable",function(self) leave(self) self:OnDisable() end)
+  bind(H,"OnDestroy",function(self) leave(self) self:OnDestroy() end)
+  bind(C,"UpdateAdjutant",draw)
+  bind(H,"UpdateAdjutant",enter)
+ end
+ if not pcall(install) then print("[Home] portrait install failed") end
+end
+
 -- REG-08: complete the non-Live2D login greeting without replaying voice.
 do
  local function install()
@@ -669,4 +1091,30 @@ do
   end)
  end
  if not pcall(install) then print("[BUG-14] install failed") end
+end
+
+-- 506 的常驻标靶只保存本地记录。career_code 不携带胜败，不能用它判胜。
+-- 在原保存点补送 endBattle 的四个结算字段。限时特殊靶保留客户端原请求。
+do
+ local function report(self)
+  local battle=CS.GF.Battle.BattleController.Instance
+  local info=self.currentTargetTrainData
+  if not battle or not battle.isTargetTrain or not info or info.target_type==3 then return end
+  local won=battle.ifEnemyDie
+  if type(won)~="boolean" then return end
+  local record=CS.LitJson.JsonMapper.ToJson(self:GetRecordString())
+  local body=string.format('{"mission_id":%d,"score":%.2f,"is_win":%d,"log_data":%s}',
+    info.id,self.currentRecordData.battleTime,won and 1 or 0,record)
+  CS.ConnectionController.CreateConnection("Targettrain/endBattle","..",CS.System.Text.StringBuilder(body),true)
+ end
+ local function install()
+  local T=CS.TargetTrainGameData
+  xlua.private_accessible(T)
+  xlua.private_accessible(CS.GF.Battle.BattleController)
+  util.hotfix_ex(T,"SaveRecordToLocal",function(self)
+   self:SaveRecordToLocal()
+   if not pcall(report,self) then print("[Targettrain] report failed") end
+  end)
+ end
+ if not pcall(install) then print("[Targettrain] install failed") end
 end
