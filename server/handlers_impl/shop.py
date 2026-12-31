@@ -8,14 +8,17 @@ import struct
 import time
 
 import state
-from .common import _rb_tick
+import mall_admin_store as mall_store
+from .common import _rb_tick, _fi_int, _bj_day_start
+from .common import (_change_locks, _commit_action, _NoAction, _develop_number,
+                     _develop_reject, _instance_key)
 
-from .common import l1, stc, handler, ui, _cache, _lock, _item_chunks, _ensure_plain_ack, _stc_rows, _stc_zip_rows, _package, _grant_package, _prize_package, _merge_package, _game_config_str, _game_config_int, _quest_tick, BP_PRICE_FILE, BP_REWARD_FILE, BP_UNLOCK_ITEM, MAX_COST_FILE, PRODUCTS_FILE, STC_DIR
+from .common import l1, stc, handler, ui, _cache, _lock, _item_chunks, _ensure_plain_ack, _stc_rows, _stc_zip_rows, _package, _grant_package, _prize_package, _merge_package, _game_config_str, _game_config_int, _quest_tick, BP_REWARD_FILE, BP_UNLOCK_ITEM, MAX_COST_FILE, PRODUCTS_FILE, STC_DIR
 from .common import (
     _PKG_KEYS, MALL_SAMPLE_FILE, MALL_KEEP_TOKEN_FILE, MALL_AB_FILE,
     MALL_GEM_TARGET_CLS, PRIZE_FILE, _prize_for_grant, _grant_prize_assets,
     _int_csv, _uniform_ids,
-    _item_num, _grant_prize, _prize_all_row,
+    _item_num, _prize_all_row,
 )
 
 
@@ -3580,10 +3583,7 @@ def _bp_ensure_row(d, bp_id, now=None):
         "start_time": str(_bp_epoch(cfg.get("start")) or 0),
     }
     rows.append(row)
-    try:
-        global_pt = int((d.get("battlepass_pt_item") or {}).get("10606") or 0)
-    except (TypeError, ValueError):
-        global_pt = 0
+    global_pt, _ = state.battlepass_points(d)
     d.setdefault("battlepass_pt_base", {})[str(bp_id)] = str(global_pt)
     for r in rows:
         if r is not row and str(r.get("is_expired")) != "1":
@@ -3591,23 +3591,9 @@ def _bp_ensure_row(d, bp_id, now=None):
     return row
 
 
-def _bp_add_pt(d, amount):
-    """首笔发卡可能早于 Battlepass/index，须在加分前快照旧期累计值。"""
-    cur = _bp_current_id()
-    if cur is not None:
-        _bp_ensure_row(d, cur)
-    pt = d.get("battlepass_pt_item")
-    if not pt:
-        pt = d["battlepass_pt_item"] = {}
-    pt["10606"] = str(int(pt.get("10606") or 0) + amount)
-
-
 def _bp_current_pt(d):
     """当期 pt = 全局累计 − 当期建行基数。未建行时预览建行后的 0。"""
-    try:
-        pt = int((d.get("battlepass_pt_item") or {}).get("10606") or 0)
-    except (TypeError, ValueError):
-        pt = 0
+    pt, _ = state.battlepass_points(d)
     cur = _bp_current_id()
     if cur is None:
         return pt
@@ -3643,12 +3629,8 @@ def _bp_level(d):
 
 
 def bp_price():
-    """钻石解锁价（content/battlepass.json，mtime 热加载；缺文件回 30）。"""
-    try:
-        with open(BP_PRICE_FILE, encoding="utf-8") as f:
-            return int(json.load(f).get("price_gem") or 30)
-    except (OSError, ValueError):
-        return 30
+    """与 506 的 pass_buy_3010.lua 两个购买按钮保持一致。"""
+    return 30
 
 
 def _has_bp_marker(d):
@@ -3669,23 +3651,56 @@ class _BpRejected(Exception):
     """中止本次协议写入。state.mutate 在正常返回 None 时仍会存档。"""
 
 
-def _bp_mutate(bp, apply, note):
+def _bp_unlock_boxes(cfg):
+    """当期协议解锁道具列表（5187.boxes，如 45 期 "140089;140090"）。
+
+    客户端 PassOrderUserData.UnlockLevel 原生按当期 boxes[0]/boxes[1] 的
+    GetItem 判 Basic/AdvancedPlus；旧实现写死 BP_UNLOCK_ITEM=140085（43期）
+    会让 44+ 期解锁显示错。boxes 空/缺才回退旧常量仅作兼容。
+    """
+    out = []
+    for part in str((cfg or {}).get("boxes") or "").replace(",", ";").split(";"):
+        s = part.strip()
+        if s.isdigit() and int(s) > 0 and int(s) not in out:
+            out.append(int(s))
+    return out or [BP_UNLOCK_ITEM]
+
+
+def _bp_mutate(bp, apply, note, *, purchase=False):
     def update(d):
         # _bp_ensure_row 也能读到历史行。只有当期有效行可购买或领取。
-        if bp != _bp_current_id() or bp not in battlepass_rewards():
+        now = None
+        if purchase:
+            import event_control
+            try:
+                now = int(_bp_test_now())
+                cfg = battlepass_rewards().get(bp)
+                if not cfg or bp != _bp_current_id(now):
+                    raise _BpRejected
+                # 默认选期在空档也会返回最近一期。手动开启时客户端 5187 已改为活动窗口。
+                if event_control.battlepass_override() is None:
+                    start, end = _bp_epoch(cfg.get("start")), _bp_epoch(cfg.get("end"))
+                    if not start or not start <= now <= end:
+                        raise _BpRejected
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+                raise _BpRejected from exc
+        elif bp != _bp_current_id() or bp not in battlepass_rewards():
             raise _BpRejected
-        row = _bp_ensure_row(d, bp)
+        row = _bp_ensure_row(d, bp, now)
         if row is None or str(row.get("is_expired")) == "1":
             raise _BpRejected
         result = apply(d, row)
         if result is None:
             raise _BpRejected
+        if purchase and not result.pop("_repaired", False) and not result["purchased"]:
+            # 已购回执也要在同一把锁内读取余额，但不重写存档或日志。
+            raise _BpRejected(result)
         return result
 
     try:
         return state.mutate(update, note)
-    except _BpRejected:
-        return None
+    except _BpRejected as exc:
+        return exc.args[0] if exc.args else None
 
 
 def _bp_claim_levels(d, row, field, rewards, lv):
@@ -3702,7 +3717,7 @@ def _bp_claim_levels(d, row, field, rewards, lv):
         pkg = {k: v for k, v in _prize_package(pid).items() if v}
         if not pkg:
             continue
-        bonus[str(level)] = _grant_package(d, pkg)
+        bonus[str(level)] = _grant_prize_assets(d, pkg)
         claimed.add(level)
     if bonus:
         row[field] = ",".join(str(x) for x in sorted(claimed))
@@ -3767,8 +3782,8 @@ def battlepass_get_bonus(uid, req):
     交给 GetPackage，响应值只是附加 JSON。未新领必须省略键，不能用空数组占位。
 
     - type=99（本地移植约定）：**购买增量补给**。当期行未解锁
-      （row.extra_bonus!="1"）时扣 content/battlepass.json 的 price_gem
-      （默认 30）钻石并发标记道具，**只解锁不代领**——等级奖励仍留给玩家
+      （row.extra_bonus!="1"）时固定扣 30 钻并发标记道具，
+      **只解锁不代领**——等级奖励仍留给玩家
       逐格/一键领取（v1 在这里批量写 paid_bonus，结果客户端格子显示可领、
       点了却拿不到，一键领取也跳过：服务端已领 vs 客户端未领互相矛盾，
       2026-10-11 实机复现）。付费解锁只认当期行 extra_bonus，保留旧版标记道具。
@@ -3777,41 +3792,63 @@ def battlepass_get_bonus(uid, req):
       换期后当期行缺失 → 自动建行再买（_bp_ensure_row）。
     - type=1/2（官方口径：1=免费轨 2=付费轨，param=等级）：单级领取，幂等。
       首次领取保留非空数组 ["等级:奖包id"]，GetPackage 会对附加 JSON 取 [0]。
-    请求不带期号时兜底当期（_bp_current_id）；当期行缺失 → 自动建行。
+    领取可缺省期号，购买必须明确期号与回执参数。当期行缺失 → 自动建行。
     钻石不够 / 无此协议行 → {"status": 0}。
     """
-    bp = str(req.get("battlepass_id") or "")
-    if not bp:
-        bp = str(_bp_current_id() or "")
+    # 防止 true 进入免费领奖、99.5 被截断成购买请求。
+    if not isinstance(req, dict) or isinstance(req.get("type"), (bool, float)):
+        return {"status": 0}
     try:
         btype = int(req.get("type") or 0)
-        param = int(req.get("param") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {"bonus": {}}
-    cfg = battlepass_rewards().get(bp) or {}
 
     if btype == 99:
+        season, param = req.get("battlepass_id"), req.get("param")
+        if (type(req.get("type")) is not int or type(season) is not int
+                or not 0 < season <= 2**31 - 1 or type(param) is not int or param not in (0, 1)):
+            return {"status": 0}
+        bp = str(season)
+
         def apply(d, row):
             u = state.ui(d)
-            purchased = str(row.get("extra_bonus")) != "1"
+            if (str(row.get("is_expired", 0)) != "0" or str(row.get("extra_bonus", 0)) not in ("0", "1")
+                    or not re.fullmatch(r"[0-9]{1,10}", str(u.get("gem"))) or int(u["gem"]) > 2**31 - 1):
+                return None
+            purchased = str(row.get("extra_bonus", 0)) == "0"
             if purchased:
                 price = bp_price()
-                if int(u.get("gem") or 0) < price:
+                if int(u["gem"]) < price:
                     return None
                 state.add_res(d, gem=-price)
-                state.add_item(d, BP_UNLOCK_ITEM, 1)
                 row["extra_bonus"] = "1"
-            return {"battlepass_id": int(bp), "gem": int(u.get("gem") or 0),
-                    "purchased": int(purchased)}
+                d["_bp_wallet_revision"] = _mc_int(d, "_bp_wallet_revision") + 1
+            boxes = _bp_unlock_boxes(battlepass_rewards().get(bp) or {})
+            if not boxes:
+                return None
+            missing = [iid for iid in boxes if _item_num(d, iid) < 1]
+            for iid in missing:
+                state.add_item(d, iid, 1)
+            return {"_repaired": bool(missing), "battlepass_id": season, "gem": int(u["gem"]),
+                    "purchased": int(purchased), "unlock_items": boxes,
+                    "gf_wallet_revision": _mc_int(d, "_bp_wallet_revision")}
 
-        res = _bp_mutate(bp, apply, "Battlepass/getBonus buy id=%s" % bp)
+        res = _bp_mutate(bp, apply, "Battlepass/getBonus buy id=%s" % bp, purchase=True)
         if res is None:
             return {"status": 0}
         if param == 1:
-            return {"bonus": {}, "gf_bp": res}
+            return {"bonus": {}, "battlepass_id": season,
+                    "unlock_items": res.pop("unlock_items"),
+                    "gf_wallet_revision": res.pop("gf_wallet_revision"), "gf_bp": res}
         return {"bonus": {}}
 
     if btype in (1, 2):
+        bp = str(req.get("battlepass_id") or _bp_current_id() or "")
+        try:
+            param = int(req.get("param") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return {"bonus": {}}
+        cfg = battlepass_rewards().get(bp) or {}
         field = "free_bonus" if btype == 1 else "paid_bonus"
         tmap = _level_map(cfg.get("free" if btype == 1 else "paid"))
 

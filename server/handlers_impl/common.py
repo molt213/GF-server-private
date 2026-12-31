@@ -30,8 +30,6 @@ MALL_GEM_TARGET_CLS = "3001"
 PRIZE_FILE = os.path.join(STC_DIR, "prize_info.json")
 # 前线协议赛季配置（表 5187 抽出：发奖地图/皮肤/时间，见 battlepass_rewards）
 BP_REWARD_FILE = os.path.join(STC_DIR, "battlepass_reward.json")
-# 前线协议钻石解锁价（热加载；解锁标记道具 = 140085，见 battlepass_all_bonus）
-BP_PRICE_FILE = os.path.join(BASE, "content", "battlepass.json")
 BP_UNLOCK_ITEM = 140085
 
 HANDLERS = {}
