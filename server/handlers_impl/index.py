@@ -836,29 +836,19 @@ def develop_gun(uid, req):
     落 gun_with_user_info。
     记账守卫（2026-10-19 返修）：mp/ammo/mre/part 为负或余额不足 → 整单拒绝
     （不扣资源、不写建造行），响应 gun_id=0。"""
-    slot = str(_arg_int(req.get("build_slot"), 1) or 1)
-    mp = _arg_int(req.get("mp"), 0)
-    ammo = _arg_int(req.get("ammo"), 0)
-    mre = _arg_int(req.get("mre"), 0)
-    part = _arg_int(req.get("part"), 0)
-    heavy = _arg_int(req.get("build_heavy"), 0)
-    if None in (mp, ammo, mre, part, heavy) or min(mp, ammo, mre, part) < 0:
-        state.log_note("Gun/developGun 非法请求，整单拒绝 mp=%r ammo=%r "
-                       "mre=%r part=%r heavy=%r"
-                       % (req.get("mp"), req.get("ammo"), req.get("mre"),
-                          req.get("part"), req.get("build_heavy")))
-        d = state.load()
-        return {"gun_id": 0,
-                "develop_act_info": d.get("develop_act_info", []),
-                "outhouse_establish_info": d.get("outhouse_establish_info", []),
-                "user_info": state.ui(d)}
-    # 单件重型面板不发 build_heavy：RequestDevelopGun 没有该字段（M4 实抓 +
-    # 2026-11-17 实机复核，req 只有 mp/ammo/mre/part/build_slot/input_level），
+    slot = _develop_number(req, "build_slot", minimum=1)
+    heavy = _develop_number(req, "build_heavy", default=0, maximum=1)
+    level = _develop_number(req, "input_level", "inputLevel", "devLevel", default=0, maximum=3)
+    costs = [_develop_number(req, k, minimum=1) for k in state.WALLET_KEYS]
+    if None in (slot, heavy, level, *costs):
+        return dict(_develop_reject(), gun_id=0)
+    slot = str(slot)
+    mp, ammo, mre, part = costs
     # 重型面板「开始制造」也走本端点。单件 Gun/developGun 历史 36 条
     # input_level=0 全部是普通面板，重型面板 3 条为 1/3（special_develop_input
     # 的档位下标）→ input_level>=1 即派生 heavy，让 HEAVY_STAR_TIERS 三档在
     # 单件路径生效（2026-11-17 实机 FAIL 修复）。
-    if not heavy and _formula_input_level(req) >= 1:
+    if not heavy and level >= 1:
         heavy = 1
     formula_req = dict(req)
     formula_req["build_heavy"] = heavy
@@ -867,18 +857,23 @@ def develop_gun(uid, req):
                                          "mre": mre, "part": part})
 
     def apply(d):
+        maximum = _fi_int(state.ui(d).get("max_build_slot")) or 6
+        if int(slot) > maximum or slot in _occupied_gun_slots(d):
+            raise _NoAction({"why": "slot-range", "gun_id": 0})
         ok, why = _wallet_payable(d, {"mp": mp, "ammo": ammo,
                                       "mre": mre, "part": part})
         if not ok:
-            return {"why": why, "row": None, "gun_id": 0, "act": None}
+            raise _NoAction({"why": why, "row": None, "gun_id": 0, "act": None})
         # 人形制造契约 item 1 × 1：不足整单拒绝（旧实现直接扣成负数）
         cok, cwhy = _contract_payable(d, 1, 1)
         if not cok:
-            return {"why": cwhy, "row": None, "gun_id": 0, "act": None}
+            raise _NoAction({"why": cwhy, "row": None, "gun_id": 0, "act": None})
         gun_id = roll_gun(mp, ammo, mre, part,
                           input_level=lv, build_heavy=heavy,
                           costs={"mp": mp, "ammo": ammo,
                                  "mre": mre, "part": part})
+        if type(gun_id) is not int or gun_id <= 0:
+            raise _NoAction({"why": "pool", "gun_id": 0})
         state.add_wallet(d, mp=-mp, ammo=-ammo, mre=-mre, part=-part)
         u = state.ui(d)
         state.add_item(d, 1, -1)   # 人形制造契约 X1
@@ -888,7 +883,7 @@ def develop_gun(uid, req):
             row["build_tmp_data"] = None
         d.setdefault("_build_pending", {})[slot] = str(gun_id)
         act = {"id": state.next_id(d, "develop_act_info"),
-               "develop_type": "0", "item_type": "0", "build_slot": slot,
+               "develop_type": "2" if heavy else "0", "item_type": "0", "build_slot": slot,
                "start_time": str(state.now()), "gun_id": str(gun_id),
                "wish_gun": "0", "is_produce": False}
         acts = d.setdefault("develop_act_info", [])
@@ -902,25 +897,33 @@ def develop_gun(uid, req):
         _quest_tick(d, "develop_gun", "develop_all")
         if heavy:
             _quest_tick(d, "special_develop_gun")
+        _achievement_tick(d, "develop_gun", uid=uid)
         return {"why": "", "row": row, "gun_id": gun_id, "act": act}
 
-    res = state.mutate(
+    res = _commit_action(
         apply, "Gun/developGun slot=%s mp=%d ammo=%d mre=%d part=%d"
                % (slot, mp, ammo, mre, part))
     if not isinstance(res, dict):
         res = {"why": "err", "gun_id": 0}
     gun_id = int(res.get("gun_id") or 0)
     if res.get("why"):
-        state.log_note("Gun/developGun 未落账 slot=%s mp=%d ammo=%d mre=%d "
-                       "part=%d 原因=%s" % (slot, mp, ammo, mre, part,
-                                            res["why"]))
-    else:
-        state.log_note("Gun/developGun -> gun=%d" % gun_id)
+        message = "制造栏位不可用。" if res["why"] == "slot-range" else "无法制造，请检查资源与契约。"
+        return dict(_develop_reject(message), gun_id=0)
+    state.log_note("Gun/developGun -> gun=%d" % gun_id)
     d = state.load()
-    return {"gun_id": gun_id,
-            "develop_act_info": d.get("develop_act_info", []),
-            "outhouse_establish_info": d.get("outhouse_establish_info", []),
-            "user_info": state.ui(d)}
+    reply = {"gun_id": gun_id,
+             "develop_act_info": d.get("develop_act_info", []),
+             "outhouse_establish_info": d.get("outhouse_establish_info", []),
+             "user_info": state.ui(d)}
+    return _achievement_reply(reply)
+
+
+def _occupied_gun_slots(d):
+    occupied = {str(k) for k in (d.get("_build_pending") or {})}
+    for a in d.get("develop_act_info") or []:
+        if isinstance(a, dict):
+            occupied.add(str(a.get("build_slot") or a.get("slot") or ""))
+    return occupied
 
 
 def _multi_gun_slots(d, num):
@@ -935,12 +938,7 @@ def _multi_gun_slots(d, num):
         max_slot = 0
     if max_slot <= 0:
         max_slot = 4
-    occupied = set()
-    for k in (d.get("_build_pending") or {}):
-        occupied.add(str(k))
-    for a in d.get("develop_act_info") or []:
-        if isinstance(a, dict):
-            occupied.add(str(a.get("build_slot") or a.get("slot") or ""))
+    occupied = _occupied_gun_slots(d)
     free = [s for s in range(1, max_slot + 1) if str(s) not in occupied]
     if len(free) < num:
         return None
@@ -990,27 +988,14 @@ def develop_multi_gun(uid, req):
     本地 msub 同口径）；快速分支产物立即落 gun_with_user_info 并扣 item 3
     × developNum × qi。出池复用 `roll_gun(..., build_heavy=heavy, costs=单件成本)`。
     """
-    if not isinstance(req, dict):
-        req = {}
-    num = _arg_int(req.get("build_multi"), 1)
-    if num is None:
-        num = _arg_int(req.get("developNum"), 1)
-    if num is None:
-        num = 1
-    num = max(1, min(10, num))
-    # 保留 costs 首个字典覆盖顶层的规则，在 int() 截断小数或接受 bool 前筛掉非法成本。
-    raw = req.get("costs")
-    if isinstance(raw, list):
-        raw = next((row for row in raw if isinstance(row, dict)), None)
-    costs = {**req, **raw} if isinstance(raw, dict) else req
-    per = _multi_costs({k: costs[k] for k in state.WALLET_KEYS
-                        if type(costs.get(k)) in (int, str)})
+    num = _develop_number(req, "build_multi", "developNum", minimum=1, maximum=10)
+    per = _multi_costs(req, gun=True)
+    lv = _develop_number(req, "input_level", default=0, maximum=3)
+    quick = _develop_number(req, "build_quick", default=0, maximum=1)
+    heavy = _develop_number(req, "build_heavy", default=0, maximum=1)
+    if None in (num, per, lv, quick, heavy):
+        return {"_multi_develop_error": "invalid-costs"}
     total = {k: v * num for k, v in per.items()}
-    lv = _arg_int(req.get("input_level"), 0)
-    lv = 0 if lv is None else max(0, lv)
-    quick = bool(_arg_int(req.get("build_quick"), 0))
-    heavy = _arg_int(req.get("build_heavy"), 0)
-    heavy = 0 if heavy is None else max(0, heavy)
     qi = max(1, _game_config_int("special_develop_quickInput", 10)) if heavy else 1
     tier_notes = []
 
@@ -1018,8 +1003,6 @@ def develop_multi_gun(uid, req):
         pass
 
     def apply(d):
-        if min(per.values()) <= 0:
-            raise _MultiDevelopReject("invalid-costs")
         slots = _multi_gun_slots(d, num)
         if slots is None:
             raise _MultiDevelopReject("slot-range")
@@ -1053,7 +1036,7 @@ def develop_multi_gun(uid, req):
             acts[:] = [a for a in acts if str((a or {}).get("build_slot")
                                               or (a or {}).get("slot")) != str(s)]
             acts.append({"id": state.next_id(d, "develop_act_info"),
-                         "develop_type": "0", "item_type": "0",
+                         "develop_type": "2" if heavy else "0", "item_type": "0",
                          "build_slot": str(s), "start_time": str(now),
                          "gun_id": str(gid), "wish_gun": "0",
                          "is_produce": False})
@@ -1083,16 +1066,7 @@ def develop_multi_gun(uid, req):
             paid, ok = _pay_quick_item(d, num * qi)
             if not ok or paid != num * qi:
                 raise _MultiDevelopReject("no-quick-contract")
-            # 客户端本地 set_quickDevelop(quick - developNum*qi)：qi 在 type==2
-            # （重型）时取 special_develop_quickInput，否则 1。服务端只在存档
-            # 里已有该字段时同步扣（缺字段不凭空造，见 open）。
-            u = state.ui(d)
-            if u.get("quickDevelop") is not None:
-                try:
-                    cur = int(u.get("quickDevelop") or 0)
-                except (TypeError, ValueError):
-                    cur = 0
-                u["quickDevelop"] = str(max(0, cur - num * qi))
+        _achievement_tick(d, "develop_gun", len(built), uid=uid)
         return built, qrows
 
     try:
@@ -1107,16 +1081,17 @@ def develop_multi_gun(uid, req):
           "-> %s" % (num, per, heavy, quick, lv, built), flush=True)
     if quick:
         # 94913 0x27dd478：快速根数组，两个 ID 均为字符串，否则 LitJson 转换失败。
-        return [{"gun_with_user_add": {"gun_with_user_id": str(row["id"]),
-                                       "gun_id": row["gun_id"]}}
-                for row in qrows]
+        return _achievement_reply([
+            {"gun_with_user_add": {"gun_with_user_id": str(row["id"]), "gun_id": row["gun_id"]}}
+            for row in qrows])
     gun_ids = [{"id": gid, "slot": s} for s, gid in built]
     d = state.load()
-    return {"gun_ids": gun_ids,
-            "develop_act_info": d.get("develop_act_info", []),
-            "outhouse_establish_info": d.get("outhouse_establish_info", []),
-            "gun_with_user_info": d.get("gun_with_user_info", []),
-            "user_info": state.ui(d)}
+    return _achievement_reply({
+        "gun_ids": gun_ids,
+        "develop_act_info": d.get("develop_act_info", []),
+        "outhouse_establish_info": d.get("outhouse_establish_info", []),
+        "gun_with_user_info": d.get("gun_with_user_info", []),
+        "user_info": state.ui(d)})
 
 
 def _rescue_cost(row):

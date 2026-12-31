@@ -1,14 +1,17 @@
 """handlers.py 工厂/装备/制造域原文搬运：建造/开发(写)、制造公式池(G10)、格纳库写操作 10 条补齐、B1 装备/誓约/扩编/送礼、装备强化(Equip/eatEquip)、装备校准(Equip/adjust)、工厂·人形七节（源：server/handlers.py 11622-12234 / 12619-12634 / 30175-30801 / 31775-32061 / 32064-32445 / 32448-32760 / 32763-34168；_arg_int/_gun_row_by_id/_game_config_str 三处定义已上提 .common 未搬，段内混入的 Friend/teamGuns 四函数留在原文件）。"""
 import json
+import logging
 import math
 import os
 import random
 
 import state
-from .common import _rb_tick
+from .common import (_rb_tick, _achievement_reply, _achievement_tick, _NoAction, _commit_action,
+                     _develop_number, _develop_reject, _worn_equip_ids, _equip_protected,
+                     _repair_targets, _instance_key, _instance_keys)
 
 from .common import _advance_gun_exp, _gun_max_hp, _adjust_gun_hp, _gun_growth_cap
-from .common import l1, stc, handler, _cache, _lock, _arg_int, _game_config_str, _gun_row_by_id, _stc_rows, _stc_zip_rows, _item_num, _ensure_plain_ack, _package, _prize_package, _grant_package, _game_config_int, _quest_tick, _env_int, _fi_int, _stc_objs, _gun_collect_add, _new_gun_row
+from .common import l1, stc, handler, _cache, _lock, _arg_int, _game_config_str, _gun_row_by_id, _stc_rows, _stc_zip_rows, _item_num, _package, _prize_package, _grant_package, _game_config_int, _quest_tick, _env_int, _fi_int, _stc_objs, _gun_collect_add, _new_gun_row
 
 # ---------------------------------------------------------------- 建造/开发（写）
 
@@ -93,11 +96,52 @@ def _pay_quick_item(d, need):
         return 0, True
     have = _item_num(d, QUICK_DEVELOP_ITEM)
     if have < need:
-        state.log_note("快速制造契约(3) 不足：需 %d 有 %d，本次不扣不发放"
-                       % (need, have))
         return 0, False
     state.add_item(d, QUICK_DEVELOP_ITEM, -need)
+    # 旧档若带客户端镜像，按背包实扣后的余额同步，各入口不再另减一次。
+    if state.ui(d).get("quickDevelop") is not None:
+        state.ui(d)["quickDevelop"] = str(have - need)
     return need, True
+
+
+def _slot_quick_cost(kind, row):
+    """只认开工记录。人形重建面板类型为 2，重型装备为 3。"""
+    special = 2 if kind == "gun" else 3
+    if not (any(str(row.get(key)) == str(special) for key in ("type", "develop_type"))
+            or str(row.get("build_heavy")) == "1"):
+        return 1
+    key = "special_develop_quickInput" if kind == "gun" else "special_equip_quickinput"
+    return _game_config_int(key, 10)
+
+
+def _quick_develop_slot(kind, req):
+    """加速只改本次开工的计时和收据，领取清收据后同槽可再次开工。"""
+    from .shop import _act_rows_of, _pending_key
+    number = _develop_number(req, "build_slot", minimum=1)
+    if not number:
+        return _develop_reject()
+    slot = str(number)
+    receipt = kind + ":" + slot
+
+    def apply(d):
+        row = dict(_act_rows_of(d, kind)).get(slot, {})
+        pending = d.get(_pending_key(kind)) or {}
+        product = (_develop_number(pending, slot, minimum=1) if slot in pending
+                   else _develop_number(row, kind + "_id", minimum=1))
+        paid = d.setdefault("_quick_develop_paid", {})
+        if (not product or receipt in paid
+                or not (_gun_5005(product) if kind == "gun" else _equip_5038_row(product))):
+            raise _NoAction(_develop_reject("当前栏位没有可加速的制造。"))
+        fee = _slot_quick_cost(kind, row)
+        if fee <= 0 or not _pay_quick_item(d, fee)[1]:
+            raise _NoAction(_develop_reject("快速制造契约不足。"))
+        # 旧档可能只有 pending，没有 act。两类槽仍可分别领一次。
+        paid[receipt] = fee
+        if row:
+            row["start_time"] = "0" if kind == "gun" else 0
+        return []
+
+    return _commit_action(apply, "%s/quickDevelop slot=%s" % (kind.capitalize(), slot))
 
 
 def _contract_payable(d, item_id, need):
@@ -123,11 +167,13 @@ def _collect_build(d, slot, quick):
     直接领；未完成时只有 quick 为真且快速契约够才领（quick 为真 = 调用方
     已确认本次是「付费跳倒计时」）。不满足 → 返回 (None, None, 0)，不发放
     产物、不清 act/pending，槽位原样留着等倒计时结束。
-    quick=True **只在真正领到产物后**扣一张快速制造契约（item 3）；契约
-    不足（_pay_quick_item 回 ok=False）同样不发放、不清 act/pending。
+    quick=True 只在真正领到产物后按实际槽类型扣快速制造契约。契约
+    不足同样不发放、不清 act/pending。
     G9：pending 丢了时回退 develop_act_info 的 gun_id（老 act 行也能领）。
     返回 (gun_row, room_row, paid_item3)。"""
-    allowed, pay_quick = _collect_gate(d, "gun", slot, quick, 1)
+    from .shop import _act_rows_of
+    fee = _slot_quick_cost("gun", dict(_act_rows_of(d, "gun")).get(str(slot), {}))
+    allowed, pay_quick = _collect_gate(d, "gun", slot, quick, fee)
     if not allowed:
         return None, None, 0
     pending = d.get("_build_pending") or {}
@@ -150,11 +196,12 @@ def _collect_build(d, slot, quick):
         return None, None, 0
     paid = 0
     if pay_quick:
-        paid, ok = _pay_quick_item(d, 1)
+        paid, ok = _pay_quick_item(d, fee)
         if not ok:
             # 契约不足：不发放、不动 pending/act（只补不清）
             return None, None, 0
     pending.pop(str(slot), None)
+    d.get("_quick_develop_paid", {}).pop("gun:" + str(slot), None)
     d["develop_act_info"] = kept
     gun_row = _new_gun_row(d, gun_id)
     d.setdefault("gun_with_user_info", []).append(gun_row)
@@ -209,44 +256,22 @@ def _gun_develop_resp(d, add_list=None, cost_item3=0, single=None):
     return resp
 
 
-def _multi_costs(req):
-    """批量制造请求 → 每单位 {mp,ammo,mre,part}（缺键回 0）。
-
-    `costs` 形状未实抓（ask unresolved）：字典按单件处理；列表取第一条作
-    单件；costs 里**明确缺的键**才从顶层 mp/ammo/mre/part 回填——明确给了
-    0 的键是合法单件成本，不能被顶层值覆盖（否则 `costs={"part":0}` 会被
-    顶层 part 回填放大）。请求没有 costs 键时整体回退到顶层四键。
+def _multi_costs(req, *, gun=False):
+    """四资源均为单件成本。沿用 costs 字典或首个字典的优先级，缺项才取顶层。
+    兼容装备配方中的零单项；人形批造要求四项都为正。非法值在 int() 转换前拒绝。
     """
-    keys = ("mp", "ammo", "mre", "part")
-    out = {k: 0 for k in keys}
-    raw = req.get("costs")
-    src = None
-    if isinstance(raw, dict):
-        src = raw
-    elif isinstance(raw, list) and raw:
-        cands = [x for x in raw if isinstance(x, dict)]
-        if cands:
-            src = cands[0]
-    if isinstance(src, dict):
-        for k in keys:
-            try:
-                out[k] = max(0, int(src.get(k) or 0))
-            except (TypeError, ValueError):
-                pass
-        # 只有 costs 明确缺的键才回填顶层；明确给了 0 的是合法单件成本
-        for k in keys:
-            if k not in src:
-                try:
-                    out[k] = max(0, int(req.get(k) or 0))
-                except (TypeError, ValueError):
-                    pass
-        return out
-    for k in keys:
-        try:
-            out[k] = max(0, int(req.get(k) or 0))
-        except (TypeError, ValueError):
-            pass
-    return out
+    if not isinstance(req, dict):
+        return None
+    costs = req.get("costs", {})
+    if isinstance(costs, list):
+        costs = next((v for v in costs if isinstance(v, dict)), None)
+    if not isinstance(costs, dict):
+        return None
+    source = {**req, **costs}
+    per = {k: _develop_number(source, k, minimum=1 if gun else 0) for k in state.WALLET_KEYS}
+    if None not in per.values() and any(per.values()):
+        return per
+    return None
 
 
 def _wallet_payable(d, cost):
@@ -260,19 +285,9 @@ def _wallet_payable(d, cost):
     return True, ""
 
 
-def _multi_slots(d, start, num, max_slot, occupied, partial=False,
+def _multi_slots(d, start, num, max_slot, occupied,
                  hard_cap=_MULTI_SLOTS_HARD_CAP, card_slots=False):
-    """挑空槽：优先从 start 起连续；不满足则在整个区间挑任意空槽。
-
-    partial（2026-11-20 复核补）：
-      · False（默认）必须凑满 num 个，凑不满返回 None，调用方整单拒绝
-        —— 人形 `Gun/developMulti` 与妖精 `Fairy/develop` 走这个口径：
-        两条链的响应按实际数组长度处理（94913 循环 `gun_ids`），拒绝只是
-        「这次没造」，不存在「白扣」。
-      · True 凑不满就返回实有空槽（有几个给几个），一个都没有才 None
-        —— 只有装备批量 `Equip/developMulti` 用：客户端在 94922 里
-        **无条件**按 build_multi 本地扣四资源，整单拒绝 = 玩家白扣。
-
+    """优先从 start 起连续取槽，再在整个区间找足 num 个。缺槽整单拒绝。
     为什么不能只认「从 start 连续」（2026-11-20 反汇编 + 实机定案）：
       · 客户端批量制造请求 `RequestBatchDevelopEquipment`（meta 94921）
         **没有 build_slot 字段**，所以本函数收到的 start 恒为兜底值 1；
@@ -280,15 +295,7 @@ def _multi_slots(d, start, num, max_slot, occupied, partial=False,
         BatchDevelop` meta 79019 只查床位/核心/装备表容量）；
       · 客户端在 `SuccessJsonHandleData`（meta 94922）里**无条件**按
         build_multi 扣四资源（0x27dc8e8 起 `msub` → `set_mp`，同款四处）。
-    所以「槽 1 被占就整单拒绝」= 玩家只扣资源不出货。设备
-    l1.changes.log:1551 实证：
-        15:11:17 Equip/developMulti n=1 quick=True -> 未落账 原因=slot-range
-
-    槽号最终由服务端决定 —— 客户端只读响应里的 slot（94922 equip_ids[i].slot）。
-    max_slot<=0（存档没读到栏位数）时用 hard_cap 当搜索上界继续找：整单拒绝
-    口径（partial=False）仍返回 None；partial=True（装备批量）降级为实有空
-    槽——官方 baseline（`max_equip_build_slot=''`）下客户端已无条件扣款，
-    提前拒绝 = 白扣。
+    同一批次不得有局部成功。凑不齐时通过网关拒单，不触发成功回调。
     hard_cap：max_slot 缺失时的兜底上界，**按调用方传**——装备/妖精共用
     max_equip_build_slot（默认 8），人形链必须传 6（max_build_slot 正常值），
     否则字段缺失时人形会接受槽 7/8。
@@ -332,20 +339,14 @@ def _multi_slots(d, start, num, max_slot, occupied, partial=False,
         want.append(s)
     if want:
         return want
-    # hi<=0：partial=False（人形/妖精整单拒绝口径）维持拒绝；partial=True
-    # （装备批量，客户端已无条件扣款）继续用 cap 搜 free 槽并降级。
-    if hi <= 0 and not partial:
+    if hi <= 0 and not card_slots:
         return None
     if card_slots:
         free = [s for s in range(1, cap_cards + 1, 2)
                 if str(s) not in occupied]
     else:
         free = [s for s in range(1, cap_cards + 1) if str(s) not in occupied]
-    if len(free) >= n:
-        return free[:n]
-    if not partial:
-        return None
-    return free or None
+    return free[:n] if len(free) >= n else None
 
 
 @handler("Gun/getAllDevelopGun")
@@ -353,16 +354,16 @@ def _multi_slots(d, start, num, max_slot, occupied, partial=False,
 @handler("Gun/finishAllDevelopGun")
 def get_all_develop_gun(uid, req):
     """领取全部完成建造（工厂「领取全部」）。G9：接受
-    isUseQuickBuild/if_quick；只对有产物的槽扣 item 3 并回实扣后的 item 表。
+    is_cost_item3 / isUseQuickBuild / if_quick；只对有产物的槽扣 item 3 并回实扣后的 item 表。
 
     只领「已完成」的槽（start_time + _develop_duration("gun", gun_id) <= now，
     见 _develop_collectible）。未完成的槽：请求 quick 为真且快速契约足够时
     才领，否则**跳过**（不领、不清 act/pending），倒计时结束再来领。
     """
-    try:
-        quick = bool(int(req.get("isUseQuickBuild") or req.get("if_quick") or 0))
-    except (TypeError, ValueError):
-        quick = False
+    quick = _develop_number(req, "is_cost_item3", "isUseQuickBuild", "if_quick",
+                            default=0, maximum=1)
+    if quick is None:
+        return _develop_reject()
 
     def apply(d):
         slots = list((d.get("_build_pending") or {}).keys())
@@ -383,12 +384,14 @@ def get_all_develop_gun(uid, req):
                 rows.append((slot, gun_row))
             else:
                 skipped += 1
+        if not rows:
+            raise _NoAction(([], 0))
         if skipped:
             state.log_note("Gun/getAllDevelopGun 跳过未完成/无产物槽 %d 个"
                            % skipped)
         return rows, paid
 
-    rows, paid = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
+    rows, paid = _commit_action(apply, "Gun/getAllDevelopGun quick=%s" % quick)
     state.log_note("Gun/getAllDevelopGun quick=%s -> n=%s paid_item3=%s"
                    % (quick, len(rows or []), paid))
     d = state.load()
@@ -397,14 +400,17 @@ def get_all_develop_gun(uid, req):
         r2 = dict(r)
         r2["build_slot"] = int(slot)
         add.append(r2)
-    return _gun_develop_resp(d, add, paid)
+    return _achievement_reply(_gun_develop_resp(d, add, paid), bool(rows))
 
 
 def _finish_develop_gun(uid, req, slot, quick):
     def apply(d):
-        return _collect_build(d, slot, quick)
+        result = _collect_build(d, slot, quick)
+        if not result[0]:
+            raise _NoAction(result)
+        return result
 
-    gun_row, _room, paid = state.mutate(
+    gun_row, _room, paid = _commit_action(
         apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
     state.log_note("Gun/finishDevelop slot=%s quick=%s -> gun=%s paid_item3=%s"
                    % (slot, quick, (gun_row or {}).get("gun_id"), paid))
@@ -414,7 +420,8 @@ def _finish_develop_gun(uid, req, slot, quick):
         r = dict(gun_row)
         r["build_slot"] = int(slot)
         add.append(r)
-    return _gun_develop_resp(d, add, paid, single=(add[0] if add else None))
+    reply = _gun_develop_resp(d, add, paid, single=(add[0] if add else None))
+    return _achievement_reply(reply, bool(gun_row))
 
 
 @handler("Gun/quickDevelop")
@@ -430,35 +437,7 @@ def gun_quick_develop(uid, req):
     DevelopController::RequestFinishDevelopGunHandle 会抛
     「Instance of JsonData is not a dictionary」（实机 crashlog 证）。
     """
-    slot = str(int(req.get("build_slot") or 1))
-
-    def apply(d):
-        has = str(slot) in (d.get("_build_pending") or {})
-        if not has:
-            for a in d.get("develop_act_info") or []:
-                if isinstance(a, dict) and str(
-                        a.get("build_slot") or a.get("slot")) == str(slot):
-                    has = True
-                    break
-        if not has:
-            return 0
-        paid, ok = _pay_quick_item(d, 1)
-        if not ok:
-            # 契约不足：不完成计时（act 行 start_time 保持原值），
-            # 槽位留着继续倒计时，客户端本地扣的 1 由重登以服务端 L1 为准回补。
-            return 0
-        long_ago = state.now() - 86400 * 30
-        for a in d.get("develop_act_info") or []:
-            if isinstance(a, dict) and str(
-                    a.get("build_slot") or a.get("slot")) == str(slot):
-                a["start_time"] = str(long_ago)
-        return paid
-
-    paid = state.mutate(apply, "Gun/quickDevelop slot=%s" % slot)
-    state.log_note("Gun/quickDevelop slot=%s paid_item3=%s（产物留给 finishDevelop）"
-                   % (slot, paid))
-    _ensure_plain_ack("Gun/quickDevelop")
-    return []
+    return _quick_develop_slot("gun", req)
 
 
 @handler("Gun/finishDevelop")
@@ -482,24 +461,16 @@ def gun_develop_multi(uid, req):
     四资源按 costs×N 扣，人形制造契约 item 1 扣 N；逐槽写 develop_act_info
     与 _build_pending。响应回 gun_ids + act/item/user 全表。
     """
-    try:
-        num = int(req.get("developNum") or req.get("develop_num")
-                  or req.get("num") or 1)
-    except (TypeError, ValueError):
-        num = 1
-    num = max(1, num)
-    try:
-        start = int(req.get("build_slot") or 1)
-    except (TypeError, ValueError):
-        start = 1
-    per = _multi_costs(req)
+    num = _develop_number(req, "developNum", "develop_num", "num", "build_multi", minimum=1, maximum=10)
+    start = _develop_number(req, "build_slot", minimum=1, default=1)
+    per = _multi_costs(req, gun=True)
+    lv = _develop_number(req, "input_level", "inputLevel", "devLevel", default=0, maximum=3)
+    heavy = _develop_number(req, "build_heavy", default=0, maximum=1)
+    if None in (num, start, per, lv, heavy):
+        return _develop_reject()
     total = {k: v * num for k, v in per.items()}
-    lv = _formula_input_level(req)
-    heavy = int(req.get("build_heavy") or 0)
 
     def apply(d):
-        if min(per.values()) <= 0:
-            return {"why": "invalid-costs", "ids": []}
         max_slot = 0
         try:
             max_slot = int(state.ui(d).get("max_build_slot") or 0)
@@ -511,18 +482,21 @@ def gun_develop_multi(uid, req):
                 occupied.add(str(a.get("build_slot") or a.get("slot") or ""))
         # 人形硬上界独立传 6（max_build_slot 正常值）：max_build_slot 缺失
         # 时不能借装备/妖精的默认 8 接受槽 7/8。
+        if "build_slot" in req and any(s > (max_slot or 6) or str(s) in occupied
+                                       for s in range(start, start + num)):
+            raise _NoAction({"why": "slot-range", "ids": []})
         slots = _multi_slots(d, start, num, max_slot, occupied, hard_cap=6)
         if slots is None:
-            return {"why": "slot-range", "ids": []}
+            raise _NoAction({"why": "slot-range", "ids": []})
         # 四资源按 costs×N 扣：余额不足/负数同样整单拒绝（与 developMultiGun
         # 同口径，旧实现只查契约、资源会扣成负数）
         ok, why = _wallet_payable(d, total)
         if not ok:
-            return {"why": why, "ids": []}
+            raise _NoAction({"why": why, "ids": []})
         # 人形制造契约 item 1 × num：不足整单拒绝（旧实现直接扣成负数）
         cok, cwhy = _contract_payable(d, 1, num)
         if not cok:
-            return {"why": cwhy, "ids": []}
+            raise _NoAction({"why": cwhy, "ids": []})
         ids = []
         acts = d.setdefault("develop_act_info", [])
         pending = d.setdefault("_build_pending", {})
@@ -530,12 +504,14 @@ def gun_develop_multi(uid, req):
         for s in slots:
             gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
                            input_level=lv, build_heavy=heavy, costs=dict(per))
+            if type(gid) is not int or gid <= 0:
+                raise _NoAction({"why": "pool", "ids": []})
             ids.append(gid)
             pending[str(s)] = str(gid)
             acts[:] = [a for a in acts if str((a or {}).get("build_slot")
                                               or (a or {}).get("slot")) != str(s)]
             acts.append({"id": state.next_id(d, "develop_act_info"),
-                         "develop_type": "0", "item_type": "0",
+                         "develop_type": "2" if heavy else "0", "item_type": "0",
                          "build_slot": str(s), "start_time": str(now),
                          "gun_id": str(gid), "wish_gun": "0",
                          "is_produce": False})
@@ -547,22 +523,22 @@ def gun_develop_multi(uid, req):
         _quest_tick(d, "develop_gun", "develop_all", n=num)
         if heavy:
             _quest_tick(d, "special_develop_gun", n=num)
+        _achievement_tick(d, "develop_gun", len(ids), uid=uid)
         return {"why": "", "ids": ids}
 
-    res = state.mutate(apply, "Gun/developMulti start=%s n=%s costs=%s"
+    res = _commit_action(apply, "Gun/developMulti start=%s n=%s costs=%s"
                        % (start, num, total))
     if not isinstance(res, dict):
         res = {"why": "err", "ids": []}
     if res.get("why"):
-        state.log_note("Gun/developMulti 未落账 start=%s n=%s 原因=%s"
-                       % (start, num, res["why"]))
+        return _develop_reject("无法制造，请检查栏位、资源与契约。")
     print("[develop] Gun/developMulti start=%s n=%s costs=%s ids=%s %s"
           % (start, num, total, res.get("ids"), res.get("why")), flush=True)
     d = state.load()
     resp = _gun_develop_resp(d)
     resp["gun_ids"] = res.get("ids") or []
     resp["gun_id"] = (res.get("ids") or [0])[-1]
-    return resp
+    return _achievement_reply(resp)
 
 
 GUN_TYPE_WEIGHTS = {1: 0.28, 2: 0.18, 4: 0.18, 3: 0.16, 5: 0.10, 6: 0.10}

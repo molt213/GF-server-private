@@ -396,31 +396,11 @@ def t_multi_slots_falls_back_to_any_free():
         raise AssertionError("没有处理 max_slot 未知的兜底路径")
 
 
-def t_multi_slots_partial_degrades():
-    """空槽不足 n 时装备批量必须「有几个造几个」，不能整单拒绝。
-
-    只在「槽1被占」这一种情形上回退还不够：玩家先造了几个没领、再点批量
-    制造 N 件而只剩 M<N 个空槽时，旧逻辑仍返回 None → 整单不落账；而
-    客户端 94922 已经无条件按 build_multi 本地扣了四资源 = 白扣。
-    partial=True 只给 `Equip/developMulti` 用；人形/妖精的响应按实际长度
-    处理（94913），保持整单拒绝。
-    """
-    src = inspect.getsource(handlers._multi_slots)
-    if "partial=False" not in src:
-        raise AssertionError("_multi_slots 没有 partial 开关")
-    if "return free or None" not in src:
-        raise AssertionError("空槽不足 n 时没有降级为「有几个给几个」")
-    body = inspect.getsource(handlers.equip_develop_multi)
-    parts = body.split('"""')
-    code = parts[-1] if len(parts) >= 3 else body
-    if "partial=True" not in code:
-        raise AssertionError("Equip/developMulti 没有开 partial")
-    if "made = len(slots)" not in code:
-        raise AssertionError("没有按实有空槽数算 made")
-    if "-made)" not in code:
-        raise AssertionError("扣费仍按名义 num 而不是实造 made")
-    if "n=made" not in code:
-        raise AssertionError("任务埋点仍按名义 num 而不是实造 made")
+def t_multi_slots_all_or_none():
+    """槽 1 占用时仍继续搜，只在全部空位不够时拒单。"""
+    for card in (True, False):
+        eq(handlers._multi_slots({}, 1, 3, 3, {"1"}, card_slots=card), None)
+        eq(handlers._multi_slots({}, 1, 2, 3, {"1"}, card_slots=card), [3, 5] if card else [2, 3])
 
 
 def t_finish_all_equip_carries_slot_fields():
