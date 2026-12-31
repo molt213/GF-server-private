@@ -1,18 +1,31 @@
-"""battle_settle.py —— 自 server/handlers.py 原样切出的胜负结算/Mission 主域段：任务胜负/结算（CBT-01..06，含 22264 经验/评级子段）、Targettrain 族 7 条补齐（2026-11-19）+ Targettrain 收尾、Mission 族 15 条补齐（2026-11-19）、Mission-2 批、Mission-3 批。"""
+"""battle_settle.py —— 自 server/handlers.py 原样切出的胜负结算/Mission 主域段：任务胜负/结算（CBT-01..06，含 22264 经验/评级子段）、Mission 族 15 条补齐（2026-11-19）、Mission-2 批、Mission-3 批。"""
 import json
+import math
 import os
 import re
 import secrets
 import sys
 import time
+from copy import deepcopy
+from functools import wraps
 
 import daily_data
 import state
 
-from .common import _advance_gun_exp, _item_num, _stc_rows
-from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
-from .common import _ensure_plain_ack, _arg_int, _package, _grant_package, mails_content, _client_mails, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR, add_commander_experience
-from .battle import _battle_settle_log, _note_pending_surround
+from .common import _develop_number, _develop_reject, _NoAction
+from .common import _advance_gun_exp, _game_config_str, _item_num, _stc_rows
+from .common import (_rb_tick, _achievement_reply, _achievement_owner, _achievement_tick,
+                     _achievement_paid, _record_achievement_claim, _achievement_player)
+from .minigame_t2 import mission_handler as handler
+from .common import l1, stc, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
+from .common import _arg_int, _package, _grant_package, mails_content, _client_mails, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR, add_commander_experience
+from .battle import (_battle_settle_log, _note_pending_surround, _guard_wire_rows,
+                     _contact_stage, _contact_matches, _enemy_phase, _CONTACT_ERROR)
+from . import battle, battle_field as field
+from . import breakout, event_routes, minigame_t2, roast_event, rogue_card, zlsr_event
+from .zlsr_event import (action as _zlsr_action, deployment as _zlsr_deployment,
+                         entry as _zlsr_entry, mini_finish as _zlsr_mini_finish,
+                         replay as _zlsr_replay, start as _zlsr_start)
 
 
 # ---------------------------------------------------------------- 任务胜负/结算（CBT-01..06）
@@ -325,7 +338,18 @@ def _win_type_check(wr, direction="win", mid=0):
         need = _first_int(args)
         return need > 0 and _battle_enemy_kills() >= need
     if typ in (1303, 1306):
-        return _defeat_enemy_ok(args)
+        if _defeat_enemy_ok(args):
+            return True
+        # 零态潮汐三张 1303 图的唯一目标不在 5002 初始敌队。与缺人质的 1404 同口径，
+        # 仅在确已击破全部初始实例且场上无残敌时兜底，不能凭上报的击杀数判胜。
+        if (direction == "win" and typ == 1303 and re.fullmatch(r"[1-9][0-9]*:1", args)
+                and _mi_int(_mission_row(mid), "campaign") == -78):
+            guards = {r[0]: r[4] for r in spots if r[4]}
+            return (bool(guards) and _first_int(args) not in guards.values()
+                    and guards.keys() <= set(_BATTLE.get("ach_killed_enemy_iids") or [])
+                    and _all_enemy_cleared(mid)
+                    and not any(_mi_int(r, "enemy_team_id") for r in _battle_spot_act()))
+        return False
     if typ == 1305:
         return _all_enemy_cleared(mid)
     if typ == 1304:
@@ -687,6 +711,10 @@ def _battle_type5_score(mid):
     if not parsed:
         return None
     rule, slots = parsed
+    if mid in zlsr_event.TRAINING:
+        return zlsr_event.score(mid, slots)
+    if mid in rogue_card.MAZE:
+        return rogue_card.score(mid, slots)
     if rule != "1":
         # 规则 '0'（11022 等 36 行）计分模式未知：不产分，只用于闸门。
         return None
@@ -749,8 +777,8 @@ def _battle_ctx(mid, reason=""):
         "type5_score": max(0, _mi_int(_BATTLE, "type5_score", 0)),
         # 客户端在 accountMission/battleFinish 里上报的 win_type_ids 优先；
         # 缺省用 5016.win_type 拆分（10820 的 "3,4" 这类多 id 串）。
-        "win_type_ids": (list(_BATTLE.get("req_win_type_ids") or [])
-                         or _mission_win_type_ids(mid)),
+        "win_type_ids": (event_routes.result_ids() if mid in event_routes.BRANCH else
+                         list(_BATTLE.get("req_win_type_ids") or []) or _mission_win_type_ids(mid)),
         "reason": reason,
     }
 
@@ -804,6 +832,17 @@ def _mission_win_check3(mid):
     row = _mission_row(mid)
     if not row:
         return False, ""
+    if zlsr_event.low_finish(mid):
+        return True, "zlsr"
+    if mid in minigame_t2.GROUP and mid not in minigame_t2.DJ:
+        return minigame_t2.won(mid), "minigame"
+    if mid in rogue_card.MISSIONS:
+        return rogue_card.outcome(mid), "rogue_card"
+    if mid in event_routes.BRANCH:
+        key = event_routes.outcome(mid)
+        return bool(key), "branch:" + (key or "")
+    if mid in roast_event.MISSIONS:
+        return bool(roast_event.outcome(mid, _BATTLE)) and not _mission_lose_check(mid)[0], "roast"
     win_spot = _mi_int_first(row, "win_spot_id")
     if win_spot > 0:
         rows = [r for r in _battle_spot_act()
@@ -873,11 +912,14 @@ def _mission_lose_check(mid):
     row = _mission_row(mid)
     if not row:
         return False, ""
-    # 全队阵亡/撤退：mission_start 之后 spot_act_info 里已无任何我方 team 行。
+    # 最后一队撤退才判负，同点铁血或载具仍可作战。
     # 只有「本来部署过梯队」的关卡才适用（空编队机甲关 had_teams=False）。
+    if mid in minigame_t2.GROUP and (_BATTLE.get("mini") or {}).get("failed"):
+        return True, "minigame"
+    if mid in rogue_card.MISSIONS and (_BATTLE.get(rogue_card.RUN) or {}).get("failed"):
+        return True, "rogue_card_loss"
     if (_BATTLE.get("started") and _BATTLE.get("had_teams")
-            and not any(int(r.get("team_id") or 0)
-                        for r in _battle_spot_act())):
+            and not any(_fi_int(r.get(k)) for r in _battle_spot_act() for k in _FIGHTERS)):
         return True, "no_team"
     # 我方指挥部被占：STC 5002 里 type=1 且初始 belong=1 的点位。
     for sid, bel, typ, _route, _enemy, _pkg in _map_spots(mid):
@@ -935,9 +977,16 @@ def _mission_result(mid):
         return None
     # 先判胜、再判负：胜利条件已达成时不被 lose_type/全灭等失败线盖掉
     # （同回合既满足 captureHQ 又满足 lose_type 的图，结算按钮/自动结算按胜）。
+    if mid in event_routes.BRANCH:
+        lost, reason = _mission_lose_check(mid)
+        if lost and reason != "turn_limit":
+            return "lose", _battle_ctx(mid, reason)
     won, reason = _mission_win_check(mid)
     if won:
-        return "win", _battle_ctx(mid, reason)
+        ctx = _battle_ctx(mid, reason)
+        if mid in roast_event.MISSIONS:
+            ctx["win_type_ids"] = list(roast_event.outcome(mid, _BATTLE))
+        return "win", ctx
     lost, reason = _mission_lose_check(mid)
     if lost:
         return "lose", _battle_ctx(mid, reason)
@@ -1357,6 +1406,8 @@ def _mission_silver_ok(mid, ctx):
     `_win_type_eval` 判 False。
     """
     row = _mission_row(mid) or {}
+    if mid == roast_event.WORKSHOP and _BATTLE.get("mission_id") == mid:
+        return roast_event.silver(_BATTLE)
     expr = _mi_str(row, "medal_type_silver").strip()
     if expr:
         return _win_type_eval(expr, "medal", mid)
@@ -1434,6 +1485,63 @@ def _mission_rank(mid, ctx):
     return rank
 
 
+def _int_id_list(value):
+    """列表/元组 → 合法 int 列表（坏元素跳过；非列表回 []）。
+
+    只收正整数 id：拒绝 bool（True 不是 id 1）、负数、非整型浮点（1.9 不
+    截断成 1）、非数字串；整型浮点 1.0 与纯数字串 '007' 按 int 保留。"""
+    out = []
+    if isinstance(value, (list, tuple)):
+        for x in value:
+            if isinstance(x, bool):
+                continue
+            if isinstance(x, int):
+                n = x
+            elif isinstance(x, float):
+                if not math.isfinite(x) or not x.is_integer():
+                    continue
+                n = int(x)
+            elif isinstance(x, str):
+                s = x.strip()
+                if not s or not s.isascii() or not s.isdecimal():
+                    continue
+                try:
+                    n = int(s)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            else:
+                continue
+            if n > 0:
+                out.append(n)
+    return out
+
+
+def _report_delta(mid, source):
+    # 506 依次读取两个键并覆盖同一展示槽。未获得的品类必须缺席。
+    mid = int(mid)
+    if 1101 <= mid <= 1103:
+        key = "gift_item200001_add"
+    elif 1104 <= mid <= 1106:
+        key = "item_squadReport_add"
+    else:
+        return {}
+    n = source.get(key)
+    return {key: n} if type(n) is int and n > 0 else {}
+
+
+def _normalize_simulation_replay(fn):
+    """旧版缓存可能直接回放完整战斗/回合包，绕过 accountMission 的归一入口。"""
+    @wraps(fn)
+    def checked(uid, req, **kwargs):
+        reply = fn(uid, req, **kwargs)
+        win = reply.get("mission_win_result") if isinstance(reply, dict) else None
+        mid = _mi_int(win, "mission_id") if isinstance(win, dict) else 0
+        if _simulation_mid(mid):
+            reply["mission_win_result"] = _normalize_mission_payload(win, mid, "win")
+        return reply
+    return checked
+
+
 def _mission_payload(mid, kind, ctx, exp=None, rank=1,
                      gun_rows=None, fairy_rows=None):
     """按 AnalysisMissionResult 的类型口径拼结果对象。"""
@@ -1503,8 +1611,7 @@ def _mission_payload(mid, kind, ctx, exp=None, rank=1,
         "after_duplicate1_gun_exp": [],
         "team_id": {},
         "exp": int(exp.get("user_exp") or 0),
-        "gift_item200001_add": 0,
-        "item_squadReport_add": 0,
+        **_report_delta(mid, exp),
         # mission_type5_drop / prize / item / mission_drop / prize_id 全部是
         # Contains 保护的可选键。客户端在 mission_type5_drop 存在时会去读
         # root['item'] 并 `get_String` → Split(',')；给 [] 会抛
@@ -1549,6 +1656,8 @@ def _normalize_mission_payload(payload, mid, kind):
     if not isinstance(payload, dict):
         return _mission_payload(mid, kind, _battle_ctx(mid, "abort"),
                                 exp={}, rank=1)
+    if "unlock_mission_ids" in payload:
+        payload = dict(payload, unlock_mission_ids=_int_id_list(payload["unlock_mission_ids"]))
     if payload.get("gf_story_rows"):
         # 延迟补投或撤退回放时，活动可能已经关闭，不改写结算缓存。
         payload = dict(payload)
@@ -1601,10 +1710,6 @@ def _normalize_mission_payload(payload, mid, kind):
         if not isinstance(payload.get("team_id"), dict):
             payload["team_id"] = {}
         payload["exp"] = _int(payload.get("exp"), payload["add_user_exp"])
-        payload["gift_item200001_add"] = _int(
-            payload.get("gift_item200001_add"), 0)
-        payload["item_squadReport_add"] = _int(
-            payload.get("item_squadReport_add"), 0)
     else:
         payload["rank"] = str(_int(payload.get("rank"), 1))
         payload["user_exp"] = _int(payload.get("user_exp"), 0)
@@ -1613,6 +1718,10 @@ def _normalize_mission_payload(payload, mid, kind):
         for key in ("add_gun_exp", "add_fairy_exp"):
             if not isinstance(payload.get(key), list):
                 payload[key] = []
+    reports = _report_delta(int(mid), payload) if kind == "win" else {}
+    payload.pop("gift_item200001_add", None)
+    payload.pop("item_squadReport_add", None)
+    payload.update(reports)
     # 空掉落壳会让客户端 get_String 抛 InvalidCastException；没有真正的
     # 字符串 item 时整组删掉（见 _mission_payload 末尾注释）。
     if "mission_type5_drop" in payload and not isinstance(
@@ -1674,7 +1783,7 @@ def _participating_fairy_rows(d):
 
 
 def _battle_unit_key(row):
-    """点位行的「作战单位」标识（单场经验幂等键的唯一性来源）。
+    """点位行的作战单位标识，与目标实例共同组成单场流水键。
 
     优先级：梯队 team_id > 铁血 sangvis_team_id > 机甲 vehicle_with_user_id >
     squad_instance_ids。空串 = 该点没有我方单位（不可能是合法战斗结算）。
@@ -1700,7 +1809,7 @@ def _battle_unit_key(row):
 
 
 def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
-                       gun_exp_by_id=None):
+                       gun_exp_by_id=None, *, draft=None, contact=None, target=None):
     """单场经验入账（只入账客户端**每场面板**会加的那几项）。
 
     2026-12-14 A1：`gun_exp_by_id` = {gun_id: 本场该枪经验}（_mission_exp 的
@@ -1735,10 +1844,8 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
       user/gun/fairy/free（胜场）/fairy/free（败场），_settle_mission_win 整关
       再入账 user/free 各一次。两边层数一致，不再有「单场发、整关没对应入账」
       的双计。
-    · 幂等键 = (mission_id, seed, turn, unit_key)：seed/turn 来自 _BATTLE，
-      unit_key 来自服务端 spot_act_info 的点位行；不含客户端上报的
-      guns[]/if_enemy_die。同一任务同一局里同一单位一回合只会打一场；重发时
-      改 spot 到空点会找不到单位、直接不入账。
+    · 主动接战按局、回合、单位、点位和服务端校验过的目标实例记账。
+      同一队同回合可以连续击破多队。防守仍用接战回执键。
     · 幂等标记与该场入账在**同一次 state.mutate（同一次 L1 写盘）**里完成，
       标记写在 L1 的 battle_exp_log，不依赖 battle_state.json：重启或
       battle_state 写失败都不会出现「L1 已加经验、标记丢失」的半写状态。
@@ -1752,6 +1859,9 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
     seed = int(_BATTLE.get("seed") or 0)
     turn = int(_battle_turn() or 0)
     key = "%d:%d:%d:%s" % (int(mid or 0), seed, turn, unit_key)
+    legacy = key
+    if contact is None:
+        key += ":%d:%d:%d" % (spot, target["type"] if target else 0, target["iid"] if target else 0)
     gids = [str(x) for x in (gun_ids or [])]
     fid = str(fairy_row.get("id") or 0) if fairy_row is not None else ""
     hit = {"gun": {}, "fairy": {}, "free": 0, "user": 0, "dup": False}
@@ -1768,6 +1878,17 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
                   if str(k).split(":", 1)[0] == str(int(mid or 0))
                   and not str(k).startswith(prefix)]:
             log.pop(k, None)
+        if legacy != key and legacy in log:
+            # 旧流水没有点位。若既有动作回执能定位原敌人，将旧账绑定到该实例。
+            # 中断后无回执时保守认作本场已入账，避免重复记账。
+            prior = key
+            for k, rec in (_BATTLE.get("combat_receipts") or {}).items():
+                field_name, _, site = k.partition(":")
+                actor, typ, iid, _ = rec["identity"]
+                if rec["phase"] == _enemy_phase() and _battle_unit_key({field_name: actor}) == unit_key:
+                    prior = "%s:%s:%d:%d" % (legacy, site, typ, iid)
+                    break
+            log.setdefault(prior, log.pop(legacy))
         prev = log.get(key)
         if isinstance(prev, dict):
             hit["dup"] = True
@@ -1819,7 +1940,13 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
             log.pop(next(iter(log)))
         return True
 
-    state.mutate(apply, "battle: exp mid=%s spot=%s" % (mid, spot))
+    if draft is None:
+        state.mutate(apply, "battle: exp mid=%s spot=%s" % (mid, spot))
+    else:
+        # 同梯队刚主动出击过也可再守一次。与扣弹粮合并写 L1，以这条流水恢复战局。
+        apply(draft)
+        if contact is not None:
+            contact["key"] = key
     if hit.get("dup"):
         print("[battle] battleFinish exp already credited key=%s" % key,
               flush=True)
@@ -1833,6 +1960,11 @@ def _remember_mission_result(mid, kind, payload):
         payload, mid, "lose" if kind == "lose" else "win")
     rec = {"uid": str(_BATTLE.get("uid") or ""),
            "mission_id": int(mid or 0), "kind": kind, "payload": payload}
+    if mid in event_routes.CT or mid in zlsr_event.MISSIONS:
+        run = _BATTLE.get("zlsr" if mid in zlsr_event.MISSIONS else "gf_route") or {}
+        rec.update(reset_epoch=run.get("epoch", 0), battle_started_ns=_BATTLE.get("battle_started_ns"))
+    if mid in rogue_card.MISSIONS and _BATTLE.get(rogue_card.RUN):
+        rec["run_id"] = _BATTLE[rogue_card.RUN]["id"]
     _LAST_MISSION_RESULT.update(rec)
     # 同一份快照放进 _BATTLE，随 battle_state.json 持久化：
     # 服务端在 battleFinish 结算后、abortMission 到达前重启时仍可回放。
@@ -1850,7 +1982,7 @@ def _cached_mission_result(mid, uid):
     for rec in (_LAST_MISSION_RESULT, _BATTLE.get("last_result") or {}):
         if not isinstance(rec, dict):
             continue
-        if int(rec.get("mission_id") or 0) != mid:
+        if int(rec.get("mission_id") or 0) != mid or event_routes.old_result(rec):
             continue
         kind = rec.get("kind") or ""
         if kind not in ("win", "lose", "unknown"):
@@ -1862,9 +1994,27 @@ def _cached_mission_result(mid, uid):
     return None
 
 
-def _finish_battle(mid):
+def _finish_battle(mid, *, draft=None, cleared=False):
     """结算完成：清 L1 进行中记录 + 重置内存战斗态。"""
-    _clear_battle_l1(mid)
+    trial = rogue_card.draft(mid)
+    if draft is not None:
+        draft["mission_act_info"] = None
+    elif trial is not None:
+        trial.player["mission_act_info"] = None
+    elif not cleared:
+        _clear_battle_l1(mid)
+    _BATTLE.pop("simulation_start", None)
+    _BATTLE.pop("enemy_contact", None)
+    _BATTLE.pop("enemy_contacts", None)
+    _BATTLE.pop("range_pending", None)
+    _BATTLE.pop("range_receipt", None)
+    _BATTLE.pop("field_state", None)
+    _BATTLE.pop("move_steps", None)
+    _BATTLE.pop("zlsr", None)
+    _BATTLE.pop("mini", None)
+    _BATTLE.pop(rogue_card.RUN, None)
+    _BATTLE.pop("gf_route", None)
+    _BATTLE.pop("roast", None)
     _BATTLE.update({
         "mission_id": 0, "deploy_mission_id": 0, "spot_id": 0,
         "spot_act_info": [], "belong": None,
@@ -1872,7 +2022,7 @@ def _finish_battle(mid):
         "team_spots": {}, "withdrawn_team_ids": [], "lost_team_ids": [],
         "hostages": [], "hostage_reported": False,
         "enemy_kills": 0, "killed_enemy_teams": [],
-        "ach_killed_enemy_iids": [],
+        "ach_killed_enemy_iids": [], "squad_daily_kills": 0,
         "captured_spots": [], "ally_captured_spots": [],
         # 未下发的占领变化（见 _settle_spot_capture）：结算后必须清，
         # 否则下一局第一次 startTurn 会把上一局的点位当成"本局刚占领"下发。
@@ -1896,7 +2046,8 @@ def _finish_battle(mid):
         # allyMysideSet 会按上一局的 support_available 放行/拒绝。
         "support_limit": -1, "support_team_ids": [], "support_result": {},
     })
-    _save_battle_state()
+    if trial is None and draft is None:
+        _save_battle_state()
 
 
 def _score_prize_grant(d, mid, final_score):
@@ -1913,6 +2064,8 @@ def _score_prize_grant(d, mid, final_score):
     防重：L1 event_score_prize_got["<campaign>:<t阈值|win+itemid>"]=1，
     每 (uid,campaign,档) 只发一次（uid 即 L1 本身）。"""
     row = _mission_row(mid) or {}
+    if mid in zlsr_event.TRAINING:
+        return zlsr_event.grant(d, mid, final_score)
     raw = _mi_str(row, "score_prize").strip()
     if not raw or "|" not in raw:
         return []
@@ -2203,7 +2356,8 @@ def _event_graph():
             gates[mid] = [[(k, int(n)) for k, n in
                            (p.split(":") for p in term.split("|"))]
                           for term in r["open_mission_keys"].split(";")]
-        grants = _drop_options(r.get("drop_mission_key"))
+        grants = (roast_event.workshop_drop(r, _win_step_row, _win_type_row)
+                  if mid == roast_event.WORKSHOP else _drop_options(r.get("drop_mission_key")))
         if grants:
             drops[mid] = grants
     entries = {}
@@ -2220,6 +2374,8 @@ def _event_graph():
             ids.sort(key=lambda m: (group["campaigns"].index(missions[str(m)]["campaign"]),
                                     missions[str(m)]["sub"]))
             steps.update(zip(ids, ids[1:]))
+    if 10417 in owner:
+        entries[owner[10417]].add(10417)  # 5016 无前置的独立夜战计分入口
     limits = {}
     for terms in gates.values():
         for term in terms:
@@ -2253,6 +2409,8 @@ def _guaranteed_items(row):
 
 def _selected_options(row, options, reported):
     # 只接受能与 win_type 的一个完整分组对应的实报，不拿默认补齐的全部 ID 选路。
+    if row.get("id") == roast_event.PARTY:
+        return roast_event.select(options, reported, _win_type_row)
     groups = str(row.get("win_type") or "").split("|")
     if reported and len(groups) == len(options) > 1:
         matches = [o for group, o in zip(groups, options)
@@ -2260,6 +2418,16 @@ def _selected_options(row, options, reported):
         if len(matches) == 1:
             return matches
     return options
+
+
+def _special_locked(mid, owned=None):
+    if mid not in roast_event.GATED and mid not in breakout.STORIES:
+        return False
+    if owned is None:
+        owned = next((r for r in state.load().get("mission_with_user_info") or []
+                      if isinstance(r, dict) and _mi_int(r, "mission_id") == mid), None)
+    return (_event_closed(mid) or _closed(owned)
+            or (not _available(owned) and mid not in _event_progress(state.load())[1]))
 
 
 def _event_closed(mid):
@@ -2275,12 +2443,16 @@ def _event_overlay(d, st):
     import event_control
     owner, entries, _, gates, _, _ = _event_graph()
     opened = event_control.open_campaigns(st)
+    breakout.overlay(d, opened, owner)
+    zlsr_event.project(d, opened)
+    rogue_card.overlay(d, opened)
     rows = d.setdefault("mission_with_user_info", [])
     if not isinstance(rows, list):
         return
     visible = opened | {None}
     rows[:] = [r for r in rows if not isinstance(r, dict)
                or owner.get(_mi_int(r, "mission_id")) in visible]
+    event_routes.project(d)
     have = {_mi_int(r, "mission_id") for r in rows if isinstance(r, dict)}
     used = {_mi_int(r, "id") for r in rows if isinstance(r, dict)}
     for key in sorted(opened, key=str):
@@ -2299,7 +2471,7 @@ def _event_overlay(d, st):
                     used.add(rid)
 
 
-def _event_progress(d, current=0, reported=()):
+def _event_progress(d, current=0, reported=(), route_key=None, extra=None):
     """共享胜利和登录对账。返回可确认的钥匙增量、满足条件的关卡，不在预检写盘。"""
     import event_control
     owner, _, steps, gates, drops, limits = _event_graph()
@@ -2309,36 +2481,61 @@ def _event_progress(d, current=0, reported=()):
     saved = d.get("mission_key_with_user_info") or {}
     keys = dict(saved) if isinstance(saved, dict) else {}
     delta, certain, targets, touched, blocked = {}, set(), set(), set(), set()
+    wins = set()
+    for k, n in (extra or {}).items():
+        if _mi_int(keys, k) < int(n):
+            keys[k] = delta[k] = str(n)
+        touched.add(k)
     for row in d.get("mission_with_user_info") or []:
         if not isinstance(row, dict) or _closed(row) or _mi_int(row, "win_counter") <= 0:
             continue
         mid = _mi_int(row, "mission_id")
         if owner.get(mid) not in opened or str(row.get("is_open", "1")) == "0":
             continue
+        if mid in event_routes.CT and event_routes.prior_round(d, mid):
+            continue
+        wins.add(mid)
         r = missions[str(mid)]
         blocked.update(_split_ids(r.get("close_missions")))
         if mid in steps and current in (0, mid):
             targets.add(steps[mid])
         if mid not in drops:
             continue
-        options = _selected_options(r, drops[mid], reported if mid == current else ())
+        # 本轮胜场不能替代历史钥匙（特别是 1014401:2）。只在实胜事务中更新。
+        if mid in zlsr_event.MISSIONS and mid != current:
+            continue
+        if mid in event_routes.CT and mid != current and d.get("gf_ct"):
+            continue
+        if mid == current and mid in event_routes.BRANCH:
+            options = [o for o in drops[mid] if route_key in o] or drops[mid]
+        else:
+            options = _selected_options(r, drops[mid], reported if mid == current else ())
         union = set().union(*options)
         if current == mid:
             touched.update(union)
         for k in set.intersection(*map(set, options)):
             # 下界取已确认胜场，按实际门槛封顶，不累加回放、同组映射或重登。
             n = min(limits.get(k, 1), _mi_int(row, "win_counter") * min(o[k] for o in options))
+            if mid in zlsr_event.MISSIONS:
+                n = zlsr_event.drop_count(saved, k)
+            if k == "1014401" and current == 10144:
+                n = min(limits[k], _mi_int(saved, k) + 1)
             if _mi_int(keys, k) < n:
                 keys[k] = delta[k] = str(n)
         if len(options) > 1:
             # 10402 等：结果未知，但每种结果都足以满足同一 OR 门，不伪造具体钥匙。
             certain.add(frozenset(union))
+    active = event_routes.live_keys(d, keys)
+    for final in event_routes.finals(wins):
+        if owner.get(final) in opened and (not current or owner.get(current) == owner[final]):
+            targets.add(final)
     for mid, terms in gates.items():
         if owner[mid] not in opened or mid in blocked:
             continue
         if current and not any(k in touched for term in terms for k, _ in term):
             continue
-        if all(any(_mi_int(keys, k) >= n for k, n in term) or
+        available = active if mid in event_routes.CT and mid != 10157 else keys
+        if all(any(_mi_int(available, k) >= n for k, n in term) or
                (len(term) > 1 and any(s <= {k for k, n in term if n == 1} for s in certain))
                for term in terms):
             targets.add(mid)
@@ -2364,8 +2561,8 @@ def _unlock_next_missions(d, mid):
     added = []
     for tmid in targets:
         row = have.get(tmid)
-        if not _closed(row) and not _available(row):
-            _ensure_open(d, tmid)
+        if not _available(row):
+            _mission_user_row(d, tmid).update(is_open="1", is_close="0")
             added.append(tmid)
     # 推进 user_record.mission_campaign
     rec = d.setdefault("user_record", {})
@@ -2454,10 +2651,13 @@ def _grant_main_quest_mail(d, mid, now, reward=None):
 def settle_mission_unlocks_now():
     """按当前存档的通关、发奖和收集记录补关补信，无缺项时不写盘。"""
     from .factory import _gun_collect_ids
+    if (l1().get("_achievement_meta") or {}).get("chapter_mail"):
+        _recover_chapter_mail()
     if not _main_story_index():
         return 0
     missions = _mission_index()
     rewards = _main_quest_rewards()
+    main_ids = set(_main_story_index().values())
 
     def pending(d):
         rows = d.get("mission_with_user_info") or []
@@ -2472,11 +2672,11 @@ def settle_mission_unlocks_now():
             if not isinstance(row, dict) or _mi_int(row, "win_counter") <= 0:
                 continue
             mid = _mi_int(row, "mission_id")
-            if _closed(row) or str(row.get("is_open", "1")) == "0":
+            if mid not in main_ids:
                 continue
             targets, advance = _story_progress(missions.get(str(mid)))
             unlock = advance > campaign or any(
-                not _closed(have.get(t)) and not _available(have.get(t)) for t in targets)
+                not _available(have.get(t)) for t in targets)
             reward = rewards.get(mid)
             if reward and (mailed.get(reward[0]) or reward[1] in owned):
                 reward = None
@@ -2562,6 +2762,77 @@ def _mission_key_schema():
     return {k: "0" for k in sorted(keys, key=int)}
 
 
+def _story_result_rows(rows):
+    # Lua 用 JsonData.String 读取这五个字段，兼容旧档中的 JSON 数字。
+    fields = ("mission_id", "counter", "win_counter", "is_open", "is_close")
+    return [dict(r, **{k: str(_mi_int(r, k)) for k in fields}) for r in rows]
+
+
+def _chapter_mission(mid):
+    # 仅接管这三章，不改变 CT、肉鸽、特殊小游戏或其他章节的首胜规则。
+    return _mi_int(_mission_row(mid), "campaign") in (-75, -76, -78)
+
+
+def _chapter_action(fn):
+    """普通活动战斗的结算入口。落盘异常必须走 506 拒单分支，不能返回空胜利对象。"""
+    @wraps(fn)
+    def checked(uid, req, *args, **kwargs):
+        import event_control
+        mid = _BATTLE.get("mission_id")
+        if not _chapter_mission(mid):
+            return fn(uid, req, *args, **kwargs)
+        with state._lock, event_control._lock:
+            if (mid != _BATTLE.get("mission_id") or str(uid) != _BATTLE.get("uid")
+                    or not isinstance(req, dict) or req.get("mission_id", mid) != mid
+                    or not _uint(req.get("mission_id", mid), positive=True) or _event_closed(mid)):
+                return _CONTACT_ERROR
+            try:
+                return fn(uid, req, *args, **kwargs)
+            except (OSError, ValueError):
+                return {"__raw_text__": "error:202|活动战斗结算异常，请重试。"}
+    return checked
+
+
+def _deliver_chapter_mail(d):
+    """调用方持有玩家锁。L1 里的待发信和胜场同笔提交，不从旧胜场重建。"""
+    meta = d.get("_achievement_meta") or {}
+    pending = meta.get("chapter_mail")
+    if not pending:
+        return
+    uid = str(state.ui(d)["id"])
+    ledger = rogue_card.reward_ledger()
+    got = ledger.setdefault(uid, {})
+    if any(m["user_id"] != uid for m in pending.values()):
+        raise ValueError("活动首胜邮件归属不匹配")
+    mails = mails_content(for_update=True)
+    # 允许别的业务在故障期间投信。原信已落盘时只补账本，不重复投递。
+    titles = {m.get("title") for m in pending.values()}
+    existing = {rogue_card._mail_digest(m) for m in mails if m.get("title") in titles}
+    seq = max((_mi_int(m, "id") for m in mails), default=0)
+    additions = []
+    for mail in pending.values():
+        if rogue_card._mail_digest(mail) not in existing:
+            seq += 1
+            additions.append(dict(mail, id=str(seq)))
+    if additions:
+        mails.extend(additions)
+        try:
+            _save_mails(expected=mails)
+        finally:
+            with _lock:
+                _cache.pop("mails", None)
+    if not pending.keys() <= got.keys():
+        got.update(dict.fromkeys(pending, 1))
+        _save_mission_reward_ledger(ledger)
+    del meta["chapter_mail"]
+    state.save(d, "Mission/firstWin delivered")
+
+
+def _recover_chapter_mail():
+    with state._lock:
+        _deliver_chapter_mail(state.load())
+
+
 def _grant_mission_rewards(d, mid, now):
     """活动关首胜奖励：给 mid 与同组低 tier 成员各发一封奖励邮件。
 
@@ -2576,6 +2847,14 @@ def _grant_mission_rewards(d, mid, now):
     tiers = _mission_reward_tiers()
     by_mission = tiers.get("by_mission") or {}
     entry = by_mission.get(str(mid))
+    special = mid in event_routes.TARGETS or mid in rogue_card.MISSIONS
+    chapter = not special and _chapter_mission(mid)
+    if chapter and str(mid) not in by_mission:
+        # 不依赖可选分档文件，缺档时也只按本关的精确映射发放。
+        entry = {"tier": 0}
+    if not entry and special and mid not in (10417, 10474):
+        # 仅本批独立关。没有难度映射时，只授本关可解析的静态奖包。
+        entry = {"tier": 0}
     if not isinstance(entry, dict):
         return []
     try:
@@ -2599,28 +2878,62 @@ def _grant_mission_rewards(d, mid, now):
             grants.append(other)
     prizes = _mission_event_prize_index()
     uid = str(state.ui(d).get("id") or "")
-    ledger = _mission_reward_ledger()
+    trial = rogue_card.draft(mid)
+    ledger = rogue_card.reward_ledger() if chapter or trial is not None else _mission_reward_ledger()
     got = ledger.setdefault(uid, {})
-    mails = mails_content()
+    mails = mails_content(for_update=special or chapter)
+    if chapter:
+        if not uid or not isinstance(mails, list) or not all(isinstance(m, dict) for m in mails):
+            raise ValueError("活动首胜邮件无法投递")
+        mails = list(mails)
+        # 旧档已经通关的低难度没有本地收据，不能因为新打高难度再补一次。
+        grants = [m for m in grants if m == str(mid) or not any(
+            str(r.get("mission_id")) == m and _mi_int(r, "win_counter") > 0
+            for r in d.get("mission_with_user_info") or [])]
     # mail.json 缺失时mails_content() 返回临时空表且 _save_mails() 没有缓存
     # 可写——此时不发奖，否则账本记了、邮件却丢了。
     can_mail = _cache.get("mails") is not None
+    if chapter and not can_mail:
+        raise OSError("活动首胜邮箱不可写")
     if not can_mail:
         state.log_note("Mission/win 活动奖励跳过：mail.json 不可写 mid=%s" % mid)
     granted = []
+    if trial is not None:
+        if not can_mail or not isinstance(mails, list) or not all(isinstance(m, dict) for m in mails):
+            raise rogue_card._Invalid
+        mails = list(mails)
     if can_mail:
         for grant_mid in grants:
-            if grant_mid in got:
+            if grant_mid in got or (trial is not None and grant_mid in d[rogue_card.BOOK].get("mail", {})):
                 continue
             prize_id = str(prizes.get(grant_mid) or "").strip()
             if not prize_id.isdigit() or int(prize_id) <= 0:
+                if chapter:
+                    raise ValueError("活动首胜缺少奖包映射")
+                if trial is not None:
+                    raise rogue_card._Invalid
                 continue
-            pkg = _prize_package(prize_id)
+            if chapter or trial is not None:
+                from .common import _prize_for_grant
+                pkg = _prize_for_grant(prize_id)
+                if chapter and not pkg:
+                    raise ValueError("活动首胜奖包无效")
+            else:
+                pkg = _prize_package(prize_id)
+            if special and not any(v and v != "0" for v in (pkg or {}).values()):
+                if trial is not None:
+                    raise rogue_card._Invalid
+                continue
             mails.append(_mission_reward_mail_row(
                 prize_id, uid, now, mails, pkg))
             got[grant_mid] = 1
             granted.append((int(grant_mid), int(prize_id)))
-    if granted:
+    if granted and chapter:
+        pending = d.setdefault("_achievement_meta", {}).setdefault("chapter_mail", {})
+        pending.update((str(gid), mail) for (gid, _), mail in zip(granted, mails[-len(granted):]))
+    elif granted and trial is not None:
+        trial.rewards = [[str(gid), mail] for (gid, _), mail in zip(granted, mails[-len(granted):])]
+    elif granted:
         _save_mission_reward_ledger(ledger)
         _save_mails()
         state.log_note("Mission/win 活动奖励 mid=%s -> %s"
@@ -2635,7 +2948,74 @@ def _grant_mission_rewards(d, mid, now):
     return granted
 
 
-def _settle_mission_win(mid, ctx, endpoint=""):
+def _squad_daily_win(d, mid, mission, boss):
+    """5012 简报台。没有下发抽签的单机档只启用 I 级 #1，每个北京日一次。"""
+    from .common import _bj_day_start
+    if not mission or _mi_int(mission, "duplicate_type") or _mi_int(mission, "if_emergency") == 2:
+        return
+    tasks = d.get("squad_data_daily")
+    if tasks:
+        rows = tasks.values() if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else ()
+        active = {_mi_int(x, "quest_id") or _mi_int(x, "questId"): x
+                  for x in rows if isinstance(x, dict)}
+    else:
+        if not (any(_mi_int(r, "establish_type") == 502 and _mi_int(r, 'establish_lv') > 0
+                    for r in d.get("outhouse_establish_info") or [])
+                or any(_mi_int(r, "mission_id") == 79 and _mi_int(r, "win_counter") > 0
+                       for r in d.get("mission_with_user_info") or [])):
+            return
+        active = {1: {}}
+    day = _bj_day_start(state.now())
+    book = d.setdefault("_career_quests", {})
+    if book.get("intel_day") != day:
+        book.update(intel_day=day, intel={})
+    progress = book["intel"]
+    mode = _fi_int(mission.get("if_emergency"), -1)
+    actions = {"mission:optional": 1, "mission:%d" % int(mid): 1,
+               "slay:optional": _mi_int(_BATTLE, "squad_daily_kills"), "slay:boss": int(boss)}
+    if _fi_int(mission.get("campaign"), -1) >= 0 and mode in (0, 1, 3):
+        actions[{0: "mission_common_win", 1: "mission_emergent_win",
+                 3: "mission_night_win"}[mode]] = 1
+    for tid, _, _, condition, need, _, _ in _stc_zip_rows(5012):
+        row = active.get(tid)
+        gain = actions.get(condition, 0)
+        if row is None or not gain or _mi_int(row, "received") or _mi_int(row, "mail"):
+            continue
+        key = str(tid)
+        old = max(_mi_int(progress, key), _mi_int(row, "count"))
+        if 0 <= old < need:
+            progress[key] = min(need, old + gain)
+            if progress[key] == need:
+                _quest_tick(d, "complete_squad_daily")
+
+
+def _career_deployed(mid, rows, *, start=False, draft=None):
+    deployed = {_mi_int(r, "team_id"): _mi_int(r, "spot_id") for r in rows
+                if _mi_int(r, "team_id") > 0 and _mi_int(r, "spot_id") > 0}
+    if not deployed or not _mission_row(mid):
+        return
+    score = start and -40405 <= _mi_int(_mission_row(mid), "campaign") <= -40401 and _is_score_mission(mid)
+    if not score and len(deployed) < 2:
+        return
+
+    def apply(d):
+        own = {_mi_int(g, "team_id") for g in d.get("gun_with_user_info") or []
+               if _mi_int(g, "id") > 0 and _mi_int(g, "gun_id") > 0}
+        valid = {int(s[0]) for s in _map_spots(mid)}
+        spots = {deployed[t] for t in own & deployed.keys() if deployed[t] in valid}
+        events = d.get("_career_quests", {}).get("events") or {}
+        second = len(spots) >= 2 and not events.get("reinforce_team2")
+        if second:
+            _rb_tick(d, "reinforce_team2")
+        if spots and score and not events.get("participate_theater"):
+            _rb_tick(d, "participate_theater")
+        return second
+    if draft is not None:
+        return apply(draft)
+    state.mutate(apply, "Mission/deploy career")
+
+
+def _settle_mission_win(mid, ctx, endpoint="", *, draft=None):
     """胜利结算：整关面板经验（user/free）+ 枪/妖精汇总 + 升榜。
 
     **结算语义（本轮明确声明的改动，与 HEAD 的差异）**：
@@ -2654,9 +3034,18 @@ def _settle_mission_win(mid, ctx, endpoint=""):
     · 没有任何 battleFinish 的胜利（空指挥部直占 / 回合条件胜利等）：保持
       HEAD 的整关一次性入账（user/gun/fairy/free），结果对象用同一组数值。
     """
+    simulation = _simulation_mid(mid)
+    if simulation:
+        # 禁止无战局、提前交账、仅客户端报胜或不可判定的兜底进入奖励事务。
+        outcome = _mission_result(mid)
+        if not outcome or outcome[0] != "win":
+            return {}
+        ctx = outcome[1]
     # 积分关：结算定分——重算一次并把最终分写进 ctx（下方 payload/
     # mission_with_user_info.type5_score 累加都用这个口径）。
     t5 = _battle_type5_score(mid)
+    if mid in zlsr_event.TRAINING:
+        t5 = zlsr_event.final_score(mid, t5)
     if t5 is not None:
         _BATTLE["type5_score"] = t5
         ctx = dict(ctx or {})
@@ -2665,7 +3054,9 @@ def _settle_mission_win(mid, ctx, endpoint=""):
     # 时枪/妖精用 L1 battle_exp_log 里本局逐场入账的累计。
     # A1/A2：给 _mission_exp 一份 L1 快照 + 本局参战枪 id，逐把枪算整关
     # 面板的人形/全局经验（MVP 取最近一场 battleFinish 的 mvp）。
-    _full_d = state.load()
+    trial = rogue_card.draft(mid)
+    player = trial.player if trial is not None else draft
+    _full_d = state.load() if player is None else player
     _full_gids = set()
     for _g in _participating_gun_rows(_full_d):
         if isinstance(_g, dict) and _g.get("id") is not None:
@@ -2688,8 +3079,55 @@ def _settle_mission_win(mid, ctx, endpoint=""):
     fairy_rows = []
 
     progress = []
+    unlocked_ids = []
+    zlsr_rows = []
+    chapter = _chapter_mission(mid)
+
+    def result():
+        payload = _mission_payload(mid, "win", ctx, exp=exp, rank=rank,
+                                   gun_rows=gun_rows, fairy_rows=fairy_rows)
+        if zlsr_rows:
+            payload["gf_zlsr_after"] = zlsr_rows
+        if progress:
+            payload["gf_story_rows"] = _story_result_rows(progress)
+        if unlocked_ids:
+            payload["unlock_mission_ids"] = _int_id_list(unlocked_ids)
+        return payload
+
     def apply(d):
+        if simulation:
+            run = _simulation_run(d)
+            if not run:
+                raise _NoAction(_CONTACT_ERROR)
+            if run.get("payload"):
+                return run["payload"] if run["kind"] == "win" else False
+            # 旧服务端可能已在首杀发过，缺少可信数量时不补发、不猜显示值。
+            if not _BATTLE.get("simulation_rewarded"):
+                pkg = _simulation_grant(d, mid, 1)
+                if not pkg:
+                    raise _NoAction(_develop_reject("模拟作战奖励无效。"))
+                if 1101 <= mid <= 1106:
+                    from .defense import _simulation_response
+                    awarded = _simulation_response(pkg)
+                    if mid <= 1103:
+                        exp["gift_item200001_add"] = awarded["gift_item"]["200001"]
+                    else:
+                        exp["item_squadReport_add"] = awarded["item"]["46"]
+        if chapter:
+            # 战场文件可能落后于 L1。重放同一局只返回已提交的回执，不加经验、币和胜场。
+            _deliver_chapter_mail(d)
+            meta = d.setdefault("_achievement_meta", {})
+            phase = _enemy_phase()[:2]
+            previous = meta.get("chapter_win") or {}
+            if previous.get("phase") == phase:
+                return previous["payload"]
         if _event_closed(mid):
+            return False
+        if mid in zlsr_event.MISSIONS and not zlsr_event.credit(d, mid):
+            return False
+        if not rogue_card.settle(d, mid, True):
+            return False
+        if mid in event_routes.TRACKED and not event_routes.valid(d, mid):
             return False
         # 本局逐场入账日志（与入账在同一次 L1 写盘里保存，见 _credit_battle_exp）。
         log = d.get("battle_exp_log") or {}
@@ -2794,7 +3232,10 @@ def _settle_mission_win(mid, ctx, endpoint=""):
             if _mi_int(mission, "campaign") < 0:
                 if int(mid) in _event_graph()[0] and not _closed(row):
                     _ensure_open(d, mid)
-                    delta, eligible = _event_progress(d, mid, _BATTLE.get("req_win_type_ids"))
+                    picked, extra = event_routes.credit(d, mid) if mid in event_routes.TRACKED else (None, None)
+                    reported = (ctx.get("win_type_ids") if mid in roast_event.MISSIONS
+                                else _BATTLE.get("req_win_type_ids"))
+                    delta, eligible = _event_progress(d, mid, reported, picked, extra)
                     targets = {t for t in eligible if not _mission_row(t).get("open_mission_items")}
                     _apply_event_progress(d, delta, targets)
                     if first_win:
@@ -2802,7 +3243,7 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                             state.add_item(d, iid, qty)
             elif int(mid) in _main_story_index().values() and not _closed(row):
                 _ensure_open(d, mid)
-                _unlock_next_missions(d, mid)
+                unlocked_ids.extend(_unlock_next_missions(d, mid))
                 targets, _ = _story_progress(mission)
             if targets is not None:
                 ids = set(targets) | {int(mid)}
@@ -2810,11 +3251,16 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                                 if isinstance(r, dict) and _mi_int(r, "mission_id") in ids
                                 and _available(r))
         except Exception as err:
+            if (mid in event_routes.TRACKED or mid in zlsr_event.MISSIONS
+                    or mid in rogue_card.MISSIONS or chapter):
+                raise
             state.log_note("Mission/unlock failed mid=%s: %s" % (mid, err))
         if first_win:
             try:
                 _grant_main_quest_mail(d, mid, state.now())
             except Exception as err:
+                if trial is not None:
+                    raise
                 state.log_note("Mission/first_win mail failed mid=%s: %s" % (mid, err))
         # 活动关卡通关掉落对应活动代币/勋章（仅对 event_control 开启的活动生效）。
         try:
@@ -2822,13 +3268,14 @@ def _settle_mission_win(mid, ctx, endpoint=""):
             mrow = _mission_row(mid)
             camp_id = _mi_int(mrow, "campaign", 0) if mrow else 0
             ev_drops = event_control.stage_clear_tokens(camp_id)
-            if ev_drops:
+            if ev_drops and (first_win or mid not in minigame_t2.GROUP):
                 for _iid, _qty in ev_drops:
                     state.add_item(d, _iid, _qty)
                 state.log_note("Mission/win 活动代币掉落 mid=%s camp=%s -> %s"
                                % (mid, camp_id, json.dumps(ev_drops)))
         except Exception:
-            pass
+            if trial is not None or chapter:
+                raise
         # 任务进度：胜利键。
         #   · mission = 5188 identity=4「通过任意关卡2次」（type=mission,
         #     count=2，官方文案「通过任意关卡」；自律作战不经过本函数）。
@@ -2860,6 +3307,9 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         if boss_killed:
             win_keys.append("win_boss")
         _quest_tick(d, *win_keys)
+        _squad_daily_win(d, mid, mrow, boss_killed)
+        if _mi_int(mrow, "campaign") == -10006 and int(mid) in (11482, 11483):
+            _rb_tick(d, "vehicle_shooting_range")
         kills = max(0, _mi_int(ctx or {}, "enemydie_num", 0))
         normal_kills = max(0, kills - (1 if boss_killed else 0))
         if normal_kills > 0:
@@ -2867,7 +3317,7 @@ def _settle_mission_win(mid, ctx, endpoint=""):
             _quest_tick(d, "win_enemy", n=normal_kills)
         # 活动关首胜奖励（邮件）：模拟作战 if_emergency==2 不发；幂等账本
         # mission_reward_ledger.json 保证同一 uid/同一关只发一次。
-        if first_win and _mi_int(_mission_row(mid) or {}, "if_emergency") != 2:
+        if first_win and mid != 10417 and _mi_int(_mission_row(mid) or {}, "if_emergency") != 2:
             _grant_mission_rewards(d, mid, state.now())
         row["bestrank"] = str(max(_mi_int(row, "bestrank"), int(rank)))
         if int(rank) >= 3:
@@ -2880,52 +3330,73 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         # 积分关 score_prize（5016 col81）：阈值形按本局分、奖励形首胜，
         # 逐档入账（防重键见 _score_prize_grant）。
         prizes = _score_prize_grant(d, mid, int(ctx.get("type5_score") or 0))
+        if mid in zlsr_event.MISSIONS:
+            zlsr_rows.extend(zlsr_event.sync_rows(d, mid))
         if prizes:
             state.log_note(
                 "Mission/win mid=%s score=%s score_prize 发放 %s 档"
                 % (mid, ctx.get("type5_score"), len(prizes)))
+        if simulation:
+            payload = result()
+            d.setdefault("_achievement_meta", {})["simulation"] = dict(
+                phase=run["phase"], kind="win", payload=payload)
+            d["mission_act_info"] = None
+            return payload
+        if chapter:
+            payload = result()
+            meta["chapter_win"] = dict(phase=phase, payload=payload)
+            d["mission_act_info"] = None
+            return payload
         return True
 
     # 既有 l1.changes.log 字段保持 HEAD 口径（exp/free 记 _mission_exp 的整关值；
     # 实际入账在 apply 里按上限/日志计算，日志字段与 HEAD 一样是配置值）。
-    state.mutate(apply, "Mission/win mid=%s rank=%s exp=%s free=%s"
-                 % (mid, rank, full_exp.get("user_exp"),
-                    full_exp.get("free_exp")))
-    payload = _mission_payload(mid, "win", ctx, exp=exp, rank=rank,
-                               gun_rows=gun_rows, fairy_rows=fairy_rows)
-    if progress:
-        # Lua 对这五个字段读取 JsonData.String，兼容旧档中的 JSON 数字。
-        payload["gf_story_rows"] = [
-            dict(r, **{k: str(_mi_int(r, k)) for k in
-                       ("mission_id", "counter", "win_counter", "is_open", "is_close")})
-            for r in progress]
+    committed = apply(player) if player is not None else state.mutate(
+        apply, "Mission/win mid=%s rank=%s exp=%s free=%s"
+        % (mid, rank, full_exp.get("user_exp"), full_exp.get("free_exp")))
+    if not committed and (mid in event_routes.TRACKED or mid in zlsr_event.MISSIONS
+                          or mid in rogue_card.MISSIONS or chapter or simulation):
+        return {}
+    payload = committed if chapter or simulation else result()
+    if chapter:
+        _recover_chapter_mail()
     _battle_settle_log("win", mid, endpoint, [], "win_rank_%s_%s"
                        % (rank, (ctx or {}).get("reason") or ""))
     _remember_mission_result(mid, "win", payload)
-    _finish_battle(mid)
+    if chapter or simulation:
+        _finish_battle(mid, draft=draft, cleared=True)
+    else:
+        _finish_battle(mid)
     return payload
 
 
-def _settle_mission_lose(mid, ctx, endpoint=""):
+def _settle_mission_lose(mid, ctx, endpoint="", *, draft=None):
     """失败结算：只 counter+1；不加经验、不加 win_counter、不升榜。"""
     def apply(d):
-        if _event_closed(mid):
+        if _event_closed(mid) or not rogue_card.settle(d, mid, False):
             return False
         row = _mission_user_row(d, mid)
         row["counter"] = str(_mi_int(row, "counter") + 1)
         return True
 
-    state.mutate(apply, "Mission/lose mid=%s reason=%s"
-                 % (mid, (ctx or {}).get("reason")))
+    trial = rogue_card.draft(mid)
+    player = trial.player if trial is not None else draft
+    committed = apply(player) if player is not None else state.mutate(
+        apply, "Mission/lose mid=%s reason=%s" % (mid, (ctx or {}).get("reason")))
+    if not committed and mid in rogue_card.MISSIONS:
+        return {}
     payload = _mission_payload(mid, "lose", ctx or {})
+    if _simulation_mid(mid) and player is not None:
+        player.setdefault("_achievement_meta", {})["simulation"] = dict(
+            phase=_simulation_phase(), kind="lose", payload=payload)
     _battle_settle_log("lose", mid, endpoint, [],
                        "lose_%s" % ((ctx or {}).get("reason") or ""))
     _remember_mission_result(mid, "lose", payload)
-    _finish_battle(mid)
+    _finish_battle(mid, draft=draft)
     return payload
 
 
-def _attach_mission_result(resp, uid=None, endpoint=""):
+def _attach_mission_result(resp, uid=None, endpoint="", *, draft=None):
     """给 startTurn/startEnemyTurn/endEnemyTurn/teamMove 的响应挂结算块。
 
     结算对象之外**必须在响应顶层补齐** `win_type_ids` / `guns`：
@@ -2948,12 +3419,12 @@ def _attach_mission_result(resp, uid=None, endpoint=""):
     gun_ids = [str(x) for x in (_BATTLE.get("battle_gun_ids") or [])]
     _turn_before = _BATTLE.get("turn")
     if kind == "win":
-        payload = _settle_mission_win(mid, ctx, endpoint)
+        payload = _settle_mission_win(mid, ctx, endpoint, draft=draft)
     else:
-        payload = _settle_mission_lose(mid, ctx, endpoint)
+        payload = _settle_mission_lose(mid, ctx, endpoint, draft=draft)
     resp["mission_win_result" if kind == "win" else "mission_lose_result"] = payload
     try:
-        resp.update(_abort_top_level_keys(payload, gun_ids))
+        resp.update(_abort_top_level_keys(payload, gun_ids, draft=draft))
     except Exception as _e:  # 顶层附加键失败不阻断主响应
         print("[battle] attach mission result top-level keys error: %s" % _e,
               flush=True)
@@ -2999,7 +3470,7 @@ def _replay_pending_result(resp, uid=None, tag=""):
     if int(_BATTLE.get("mission_id") or 0):
         return resp  # 战斗仍在进行：结果由 _attach_mission_result 常规路径处理
     rec = _BATTLE.get("last_result") or {}
-    if not isinstance(rec, dict) or rec.get("consumed"):
+    if not isinstance(rec, dict) or rec.get("consumed") or event_routes.old_result(rec):
         return resp
     mid = int(rec.get("mission_id") or 0)
     kind = rec.get("kind")
@@ -3024,7 +3495,11 @@ def _replay_pending_result(resp, uid=None, tag=""):
               flush=True)
     rec["consumed"] = True
     _BATTLE["last_result"] = rec
-    _save_battle_state()
+    receipt = _BATTLE.get("enemy_receipt") or {}
+    if tag == "startTurn" and "end" in receipt and "next" not in receipt:
+        receipt["next"] = deepcopy(resp)
+    if rogue_card.draft(mid) is None:
+        _save_battle_state()
     print("[battle] replay pending %s mid=%s on %s top_win_type_ids=%s"
           % (kind, mid, tag, resp.get("win_type_ids")), flush=True)
     return resp
@@ -3127,13 +3602,17 @@ def _absorb_request_stats(req, endpoint=""):
     mission_account 两处调用）；不参与任何记账逻辑。
     """
     req = req or {}
+    if _BATTLE.get("mission_id") in minigame_t2.GROUP or _simulation_mid(_BATTLE.get("mission_id")):
+        req = {k: v for k, v in req.items() if k not in ("turn", "enemydie_num", "win_type_ids")}
     for key in ("turn", "gundie_num", "mysquad_die_num", "sangvisdie_num"):
         if key in req:
             _BATTLE[key] = max(_mi_int(_BATTLE, key), _req_int(req, key))
     if "enemydie_num" in req:
         _BATTLE["enemy_kills"] = max(_battle_enemy_kills(),
                                      _req_int(req, "enemydie_num"))
-    if isinstance(req.get("win_type_ids"), list):
+    if _BATTLE.get("mission_id") in roast_event.MISSIONS and "win_type_ids" in req:
+        _BATTLE["req_win_type_ids"] = roast_event.reported(req["win_type_ids"])
+    elif isinstance(req.get("win_type_ids"), list):
         vals = []
         for x in req["win_type_ids"]:
             try:
@@ -3164,389 +3643,6 @@ def _absorb_request_stats(req, endpoint=""):
               flush=True)
 
 
-# ================================================================ Targettrain 族 7 条补齐（2026-11-19）
-#
-# 与上面几段同理，集中追加在文件末尾：并行工作流在改本文件上部，末尾追加避免
-# 编辑冲突，后续整理再按模块搬迁。
-#
-# 路由槽位（本轮实跑 `grep -n Targettrain tools/_simrecon_requrls_map.out`）：
-#   427 static+0xd60 slot=0x79a8860 'Targettrain/endBattle'
-#   428 static+0xd68 slot=0x79b1b68 'Targettrain/career'
-#   429 static+0xd70 slot=0x7aa3c80 'Targettrain/log'
-#   430 static+0xd78 slot=0x7abaaa0 'Targettrain/battleLog'
-#   431 static+0xd80 slot=0x7a2cdb0 'Targettrain/addCollect'
-#   432 static+0xd88 slot=0x7b34268 'Targettrain/lockCollect'
-#   433 static+0xd90 slot=0x7ae3508 'Targettrain/delCollect'
-#
-# 信封判据：`python -I tools/findmethod.py RequestCareer|RequestCollect|
-# RequestLog|RequestBattleLog|RequestEndBattle|RequestLockCollect|
-# RequestDelCollect|RequestAddCollect` 全部 `# hits=0`（本轮实跑）→ 这 7 条
-# 路由**没有 Request* 类**，SuccessHandleData / SuccessJsonHandleData 的判据
-# 用不上。唯一带 Targettrain 字样的请求类是 RequestTargettrainTrack
-# （meta 95762-95764），那是「靶机训练追踪」另一功能，不对应本批任何路由。
-#
-# 落账表：L1 实键 `targettrain_collect_user_info`（本轮读
-# server/content/player/l1.json：27 行，列 enemy_team_id / fight_type /
-# fight_coef / fight_environment_group / is_lock / order_id / user_id；
-# order_id 恰为 1..27、is_lock 26 个 '0' + 1 个 '1'、enemy_team_id 无重复）。
-#
-# 三条写接口的请求键本轮从**反汇编实得**（不是猜的）：
-#   addCollect  → meta 91618 VA 0x3733e60，写 enemy_team_id / fight_type /
-#                 fight_coef / fight_environment_group / order_id
-#   lockCollect → meta 91621 VA 0x37344f4，写前 4 个（无 order_id）
-#   delCollect  → meta 91625 VA 0x3734a08，写前 4 个（无 order_id）
-# ⚠ 三条响应回调（meta 91619/91622/91626）**不是** CheckONE 口径：本轮
-# `dis_one.py 91619` 实跑可见 0x373427c `bl WWW::get_text` → 0x3734290
-# `bl String::op_Equality`，比较对象是 cell 0x7af3110（`lit_slot.py
-# 0x7af3110` 解析为 '1'，与 CheckONE 内部用的 '1' 是同一个池单元），全程
-# **没有** AC.AuthCode::Decode / CheckONE，也不读 JsonData。即客户端要的是
-# 原文 "1"，而 gfserver 对 PLAIN_ACK_ROUTES 发的是 AuthCode 包过的 "[]"。
-# 本 ask 不许改 gfserver.py，无法造出原文 "1" 的响应通路 → 仍按契约回 []
-# 并登记 PLAIN_ACK_ROUTES，风险与处置见本段末的收尾注释与返回的 open。
-
-_TT_COLLECT_TABLE = "targettrain_collect_user_info"
-# addCollect 的请求键（meta 91618 逐条 WritePropertyName 实证）。
-_TT_COLLECT_KEYS = ("enemy_team_id", "fight_type", "fight_coef",
-                    "fight_environment_group", "order_id")
-# 行标识键：lock/del 的请求体里**没有 order_id**，只靠这 4 个定位行。
-_TT_COLLECT_ID_KEYS = ("enemy_team_id", "fight_type", "fight_coef",
-                       "fight_environment_group")
-
-
-def _tt_collect_rows(d):
-    """取 L1 的靶机收藏表；缺失或类型不对时建空数组（不动行内字段）。"""
-    rows = d.get(_TT_COLLECT_TABLE)
-    if not isinstance(rows, list):
-        rows = d[_TT_COLLECT_TABLE] = []
-    return rows
-
-
-def _tt_collect_body(req):
-    """把请求体归一成 dict（反汇编实证的键名都在对象里）。
-
-    本轮没实抓过这三条请求的完整字节，所以容错几种常见形态：
-    裸 dict 直接用；list 里若有 dict 就取第一个；其它一律回空 dict
-    （空 dict ⇒ 后续 no-op，不猜位置语义）。
-    """
-    if isinstance(req, dict):
-        return req
-    if isinstance(req, list):
-        for item in req:
-            if isinstance(item, dict):
-                return item
-    return {}
-
-
-def _tt_collect_match(rows, req):
-    """按请求里的标识键筛出匹配行（返回原行对象，供就地改/删）。
-
-    规则：`enemy_team_id` **必须有且相等**（它是 L1 实测的唯一列，27 行无
-    重复）；其余 3 个标识键「请求里出现才比较」，没出现不参与过滤。
-    没有 enemy_team_id 就返回空列表 —— 请求形态未实抓，宁可 no-op 也不按
-    位置/顺序猜（编造匹配规则比不动更危险）。
-    """
-    body = _tt_collect_body(req)
-    eid = body.get("enemy_team_id")
-    eid = "" if eid is None else str(eid)
-    if not eid:
-        return []
-    want = {}
-    for k in _TT_COLLECT_ID_KEYS[1:]:
-        if k in body:
-            v = body.get(k)
-            want[k] = "" if v is None else str(v)
-    out = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("enemy_team_id") or "") != eid:
-            continue
-        ok = True
-        for k, v in want.items():
-            rv = row.get(k)
-            if ("" if rv is None else str(rv)) != v:
-                ok = False
-                break
-        if ok:
-            out.append(row)
-    return out
-
-
-@handler("Targettrain/career")
-def targettrain_career(uid, req):
-    """靶机训练履历。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:428 `static+0xd68
-        'Targettrain/career'`（本轮 grep 实跑）；`python -I tools/lit_xref.py
-        'Targettrain/career'`（本轮实跑）→ literal index 29021 /
-        destinationIndex 115578 / slot 0x766bae8；
-      · **无 Request 类**：`python -I tools/findmethod.py RequestCareer` →
-        `# hits=0`（本轮实跑），故信封判据无法从 SuccessHandleData /
-        SuccessJsonHandleData 直接套；`findmethod Targettrain --all` →
-        `# hits=579`，其中全是 StcMission_targettrain* 静态表与
-        TargetTrainGameData 本地记录方法，没有与本路由同名的请求类；
-      · 同族参照 Explore/career（handlers.py:36639）：同为只读履历，其
-        RequestExploreCareer::SuccessHandleData（midx 109545）实证明文 ack 并
-        返回 []；
-      · `grep -c Targettrain .tmp/dev/requests.log` → 0（本轮实跑），客户端
-        从未实发过本路由。
-    响应键：无。服务端没有履历表 → 回 [] 只保证「打开页面不弹错」；若实机
-    确认客户端要读数，再按履历记录补形状。
-    """
-    _ensure_plain_ack("Targettrain/career")
-    return []
-
-
-@handler("Targettrain/log")
-def targettrain_log(uid, req):
-    """靶机训练日志列表。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:429 `static+0xd70
-        'Targettrain/log'`（本轮 grep 实跑）；lit_xref 得 literal index 29022 /
-        slot 0x766baf0，但该槽 0 reference site(s) —— 同一指标对已实机可用的
-        Chess/log 同样报 0（方法体加密），**不能当死路由证据**；
-      · 无 Request 类：`findmethod RequestLog` → `# hits=0`（本轮实跑）；
-      · 同族信封**分歧**：Gun/developLog（handlers.py:36804）回明文 `[]`，
-        Chess/log（handlers.py:34167）回 JSON 对象
-        `{chess_log_with_user: []}`；两者相反，故不能定 high。
-    响应键：无（按明文 [] 处置，即无响应键）。
-    落账：**不落账**。客户端回调未反汇编出键名，回空数组保证列表页不弹错；
-    实机若报缺键，再按 crashlog 定形。
-    """
-    _ensure_plain_ack("Targettrain/log")
-    state.log_note("Targettrain/log 请求（无日志表，回明文 []；契约未实证）")
-    return []
-
-
-@handler("Targettrain/battleLog")
-def targettrain_battle_log(uid, req):
-    """靶机训练战斗日志。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:430 `static+0xd78
-        'Targettrain/battleLog'`（本轮 grep 实跑），literal index 29023；
-      · 无 Request 类：`findmethod RequestBattleLog` → `# hits=0`（本轮实跑）；
-      · `.tmp/dev/requests.log` 中 `Targettrain` 命中 0 次（本轮实跑
-        `grep -c`），无实抓可比对；
-      · 与 Targettrain/log 同族同形（同一 TargetTrainGameData 记录族），同样
-        没有信封实证。
-    响应键：无。
-    落账：**不落账**，回明文 []，理由同 Targettrain/log。
-    """
-    _ensure_plain_ack("Targettrain/battleLog")
-    state.log_note("Targettrain/battleLog 请求（无日志表，回明文 []；契约未实证）")
-    return []
-
-
-@handler("Targettrain/endBattle")
-def targettrain_end_battle(uid, req):
-    """靶机训练战斗结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:427 `static+0xd60
-        'Targettrain/endBattle'`（本轮 grep 实跑），literal index 29020；
-      · 无 Request 类：`findmethod RequestEndBattle` → `# hits=0`（本轮实跑）；
-      · 客户端侧三个记录回调：TargetTrainGameData::AddRecordHandler
-        （meta 91619 / VA 0x37341f8）、LockRecordHandler（meta 91622 /
-        VA 0x3734828）、DeleteRecordHandler（meta 91626 / VA 0x3734d3c），
-        本轮 `dis_one.py` 实跑显示三者都只做「get_text → op_Equality → 本地
-        集合动作」，**没有一条构造结算请求**；本轮 `findmethod Targettrain
-        --all`（hits=579）里也没有 SendEndBattle* / EndBattle* 的发送方法
-        ⇒ 结算请求体完全未知；
-      · `lit_slot.py --scan` 对这三条只解析出错误提示串（'添加/锁定/删除靶机
-        收藏错误'），没有任何结算键名。
-    响应键：无。
-    落账：**不落账、不结算**（没有胜负/奖励口径可依），只回明文 [] 保证不弹
-    错误。实机验证点：结算面板若读响应键，按 crashlog 再定形。
-    """
-    _ensure_plain_ack("Targettrain/endBattle")
-    state.log_note("Targettrain/endBattle 请求（无结算口径，回明文 []；契约未实证）"
-                   " req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
-    return []
-
-
-@handler("Targettrain/addCollect")
-def targettrain_add_collect(uid, req):
-    """靶机收藏（新增一条）。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:431 `static+0xd80
-        'Targettrain/addCollect'`（本轮 grep 实跑），literal index 29024；
-      · **请求键（本轮反汇编实证）**：`python -I tools/keyscan.py 91618` →
-        TargetTrainGameData::SendAddRecordToServer（meta 91618 /
-        VA 0x3733e60，size=0x398）连续调 JsonWriter::WritePropertyName，
-        键依次 'enemy_team_id' / 'fight_type' / 'fight_coef' /
-        'fight_environment_group' / 'order_id'；`lit_slot.py --scan 91618`
-        逐条解析出同样 5 个字符串。方法末尾 `ldr x21,[x8,#0xd80]`（0x37317c）
-        正是 RequestUrls 的 addCollect 槽，确认这条请求属于本路由；
-      · **响应**：AddRecordHandler（meta 91619 / VA 0x37341f8，size=0x1e4）
-        0x373427c `bl WWW::get_text`（0x5d167b4）→ 0x3734290
-        `bl String::op_Equality`（0x4709784），比较对象是 cell 0x7af3110
-        （`lit_slot.py 0x7af3110` → '1'）；成功分支只做本地集合动作 +
-        DoAfterServer，**不读 JsonData、不调 CheckONE**。
-        ⇒ 客户端要的原文是 **"1"**，不是 CheckONE 的 "[]"。本 ask 不许改
-        gfserver.py，造不出「原文 1」通路，故仍按契约回 [] + 登记
-        PLAIN_ACK_ROUTES；风险见本段头注释与返回的 open。
-    响应键：无。
-    落账：按上述 5 个键写 targettrain_collect_user_info 一行（字段名与 L1 实测
-    7 列一一同名，本轮读 l1.json 确认）。`order_id` 缺失时取现有最大值 +1
-    （派生值，不编造业务常量）；`enemy_team_id` 缺失则**整单 no-op**（没有
-    标识就无法定位这条收藏）。`is_lock` 新行置 '0'（L1 实测只有 '0'/'1' 两值，
-    26/1 分布）。
-    """
-    _ensure_plain_ack("Targettrain/addCollect")
-    src = _tt_collect_body(req)
-    body = {}
-    for k in _TT_COLLECT_KEYS:
-        if k in src:
-            v = src.get(k)
-            body[k] = "" if v is None else str(v)
-    if not body.get("enemy_team_id"):
-        state.log_note("Targettrain/addCollect 缺 enemy_team_id，no-op req=%r"
-                       % (json.dumps(req, ensure_ascii=False)[:200],))
-        return []
-
-    def apply(d):
-        rows = _tt_collect_rows(d)
-        order = body.get("order_id") or ""
-        if not order:
-            best = 0
-            for r in rows:
-                if not isinstance(r, dict):
-                    continue
-                try:
-                    best = max(best, int(r.get("order_id") or 0))
-                except (TypeError, ValueError):
-                    continue
-            order = str(best + 1)
-        rows.append({"user_id": _preset_uid(d, uid),
-                     "order_id": order,
-                     "enemy_team_id": body["enemy_team_id"],
-                     "fight_type": body.get("fight_type", ""),
-                     "fight_coef": body.get("fight_coef", ""),
-                     "fight_environment_group":
-                         body.get("fight_environment_group", ""),
-                     "is_lock": "0"})
-        return order
-
-    order = state.mutate(apply, "Targettrain/addCollect enemy=%s"
-                         % body["enemy_team_id"])
-    state.log_note("Targettrain/addCollect enemy_team_id=%s -> order_id=%s"
-                   % (body["enemy_team_id"], order))
-    return []
-
-
-@handler("Targettrain/delCollect")
-def targettrain_del_collect(uid, req):
-    """靶机收藏（删除）。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:433 `static+0xd90
-        'Targettrain/delCollect'`（本轮 grep 实跑），literal index 29026；
-      · **请求键（本轮反汇编实证）**：`python -I tools/keyscan.py 91625` →
-        TargetTrainGameData::SendDeleteRecordToServer（meta 91625 /
-        VA 0x3734a08，size=0x334）写 'enemy_team_id' / 'fight_type' /
-        'fight_coef' / 'fight_environment_group' 四个键 —— **没有 order_id，
-        也没有 is_lock**；方法末尾 `ldr x21,[x8,#0xd90]`（0x3734cc0）对上本
-        路由槽；
-      · **响应**：DeleteRecordHandler（meta 91626 / VA 0x3734d3c，
-        size=0x1f4）0x3734dc8 `bl WWW::get_text` → 0x3734ddc
-        `bl String::op_Equality`，比较 cell 0x7af3110（'1'）；不读 JsonData、
-        不调 CheckONE ⇒ 客户端要原文 "1"（同上，仍按契约回 [] 并登记）。
-    响应键：无。
-    落账：删除匹配行；`is_lock == '1'` 的行**跳过并留痕**，口径照
-    Equip/retire（handlers.py:36663）的「跳过锁定」。请求没带
-    enemy_team_id 时 `_tt_collect_match` 返回空 → 整单 no-op（不按位置猜）。
-    """
-    _ensure_plain_ack("Targettrain/delCollect")
-
-    def apply(d):
-        rows = _tt_collect_rows(d)
-        hit = _tt_collect_match(rows, req)
-        keep = []
-        dropped = 0
-        locked = 0
-        for row in rows:
-            if any(row is h for h in hit):
-                if str(row.get("is_lock") or "0") == "1":
-                    locked += 1
-                    keep.append(row)
-                    continue
-                dropped += 1
-                continue
-            keep.append(row)
-        rows[:] = keep
-        return "removed=%d locked=%d" % (dropped, locked)
-
-    res = state.mutate(apply, "Targettrain/delCollect req=%s"
-                       % (json.dumps(req, ensure_ascii=False)[:120],))
-    state.log_note("Targettrain/delCollect -> %s" % res)
-    return []
-
-
-@handler("Targettrain/lockCollect")
-def targettrain_lock_collect(uid, req):
-    """靶机收藏上锁/解锁切换。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:432 `static+0xd88
-        'Targettrain/lockCollect'`（本轮 grep 实跑），literal index 29025；
-      · **请求键（本轮反汇编实证）**：`python -I tools/keyscan.py 91621` →
-        TargetTrainGameData::SendLockRecordToServer（meta 91621 /
-        VA 0x37344f4，size=0x334）写 'enemy_team_id' / 'fight_type' /
-        'fight_coef' / 'fight_environment_group'（无 order_id、无显式目标
-        锁定值 ⇒ 语义是「翻转」）；方法末尾 `ldr x21,[x8,#0xd88]`
-        （0x37347ac）对上本路由槽；
-      · **响应**：LockRecordHandler（meta 91622 / VA 0x3734828，size=0x1e0）
-        0x37348ac `bl WWW::get_text` → 0x37348c0 `bl String::op_Equality`，
-        比较 cell 0x7af3110（'1'）；不读 JsonData、不调 CheckONE ⇒ 客户端要
-        原文 "1"（同上，仍按契约回 [] 并登记）；
-      · 同族切换实现（Chip/changeLock handlers.py:9630、Equip/changeLock
-        handlers.py:36858、Fairy/changeLock handlers.py:16206）都是 is_locked
-        在 '0'/'1' 间翻转，但 **L1 里 Targettrain 的列名实测是 `is_lock`**
-        （不是 is_locked，本轮读 l1.json 确认），故按 is_lock 写。
-    响应键：无。
-    落账：匹配行的 `is_lock` 在 '0'/'1' 间翻转；匹配不到（或缺
-    enemy_team_id）就 no-op 并留痕，不新建行。
-    """
-    _ensure_plain_ack("Targettrain/lockCollect")
-
-    def apply(d):
-        rows = _tt_collect_rows(d)
-        hit = _tt_collect_match(rows, req)
-        for row in hit:
-            row["is_lock"] = ("0" if str(row.get("is_lock") or "0") == "1"
-                              else "1")
-        return len(hit)
-
-    n = state.mutate(apply, "Targettrain/lockCollect req=%s"
-                     % (json.dumps(req, ensure_ascii=False)[:120],))
-    state.log_note("Targettrain/lockCollect 翻转 %d 行" % n)
-    return []
-
-
-# ---------------------------------------------------------------- Targettrain 收尾
-#
-# 接线：本段 7 条全部是明文 ack，需由接线脚本统一写进
-# gfserver.PLAIN_ACK_ROUTES（本 ask 不改 gfserver.py）：
-#   Targettrain/career      Targettrain/log       Targettrain/battleLog
-#   Targettrain/endBattle   Targettrain/addCollect
-#   Targettrain/lockCollect Targettrain/delCollect
-# 各 handler 已调 _ensure_plain_ack（handlers.py:8403 的动态补丁，运行时也生效），
-# 静态接线只是让「首个请求之前」就已在集合里。
-#
-# ⚠ 待实机确认的偏差点（不绕过、只如实记录）：
-#   addCollect / lockCollect / delCollect 三条的响应回调比较的是**原文 "1"**
-#   （op_Equality + cell 0x7af3110），而 PLAIN_ACK_ROUTES 通路发的是
-#   AC.AuthCode 包过的 "[]"。二者不等 ⇒ 客户端可能走失败分支（弹
-#   「添加/锁定/删除靶机收藏错误」的 LightMessageTips，但**不会**触发
-#   CheckONE 的「程序运行错误」重登，因为这三条根本不调 CheckONE）。
-#   要彻底对上需在网关加一条「原文 ack」通路（不经 AuthCode 直接发 "1"），
-#   属于 gfserver.py 的改动，超出本 ask 的硬规则 5。
-
-
 # ================================================================ Mission 族 15 条补齐（2026-11-19）
 #
 # 与上几段（「路由覆盖补齐」「Gun 族 12 条补齐」「Dorm 族 11 条补齐」）同理：
@@ -3558,8 +3654,7 @@ def targettrain_lock_collect(uid, req):
 #                            （0x27ab950，只认明文 "[]"/"1"）→ 必须 return []
 #                            且登记 gfserver.PLAIN_ACK_ROUTES
 #   SuccessJsonHandleData  → JsonWWWResultHandler → '#'+gzip 加密 JSON 信封
-# 本批 15 条契约全部是 JSON 信封（没有一条的类归属带 SuccessHandleData），
-# 所以 **plainAcks 为空**，本段不调用 _ensure_plain_ack。
+# 506 的 Mission/guide 有独立 WWW 回调。网关按本次返回值区分关卡确认和旧全局 JSON。
 #
 # 取证命令（契约逐条给出，本轮用 grep 复核过槽位行号）：
 #   grep -n <route> tools/_simrecon_requrls_map.out   # `static+0xNNN slot=…`
@@ -3580,90 +3675,88 @@ def _mission_move_state_resp():
     （2026-11-20 复核修正：初版漏了 turn，与「逐字取自」的声明不符，已补——
     turn 同 friendTeamMove 取 _BATTLE.get("turn") or 1。）
     """
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_instance_info": _ally_instance_rows(),
             "turn": _BATTLE.get("turn") or 1,
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
 
 
-def _mission_guide_sync(uid, req):
-    """与 Index/guide 共用同一份进度和写入保护。"""
-    from .index import _sync_guide
-    return _sync_guide(req, "Mission/guide")
+def _mission_guide_steps(raw):
+    """506 Mission.get_triggerGuide：下划线分组，组号和步号均为 Int32。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    steps = {}
+    for item in raw.split("_"):
+        if not re.fullmatch(r"[0-9]{1,10},(?:-1|[0-9]{1,10})", item):
+            return None
+        group, step = map(int, item.split(","))
+        if group in steps or max(group, step) > 2147483647:
+            return None
+        steps[group] = step
+    return steps
+
+
+def _mission_guide_sync(req):
+    mid = req.get("mission_id")
+    if type(mid) not in (str, int) or not re.fullmatch(r"[1-9][0-9]{0,9}", str(mid)):
+        return
+    mid = str(mid)
+    steps = _mission_guide_steps(req.get("guide"))
+    if not steps or not _mission_row(mid):
+        return
+    with state._lock:
+        d = state.load()
+        rows = d.get("mission_guide_info", {})
+        if isinstance(rows, list):
+            by_id = {}
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("mission_id"):
+                    return
+                key = str(row["mission_id"])
+                if key in by_id:
+                    return
+                by_id[key] = row
+            rows = by_id
+        if not isinstance(rows, dict):
+            return
+        # 导入档可能用旧键索引。按行内 mission_id 更新，不能覆盖另一关。
+        key = next((k for k, row in rows.items()
+                    if isinstance(row, dict) and str(row.get("mission_id")) == mid), mid)
+        row = rows.get(key, {"mission_id": mid})
+        if not isinstance(row, dict) or str(row.get("mission_id")) != mid:
+            return
+        old = _mission_guide_steps(row["guide"]) if row.get("guide") else {}
+        if old is None:
+            return
+        # 仅合并上报的组。-1 为完成，延迟到达的中间步骤不得重新打开。
+        for group, step in steps.items():
+            if old.get(group) != -1:
+                old[group] = step
+        guide = "_".join("%d,%d" % pair for pair in old.items())
+        if row.get("guide") == guide:
+            return
+        rows[key] = dict(row, mission_id=mid, guide=guide)
+        d["mission_guide_info"] = rows
+        state.save(d, "Mission/guide %s" % mid)
 
 
 @handler("Mission/abortBreakout")
 def mission_abort_breakout(uid, req):
-    """突破作战中止。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:519 `static+0x1040
-        slot=0x7aa75f0 'Mission/abortBreakout'`；0x1040/8 = 520 =
-        RequestUrls 字段 idx520 'BOBreakoutAbortMission'；
-      · 信封：类归属 RequestBOAbortMission（findmethod.py --all →
-        ['.ctor','Request','SuccessJsonHandleData']，**无** SuccessHandleData）
-        ⇒ JSON 信封（'#'+gzip）；
-      · 请求键：keyscan 109262/109263 全空 ⇒ 无证据（requiredKeys 留空）。
-    请求键：无实证。这里按 mission_id 容错读一遍**只进日志**（写法参照
-      Mission/abortMission 的 mission_id 兜底链，handlers.py:24647），
-      但**不复用**它的胜负判定——突破作战的结算口径没有任何数据源。
-    响应键：无实证 ⇒ 回空对象 `{}`（结构合法的 JSON 字典；客户端若在取键前
-      带 Contains 守卫则不会 NRE）。不编造字段值。
-    落账：不动盘（没有突破作战会话账本）。
-    """
-    mid = _arg_int(req.get("mission_id"), 0) or 0
-    state.log_note("Mission/abortBreakout 请求（响应键未实证，回空对象）"
-                   "mission_id=%s req=%r"
-                   % (mid, json.dumps(req, ensure_ascii=False)[:200]))
-    return {}
+    return breakout.handle("abort", uid, req)
 
 
 @handler("Mission/breakoutBattleWin")
 def mission_breakout_battle_win(uid, req):
-    """突破作战战斗胜利上报。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:517 `static+0x1030
-        slot=0x7ad11e0 'Mission/breakoutBattleWin'`；0x1030/8 = 518 =
-        RequestUrls 字段 idx518 'BOBreakoutBattleWin'；
-      · 信封：类归属 RequestBOBattleResult（findmethod.py --all →
-        ['get_playerData','Request','SuccessJsonHandleData','.ctor']，无
-        SuccessHandleData）⇒ JSON 信封；
-      · 请求键：keyscan 109265 只打出无关字面量（'FlightChessGame' 等，
-        属误归属）⇒ 无有效请求键。
-    请求键：无实证。按 battleFinish 同族字段容错读 spot_id / if_enemy_die
-      **只进日志**（写法参照 Mission/battleFinish 的 handlers.py:24276-24277），
-      **不复用它的结算逻辑**（breakout 的奖励/胜负数据源不存在）。
-    响应键：无实证 ⇒ 回空对象 `{}`。
-    落账：不动盘。
-    """
-    spot = _arg_int(req.get("spot_id"), 0) or 0
-    enemy_died = bool(req.get("if_enemy_die"))
-    state.log_note("Mission/breakoutBattleWin 请求（响应键未实证，回空对象）"
-                   "spot_id=%s if_enemy_die=%s" % (spot, enemy_died))
-    return {}
+    return breakout.handle("win", uid, req)
 
 
 @handler("Mission/buildingSkillPerformOnDeath")
+@_zlsr_action
 def mission_building_skill_perform_on_death(uid, req):
-    """建筑技能「阵亡时触发」。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:214 `static+0x6b8
-        slot=0x79ca1b0 'Mission/buildingSkillPerformOnDeath'`；0x6b8/8 = 215 =
-        RequestUrls 字段 idx215 'BuildSkillOnDeath'（同名锚点；另 5 个锚点
-        0x10/0x648/0x658/0x6c0/0x6d8 验证 offset=index*8 成立）；
-      · 信封：类归属 RequestBuildSkillOnDeath（findmethod.py --all →
-        ['.ctor','Request','SuccessJsonHandleData']）⇒ JSON 信封；
-      · 请求键：keyscan 109324 空 ⇒ 无证据。
-    请求键：无实证。
-    响应键：无实证 ⇒ 直接复用同族 Mission/buildingSkillPerform 的实现
-      （handlers.py:25883-25896 mission_other_skill_perform：ap /
-      spot_act_info / fairy_effect，三项都取自战斗账本真值）。
-    落账：不落盘（技能效果由客户端本地结算，同族 handler 也只回态）。
-    """
-    return mission_other_skill_perform(uid, req)
+    if _BATTLE.get("mission_id") == minigame_t2.GIFTS:
+        return minigame_t2.perform(uid, req)
+    return field.perform(uid, req, "death")
 
 
 @handler("Mission/coinBattleFinish")
@@ -3725,60 +3818,67 @@ def mission_end_other_side_turn(uid, req):
       但它有实抓证据）。结算仍由 battleFinish/abortMission 完成。
     落账：不推进回合号、不落盘。
     """
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "type5_score": _refresh_type5_score(
                 int(_BATTLE.get("mission_id") or 0))}
 
 
 @handler("Mission/enemyTurnMove")
 def mission_enemy_turn_move(uid, req):
-    """敌方回合移动。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:230 `static+0x738
-        slot=0x79c5c28 'Mission/enemyTurnMove'`；0x738/8 = 231 =
-        RequestUrls 字段 idx231 'EnemyTurnMove'；
-      · 信封：类归属 RequestEnemyTurnMove（findmethod.py --all →
-        ['Request','SuccessJsonHandleData','.ctor']，无 SuccessHandleData）
-        ⇒ JSON 信封；
-      · 响应形状：反汇编 SuccessJsonHandleData（midx 109490，VA 0x35a7d6c）
-        从响应 JsonData 偏移 0x30/0x38 各取一值、经两次 get 调用后
-        `orr w8,w0,w19; cmp w8,#0; cset w0,ne` 返回 bool —— 即响应必须是
-        **对象**且含两个可读的数值/布尔键；键名所在字面量槽
-        （0x7b51340 / 0x7992460）用 lit_slot 解析返回 None（metadata 已知
-        坏字面量段），故 requiredKeys 留空、键名未知。
-    请求键：无实证（requiredKeys 空）。
-    响应键：无实证 ⇒ 回同族 Mission/friendTeamMove 的战场态键集
-      （handlers.py:25149-25152），满足「必须是对象、键可读」这一条已实证
-      的约束，值全部来自战斗账本。
-    落账：**不移动敌方单位**——敌方位置账本的写入口径未实证，动它会让
-      客户端本地模拟与服务器下发不一致。请求里的 spot 只进日志。
-    """
-    frm = _arg_int(req.get("from_spot_id"), 0) or 0
-    to = _arg_int(req.get("to_spot_id") or req.get("target_spot_id"), 0) or 0
-    print("[battle] enemyTurnMove from=%s to=%s（未实证，只回态不移动）"
-          % (frm, to), flush=True)
-    return _mission_move_state_resp()
+    """已有接战先读盘。仅在显式续步、守军击破前敌后尝试同点的下一场。"""
+    from . import battle
+    with state._lock:
+        battle._recover_contact()
+        if (_BATTLE.get("uid") and str(uid) != str(_BATTLE["uid"])) or not isinstance(req, dict):
+            return _CONTACT_ERROR
+        cache = _BATTLE.get("enemy_turn_cache") or {}
+        last = _BATTLE.get("enemy_receipt") or {}
+        phase = _enemy_phase()
+        if any(k in req and str(req[k]) != str(_BATTLE.get(k))
+               for k in ("mission_id", "turn", "seed", "battle_started_ns")):
+            return _CONTACT_ERROR
+        if cache.get("phase") == phase and cache.get("follow"):
+            return deepcopy(cache["response"])
+        if (cache.get("phase") == phase == last.get("phase") and "end" not in last
+                and not battle._pending_contacts()):
+            retry = {x["spot_id"] for x in _BATTLE.get("enemy_receipts", {}).values()
+                     if x["phase"] == phase and x["result"][1]}
+            if retry:
+                before = deepcopy(_BATTLE)
+                try:
+                    moves = _enemy_move_turn(phase[0], "Mission/enemyTurnMove", persist=False,
+                                             player=state.load(), retry_spots=retry)
+                    if moves:
+                        used = _BATTLE["move_steps"][str(phase[2])]["4"]
+                        moved = {x["enemy_instance_id"] for x in moves}
+                        used.update({str(i): 1 for i in moved})
+                        night = _night_enemy_rows(phase[0])
+                        for row in night:
+                            if row["enemy_instance_id"] not in moved:
+                                row["from_spot_id"] = row["to_spot_id"]
+                        cache["response"].update(_mission_move_state_resp(), enemy_move=moves,
+                                                 target_moved_step=deepcopy(_BATTLE["move_steps"]),
+                                                 enemy_instance_info=_enemy_instance_map(phase[0]),
+                                                 night_enemy=night, summon_enemy1=[])
+                        cache["follow"] = True
+                        battle._persist_battle()
+                        return deepcopy(cache["response"])
+                except Exception:
+                    _BATTLE.clear()
+                    _BATTLE.update(before)
+                    raise
+        return dict(_mission_move_state_resp(), enemy_move=[], ally_move=[],
+                    target_moved_step=deepcopy(_BATTLE.get("move_steps", {})))
 
 
 @handler("Mission/guide")
 def mission_guide(uid, req):
-    """任务内引导进度同步。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:227 `static+0x720
-        slot=0x7aeea00 'Mission/guide'`；0x720/8 = 228 = RequestUrls 字段
-        idx228 'MissionGuide'（0x728 同槽位重名行疑为 cctor 寄存器复用，未采信）；
-      · 信封：类归属 RequestMissionGuide（findmethod.py --all → 仅
-        ['.ctor','Request']，**无 SuccessJsonHandleData 也无 SuccessHandleData**）；
-        旧定位的 VA 不可跨构建套用。3.0600_506 的 CommonGuideController
-        可见 Index/guide 的同步逻辑，不能据此推定 Mission 请求体。
-    请求键：无实证，沿用 Index/guide 的 guide 字符串或对象。
-    响应键：沿用 Index/guide 的 {"guide": <当前串>}。
-    落账：_mission_guide_sync 共用 Index/guide 的格式、长度、增量与整组保护。
-    不接受裸数组。缺键或无效上报只返回当前串。
-    """
-    return {"guide": _mission_guide_sync(uid, req)}
+    """506 RequestMissionGuide 走 WWW 回调。带关卡号的坏包也不能写全局。"""
+    if "mission_id" in req:
+        _mission_guide_sync(req)
+        return []
+    from .index import _sync_guide
+    return {"guide": _sync_guide(req, "Mission/guide")}
 
 
 @handler("Mission/gunAllyBattleSkillSwitch")
@@ -3857,26 +3957,7 @@ def mission_intelligence_point(uid, req):
 
 @handler("Mission/missionGroupReset")
 def mission_group_reset(uid, req):
-    """任务组重置。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:200 `static+0x648
-        slot=0x79dba48 'Mission/missionGroupReset'`；0x648/8 = 201 =
-        RequestUrls 字段 idx201 'ResetMissionGroup'（字段名与路由名直接对应，
-        且是 offset=index*8 的锚点之一）；
-      · 信封：类归属 RequestResetGroup（findmethod.py --all →
-        ['.ctor','Request','SuccessJsonHandleData']，无 SuccessHandleData）
-        ⇒ JSON 信封；
-      · 请求键：keyscan 110005/110007 仅打出无关字面量，无有效请求键。
-    请求键：无实证（requiredKeys 空）。
-    响应键：无实证 ⇒ 回空对象 `{}`。
-    落账：**不动盘**——重置后应回写的「今日重置次数」形状见
-      Mission/eventDraw 的 mission_group_today_reset_num（handlers.py:14631
-      起），但重置消耗/递减口径未实证，凭空改计数会让玩家白嫖或丢次数。
-    """
-    state.log_note("Mission/missionGroupReset 请求（响应键未实证，回空对象）"
-                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
-    return {}
+    return event_routes.reset(uid, req)
 
 
 @handler("Mission/myforceActiveSpecialSkill")
@@ -3924,48 +4005,35 @@ def mission_no_battle_meet(uid, req):
 
 @handler("Mission/no_skip_winter_activity")
 def mission_no_skip_winter_activity(uid, req):
-    """冬季活动「不可跳过」标记。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:26 `static+0xd8
-        slot=0x7b043c0 'Mission/no_skip_winter_activity'`（位于 cctor 早期段）；
-        0xd8/8 = 27 = RequestUrls 字段 idx27 'Credits' —— 字段名与路由名
-        完全不符，说明该行的 URL 串与字段名不对应（或该行是 cctor 早期
-        寄存器复用产物）；
-      · 类归属：全 Request* 类型表遍历无 Winter 相关类（仅 UniWebViewInterface
-        等无关命中）⇒ 信封未实证；
-      · 请求键：无证据。
-    请求键：无实证。
-    响应键：无实证 ⇒ 回空对象 `{}`。
-    落账：不动盘。
-    """
-    state.log_note("Mission/no_skip_winter_activity 请求（契约未实证，回空对象）"
-                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
+    """506 RequestCredits 只写 mission_id。提前跳过直接退出，不发送请求。"""
+    import achievement_system
+    import event_control
+    if (not isinstance(req, dict) or set(req) != {"mission_id"}
+            or not _uint(req["mission_id"], positive=True)):
+        return {"__raw_text__": "error:202|片尾请求无效。"}
+    mid = req["mission_id"]
+    if mid != 11985:
+        # 其他活动的已知片尾沿用原确认，不能改写其成就进度。
+        if achievement_system.mission_achievements("c_no_skip_activity", mid):
+            return {}
+        return {"__raw_text__": "error:202|片尾请求无效。"}
+    with state._lock, event_control._lock:
+        d = state.load()
+        if (str(state.ui(d).get("id")) != str(uid) or _event_closed(mid)
+                or not any(_mi_int(r, "mission_id") == mid and _mi_int(r, "win_counter") > 0
+                           and not _closed(r) for r in d.get("mission_with_user_info") or [])):
+            return {"__raw_text__": "error:202|请先完成片尾对应关卡。"}
+        if achievement_system.record_mission(d, uid, "c_no_skip_activity", mid):
+            try:
+                state.save(d, "Mission/no_skip_winter_activity")
+            except OSError:
+                return {"__raw_text__": "error:202|片尾记录保存失败，请重试。"}
     return {}
 
 
 @handler("Mission/organizePackage")
 def mission_organize_package(uid, req):
-    """突破作战整理包（整备奖励包）。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:518 `static+0x1038
-        slot=0x7aa97c0 'Mission/organizePackage'`；0x1038/8 = 519 =
-        RequestUrls 字段 idx519 'BOBreakoutOrganizePackage'（类名与字段名一一对应）；
-      · 信封：类归属 RequestBOBreakoutOrganizePackage（findmethod.py --all →
-        ['.ctor','Request','SuccessJsonHandleData']，无 SuccessHandleData）
-        ⇒ JSON 信封；
-      · Request 方法（midx 109269，VA 0x34cec54，0x90B）：读 RequestUrls 静态根
-        → +0xb8 表 → +0x80 槽做空检查后委托，属标准桩；
-      · 请求键：keyscan 109269/109270 空 ⇒ 无证据。
-    请求键：无实证（requiredKeys 空）。
-    响应键：无实证 ⇒ 回空对象 `{}`。
-    落账：**不动盘**——整理包的奖励/消耗表在 data/stc/ 里没有对应行，
-      凭空发奖会污染玩家账本。
-    """
-    state.log_note("Mission/organizePackage 请求（响应键未实证，回空对象）"
-                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
-    return {}
+    return breakout.handle("organize", uid, req)
 
 
 # ================================================================ Mission-2 批
@@ -4035,14 +4103,8 @@ def _mission_fix_id_list(req, *keys):
 
 
 def _mission_fix_state_resp():
-    """修复类端点的战场态响应（键集同 Mission/reinforceTeam）。
-
-    逐字取自 handlers.py:25161-25163（mission_reinforce_team 的 return，
-    四键全为战斗账本真值）：spot_act_info / new_spot_change / ap / type5_score。
-    修复端点不带 turn（修复不推进回合），故不用 _mission_move_state_resp
-    的六键版（handlers.py:40395）。
-    """
-    return {"spot_act_info": _battle_spot_act(), 
+    """修复、增援共用的战场态。回当前点位、剩余行动点和积分，不推进回合。"""
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
 
@@ -4203,7 +4265,7 @@ def mission_reinforce_sangvis_team(uid, req):
            or _arg_int(_mission_req_dict(req).get("sangvis_team_id"), 0) or 0)
     print("[battle] reinforceSangvisTeam sangvis_team_id=%s（不比对枪队撤退表）"
           % tid, flush=True)
-    return mission_reinforce_team(uid, {})
+    return _reinforce_auxiliary(uid, {})
 
 
 @handler("Mission/reinforceSquad")
@@ -4218,15 +4280,9 @@ def mission_reinforce_squad(uid, req):
         RequestUrls idx212 ReinforceSquadTeam（名字吻合）。
     请求键：squad / spot。
     响应键：委托同族 Mission/reinforceTeam（handlers.py:25151-25163）。
-    落账：squad 是枪队 id，与 withdrawn_team_ids 同一命名空间，故原样传给
-      mission_reinforce_team 走「已撤退梯队拒绝 + 其余回当前战场态」口径；
-      不新增增援落位账本（增援入场的点位/行形状未实证）。
+    小队用 squad_instance_ids，编号可能与普通梯队相同，不能借普通梯队落位。
     """
-    tid = _arg_int(_mission_req_dict(req).get("squad"), 0) or 0
-    spot = _arg_int(_mission_req_dict(req).get("spot"), 0) or 0
-    if not tid:
-        return mission_reinforce_team(uid, {})
-    return mission_reinforce_team(uid, {"team_id": tid, "spot_id": spot})
+    return _reinforce_auxiliary(uid, _mission_req_dict(req))
 
 
 @handler("Mission/reinforceVehicle")
@@ -4247,7 +4303,7 @@ def mission_reinforce_vehicle(uid, req):
     vid = _arg_int(_mission_req_dict(req).get("vehicle"), 0) or 0
     print("[battle] reinforceVehicle vehicle=%s（不比对枪队撤退表）" % vid,
           flush=True)
-    return mission_reinforce_team(uid, {})
+    return _reinforce_auxiliary(uid, {})
 
 
 @handler("Mission/sangvisActiveSpecialSkill")
@@ -4278,48 +4334,13 @@ def mission_sangvis_active_special_skill(uid, req):
 
 @handler("Mission/sangvisAttackBuilding")
 def mission_sangvis_attack_building(uid, req):
-    """铁血队攻击建筑。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 类归属 RequestSangvisAttackBuild（tools/findmethod.py RequestSangvis →
-        .Request midx=110026 / .SuccessJsonHandleData midx=110027 ⇒ JSON 信封）；
-      · clsfields --exact 字段：sangvisTeam / buildAction / jsonData；
-      · 路由槽 tools/_simrecon_requrls_map.out:161 `static+0x510` →
-        RequestUrls idx162 SangvisAttackBuild（名字完全吻合）。
-    请求键：sangvisTeam / buildAction（handler 不解析，只透传）。
-    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877：
-      ap / spot_act_info / fairy_effect）。
-    落账：不落盘——建筑耐久/破坏状态在服务端没有账本字段，凭空写会与客户端
-      本地模拟不一致；建筑结果由客户端本地结算。
-    """
-    return mission_other_skill_perform(uid, req)
+    return field.perform(uid, req, "sangvis")
 
 
 @handler("Mission/sangvisBattleFinish")
+@_zlsr_action
 def mission_sangvis_battle_finish(uid, req):
-    """铁血队战斗结算。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由槽 tools/_simrecon_requrls_map.out:248 `static+0x7c8
-        'Mission/sangvisBattleFinish'` → RequestUrls idx249 battleSangvisFinish；
-      · 类归属：python tools/findmethod.py BattleFinish 只列出
-        RequestDefenseTrialBattleFinish / RequestTheaterBattleFinish /
-        RequestTheaterBossBattleFinish / RequestSangvisDuplicateBattleFinish，
-        **无**本路由 typed 类——战斗族请求按 docs/M5_battle_schema.md:5 是
-        DeploymentController 内联 LitJson 手写，无类属正常，信封按同族
-        Mission/battleFinish（handlers.py:24230）的 JSON 口径。
-    请求键：无实证（requiredKeys 空）；按 battleFinish 的键容错读
-      spot_id / if_enemy_die / guns。
-    响应键：委托同族 Mission/battleFinish（handlers.py:24290-24393 +
-      _attach_mission_result），即 spot_act_info / new_spot_change /
-      type5_score / ap 及 mission_win_result / mission_lose_result。
-    落账：复用 battleFinish 的全部记账（敌队清零、占领结算、每战 -2 弹药
-      -1 口粮、积分/灰域/模拟奖励）。**已知边界（刻意不改）**：
-      battleFinish 找 team_row 只认 team_id（handlers.py:24263-24265），铁血行
-      用 sangvis_team_id 标识，所以 if_enemy_die=false 分支不会摘掉铁血行——
-      这是保守行为（不误删），铁血判负撤场的口径未实证前不动。
-    """
-    return mission_battle_finish(uid, req)
+    return _resolve_battle_finish(uid, req, field="sangvis_team_id")
 
 
 @handler("Mission/sangvisBattleSkillSwitch")
@@ -4376,48 +4397,12 @@ def mission_sangvis_move(uid, req):
 
 @handler("Mission/shoppingBreakout")
 def mission_shopping_breakout(uid, req):
-    """突破作战商店（购物）。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 类归属 RequestBOBreakoutShopping（tools/findmethod.py Shopping →
-        .ctor midx=109271/109272/109273、.Request midx=109274、
-        .SuccessJsonHandleData midx=109275 ⇒ JSON 信封）；
-      · clsfields --exact 字段 6 项业务：bagData / requestType / itemInfo /
-        item_index（另 3 个 ctor/Hotfix）；
-      · 路由槽 tools/_simrecon_requrls_map.out:521 `static+0x1050` →
-        RequestUrls idx522 BOBreakoutShopping（名字吻合）。
-    请求键：bagData / requestType / itemInfo / item_index（只记日志，不解析）。
-    响应键：无实证 ⇒ 回空对象 `{}`（**不回明文**：本路由类归属带
-      SuccessJsonHandleData）。不编造字段值。
-    落账：**不动盘**。服务端零同族（grep -n Breakout server/handlers.py 在
-      本单元开工前无命中，仅有 Mission/abortBreakout 等骨架）；l1 虽有
-      breakout_phase_with_user_info=12，但没有已建战斗态与商店库存表，
-      凭空发道具会污染账本。
-    """
-    state.log_note("Mission/shoppingBreakout 请求（契约未实证，回空对象）"
-                   "req=%r" % (json.dumps(req, ensure_ascii=False)[:200],))
-    return {}
+    return breakout.handle("shop", uid, req)
 
 
 @handler("Mission/squadAttackBuilding")
 def mission_squad_attack_building(uid, req):
-    """小队攻击建筑。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 类归属 RequestSquadAttckBuild（tools/findmethod.py
-        RequestSquadAttckBuild --all → .ctor midx=110217 / .Request midx=110218 /
-        .SuccessJsonHandleData midx=110219 ⇒ JSON 信封；**类名拼写是 Attck**，
-        不是 Attack）；
-      · clsfields --exact 字段：squadTeam / buildAction / jsonData；
-      · 路由槽 tools/_simrecon_requrls_map.out:160 `static+0x508` →
-        RequestUrls idx161 SquadAttackBuild（名字完全吻合）。
-    请求键：squadTeam / buildAction（handler 不解析，只透传）。
-    响应键：委托同族 Mission/*SkillPerform（handlers.py:25869-25877：
-      ap / spot_act_info / fairy_effect）。
-    落账：不落盘——同 sangvisAttackBuilding，建筑耐久账本字段不存在，
-      结果由客户端本地结算。
-    """
-    return mission_other_skill_perform(uid, req)
+    return field.perform(uid, req, "squad")
 
 
 # ================================================================ Mission-3 批
@@ -4454,35 +4439,6 @@ def _mission_m3_req_dict(req):
     return req if isinstance(req, dict) else {}
 
 
-def _mission_m3_state_resp():
-    """Mission-3 批的战场态响应（四键，与补给族逐字同构）。
-
-    键集逐字取自 mission_supply_team 的 return（handlers.py:25399-25401）：
-    spot_act_info / new_spot_change / ap / type5_score，四项全为战斗账本真值，
-    不是构造值。mission_supply_team 已实证「不扣资源、不改 L1」即可让客户端
-    本地补给流程继续（handlers.py:25390-25392），本批同族端点沿用该口径。
-    """
-    return {"spot_act_info": _battle_spot_act(), 
-            "ap": _BATTLE.get("ap") or 0,
-            "type5_score": _BATTLE.get("type5_score") or 0}
-
-
-def _mission_m3_mission_id(req):
-    """从无 typed 类的出击请求里取 mission_id（三种写法都试）。
-
-    clsfields --exact RequestBOBreakoutStartMission 的业务字段是 `missionid`
-    （无下划线），但字段名≠线上 JSON 键（同族 RequestTeamMove 的字段名与真实
-    键不符，handlers.py:24119-24121 有实证），所以 snake_case / camelCase 一并
-    容错。取不到回 0。
-    """
-    body = _mission_m3_req_dict(req)
-    for key in ("mission_id", "missionid", "missionId"):
-        val = _arg_int(body.get(key), 0)
-        if val:
-            return val
-    return 0
-
-
 @handler("Mission/squadBattleSkillSwitch")
 def mission_squad_battle_skill_switch(uid, req):
     """小队战斗技能切换。**信封 = JSON（'#'+gzip）**。
@@ -4513,76 +4469,15 @@ def mission_squad_battle_skill_switch(uid, req):
 
 
 @handler("Mission/squadMove")
+@_contact_stage("player")
 def mission_squad_move(uid, req):
-    """小队移动。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_round2/_urls_full.txt:207 `+0x0660 Mission/squadMove`；
-        tools/_simrecon_requrls_map.out:203 `static+0x660 slot=0x79e2310`；
-        0x660/8 = 204 = RequestUrls idx204；
-      · python tools/findmethod.py squadMove / RequestSquadMove / MoveSquad /
-        SquadTeamMove 四条查询**全部 `# hits=0`**；clsfields Move 只列出
-        RequestTeamMove / RequestOthersideTurnMove / RequestEnemyTurnMove，
-        无 squad 版 ⇒ 无 typed 类，请求体形状与键名零证据；
-      · 信封：无类归属可判 ⇒ 按本项目战斗协议默认 json（明文 ack 需正证据，
-        本路由没有）。
-    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
-    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**，也不套用
-      teamMove 的响应（squad 移动是否扣 AP / 是否走 _move_person_spot 的
-      person_key 命名空间都无证据，套用会写坏梯队点位账本）。
-    落账：不动盘。
-    """
-    state.log_note("Mission/squadMove 请求（契约未实证，回空对象）req=%r"
-                   % (json.dumps(_mission_m3_req_dict(req),
-                                 ensure_ascii=False)[:200],))
-    return {}
+    return mission_team_move(uid, dict(req, person_type=7, person_id=req.get("squad_instance_id")
+                                       or req.get("squad_with_user_id") or req.get("person_id")))
 
 
 @handler("Mission/startBreakoutMission")
 def mission_start_breakout_mission(uid, req):
-    """突破作战出击（开战）。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 类归属 RequestBOBreakoutStartMission（python tools/findmethod.py
-        BreakoutStart → `.ctor midx=109276 va=0x34cf2a4` / `.Request midx=109277
-        va=0x34cf34c` / `.SuccessJsonHandleData midx=109278 va=0x34cf3c4`；
-        方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
-      · clsfields --exact 字段：missionid / phaseId（+3 个 Hotfix 桩）；
-      · keyscan 109278 只打 `== method 109278 va=0x34cf3c4 size=0x7c` 无键；
-        lit_slot --scan 109276 只有固定前缀 `relocs in usage range: 249088`、
-        无键行；直接反汇编 midx 109276 得 **0 条指令**（方法体密文）
-        ⇒ ctor 拼的 JSON 键取不到，requiredKeys 留空；
-      · 路由：tools/_round2/_urls_full.txt:518 `+0x1028
-        Mission/startBreakoutMission`；tools/_simrecon_requrls_map.out:516
-        `static+0x1028 slot=0x7aceca8`；0x1028/8 = 517 = RequestUrls idx517；
-      · L1 侧确有 breakout_phase_with_user_info（server/content/player/l1.json
-        实测是 **dict 12 键**：breakout_item1_package / breakout_item3_package /
-        breakout_phase_order / last_battleinfo / mission_battleinfo / mission_id /
-        organize_package_order / resource / shopping_breakout_item / team /
-        tmp_package / user_id —— **不是 12 行数组**）。
-    请求键：无实证。用 _mission_m3_mission_id 从 mission_id / missionid /
-      missionId 三种写法容错读。
-    响应键：委托同族 mission_start（handlers.py:23748-24110，其响应键集来自
-      StartMissionHandle(0x209b32c) 反汇编 + 运行时字面量，handlers.py:23756-23766
-      有逐键说明）。本路由自身响应键未实证，故**只在能读出 mission_id>0 时
-      委托**；读不到（或为 0）时不委托——mission_start 会把 _BATTLE 整块复位成
-      mission_id=0 的空战斗（handlers.py:23943 写 mission_id、23957 起
-      _BATTLE.update 复位结算账本），拿未证实的请求
-      去触发会毁掉当前战斗态。此时回 _mission_m3_state_resp() 的四键骨架。
-    落账：仅委托路径走 mission_start 的既有记账；骨架路径不动盘。
-    """
-    mid = _mission_m3_mission_id(req)
-    if not mid:
-        state.log_note("Mission/startBreakoutMission 未读出 mission_id"
-                       "（契约未实证，回四键战场态骨架）req=%r"
-                       % (json.dumps(_mission_m3_req_dict(req),
-                                     ensure_ascii=False)[:200],))
-        return _mission_m3_state_resp()
-    body = dict(_mission_m3_req_dict(req))
-    body["mission_id"] = mid
-    print("[mission] startBreakoutMission mission=%s（委托 mission_start）" % mid,
-          flush=True)
-    return mission_start(uid, body)
+    return breakout.handle("start", uid, req)
 
 
 @handler("Mission/startOtherSideTurn")
@@ -4615,6 +4510,7 @@ def mission_start_other_side_turn(uid, req):
       结算仍由 battleFinish / accountMission 完成。
     """
     mid = _BATTLE.get("mission_id") or 0
+    minigame_t2.switch_side(mid)
     print("[battle] startOtherSideTurn（未实证，只回第三方回合态，不推进回合号）",
           flush=True)
     # ===== 第 4 轮 T4：第三方回合开始也不结算合围（R2）=====
@@ -4630,7 +4526,7 @@ def mission_start_other_side_turn(uid, req):
             "night_ally": [],
             "fairy_effect": [],
             "type5_score": _refresh_type5_score(mid),
-            "spot_act_info": _battle_spot_act()}
+            "spot_act_info": _guard_wire_rows(_battle_spot_act())}
 
 
 @handler("Mission/supplySangvis")
@@ -4688,129 +4584,18 @@ def mission_supply_squad(uid, req):
 
 @handler("Mission/teamBreakout")
 def mission_team_breakout(uid, req):
-    """突破作战梯队相关动作。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_round2/_urls_full.txt:522 `+0x1048 Mission/teamBreakout`；
-        tools/_simrecon_requrls_map.out:520 `static+0x1048 slot=0x7a47cc0`；
-        0x1048/8 = 521 = RequestUrls idx521；
-      · python tools/findmethod.py TeamBreakout / RequestTeamBreakout
-        **均 `# hits=0`**；最接近的 RequestBOBreakoutTeamPrepare
-        （`.ctor midx=109279 va=0x34cced8` / `.Request midx=109280
-        va=0x34cf440` / `.SuccessJsonHandleData midx=109281 va=0x39fe0d0`）
-        存在，但**端点→类映射未证**：URL 表里 organizePackage(+0x1038) 与
-        teamBreakout(+0x1048) 相邻，二者都可能对应该类；
-      · keyscan 109281 无字面量行；lit_slot --scan 109281 解出的唯一字面量是
-        'PlanArea/PlanDetail/PlanNode/PlanItemSquad'（UI 路径，非响应键）⇒ 无键；
-      · 信封：本路由**无类归属**（TeamBreakout / RequestTeamBreakout 均 0 命中；
-        RequestBOBreakoutTeamPrepare 与端点的映射未证）⇒ 按同族突破作战端点
-        （startBreakoutMission 走 RequestBOBreakoutStartMission 的 json 信封、
-        organizePackage handlers.py:40796-40819 同为 json）暂定 JSON。
-    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
-    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**。
-    落账：不动盘（突破作战没有会话账本；组包/整备流程的落账口径零证据）。
-    """
-    state.log_note("Mission/teamBreakout 请求（契约未实证，回空对象）req=%r"
-                   % (json.dumps(_mission_m3_req_dict(req),
-                                 ensure_ascii=False)[:200],))
-    return {}
+    return breakout.handle("team", uid, req)
 
 
 @handler("Mission/vehicleAttackBuilding")
 def mission_vehicle_attack_building(uid, req):
-    """载具（机甲）攻击建筑。**信封 = JSON（'#'+gzip）**；响应 = 空对象骨架。
-
-    证据来源：
-      · 类归属 RequestVehicleAttackBuild（python tools/findmethod.py AttackBuild
-        → `.ctor midx=110444 va=0x4c8a270 size=0x8` / `.ctor midx=110445
-        va=0x4c8a278 size=0x8` / `.Request midx=110446 va=0x4c8a280 size=0x8` /
-        `.SuccessJsonHandleData midx=110447 va=0x4c8a288 size=0x8`；方法名以
-        SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
-      · clsfields --exact 字段：vehicleTeam / allyTeam / buildAction / jsonData
-        （+2 ctor +2 Hotfix 桩）；
-      · keyscan 110447 输出 `== method 110447 va=0x4c8a288 size=0x8`；直接反汇编
-        midx 110447 得 `str x1,[x0,#0x40]; ret`（纯 setter，**不解析响应**）
-        ⇒ 无响应键；lit_slot --scan 110444 无键行，反汇编 midx 110444 得
-        `ldr x0,[x0,#0x38]; ret`（getter）；
-      · 路由：tools/_round2/_urls_full.txt:166 `+0x0518
-        Mission/vehicleAttackBuilding`；requrls_map.out:162 `static+0x518
-        slot=0x79dd438`；0x518/8 = 163。
-    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
-    响应键：**空对象 `{}`**。这不是猜的：回调方法体是 8 字节纯 setter，
-      客户端根本不读响应体（keyscan 110447 实证），空对象是最小安全值。
-      与同族 sangvisAttackBuilding（handlers.py:41128-41145）/ squadAttackBuilding
-      （handlers.py:41251-41272）不同：那两条回 SkillPerform 三键，是因为
-      它们各自有请求类但同样无响应键；本条的 setter 方法体给了更强的
-      「不解析响应」证据，故取更小的空对象。
-    落账：不落盘（建筑耐久/破坏状态在服务端无账本字段，结果由客户端本地结算）。
-    """
-    state.log_note("Mission/vehicleAttackBuilding 请求（回调为纯 setter，"
-                   "不解析响应，回空对象）req=%r"
-                   % (json.dumps(_mission_m3_req_dict(req),
-                                 ensure_ascii=False)[:200],))
-    return {}
-
-
-def _mission_m3_finish_or_state(uid, req, route):
-    """结算族（vehicleBattleFinish / vehicleRangeAtkFinish）共用的委托闸门。
-
-    为什么要有闸门：两条都是 confidence=low、复用 mission_battle_finish，而
-    mission_battle_finish 会**真记账**——if_enemy_die=false 分支会把该点位的
-    梯队行从 spot_act_info 摘掉（handlers.py:24296-24304）、guns[] 会扣
-    -2 弹药 -1 口粮（handlers.py:24307-24342）。拿一个键名未实证的请求去委托，
-    req.get("if_enemy_die") 缺键时 LitJson 给 False → 会误判负撤队。
-
-    闸门条件（两条都满足才委托）：
-      · spot_id 能读出非 0；
-      · 请求体里**显式带** `if_enemy_die` 键（说明客户端说的是 battleFinish
-        同一套键集——战斗族请求在 DeploymentController 里手写 LitJson、
-        无独立 Request 类，见 docs/M5_battle_schema.md:5-7；battleFinish 的
-        发送者 RequestBattleFinish(0x2155a64) 与键集见 handlers.py:24245-24247）。
-    任一不满足 ⇒ 回 _mission_m3_state_resp() 的四键骨架，**不记账**。
-    """
-    body = _mission_m3_req_dict(req)
-    spot = _arg_int(body.get("spot_id"), 0) or 0
-    if spot and "if_enemy_die" in body:
-        print("[battle] %s spot=%s if_enemy_die=%s（委托 battleFinish）"
-              % (route, spot, bool(body.get("if_enemy_die"))), flush=True)
-        return mission_battle_finish(uid, body)
-    state.log_note("%s 缺 spot_id/if_enemy_die（键集未实证，回四键战场态骨架，"
-                   "不记账）req=%r"
-                   % (route, json.dumps(body, ensure_ascii=False)[:200]))
-    return _mission_m3_state_resp()
+    return field.perform(uid, req, "vehicle")
 
 
 @handler("Mission/vehicleBattleFinish")
+@_zlsr_action
 def mission_vehicle_battle_finish(uid, req):
-    """载具（机甲）战斗结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_round2/_urls_full.txt:253 `+0x07d0
-        Mission/vehicleBattleFinish`；requrls_map.out:249 `static+0x7d0
-        slot=0x7a1bd98`；0x7d0/8 = 250；
-      · python tools/findmethod.py VehicleBattle / VehicleFinish /
-        BattleFinishVehicle / RequestVehicleBattle **均无本路由的类**；
-        VehicleFinish 只命中 RequestVehicleFinishFix（midx 110452/110453/110454，
-        回调名是 **SuccessHandleData**，那是 Vehicle/fixFinish 的维修完成，
-        且信封是明文 ack，与本条无关）；
-      · **重要校准**：`python tools/findmethod.py RequestBattleFinish` 也是
-        `# hits=0`，但 Mission/battleFinish 确实存在且由
-        GF.Battle.BattleController::RequestBattleFinish(0x2155a64) 手写 LitJson
-        （handlers.py:24245-24247 注释；手写 LitJson 无 Request 类的总体结论见
-        docs/M5_battle_schema.md:5-7）
-        ⇒ **无 Request 类不能证明无入口**；
-      · 信封：无类归属 ⇒ 按同族 Mission/battleFinish 的 json 口径暂定。
-    请求键：无实证（requiredKeys 空）。按 battleFinish 的键集容错读
-      spot_id / if_enemy_die（写法参照 handlers.py:24257-24258），但**只在
-      两者都读得出时才委托**（闸门见 _mission_m3_finish_or_state）。
-    响应键：委托路径 = battleFinish 同口径（spot_act_info / new_spot_change /
-      ap / type5_score + mission_win_result / mission_lose_result，
-      handlers.py:24390-24405）；骨架路径 = _mission_m3_state_resp() 四键。
-    落账：委托路径复用 battleFinish 全部记账；骨架路径**不记账**——载具战斗
-      的弹药/口粮口径（是否也 -2/-1、是否按 guns[] 扣）零证据，臆造会写坏
-      玩家 L1 账本。
-    """
-    return _mission_m3_finish_or_state(uid, req, "Mission/vehicleBattleFinish")
+    return _resolve_battle_finish(uid, req, field="vehicle_with_user_id")
 
 
 @handler("Mission/vehicleBattleSkillSwitch")
@@ -4837,87 +4622,274 @@ def mission_vehicle_battle_skill_switch(uid, req):
     return mission_other_skill_perform(uid, req)
 
 
-@handler("Mission/vehicleRangeAtk")
-def mission_vehicle_range_atk(uid, req):
-    """载具（机甲）远程攻击。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
+_TARGET_KEYS = ("target_type", "target_id", "enemy_instance_id", "enemy_team_id", "ally_instance_id",
+                "ally_team_id", "ally_enemy")
+_FIGHTERS = {"team_id": "guns", "sangvis_team_id": "sangvises", "vehicle_with_user_id": "vehicle"}
 
-    证据来源：
-      · 类归属 RequestVehicleRangeAtk（python tools/findmethod.py RangeAtk →
-        `.ctor midx=110458 va=0x4c8a4cc size=0x34` / `.Request midx=110459
-        va=0x4c8a500 size=0x1c` / `.SuccessJsonHandleData midx=110460
-        va=0x4c8a51c size=0x38`；方法名以 SuccessJsonHandleData 结尾 ⇒ JSON 信封）；
-      · clsfields --exact 唯一数据字段 jsonData（其余为 ctor/Hotfix 桩）
-        ⇒ 请求体内联构造，键名零证据；
-      · keyscan 110460 无键；lit_slot --scan 110459 只有固定前缀、无键行。
-        直接反汇编：midx 110459 = `ldr x0,[x0,#0x18]` + `cbz` + `mov w1,#3` +
-        `b 0x4c69af0`（即调一个带枚举常量 3 的方法）；midx 110460 =
-        `ldr x0,[x19,#0x18]` + `bl 0x4c685c4` + `strb w8,[x19,#0x55]`
-        ⇒ 两者都无字面量键名可提取；
-      · 路由：tools/_round2/_urls_full.txt:250 `+0x07b8
-        Mission/vehicleRangeAtk`；requrls_map.out:246 `static+0x7b8
-        slot=0x7ab32a0`；0x7b8/8 = 247。
-    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
-    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**：远程攻击的
-      命中/伤害结算全在客户端本地（同族 battleFinish 注释 handlers.py:24241-24243
-      记录的「整场战斗客户端本地模拟」口径），服务端没有可回的真值。
-    落账：不动盘。
-    """
-    state.log_note("Mission/vehicleRangeAtk 请求（契约未实证，回空对象）req=%r"
-                   % (json.dumps(_mission_m3_req_dict(req),
-                                 ensure_ascii=False)[:200],))
-    return {}
+
+def _uint(value, bits=31, *, positive=False):
+    return type(value) is int and int(positive) <= value < 2**bits
+
+
+def _valid_combat_fields(req):
+    if not isinstance(req, dict):
+        return False
+    if "if_enemy_die" in req and (type(req["if_enemy_die"]) not in (bool, int)
+                                  or req["if_enemy_die"] not in (0, 1)):
+        return False
+    for key in ("spot_id", "from_spot_id", "to_spot_id", "mission_id", "turn", "seed",
+                "enemy_team_id", "ally_team_id", "ally_enemy", "team_id", "sangvis_team_id", "person_type"):
+        if key in req and not _uint(req[key], positive=True):
+            return False
+    for key in ("target_id", "enemy_instance_id", "ally_instance_id", "vehicle_with_user_id",
+                "person_id", "squad_instance_id", "battle_started_ns"):
+        if key in req and not _uint(req[key], 63, positive=True):
+            return False
+    for key in ("boss_hp", "gundie_num", "mysquad_die_num", "sangvisdie_num", "enemydie_num"):
+        if key in req and not _uint(req[key]):
+            return False
+    for key in ("mvp", "leader_gun_id", "leader", "leader_with_user_id"):
+        if key in req and not _uint(req[key], 63):
+            return False
+    if "current_time" in req:
+        stamp = req["current_time"]
+        if (type(stamp) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", str(stamp))
+                or int(stamp) >= 2**31):
+            return False
+    if "target_type" in req and (type(req["target_type"]) is not int or req["target_type"] not in (4, 5, 6)):
+        return False
+    if "win_type_ids" in req and (not isinstance(req["win_type_ids"], list) or any(
+            not (_uint(i) or (type(i) is str and re.fullmatch(r"[0-9]{1,10}", i) and int(i) < 2**31))
+            for i in req["win_type_ids"])):
+        return False
+    p = req.get("enemy_hp_percent", 1.0)
+    return type(p) in (float, int) and 0 <= p <= 1 and math.isfinite(p)
+
+
+def _melee_request(req, kind):
+    if not _valid_combat_fields(req) or not req.get("spot_id") or "against_info" in req:
+        return None
+    flag = req.get("if_enemy_die")
+    if flag is None:
+        return None
+    name = _FIGHTERS[kind]
+    if any(k in req for k in _FIGHTERS.values() if k != name):
+        return None
+    if name in req:
+        members = [req[name]] if name == "vehicle" else req[name]
+        if (not isinstance(members, list) or any(
+                not isinstance(m, dict) or not _uint(m.get("id"), 63, positive=True)
+                or not _uint(m.get("life")) for m in members)
+                or len({m["id"] for m in members}) != len(members)):
+            return None
+    return dict(req, if_enemy_die=bool(flag))
+
+
+def _combat_phase(uid, req):
+    return (_BATTLE.get("mission_id") and str(uid) == str(_BATTLE.get("uid"))
+            and all(k not in req or req[k] == _fi_int(_BATTLE.get(k))
+                    for k in ("mission_id", "seed", "battle_started_ns", "turn")))
+
+
+def _battle_target(req, contact=None):
+    """同一点可同时有普通敌与多个 NPC。只在缩小到唯一实例后允许写入。"""
+    spot = req["spot_id"]
+    targets = []
+    for row in _battle_spot_act():
+        team = _fi_int(row.get("enemy_team_id"))
+        if team > 0 and _fi_int(row.get("spot_id")) == spot:
+            iid = _fi_int(row.get("enemy_instance_id"))
+            if iid > 0:
+                targets.append(dict(type=4, iid=iid, team=team, row=row))
+    linked = {int(i) for r in _battle_spot_act() if _fi_int(r.get("spot_id")) == spot
+              for i in r.get("ally_instance_ids") or []}
+    for row in _BATTLE.get("ally_instances") or []:
+        if _fi_int(row.get("spot_id")) != spot or battle._percent(row, "hp_percent") <= 0:
+            continue
+        cfg = battle._ally_team_cfg(row.get("ally_team_id")) or {}
+        side = battle._ally_side(row, cfg)
+        team = _fi_int(row.get("ally_enemy")) or _fi_int(cfg.get("enemy_team_id"))
+        iid = _fi_int(row.get("ally_instance_id"))
+        if side in (0, 2) and team > 0 and iid > 0 and iid in linked:
+            targets.append(dict(type=5 if side == 2 else 6, iid=iid, team=team, row=row))
+    matches = []
+    for obj in targets:
+        typ, iid, team = obj["type"], obj["iid"], obj["team"]
+        if contact and (typ != 4 or (iid, team) != (contact["enemy_instance_id"], contact["enemy_team_id"])):
+            continue
+        values = dict(target_type=typ, target_id=iid, enemy_instance_id=iid, enemy_team_id=team)
+        if typ != 4:
+            values.update(ally_instance_id=iid, ally_team_id=_fi_int(obj["row"].get("ally_team_id")),
+                          ally_enemy=team)
+        if all(k not in req or req[k] == values.get(k) for k in _TARGET_KEYS):
+            matches.append(obj)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _remaining_health(target, req, *, ranged=False):
+    """B 属于首领，P 属于非首领。NPC 的 hp_percent 单独控制行动与存活。"""
+    ally = target["type"] != 4
+    key = "ally_boss_hp" if ally else "boss_hp"
+    row = target["row"]
+    old, hp = _fi_int(row.get(key)), req.get("boss_hp")
+    change = {}
+    if ranged:
+        change[key] = hp
+        p = float(req["enemy_hp_percent"])
+        if ally:
+            change["ally_enemy_hp_percent"] = p
+        else:
+            change.update(enemy_hp_percent=p, hp_percent=p)
+    else:
+        if hp and hp < old:
+            change[key] = hp
+        elif old and hp != old:
+            state.log_note("battle: 保留首领残血，原因=%s" % (
+                "未上报" if hp is None else "零值未确认灭队" if not hp else "超过已确认值"))
+        if not ally:
+            change["hp_percent"] = change["enemy_hp_percent"] = battle._enemy_row_hp_percent(row)
+    row.update(change)
+    if ally:
+        for a in _BATTLE.get("mission_ally_spots") or []:
+            if _fi_int(a.get("ally_instance_id")) == target["iid"]:
+                a.update(change)
+
+
+def _combat_state(mid):
+    out = _mission_move_state_resp()
+    out.update(enemy_instance_info=_enemy_instance_map(mid), seed=_battle_seed())
+    if _mission_special_type(mid) == 1:
+        out.update(night_enemy=_night_enemy_rows(mid), night_spots=_night_spots_state(mid))
+        for row in out["night_enemy"]:
+            row["from_spot_id"] = row["to_spot_id"]
+    return out
+
+
+def _refresh_combat_cache(mid):
+    cache = _BATTLE.get("enemy_turn_cache")
+    if not cache or cache["phase"] != _enemy_phase():
+        return
+    cache.pop("follow", None)
+    cached = cache["response"]
+    cached.update(_combat_state(mid), enemy_move=[], ally_move=[], spot_teleport_result=[])
+    if _mission_special_type(mid) != 1:
+        cached["night_enemy"] = _night_enemy_rows(mid)
+    for row in cached["night_enemy"]:
+        row["from_spot_id"] = row["to_spot_id"]
+
+
+def _range_vehicle(req):
+    # 506 RequestVehicleRangeAtk..ctor 只发送当前载具点和所选目标点。
+    source, target = req.get("from_spot_id"), req.get("to_spot_id")
+    if not source or not target or source == target or req.get("spot_id", target) != target:
+        return None
+    vehicles = [r for r in _battle_spot_act() if _fi_int(r.get("spot_id")) == source
+                and _fi_int(r.get("vehicle_with_user_id")) > 0]
+    if len(vehicles) != 1:
+        return None
+    vehicle = _fi_int(vehicles[0]["vehicle_with_user_id"])
+    if req.get("vehicle_with_user_id", vehicle) != vehicle:
+        return None
+    player = state.load()
+    if (str(state.ui(player).get("id")) != str(_BATTLE["uid"])
+            or not battle._defense_members(player, "vehicle_with_user_id", vehicle)):
+        return None
+    return vehicles[0], dict(req, spot_id=target)
+
+
+def _range_context(obj, vehicle, spot):
+    return dict(phase=_enemy_phase(), source=_fi_int(vehicle["spot_id"]),
+                vehicle=_fi_int(vehicle["vehicle_with_user_id"]), spot=spot,
+                target_type=obj["type"], target_id=obj["iid"], team=obj["team"],
+                ally_team_id=obj["row"].get("ally_team_id") if obj["type"] != 4 else None)
+
+
+@handler("Mission/vehicleRangeAtk")
+@_zlsr_action
+def mission_vehicle_range_atk(uid, req):
+    """先锁定部署中的载具和本局唯一目标。重发不创建第二个待结动作。"""
+    with state._lock:
+        battle._recover_contact()
+        if (not _valid_combat_fields(req) or not _combat_phase(uid, req) or event_routes.stale(uid, req)
+                or battle._pending_contacts() or _BATTLE.get("turn_ended")):
+            return _CONTACT_ERROR
+        pair = _range_vehicle(req)
+        if not pair:
+            return _CONTACT_ERROR
+        vehicle, aim = pair
+        target = _battle_target(aim)
+        if not target:
+            return _CONTACT_ERROR
+        battle._initial_boss_hp(target["team"])  # 校验运行模板，不写回满血值。
+        action = _range_context(target, vehicle, aim["spot_id"])
+        pending = _BATTLE.get("range_pending")
+        if pending:
+            return _combat_state(action["phase"][0]) if pending == action else _CONTACT_ERROR
+        before = deepcopy(_BATTLE)
+        _BATTLE["range_pending"] = action
+        try:
+            reply = _combat_state(action["phase"][0])
+            battle._commit_contact()
+            return reply
+        except Exception:
+            _BATTLE.clear()
+            _BATTLE.update(before)
+            raise
 
 
 @handler("Mission/vehicleRangeAtkFinish")
+@_zlsr_action
 def mission_vehicle_range_atk_finish(uid, req):
-    """载具（机甲）远程攻击结算。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_round2/_urls_full.txt:254 `+0x07d8
-        Mission/vehicleRangeAtkFinish`；requrls_map.out:250 `static+0x7d8
-        slot=0x7b146c8`；0x7d8/8 = 251；
-      · python tools/findmethod.py RangeAtkFinish / AtkFinish /
-        RequestRangeAtkFinish **全部 `# hits=0`**；唯一 RangeAtk 类
-        RequestVehicleRangeAtk 已占 +0x07b8 的 Mission/vehicleRangeAtk
-        （URL 表 +0x07b8 与 +0x07d8 是两条不同路由，tools/_round2/_urls_full.txt
-        第 250 与 254 行）⇒ 本条无 typed 类；
-      · 信封：无类归属 ⇒ 按同族战斗结算 Mission/battleFinish 的 json 口径暂定。
-    请求键：无实证（requiredKeys 空）。
-    响应键：委托路径 = battleFinish 同口径；骨架路径 = _mission_m3_state_resp()
-      四键（闸门与理由见 _mission_m3_finish_or_state）。
-    落账：委托路径复用 battleFinish 记账；骨架路径不记账（载具远程攻击的
-      弹药/口粮口径零证据）。
-    """
-    return _mission_m3_finish_or_state(uid, req,
-                                       "Mission/vehicleRangeAtkFinish")
+    """506 远程只报告 against_info 内的双血量，己方撤离不是敌队死亡。"""
+    with state._lock:
+        battle._recover_contact()
+        if (not _valid_combat_fields(req) or not _combat_phase(uid, req) or event_routes.stale(uid, req)
+                or battle._pending_contacts()):
+            return _CONTACT_ERROR
+        info = req.get("against_info")
+        if (not _valid_combat_fields(info) or not _combat_phase(uid, info)
+                or not {"spot_id", "target_type", "target_id", "boss_hp", "enemy_hp_percent"} <= info.keys()
+                or any(k in req and req[k] != info.get(k) for k in (*_TARGET_KEYS, "boss_hp", "enemy_hp_percent"))):
+            return _CONTACT_ERROR
+        digest = field.digest(req)
+        action = _BATTLE.get("range_pending")
+        if not action:
+            last = _BATTLE.get("range_receipt") or {}
+            if last.get("phase") == _enemy_phase() and digest == last.get("digest"):
+                return deepcopy(last["reply"])
+            return _CONTACT_ERROR
+        pair = _range_vehicle(dict(from_spot_id=action["source"], to_spot_id=info["spot_id"],
+                                   vehicle_with_user_id=action["vehicle"]))
+        obj = _battle_target(info)
+        if (not obj or not pair or req.get("vehicle_with_user_id", action["vehicle"]) != action["vehicle"]
+                or req.get("from_spot_id", action["source"]) != action["source"]
+                or req.get("to_spot_id", action["spot"]) != action["spot"]
+                or _range_context(obj, pair[0], info["spot_id"]) != action):
+            return _CONTACT_ERROR
+        old = _fi_int(obj["row"].get("boss_hp" if obj["type"] == 4 else "ally_boss_hp"))
+        p = (battle._enemy_row_hp_percent(obj["row"]) if obj["type"] == 4 else
+             battle._percent(obj["row"], "ally_enemy_hp_percent"))
+        if info["boss_hp"] > old or info["enemy_hp_percent"] > p:
+            return _CONTACT_ERROR
+        before = deepcopy(_BATTLE)
+        try:
+            _remaining_health(obj, info, ranged=True)
+            _BATTLE.pop("range_pending")
+            mid = action["phase"][0]
+            _refresh_combat_cache(mid)
+            reply = _combat_state(mid)
+            _BATTLE["range_receipt"] = dict(phase=action["phase"], digest=digest, reply=deepcopy(reply))
+            battle._commit_contact()
+            return reply
+        except Exception:
+            _BATTLE.clear()
+            _BATTLE.update(before)
+            raise
 
 
 @handler("Mission/weakReset")
 def mission_weak_reset(uid, req):
-    """弱化/重置类战场动作。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 类归属 RequestMissionWeakReset（python tools/findmethod.py WeakReset →
-        `.ctor midx=109884 va=0x31bf24c` / `.Request midx=109885 va=0x31bf2f4` /
-        `.SuccessJsonHandleData midx=109886 va=0x31bf39c`；方法名以
-        SuccessJsonHandleData 结尾 ⇒ **JSON 信封，非明文 ack**）；
-      · clsfields --exact 只显示 3 个 Hotfix 桩、**连 jsonData 都没有**
-        ⇒ 请求无业务键，requestKeys 留空；
-      · keyscan 109886 无键；lit_slot --scan 109886 只有固定前缀、无键行；
-        直接反汇编 midx 109886 得 **0 条指令**（VA 0x31bf39c 起方法体密文）
-        ⇒ requiredKeys 留空；
-      · 路由：tools/_round2/_urls_full.txt:291 `+0x0900 Mission/weakReset`；
-        requrls_map.out:287 `static+0x900 slot=0x79c84b0`；0x900/8 = 288。
-    请求键：无实证（requiredKeys 空；handler 不解析，只进日志）。
-    响应键：无实证 ⇒ 回结构合法空对象 `{}`。**不编造字段值**。
-    落账：**不动盘**。无同族可参照：L1 里没有任何 weak 相关键
-      （server/content/player/l1.json 无 weak* 字段），服务端也没有弱化账本；
-      凭空写字段会污染玩家数据。若实机证明该动作要清某项状态，再按实抓定形。
-    """
-    state.log_note("Mission/weakReset 请求（契约未实证，回空对象）req=%r"
-                   % (json.dumps(_mission_m3_req_dict(req),
-                                 ensure_ascii=False)[:200],))
-    return {}
+    return event_routes.reset(uid, req, weak=True)
 
 
 # ---------------------------------------------------------------- 邮件/羁绊/探索
@@ -5019,19 +4991,55 @@ def get_mail_list(uid, req):
     list:[…]}，客户端按下标取到第二个值（一个数组）再取 ["id"] →
     InvalidOperationException "Instance of JsonData is not a dictionary"
     （2026-10-09 实机 logcat 实证：它先把响应原文打出来，再在同一帧抛异常）。"""
+    _recover_chapter_mail()
     _settle_mail_path()          # 卡琳娜每日复位 + 格琳娜每日答谢邮件
     from .quest import _career_snapshot
     return _career_snapshot()[2]
 
 
-def _grant_mail(d, mail):
+def _gun_mail_tag(mail):
+    # 普通信删后可能复用编号。收据还要核对来源、有效期与附件。
+    return [str(mail.get(k) or "") for k in
+            ("user_id", "type", "sub_id", "start_time", "end_time", "gun_id")]
+
+
+def _grant_mail(d, mail, *, receipt=None):
     """按邮件行发奖；**解析异常只记日志、不抛出**（一封坏邮件不能把整次
     「领取全部」打成 500 —— 2026-10-14 实机验收：coins='1-1120' 让
     int('1-1120') 抛 ValueError，整次领取失败、客户端一直转圈）。
     返回 True 表示已发奖并置 if_received。"""
+    from .common import _mail_time_open
     if str(mail.get("type")) == "21":
         return False  # 只能由 _career_claim 校验并提交
+    if not _mail_time_open(mail, state.now()) or str(mail.get("if_locked")) == "1":
+        return False
     try:
+        reward = rogue_card.issued_mail(d, mail)
+        if reward:
+            if d[rogue_card.BOOK]["mail"][reward].get("paid"):
+                return False
+            trial = deepcopy(d)
+            if not _grant_mail_inner(trial, dict(mail), receipt=receipt):
+                return False
+            trial[rogue_card.BOOK]["mail"][reward]["paid"] = True
+            mail.update(if_received="1", if_read="1")
+            d.update(trial)
+            return True
+        if str(mail.get("type")) == "2":
+            import achievement_system as ach
+            player = _achievement_player(d)
+            rid = str(mail.get("sub_id") or "")
+            meta = d.get(ach.META_KEY) or {}
+            if (not rid or not player or not _achievement_owner(mail, player)
+                    or rid in meta.get("paid_ids", [])):
+                return False
+            # 只在试算成功后同时提交附件和收据。上次写信后的回执可能尚未来得及落盘。
+            trial = deepcopy(d)
+            if not _grant_mail_inner(trial, dict(mail), receipt=receipt):
+                return False
+            _record_achievement_claim(trial, mail)
+            d.update(trial)
+            return True
         if str(mail.get("type")) == "14":
             # 钱包和收据同一次落 L1。先用副本，失败不能污染余额或邮件缓存。
             import copy
@@ -5044,19 +5052,43 @@ def _grant_mail(d, mail):
                     or now > _mi_int(mail, "end_time", period[2])):
                 return False
             trial = copy.deepcopy(d)
-            if not _grant_mail_inner(trial, dict(mail)):
+            if not _grant_mail_inner(trial, dict(mail), receipt=receipt):
                 return False
             trial["seven_login_supply"]["paid"].append(day)
             d.update(trial)
             return True
-        return _grant_mail_inner(d, mail)
+        mid = str(mail.get("id") or "")
+        gun = str(mail.get("gun_id") or "0").strip() not in ("", "0")
+        if gun and (not mid or not _achievement_owner(mail, _achievement_player(d))):
+            return False
+        # 一键会继续处理下一封。坏附件不能把同封的部分资产带进下一次提交。
+        # 纯钱包和普通道具信只复制相关库存，避免逐封复制整个旧档。10606 还会推进协议。
+        if (gun or any(mail.get(k) not in (None, "", 0, "0", []) for k in
+                       ("skin", "furniture", "equip_ids", "fairy_ids", "commander_uniform"))
+                or any(i == 10606 for i, _ in _item_chunks(mail.get("item_ids")))):
+            trial = deepcopy(d)
+        else:
+            fields = ("user_info", "explore_info", "item_with_user_info", "gift_with_user_info",
+                      "_achievement_meta", "medal_with_user_info")
+            trial = deepcopy({k: d[k] for k in fields if k in d})
+        if not _grant_mail_inner(trial, dict(mail), receipt=receipt):
+            return False
+        meta = trial.setdefault("_achievement_meta", {})
+        if gun:
+            meta.setdefault("pending_gun_mails", {})[mid] = _gun_mail_tag(mail)
+        elif mid:
+            # 非人形信也可能在 L1 替换后丢失邮箱回执。内容摘要排除可变的已读、锁定标记。
+            meta.setdefault("pending_mail_rewards", {})[mid] = rogue_card._mail_digest(mail)
+        d.update(trial)
+        mail.update(if_received="1", if_read="1")
+        return True
     except (TypeError, ValueError, KeyError, AttributeError) as e:
         state.log_note("_grant_mail 解析失败 mail=%s: %r（跳过该封，不置 if_received）"
                        % (mail.get("id"), e))
         return False
 
 
-def _grant_mail_inner(d, mail):
+def _grant_mail_inner(d, mail, *, receipt=None):
     """按邮件行发奖（mp/ammo/mre/part/core/gem/gem_pay/item_ids/coins/gun_id）。
     item_ids 形如 "41-50" 或 "41-50|9-10"（id-数量，| 分隔）。四基础资源走
     add_wallet（explore_info 钱包锚），其余只落 user_info。
@@ -5064,42 +5096,42 @@ def _grant_mail_inner(d, mail):
     coins 是**"币种id-数量"**（客户端 5079 的 coins 列格式，如 "1-1120"）：
     1/2/3 = user_info.coin1/2/3（客户端 GetUserCoin(0x39ddb04) 同口径），
     其余 id 当道具发。旧实现直接 int(coins) → 遇到 "1-1120" 必崩。"""
-    gain = {}
+    from .common import _fairy_reward_entries, _int_csv, _parse_fairy_reward, _uniform_ids_of
+    from .shop import _grant_present
+    # 只构造本路径实际发放的列。按 506 的对象数组回写家具、装备和妖精实例。
+    pkg = _package(gem_pay=0)
     for key in ("mp", "ammo", "mre", "part", "core", "gem", "gem_pay"):
-        v = int(mail.get(key) or 0)
-        if v:
-            gain[key] = v
-    if gain:
-        state.add_wallet(d, **gain)
-    for cid, cnt in _item_chunks(mail.get("coins")):
-        if cid in (1, 2, 3):
-            state.add_wallet(d, **{"coin%d" % cid: cnt})
-        elif cid:
-            state.add_item(d, cid, cnt, source="coins")
-    # item_ids 官方口径是 "id-数量,id-数量"（也用 '|' 分隔过）——统一走 _item_chunks，
-    # 老实现只按 '|' 切，逗号分隔的官方行会被整段丢掉。
-    for iid, cnt in _item_chunks(mail.get("item_ids")):
-        state.add_item(d, iid, cnt)
+        pkg[key] = int(mail.get(key) or 0)
+    if mail.get("user_exp") not in (None, ""):
+        pkg["user_exp"] = mail["user_exp"]  # 由 _grant_package 在写入前严格校验
+    for key in ("coins", "item_ids", "gift"):
+        pkg[key] = ",".join("%d-%d" % (i, n) for i, n in _item_chunks(mail.get(key)) if i and n)
+    pkg["furniture"] = _int_csv(mail.get("furniture"))
+    pkg["equip_ids"] = _int_csv(mail.get("equip_ids"))
+    pkg["fairy_ids"] = [f for f in _fairy_reward_entries(mail.get("fairy_ids"))
+                        if _parse_fairy_reward(f)[0] > 0]
+    skins = d.get("skin_with_user_info") or {}
+    pkg["skin"] = ",".join(str(i) for i in dict.fromkeys(_int_csv(mail.get("skin")))
+                           if str(i) not in skins)
+    uniforms = _uniform_ids_of(mail.get("commander_uniform"))
+    if uniforms:
+        owned = {str(r["commander_uniform_id"]) for r in d.get("commander_uniform_info") or []}
+        pkg["commander_uniform"] = [{"commander_uniform_id": i} for i in dict.fromkeys(uniforms)
+                                    if str(i) not in owned]
+    _grant_present(d, pkg)
+    from .quest import record_medals
+    record_medals(d, _item_chunks(pkg["item_ids"]))
     gun_id = str(mail.get("gun_id") or "").strip()
-    if gun_id.isdigit() and int(gun_id) > 0:
-        d.setdefault("gun_with_user_info", []).append(_new_gun_row(d, int(gun_id)))
-        _gun_collect_add(d, int(gun_id))
-    # 其余 Package 键（家具/皮肤/装备/妖精/芯片/礼物/服装/经验…）统一走
-    # _grant_package：空串/空表不触发任何动作，老邮件行为不变。
-    extra = _package()
-    fur = [int(x) for x in str(mail.get("furniture") or "").split(",")
-           if x.strip().isdigit()]
-    if fur:
-        extra["furniture"] = fur
-    for k in ("skin", "user_exp", "gift", "equip_ids", "fairy_ids", "chip",
-              "sangvis", "commander_uniform", "bp_pay"):
-        v = mail.get(k)
-        if v not in (None, "", "0", 0, []):
-            extra[k] = v
-    if any(extra.get(k) for k in ("furniture", "skin", "user_exp", "gift",
-                                  "equip_ids", "fairy_ids", "chip", "sangvis",
-                                  "commander_uniform", "bp_pay")):
-        _grant_package(d, extra)
+    if gun_id not in ("", "0"):
+        from .common import _grant_gun
+        from .factory import _gun_5005
+        # _mission_reward_mail_row 用 _mail_csv 写入，重复模板也逐份发放。
+        for part in gun_id.split(","):
+            if not part.strip().isdigit() or not _gun_5005(int(part)):
+                raise ValueError("invalid mail gun")
+            _grant_gun(d, int(part))
+    if receipt is not None:
+        receipt.update(pkg)  # 人形由 _claim_mails 对已追加的实例统一投影
     mail["if_received"] = "1"
     # 领取附件同时视为已读；否则首页 RefreshRewardMail 仍把它当成未处理的
     # 奖励来源。单靠这个字段不够（2026-12-20 02:22 真机：置读后仍重复），
@@ -5120,19 +5152,78 @@ def _mail_result(d):
 def _claim_mails(apply, note, mid=None):
     from .quest import _career_claim, _career_save_mails
     with state._lock:
+        _recover_chapter_mail()
         _settle_seven_login_now(issue=False)
         d = state.load()
         mails = mails_content()
         package = _career_claim(d, mails, mid=mid)
-        changed, removed = apply(d)
-        if changed or package["career_mail_ids"]:
-            state.save(d, note)
+        player, paid = _achievement_paid(mails, d)
+        selected = [m for m in mails if str(m.get("type")) == "2" and m.get("sub_id")
+                    and (mid is None or str(m.get("id")) == mid) and _achievement_owner(m, player)]
+        # 首胜附件与收据同写。玩家档提交后丢失邮箱回执，只补领信状态。
+        issued = [(m, key) for m in mails if (mid is None or str(m.get("id")) == mid)
+                  and (key := rogue_card.issued_mail(d, m))]
+        repaired = False
+        for m, key in issued:
+            if d[rogue_card.BOOK]["mail"][key].get("paid") and str(m.get("if_received")) != "1":
+                m.update(if_received="1", if_read="1")
+                repaired = True
+        for field, tag in (("pending_gun_mails", _gun_mail_tag),
+                           ("pending_mail_rewards", rogue_card._mail_digest)):
+            pending = (d.get("_achievement_meta") or {}).get(field)
+            if not pending:
+                continue
+            # L1 已提交、邮箱替换中断时只补领取标记。下次随业务提交清掉已确认的收据。
+            unconfirmed = {}
+            for m in mails:
+                key = str(m.get("id"))
+                if (key in pending and str(m.get("if_received")) != "1"
+                        and pending[key] == tag(m)):
+                    unconfirmed[key] = pending[key]
+                    if mid is None or mid == key:
+                        m.update(if_received="1", if_read="1")
+                        repaired = True
+            d["_achievement_meta"][field] = unconfirmed
+        recovered = False
+        for m in selected:
+            if str(m["sub_id"]) in paid and _record_achievement_claim(d, m):
+                recovered = True
+        try:
+            # 生涯已在 _career_claim 生成带等级、编制和技能的投影，只追加普通附件。
+            start = len(d.get("gun_with_user_info") or [])
+            changed, removed = apply(d)
+            added = (d.get("gun_with_user_info") or [])[start:]
+            # 领后删信中断或同批有重复信，只清理本次选中的本人成就邮件。
+            paid = (d.get("_achievement_meta") or {}).get("paid_ids", [])
+            stale = [m for m in selected if str(m["sub_id"]) in paid and m in mails]
+            for m in stale:
+                mails.remove(m)
+            if changed or recovered or package["career_mail_ids"]:
+                state.save(d, note)
             if changed:
                 _settle_seven_login_now(issue=False)
+            if changed or stale or repaired:
                 _save_mails()
             if package["career_mail_ids"]:
                 _career_save_mails(d, list(mails_content(for_update=True)), paid_only=True)
-        return changed, removed, package
+        finally:
+            # 删信只是一份投影。回滚或写入中断后重新从磁盘取得真实的邮箱。
+            with _lock:
+                _cache.pop("mails", None)
+        result = _mail_result(state.load())
+        if package["career_mail_ids"]:
+            if mid is None:
+                result.update(package)
+            else:
+                # 单领从邮件本身建包，保留服务器生成的实例和生涯收据。
+                for k in ("career_mail_ids", "gun_id", "guns", "equips", "fairys", "sangvis_list"):
+                    if k in package:
+                        result[k] = package[k]
+        if added:
+            from .common import _package_gun
+            _merge_package(result, {"gun_id": [int(g["gun_id"]) for g in added],
+                                    "guns": [_package_gun(g) for g in added]})
+        return changed, removed, _achievement_reply(result, changed or package["career_mail_ids"])
 
 
 @handler("Index/getMailResource")
@@ -5146,8 +5237,6 @@ def get_mail_resource(uid, req):
     mid = str(req.get("mail_id") or req.get("mail_with_user_id")
               or req.get("id") or "")
 
-    new_guns = []
-
     def apply(_d):
         mails = mails_content()
         changed = False
@@ -5155,12 +5244,11 @@ def get_mail_resource(uid, req):
         for m in list(mails):
             if str(m.get("id")) != mid:
                 continue
+            if str(m.get("type")) == "2" and not _achievement_owner(m, _achievement_player(_d)):
+                continue
             if str(m.get("if_received")) != "1":
-                before = len(_d.get("gun_with_user_info") or [])
                 if not _grant_mail(_d, m):
                     continue
-                for row in (_d.get("gun_with_user_info") or [])[before:]:
-                    new_guns.append(dict(row, gun_with_user_id=str(row["id"])))
                 changed = True
             # 成就奖励邮件 (type 2)：Index/home 每次都把 mail.json 全量下发。
             # 若领取过的成就邮件仍留在表里，客户端每次回首页都会重新把它当成
@@ -5173,50 +5261,51 @@ def get_mail_resource(uid, req):
                 changed = True
         return changed, removed
 
-    _, removed, package = _claim_mails(apply, "Index/getMailResource id=%s" % mid, mid)
+    _, removed, result = _claim_mails(apply, "Index/getMailResource id=%s" % mid, mid)
     if removed:
         state.log_note("Index/getMailResource 移除已领取成就邮件 id=%s" % mid)
-    d = state.load()
-    result = _mail_result(d)
-    if package["career_mail_ids"]:
-        result.update(package)
-        instances = {g["gun_with_user_id"] for g in package.get("guns", [])}
-        new_guns.extend(dict(r, gun_with_user_id=str(r["id"])) for r in d.get("gun_with_user_info", [])
-                        if _mi_int(r, "id") in instances)
-    if new_guns:
-        # 单封领取只返回本次新增实例，重试已领取邮件不得再创建客户端对象。
-        result["gun_with_user_add_list"] = new_guns
-        result["gun_with_user_add"] = new_guns[0]
     return result
 
 
 @handler("Index/quickGetResourceInMails")
 def quick_get_resource_in_mails(uid, req):
     """一键领取全部可领邮件。"""
+    receipts = []
 
     def apply(_d):
         mails = mails_content()
-        n = 0
         removed = 0
         for m in list(mails):
             if str(m.get("if_received")) != "1" and str(m.get("if_locked")) != "1":
-                if not _grant_mail(_d, m):
+                receipt = {}
+                if not _grant_mail(_d, m, receipt=receipt):
                     continue
-                n += 1
+                receipts.append(receipt)
                 # 同 get_mail_resource：已领取的 type=2 成就邮件不再保留，
                 # 否则首页全量邮件列表会把它重新注入并反复弹成就。
                 if str(m.get("type")) == "2":
                     mails.remove(m)
                     removed += 1
-        return n, removed
+        return len(receipts), removed
 
-    n, removed, package = _claim_mails(apply, "Index/quickGetResourceInMails")
-    state.log_note("quickGetResourceInMails -> %s mails" % n)
+    n, removed, result = _claim_mails(apply, "Index/quickGetResourceInMails")
+    # 根层是本次新增量。生涯包已提交并投影一次，不能再从钱包或整份邮箱回算。
+    for key in ("mp", "ammo", "mre", "part", "gem", "gem_pay", "core", "user_exp"):
+        result.setdefault(key, 0)
+    for receipt in receipts:
+        _merge_package(result, receipt)
+        if receipt.get("fairys"):
+            result.setdefault("fairys", []).extend(receipt["fairys"])
+    for key in ("item_ids", "gift", "coins"):
+        if result.get(key):
+            amounts = {}
+            for item, count in _item_chunks(result[key]):
+                amounts[item] = amounts.get(item, 0) + count
+            result[key] = ",".join("%d-%d" % pair for pair in amounts.items())
+    if n:
+        state.log_note("quickGetResourceInMails -> %s mails" % n)
     if removed:
         state.log_note("Index/quickGetResourceInMails 移除已领取成就邮件 %s 封" % removed)
-    result = _mail_result(state.load())
-    if package["career_mail_ids"]:
-        result.update(package)
     return result
 
 
@@ -5229,12 +5318,29 @@ def delete_mails(uid, req):
     ids = {str(i) for i in ids}
 
     def apply(_d):
+        _deliver_chapter_mail(_d)
         all_mails = mails_content()
-        all_mails[:] = [m for m in all_mails if str(m.get("id")) not in ids]
+        player, paid = _achievement_paid(all_mails, _d)
+        keep = []
+        for mail in all_mails:
+            if str(mail.get("id")) not in ids:
+                keep.append(mail)
+            elif str(mail.get("type")) == "2":
+                if not _achievement_owner(mail, player):
+                    keep.append(mail)
+                elif str(mail.get("sub_id")) in paid:
+                    _record_achievement_claim(_d, mail)
+        all_mails[:] = keep
         return True
 
-    state.mutate(apply, "Index/deleteMails ids=%s" % sorted(ids))
-    _save_mails()
+    with state._lock:
+        try:
+            state.mutate(apply, "Index/deleteMails ids=%s" % sorted(ids))
+            _save_mails()
+        finally:
+            # L1 替换前失败时，旧信上的已领凭据仍在磁盘，不能沿用试删过的缓存。
+            with _lock:
+                _cache.pop("mails", None)
     d = state.load()
     return _mail_result(d)
 
@@ -5250,8 +5356,9 @@ def lock_mail(uid, req):
                 m["if_locked"] = 0 if str(m.get("if_locked")) == "1" else 1
         return True
 
-    state.mutate(apply, "Index/lockMail id=%s" % mid)
-    _save_mails()
+    with state._lock:
+        state.mutate(apply, "Index/lockMail id=%s" % mid)
+        _save_mails()
     d = state.load()
     return _mail_result(d)
 
@@ -5267,8 +5374,9 @@ def get_one_mail(uid, req):
                 m["if_read"] = "1"
         return True
 
-    state.mutate(apply, "Index/getOneMail id=%s" % mid)
-    _save_mails()
+    with state._lock:
+        state.mutate(apply, "Index/getOneMail id=%s" % mid)
+        _save_mails()
     d = state.load()
     return _mail_result(d)
 
@@ -5328,6 +5436,8 @@ def _synthesize_win_type(mid, win_spot):
 
 
 @handler("Mission/combinationInfo")
+@event_routes.serialized
+@_zlsr_entry
 def mission_combination_info(uid, req):
     """作战设置面板的组合/推荐信息。实抓请求 {"mission_id":151}（2026-10-03）。
 
@@ -5410,12 +5520,20 @@ def mission_combination_info(uid, req):
         "enemyMissionControllerId": 0,
         "thirdMissionControllerId": 0,
     }
+    event_routes.combination(_arg_int(mid), comb)
+    if _arg_int(mid) in zlsr_event.MISSIONS:
+        comb["dropmissionkey"] = mrow["drop_mission_key"]
+    minigame_t2.combination(_arg_int(mid), comb)
     # 记住本次部署的任务 id：部署阶段发生在 startMission 之前，
     # _BATTLE["mission_id"] 还是空的；用它取当前图的 ally_team_id。
     try:
         _BATTLE["deploy_mission_id"] = int(mid or 0)
     except (TypeError, ValueError):
         _BATTLE["deploy_mission_id"] = 0
+    _BATTLE.pop("deploy_epoch", None)
+    if _BATTLE["deploy_mission_id"] in event_routes.CT or _BATTLE["deploy_mission_id"] in zlsr_event.MISSIONS:
+        from .battle import _reset_epoch
+        _BATTLE["deploy_epoch"] = _reset_epoch(state.load(), _BATTLE["deploy_mission_id"])
     # 新一次部署 = 新一局：上一局可能没走 finish/abort（直接返回选关），
     # support_limit/support_team_ids 不能带进本局的 allyMysideSet。
     # 置 -1 让 _apply_ally_set 按本次 deploy_mission_id 重新查 5016。
@@ -5487,7 +5605,7 @@ BATTLE_MRE_COST = 1
 # 每战消耗常量 BATTLE_AMMO_COST=1 / BATTLE_MRE_COST=1 不变（显示 -2/-1）。
 
 
-def _supply_deployed_teams(team_ids):
+def _supply_deployed_teams(team_ids, *, draft=None):
     """部署梯队补给：队内每把枪 ammo 归位到 GUN_SUPPLY_AMMO=5、
     mre 归位到 GUN_SUPPLY_MRE=10（2026-12-14 规格 B 节真实容量）。
 
@@ -5527,7 +5645,7 @@ def _supply_deployed_teams(team_ids):
                 hit.append(gun)
         return hit
 
-    hit = state.mutate(
+    hit = apply(draft) if draft is not None else state.mutate(
         apply, "battle: deploy supply teams=%s" % ",".join(sorted(want)))
     if hit:
         print("[battle] deploy supply: %d guns refilled "
@@ -5615,8 +5733,172 @@ def _rotate_battle_evidence_logs():
               % (path, exc), flush=True)
 
 
+def _chapter_story(uid, req, mid, mission, d):
+    """506 GotoDeployment 直接消费 startMission 的胜利对象，之后才播放 AVG。"""
+    import achievement_system
+    import event_control
+
+    stamp = req.get("ally_id", 0)
+    if (_BATTLE.get("mission_id") or not _uint(stamp)
+            or any(req.get(k, []) != [] for k in ("spots", "squad_spots", "vehicle_spots",
+                                                  "sangvis_spots", "ally_spots", "mission_ally_spots"))):
+        return {"__raw_text__": "error:202|剧情出击参数无效。"}
+    _deliver_chapter_mail(d)
+    row = _ensure_open(d, mid)
+    meta = d.setdefault("_achievement_meta", {})
+    stamps = meta.setdefault("story_start", {})
+    first_win = not _mi_int(row, "win_counter")
+    # 506 发送的 ally_id 是该次出击时间。无时间的旧客户端只能确认首次，不重复结算。
+    replay = not first_win and stamp <= _mi_int(stamps, str(mid))
+    if not replay:
+        row.update(counter=str(_mi_int(row, "counter") + 1),
+                   win_counter=str(_mi_int(row, "win_counter") + 1),
+                   bestrank=str(max(1, _mi_int(row, "bestrank"))))
+        stamps[str(mid)] = stamp
+        if first_win:
+            _grant_mission_rewards(d, mid, state.now())
+            for iid, qty in _guaranteed_items(mission).items():
+                state.add_item(d, iid, qty)
+        for iid, qty in event_control.stage_clear_tokens(mission["campaign"]):
+            state.add_item(d, iid, qty)
+        _quest_tick(d, "mission")
+        achievement_system.record_mission(d, uid, "c_mission", mid)
+    delta, targets = _event_progress(d, mid)
+    targets = {t for t in targets if not _mission_row(t).get("open_mission_items")}
+    if not replay:
+        _apply_event_progress(d, delta, targets)
+        state.save(d, "Mission/startMission story mid=%d" % mid)
+        _deliver_chapter_mail(d)
+    payload = _mission_payload(mid, "win", {})
+    targets.add(mid)
+    payload["gf_story_rows"] = _story_result_rows(
+        r for r in d["mission_with_user_info"] if _mi_int(r, "mission_id") in targets and _available(r))
+    return dict(mission_id=mid, result=True, mission_win_result=payload, win_type_ids=[], guns=[])
+
+
+def _simulation_mid(mid):
+    return SIMULATION_MISSION_MIN <= (mid or 0) <= SIMULATION_MISSION_MAX
+
+
+def _simulation_phase():
+    return [_BATTLE.get(k) for k in ("uid", "mission_id", "seed", "battle_started_ns")]
+
+
+def _simulation_run(d):
+    """只保留当前局。和章节回执一样留在不投影到登录的 L1 私有区。"""
+    phase = _simulation_phase()
+    run = d.get("_achievement_meta", {}).get("simulation")
+    if not all(phase) or str(state.ui(d).get("id")) != phase[0]:
+        return None
+    if run is not None:
+        return run if run.get("phase") == phase else None
+    # 升级前的在局记录没有入场回执。只承认带原版开局标记的战局。
+    if ("simulation_start" not in _BATTLE and _BATTLE.get("simulation_reward_mid") == phase[1]
+            and type(_BATTLE.get("simulation_rewarded")) is bool):
+        return {"phase": phase}
+    return None
+
+
+def _simulation_deployed(mid, req, player):
+    """通用开局还容许空占位行。收费前确认本图有实际出击单位。"""
+    sites = {r[0] for r in _map_spots(mid)}
+    deployed = False
+    for key, actor in (("spots", "team_id"), ("vehicle_spots", "vehicle_with_user_id"),
+                       ("sangvis_spots", "sangvis_team_id")):
+        spots = req.get(key) or []
+        if not isinstance(spots, list):
+            return False
+        for row in spots:
+            if _develop_number(row, "spot_id", minimum=1) not in sites:
+                return False
+            field_name = "team_id" if key == "sangvis_spots" and actor not in row else actor
+            tid = _develop_number(row, field_name, default=0)
+            if tid is None or (tid and not battle._defense_members(player, actor, tid)):
+                return False
+            deployed = deployed or bool(tid)
+    return deployed
+
+
+def _simulation_step(*, opening=False):
+    """在 _contact_stage 锁内，复用接战的暂存、L1 替换与中断恢复。"""
+    def decorate(fn):
+        @wraps(fn)
+        def checked(uid, req):
+            active = _mi_int(_BATTLE, "mission_id")
+            requested = _mi_int(req, "mission_id")
+            mid = requested if opening else active
+            if not _simulation_mid(mid):
+                if not opening and _simulation_mid(requested) and (
+                        active or not _cached_mission_result(requested, uid)):
+                    return _CONTACT_ERROR
+                return fn(uid, req)
+            from .defense import _simulation_order, _trial_pay_bp
+            player = state.load()
+            if str(state.ui(player).get("id")) != str(uid):
+                return _CONTACT_ERROR
+            if opening:
+                if (_develop_number(req, "mission_id") != mid
+                        or _develop_number(req.get("daily_param") or {}, "spot_id", default=0) != 0):
+                    return _CONTACT_ERROR
+                digest = field.digest(req)
+                if active == mid:
+                    previous = _BATTLE.get("simulation_start") or {}
+                    run = _simulation_run(player)
+                    if run and not run.get("payload") and previous.get("digest") == digest:
+                        return deepcopy(previous["reply"])
+                    return _CONTACT_ERROR
+                order = _simulation_order(mid)
+                if not order:
+                    return _develop_reject("模拟作战配置无效。")
+                if _trial_pay_bp(player, order[0]) is None:
+                    return _develop_reject("模拟作战动能不足。")
+                if not _simulation_deployed(mid, req, player):
+                    return _develop_reject("模拟作战部署无效。")
+            else:
+                run = _simulation_run(player)
+                if (not run or _develop_number(req, "mission_id", default=mid) not in (0, mid)
+                        or any(str(req[k]) != str(_BATTLE.get(k)) for k in ("seed", "battle_started_ns") if k in req)):
+                    return _CONTACT_ERROR
+                if run.get("payload"):
+                    # L1 已提交但战场仍是旧快照，先恢复最终回执，不能再打一局。
+                    _remember_mission_result(mid, run["kind"], deepcopy(run["payload"]))
+                    _finish_battle(mid, cleared=True)
+                    return fn(uid, req)
+            before, last = deepcopy(_BATTLE), deepcopy(_LAST_MISSION_RESULT)
+            committed = False
+            try:
+                reply = fn(uid, req, simulation=player)
+                if "__raw_text__" in reply:
+                    return reply
+                if opening:
+                    if not reply.get("result") or not _BATTLE.get("started") or not _BATTLE.get("spot_id"):
+                        return _develop_reject("模拟作战部署无效。")
+                    player.setdefault("_achievement_meta", {})["simulation"] = {"phase": _simulation_phase()}
+                    _BATTLE["simulation_start"] = dict(digest=digest, reply=deepcopy(reply))
+                origin = before if before.get("uid") else None
+                battle._commit_contact(player, kind="combat", origin=origin)
+                committed = True
+                return reply
+            except _NoAction as rejected:
+                return rejected.args[0]
+            except (OSError, ValueError):
+                return _develop_reject("模拟作战保存失败，请重试。")
+            finally:
+                if not committed:
+                    _BATTLE.clear()
+                    _BATTLE.update(before)
+                    _LAST_MISSION_RESULT.clear()
+                    _LAST_MISSION_RESULT.update(last)
+        return checked
+    return decorate
+
+
 @handler("Mission/startMission")
-def mission_start(uid, req):
+@_contact_stage("start")
+@event_routes.serialized
+@_zlsr_start
+@_simulation_step(opening=True)
+def mission_start(uid, req, *, simulation=None):
     """出击。实机真包（2026-10-03 实抓）：
 
       {"mission_id":151,"spots":[{"spot_id":97253,"team_id":1}],
@@ -5635,60 +5917,47 @@ def mission_start(uid, req):
     客户端 CheckStartMissionEnemyData 据此建敌队、DeploymentSpotController 据此
     建每个点位的 SpotAction；夜战仍走 night_spots/night_enemy（_enemy_spot_rows）。
     """
+    # 在任何部署、补给或战斗缓存写入之前检查 5016 前置钥匙。
+    mid = _mi_int(req, "mission_id")
+    if _chapter_mission(mid):
+        import event_control
+        with event_control._lock:
+            mission = _mission_row(mid)
+            d = state.load()
+            owned = next((r for r in d.get("mission_with_user_info") or []
+                          if _mi_int(r, "mission_id") == mid), None)
+            if (not _uint(req["mission_id"], positive=True) or str(state.ui(d).get("id")) != str(uid)
+                    or _closed(owned) or _event_closed(mid)
+                    or (mission.get("open_mission_keys") and mid not in _event_progress(d)[1])):
+                return {"__raw_text__": "error:202|该关卡尚未开放。"}
+            if _mi_int(mission, "special_type") == 9:
+                try:
+                    return _chapter_story(uid, req, mid, mission, d)
+                except (OSError, ValueError):
+                    return {"__raw_text__": "error:202|剧情结算失败，请重试。"}
     # 证据日志按局切分（H2/H4/H5 全域扫描不能被上一局历史污染）。
-    _rotate_battle_evidence_logs()
     deployed = req.get("spots") or []
     vehicle_spots = req.get("vehicle_spots") or []
     sangvis_spots = req.get("sangvis_spots") or []
     squad_spots = req.get("squad_spots") or []
-    first = deployed[0] if deployed else (vehicle_spots[0] if vehicle_spots else {})
+    first = next(iter(deployed or vehicle_spots or sangvis_spots or squad_spots), {})
     spot_id = int(first.get("spot_id") or 0)
     mid = int(req.get("mission_id") or 0)
     if _event_closed(mid):
         return {"__raw_text__": "error:202|活动尚未开启。"}
+    if mid in breakout.ENTRIES:
+        return {"__raw_text__": "error:202|请从突围入口开始作战。"}
     mission = _mission_row(mid) or {}
+    snapshot = None
     if _mi_int(mission, "campaign") < 0 and mid in _event_graph()[0]:
-        owned = next((r for r in state.load().get("mission_with_user_info") or []
+        snapshot = state.load()
+        owned = next((r for r in snapshot.get("mission_with_user_info") or []
                       if isinstance(r, dict) and _mi_int(r, "mission_id") == mid), None)
-        if _closed(owned) or (mission.get("open_mission_items") and not _available(owned)):
+        if _special_locked(mid, owned):
+            return {"__raw_text__": "error:202|前置关卡尚未完成。"}
+        if (_closed(owned) or (mission.get("open_mission_items") and not _available(owned))
+                or not event_routes.can_start(snapshot, mid, owned)):
             return {"__raw_text__": "error:202|该关卡尚未开放。"}
-    # ---- 灰域探查（Daily）分支：daily_param 存在才进入 ----
-    # 客户端 RequestStartMission 在 isDailyExploreMission 时追加
-    # {"spot_id": 灰域点, "ticket_type": 1|2}（DAILY_CONTRACT §3.1）。
-    # 每次出击先清掉上一场的灰域战斗标记（普通关卡不受影响）。
-    _BATTLE["daily_spot_id"] = 0
-    _BATTLE["daily_mission_id"] = 0
-    _BATTLE["daily_state_type"] = 0
-    _BATTLE["daily_cycle"] = 0
-    daily_charge = None
-    daily_param = req.get("daily_param")
-    if isinstance(daily_param, dict) and daily_data.enabled():
-        daily_spot = _daily_int(daily_param, "spot_id", 0)
-        ticket_type = _daily_int(daily_param, "ticket_type", 0)
-        if daily_spot:
-            daily_charge = daily_data.start_battle(
-                daily_spot, mid, ticket_type=ticket_type,
-                vehicle_count=len(vehicle_spots), now=state.now())
-            if not daily_charge.get("ok"):
-                print("[daily] startMission reject spot=%s mid=%s: %s"
-                      % (daily_spot, mid, daily_charge.get("reason")),
-                      flush=True)
-                return {"result": False,
-                        "error": daily_charge.get("reason") or "灰域校验失败",
-                        "mission_id": mid, "spot_id": spot_id,
-                        "daily_info": {"ticket_info": {
-                            "item_list": {},
-                            "rs": {"mp": 0, "ammo": 0, "mre": 0, "part": 0}},
-                            "fight_environment_skill_info": []}}
-            _BATTLE["daily_spot_id"] = daily_spot
-            _BATTLE["daily_mission_id"] = mid
-            _BATTLE["daily_state_type"] = int(
-                daily_charge.get("state_type") or 1)
-            _BATTLE["daily_cycle"] = int(daily_charge.get("cycle") or 0)
-            print("[daily] startMission spot=%s mid=%s mode=%s replay=%s"
-                  % (daily_spot, mid, daily_charge.get("mode"),
-                     daily_charge.get("replay")), flush=True)
-    # 全员出征：spots 里每一行都要有对应的 spot_act_info team 行，并把
     # team_id→spot_id 记进 _BATTLE["team_spots"]（teamMove/battleFinish/
     # 结算按 person_id 精确定位，避免同点多队时误删）。
     teams = []
@@ -5731,6 +6000,52 @@ def mission_start(uid, req):
     # 用请求行里的 spot_id 去重；被限流丢弃的支援行不能把同点位的静态友军
     # 压掉，否则该点位最终没有任何 AllyTeam。
     mission_ally_spots += _static_ally_spots(mid, mission_ally_spots)
+    if mid == 10081:
+        mission_ally_spots = [a for a in mission_ally_spots if _mi_int(a, "spot_id") != 6157]
+    # 同一个索引校验首发、活动遭遇和 NPC，再扣灰域票、轮换日志或改上一局。
+    index = battle._boss_index()
+    plan = event_routes.spawn_plan(mid, teams)
+    for team in {s[4] for s in _map_spots(mid) if s[4]} | set(plan.values()):
+        battle._initial_boss_hp(team, index=index)
+    ally_state, ally_instances = _build_ally_state(mission_ally_spots, index=index)
+    _rotate_battle_evidence_logs()
+    # ---- 灰域探查（Daily）分支：daily_param 存在才进入 ----
+    # 客户端 RequestStartMission 在 isDailyExploreMission 时追加
+    # {"spot_id": 灰域点, "ticket_type": 1|2}（DAILY_CONTRACT §3.1）。
+    # 每次出击先清掉上一场的灰域战斗标记（普通关卡不受影响）。
+    _BATTLE["daily_spot_id"] = 0
+    _BATTLE["daily_mission_id"] = 0
+    _BATTLE["daily_state_type"] = 0
+    _BATTLE["daily_cycle"] = 0
+    daily_charge = None
+    daily_param = req.get("daily_param")
+    if isinstance(daily_param, dict) and daily_data.enabled():
+        daily_spot = _daily_int(daily_param, "spot_id", 0)
+        ticket_type = _daily_int(daily_param, "ticket_type", 0)
+        if daily_spot:
+            daily_charge = daily_data.start_battle(
+                daily_spot, mid, ticket_type=ticket_type,
+                vehicle_count=len(vehicle_spots), now=state.now())
+            if not daily_charge.get("ok"):
+                print("[daily] startMission reject spot=%s mid=%s: %s"
+                      % (daily_spot, mid, daily_charge.get("reason")),
+                      flush=True)
+                return {"result": False,
+                        "error": daily_charge.get("reason") or "灰域校验失败",
+                        "mission_id": mid, "spot_id": spot_id,
+                        "daily_info": {"ticket_info": {
+                            "item_list": {},
+                            "rs": {"mp": 0, "ammo": 0, "mre": 0, "part": 0}},
+                            "fight_environment_skill_info": []}}
+            _BATTLE["daily_spot_id"] = daily_spot
+            _BATTLE["daily_mission_id"] = mid
+            _BATTLE["daily_state_type"] = int(
+                daily_charge.get("state_type") or 1)
+            _BATTLE["daily_cycle"] = int(daily_charge.get("cycle") or 0)
+            print("[daily] startMission spot=%s mid=%s mode=%s replay=%s"
+                  % (daily_spot, mid, daily_charge.get("mode"),
+                     daily_charge.get("replay")), flush=True)
+
     _BATTLE["support_limit"] = support_limit
     _BATTLE["support_team_ids"] = sorted(support_ids)
     _BATTLE["support_result"] = {
@@ -5748,7 +6063,6 @@ def mission_start(uid, req):
                    else ("support_disabled" if support_limit <= 0
                          else "support_limit")),
     }
-    ally_state, ally_instances = _build_ally_state(mission_ally_spots)
     # 空编队（格纳库装甲靶场 11480-11487 等只带 mission_ally 机甲的关卡）：
     # 请求 spots 为空时**绝不能**回一行 spot_id=0。客户端
     # RequestStartMissionHandle(0x209b32c) 的 spot_act_info 分支逐行拿 spot_id
@@ -5765,8 +6079,15 @@ def mission_start(uid, req):
     _BATTLE["mission_id"] = 0
     _BATTLE["spot_act_info"] = []
     _BATTLE["enemy_turn_moves"] = {}
+    _BATTLE.pop("npc_patrol", None)
     _BATTLE["guard_home"] = {}
     _BATTLE["enemy_turn_cache"] = None
+    for key in ("enemy_contact", "enemy_contacts", "enemy_receipt", "enemy_receipts",
+                "combat_receipts", "range_pending", "range_receipt",
+                "contact_tx", "field_state", "move_steps", "transfers"):
+        _BATTLE.pop(key, None)
+    if str(uid) != str(_BATTLE.get("uid")):
+        _BATTLE.pop("enemy_seen", None)
     _BATTLE["battle_started_ns"] = time.time_ns()
     stype = _mission_special_type(mid)
     day = stype == 0
@@ -5782,7 +6103,7 @@ def mission_start(uid, req):
         # 白天路径：全图点位 + 部署行覆盖（CBT-07）。夜战保持旧的
         # _enemy_spot_rows（夜战由 night_spots/night_enemy 建 SpotAction，
         # 本批不动夜战路径）。
-        rows = _spot_act_rows(mid, teams=teams, vehicles=vehicles)
+        rows = _spot_act_rows(mid, teams=teams, vehicles=vehicles, index=index)
     else:
         rows = []
         for tid, sid in teams:
@@ -5815,13 +6136,14 @@ def mission_start(uid, req):
                          "ally_instance_ids": [], "squad_instance_ids": []})
         # 敌方单位：地图点位表里带 enemy_team_id 的点位各起一行（见 _enemy_spot_rows）。
         # 客户端 CheckStartMissionEnemyData 从**行内**建 EnemyTeam 并挂到点位上。
-        rows += _enemy_spot_rows(mid)
+        rows += _enemy_spot_rows(mid, index=index)
         # 夜战计划模式也要求每个点位有 spot_act_info 行（不能只靠 night_spots）；
         # 补齐空行，敌队行已在上一步生成，不会重复。
         _fill_missing_spot_rows(rows, mid)
     # 友军行：把 ally_instance_ids 写进对应点位（缺行补一行），
     # 计划模式/InitTeamSpots 依赖这个列表才建得出友军 SpotAction。
     # 必须先写入 _BATTLE（_attach_ally_spot_rows 从那里读本次友军列表）。
+    event_routes.spawn(mid, rows, teams, index=index, plan=plan)
     _BATTLE["mission_ally_spots"] = ally_state
     _BATTLE["ally_instances"] = ally_instances
     _attach_ally_spot_rows(rows, mid)
@@ -5829,6 +6151,7 @@ def mission_start(uid, req):
     # sangvis_team_id / squad_instance_ids，占领判定与计划模式都看不到它们。
     _attach_squad_sangvis_rows(rows, sangvis_spots, squad_spots, mid)
     _BATTLE["sangvis_spots"] = sangvis_spots
+    _BATTLE["vehicle_spots"] = deepcopy(vehicle_spots)
     _BATTLE["squad_spots"] = squad_spots
     _BATTLE["mission_id"] = mid
     # 部署补给（官服口径）：部署梯队枪 ammo/mre 归位到 5/10（见
@@ -5836,7 +6159,7 @@ def mission_start(uid, req):
     # 关卡任何梯队通用）。必须在 _persist_battle() 之前：mutate 落 L1；
     # startMission 响应不含 gun_with_user_info（官方键集），客户端本地显示
     # 另行同步（第 11 轮定案：下发与显示零耦合）。
-    supplied_guns = _supply_deployed_teams([tid for tid, _sid in teams if tid])
+    supplied_guns = _supply_deployed_teams([tid for tid, _sid in teams if tid], draft=simulation)
     # 结算结果缓存按 uid 校验（多账号共用进程时避免把 A 的结果回放给 B）。
     _BATTLE["uid"] = str(uid or "")
     _BATTLE["spot_id"] = spot_id
@@ -5850,6 +6173,7 @@ def mission_start(uid, req):
     _BATTLE["ally_instances"] = ally_instances
     # 续战移动轨迹（target_moved_step 的数据源），每场新战斗复位。
     _BATTLE["move_log"] = []
+    _BATTLE.pop("roast", None)
     # 新战斗 = 回合 1、归属表按本图静态表重建、AP = 上限（账本口径见上方注释）
     _BATTLE["belong"] = None
     _BATTLE["turn"] = 1
@@ -5864,7 +6188,7 @@ def mission_start(uid, req):
         # 1404 返回 None（未知），不能按「人质 0 个」判负（12-3 胜利判负）。
         "hostage_reported": False,
         "enemy_kills": 0, "killed_enemy_teams": [], "captured_spots": [],
-        "ach_killed_enemy_iids": [],
+        "ach_killed_enemy_iids": [], "squad_daily_kills": 0,
         # 未下发的占领变化：新一局必须从空开始（见 _settle_spot_capture）。
         "pending_spot_change": [],
         # 规格 A2：敌方回合移动 from/to 映射（仅本回合敌回合响应判读用）。
@@ -5887,7 +6211,7 @@ def mission_start(uid, req):
         # 「spot_act_info 没有 team 行」被误判成全队阵亡；只要本场有友军
         # （mission_ally_spots 非空）也算已开战，否则 _mission_result 永远
         # 返回 None，11482 这类 1402/1303 可判定关卡赢不了。
-        "started": bool(teams or vehicles or ally_state),
+        "started": bool(teams or vehicles or ally_state or (simulation is not None and sangvis_spots)),
         "had_teams": any(tid for tid, _sid in teams),
         "result_sent": False, "win_settled": False, "req_win_type_ids": [],
         # 夜战视野（照明技能记录）/ 妖精技能冷却（mission_skill_config_id → 回合）
@@ -5895,6 +6219,13 @@ def mission_start(uid, req):
         # 随机地格资源事件的幂等键（mission:spot:team），每场新战斗复位。
         "random_events_done": {},
     })
+    event_routes.begin(mid, snapshot)
+    zlsr_event.begin(mid)
+    _BATTLE.pop("reset_empty", None)
+    if mid in zlsr_event.MISSIONS:
+        _BATTLE.setdefault("zlsr", {})["epoch"] = ((snapshot or {}).get("gf_zlsr") or {}).get("epoch", 0)
+    minigame_t2.begin(mid)
+    rogue_card.begin(mid, snapshot)
     # 部署时即记录参战枪（第 4 轮，验收线索②）：battle_gun_ids 账本此前只在
     # battleFinish（guns[] 上报）时写入（battle_settle.py battleFinish 分支），
     # 夜战/无 battleFinish 场景（直接 abort、超时撤退）abortMission 响应顶层
@@ -5911,7 +6242,8 @@ def mission_start(uid, req):
                 except (TypeError, ValueError):
                     continue
         _BATTLE["battle_gun_ids"] = sorted(set(_deploy_gun_ids))
-    # 模拟作战（1101-1503）：每场新战斗重置一次性发奖标记（battleFinish 用）
+    # 仅保留旧战局识别字段。新局回执与扣费、判胜分别在同一份 L1 草稿提交。
+    _BATTLE.pop("simulation_start", None)
     _BATTLE["simulation_rewarded"] = False
     _BATTLE["simulation_reward_mid"] = (
         mid if SIMULATION_MISSION_MIN <= mid <= SIMULATION_MISSION_MAX else 0)
@@ -5920,7 +6252,10 @@ def mission_start(uid, req):
     # 上一场的结果快照随战斗态一起落盘（见 _save_battle_state），
     # 服务端重启后 abortMission 仍能回放，不会退化成 lose。
     _BATTLE["last_result"] = None
-    _persist_battle()
+    field.current(mid)
+    if simulation is not None:
+        simulation["mission_act_info"] = None
+    _persist_battle(draft=simulation)
     # building_info：MissionAction::ReadBuildingAction(0x2965DDC) 的输入。
     # 客户端 `RequestStartMissionHandle` 在 0x209b760 `Contains('building_info')`
     # → 0x209b7d8 调 ReadBuildingAction；值对象交给 BuildingAction::SetData
@@ -5981,6 +6316,7 @@ def mission_start(uid, req):
     # 再调 MissionAction::ReadBuildingAction(..., bool=1)，形状与 building_info
     # 相同（外层键=实例 id，值含 building_id/spot/belong/defender）。
     # 对 9 类剧情图/传送图一并下发；白天/夜战路径不读它，多余键无副作用。
+    _career_deployed(mid, rows, start=True, draft=simulation)
     return {
         "mission_id": mid,
         "spot_id": spot_id,
@@ -5991,6 +6327,7 @@ def mission_start(uid, req):
         # 不给 ⇒ 行动点数恒 00，妖精/设施技能都放不出来。
         "ap": _BATTLE["ap"],
         "building_info": buildings,
+        **field.wire(mid),
         "spot_trans_buiding": buildings_kv,
         "squad_info": [],
         "vehicle_info": [],
@@ -5999,12 +6336,10 @@ def mission_start(uid, req):
         # 按 from_spot_id 建队并 CreateTeam（见 _night_enemy_rows）。
         # 9 类剧情图/白天图一律空数组，避免残留上一场夜战敌队。
         "night_enemy": _night_enemy_rows(mid) if stype == 1 else [],
-        # night_ally：客户端 AnalysisNightAllyData/night_ally 字面量；本地移植没有
-        # 夜战友军数据，给空数组（缺键会在重开夜战图时留下上一场残留）。
-        "night_ally": [],
+        "night_ally": minigame_t2.night_ally(mid),
         # fairy_effect：MissionAction 解析字面量；缺键会留下上一场妖精效果。
         "fairy_effect": [],
-        "spot_act_info": rows,
+        "spot_act_info": _guard_wire_rows(rows),
         
         # 敌/友实例列表：计划模式 CanShowEnemyUI/CanShowSpecialSpotEffect 依赖
         # SpotAction.enemyInstanceId/recordenemyTeamInfo；这里与 spot_act_info 同源。
@@ -6039,7 +6374,12 @@ def mission_start(uid, req):
 
 
 @handler("Mission/startTurn")
-def mission_start_turn(uid, req):
+@_chapter_action
+@_zlsr_replay
+@_normalize_simulation_replay
+@_contact_stage("next")
+@_simulation_step()
+def mission_start_turn(uid, req, *, simulation=None):
     """我方回合开始（实抓 2026-10-03：空 body，只带 signcode）。
     响应键来自 RequestStartTurnHandle(0x20c63c0)：spot_act_info /
     new_spot_change / ally_duration_end_turn / type5_score。
@@ -6048,7 +6388,12 @@ def mission_start_turn(uid, req):
 
     账本：新回合 = 回合号 +1、AP 重置为上限 = 己方机场 + 指挥部 + 梯队
     （口径见上方 BATTLE_AP_SPOT_TYPES 注释；本回合内的占领下回合才计入）。"""
-    _BATTLE["turn"] = int(_BATTLE.get("turn") or 1) + 1
+    turn = _battle_turn() + int(not minigame_t2.waiting())
+    extra = event_routes.turn_enemies(_BATTLE.get("mission_id"), turn)
+    index = battle._boss_index() if extra else None
+    for team in extra.values():
+        battle._initial_boss_hp(team, index=index)
+    _BATTLE["turn"] = turn
     _BATTLE["ap"] = _battle_ap_max()
     # 新回合开始：上一轮的 endTurn 标记作废（迟到 teamMove 只可能发生在
     # 同一 turn 的 endTurn 之后；跨回合的移动等本回合 endTurn 再结算）。
@@ -6082,6 +6427,8 @@ def mission_start_turn(uid, req):
                 _cap3.append(_sid3)
     # 积分关每回合重算 type5_score（RequestStartTurnHandle 是
     # CheckEndlessScore 的消费端之一，客户端按分数刷新积分 UI）。
+    event_routes.start_turn(mid, index=index)
+    minigame_t2.switch_side(mid)
     t5 = _refresh_type5_score(mid)
     # 下发 pending：endTurn 的梯队占领已用 change_belong1 当场下发，**不进**
     # pending（见 mission_end_turn 的 queue_pending=False）；这里只 flush
@@ -6093,11 +6440,24 @@ def mission_start_turn(uid, req):
     # 不负责按 change_belong 的阵营分派合围演出。
     pend.extend(_friendly_hit)
     _BATTLE["pending_spot_change"] = []
-    _persist_battle()
-    resp = {"spot_act_info": _battle_spot_act(),
+    trial = rogue_card.draft(mid)
+    if simulation is not None:
+        _persist_battle(draft=simulation)
+    elif trial is not None:
+        _persist_battle(draft=trial.player)
+    elif not _BATTLE.get("enemy_receipt") or "next" in _BATTLE["enemy_receipt"]:
+        _persist_battle()
+    resp = {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_duration_end_turn": [], "type5_score": t5,
             "ap": _BATTLE["ap"]}
+    if _BATTLE.get("field_state"):
+        resp.update(field.wire(mid))
     _put_spot_change(resp, pend)
+    if mid in minigame_t2.ISOMER:
+        resp["ally_instance_info"] = _ally_instance_rows()
+        resp["enemy_instance_info"] = _enemy_instance_map(mid)
+    if mid == 10087 and _battle_turn() == 6:
+        resp["enemy_instance_info"] = _enemy_instance_map(mid)
     _cb = {}
     for _sid in pend:
         _cb[str(_sid)] = 1
@@ -6119,18 +6479,53 @@ def mission_start_turn(uid, req):
     _win3, _win_reason = _mission_win_check3(mid)
     if _win3 is True and not _BATTLE.get("win_settled"):
         _BATTLE["win_settled"] = True
-        _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
+        if simulation is None and not _chapter_mission(mid):
+            _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
         print("[battle] startTurn 当场判胜 mid=%s reason=%s"
               % (mid, _win_reason), flush=True)
     # 回合推进到 N 即触发 keepTurn/turn_limit 类胜利（14-1 的 13501=1402:2）。
-    resp = _attach_mission_result(resp, endpoint="Mission/startTurn")
+    resp = _attach_mission_result(resp, endpoint="Mission/startTurn", draft=simulation)
+    if simulation is not None:
+        if _BATTLE.get("last_result"):
+            _BATTLE["last_result"]["consumed"] = True
+        return resp
     # battleFinish 当场结算后的回放（第 23 轮）：RequestBattleFinishHandle 不调
     # AnalysisMissionResult（battle_research §1.1），判胜/判负块要等下一帧
     # startTurn 才被消费——mid 已清场时从这里补挂（详见 helper docstring）。
     return _replay_pending_result(resp, uid, "startTurn")
 
 
+def _battle_achievement(d, uid, name, increments):
+    """以服务端局标识和真实实例/事件为准。战局文件晚于 L1，重启后不能重复入账。"""
+    phase = _enemy_phase()[:2]
+    meta = d.setdefault("_achievement_meta", {})
+    if (meta.get("battle_events") or {}).get("phase") != phase:
+        meta["battle_events"] = {"phase": phase}
+    seen = meta["battle_events"].setdefault(name, [])
+    fresh = [key for key in increments if key not in seen]
+    if not fresh:
+        return False
+    _achievement_tick(d, name, sum(increments[key] for key in fresh), uid=uid)
+    seen.extend(fresh)
+    return True
+
+
+def _commit_battle_action(apply, note, before):
+    """提交失败时，不能让内存中已消耗的事件或已清除的敌人挡住重试。"""
+    committed = False
+    try:
+        result = state.mutate(apply, note)
+        committed = True
+        return result
+    finally:
+        if not committed and before is not None:
+            _BATTLE.clear()
+            _BATTLE.update(before)
+
+
 @handler("Mission/teamMove")
+@_zlsr_action
+@_contact_stage("player")
 def mission_team_move(uid, req):
     """队伍移动。实机真包（2026-10-03 实抓，14-1 夜战，队伍从机场 97253 走到 97255）：
 
@@ -6147,12 +6542,16 @@ def mission_team_move(uid, req):
     屏幕立刻变「行动点数 00」（2026-10-03 实测踩过）。这里按账本扣
     `BATTLE_MOVE_COST`（= `BaseMoveNeedCostAp`，普通梯队 1）后回剩余值。
     另外顺手把战斗态里的队伍点位改掉（重登/续战用）。"""
+    if not isinstance(req, dict) or any(
+            type(req[k]) is not int and not (isinstance(req[k], str) and req[k].isdecimal())
+            for k in ("from_spot_id", "to_spot_id", "person_id", "person_type", "move_type") if k in req):
+        return {"result": False, "error": "队伍或位置无效", "ap": int(_BATTLE.get("ap") or 0)}
     frm = int(req.get("from_spot_id") or 0)
     to = int(req.get("to_spot_id") or 0)
     pid = int(req.get("person_id") or 0)
-    ptype = int(req.get("person_type") or 1)
-    person_key = {1: "team_id", 2: "sangvis_team_id",
-                  3: "vehicle_with_user_id"}.get(ptype, "team_id")
+    ptype = int(req.get("person_type", 1))
+    person_key = {1: "team_id", 2: "sangvis_team_id", 8: "sangvis_team_id",
+                  3: "vehicle_with_user_id", 10: "vehicle_with_user_id", 7: "squad_instance_id"}.get(ptype)
     mid = int(_BATTLE.get("mission_id") or 0)
     ap = int(_BATTLE.get("ap") or 0)
     # 模拟作战（5016.if_emergency==2）：AP 耗尽也照常执行移动/占领/随机事件，
@@ -6169,23 +6568,18 @@ def mission_team_move(uid, req):
     move_cost = 0 if swap else BATTLE_MOVE_COST
     if ap < move_cost and not sim_mode:
         return {"result": False, "error": "行动点数不足", "ap": ap}
-    # 路径校验（计划模式点白格/不可达点）：STC 5002 的 route 是邻接点位。
-    # 只有本图有点位表且 from 在表内时才校验；不可达不扣 AP、不改账本。
-    # 错误键名未实机定案（客户端字面量「无法到达目标」/「路径不存在！」），
-    # 同时给 result/error 两个键，客户端按 Contains 读，多余键忽略。
-    if frm and to and frm != to:
-        routes = _map_spot_routes(mid) if mid else {}
-        # 5002.route 常按「单向存储」写双向邻接：全表 161,196 条边里有
-        # 5,211 条只有一侧（例：mission 77 的指挥部 3790 只写了
-        # 3790→3791/3792，没人写回来）。客户端按邻接判定可走，服务端若
-        # 只认正向就会拒绝玩家合法移动、与客户端本地状态不同步，且让
-        # 9 个 win_spot 目标永远不可达（审计曾按有向 BFS 报不可达）。
-        # 因此反向有边同样放行；两侧都没有才拒绝。
-        if (frm in routes and routes[frm] and to not in routes[frm]
-                and frm not in (routes.get(to) or [])):
-            print("[battle] teamMove rejected %s->%s (not adjacent)"
-                  % (frm, to), flush=True)
+    from . import battle
+    if (not person_key or not frm or not to or not pid
+            or (_BATTLE.get("uid") and str(uid) != str(_BATTLE["uid"]))):
+        return {"result": False, "error": "队伍或位置无效", "ap": ap}
+    if frm != to:
+        routes = battle._map_spot_routes(mid)
+        allowed = battle._guard_routes(mid, routes, set(routes), field._PERSON[person_key])
+        if (to not in allowed.get(frm, ()) or (swap and frm not in allowed.get(to, ()))):
             return {"result": False, "error": "无法到达目标", "ap": ap}
+    transfers = []
+    before = deepcopy(_BATTLE) if not swap and to and (_spot_if_random(mid, to)
+                                                       or field._auto(field.current(mid), to, 1)) else None
     if to:
         # 行合并（计划 3.3）：移除出发点队伍行，队伍字段并入目标点原有行，
         # 避免同一点位两行 SpotAction（目标若是空行/敌行会重复）。
@@ -6193,12 +6587,18 @@ def mission_team_move(uid, req):
             src["team_id"], dst["team_id"] = other, pid
             _BATTLE.setdefault("team_spots", {})[str(other)] = frm
             moved = True
+        elif person_key == "squad_instance_id":
+            moved = field._vacant(to) and field.relocate(person_key, pid, frm, to)
         else:
             moved = _move_person_spot(rows, person_key, pid, frm, to)
-        if not moved and person_key=="team_id":
+        if not moved:
             return {"result":False, "error":"梯队位置已变化", "ap":ap}
         if moved and pid and person_key == "team_id":
             _BATTLE.setdefault("team_spots", {})[str(pid)] = to
+            if not swap:
+                event_routes.moved(mid, pid, to)
+                minigame_t2.moved(mid, to)
+                rogue_card.move(mid, to)
             log = _BATTLE.setdefault("move_log", [])
             log.append({"team_id": pid, "from_spot_id": frm,
                         "to_spot_id": to,
@@ -6211,6 +6611,9 @@ def mission_team_move(uid, req):
             _BATTLE["spot_id"] = frm
         elif person_key != "team_id" or not ts or str(pid) == first_tid:
             _BATTLE["spot_id"] = to
+        if not swap and frm != to:
+            field.tick(to, person_key, pid, "move_count")
+            transfers = field.auto_move(mid, to, person_key, pid)
         # 占领延后到 Mission/endTurn 结算（用户口径 2026-11-22：驻守≠占领，回合结束才归属易手）。
         # 守点图（初始就站在 win_spot）：记录「队伍已经离开」，回来时再判胜。
         win_spot = _mi_int_first(_mission_row(mid) or {}, "win_spot_id")
@@ -6222,7 +6625,7 @@ def mission_team_move(uid, req):
     # 随机地格：结果由服务端下发（客户端不掷骰），资源增减在这里落 L1。
     # 必须在 _persist_battle() 之前取——资源事件的幂等键要随战斗态一起落盘，
     # 否则服务端重启后同一 teamMove 重放会再扣一次。
-    ev_key, ev = (None, None) if swap else _random_event_for_move(mid, frm, to, pid)
+    ev_key, ev = (None, None) if swap or not to or not moved else _random_event_for_move(mid, frm, to, pid)
     # 规格 C：梯队占领唯一结算点是 endTurn。正常回合内的移动不在这里结算
     # （驻守≠占领）；但客户端可能在 endTurn 之后才补报移动（历史兜底场景）。
     # 判定：turn 未推进（turn_ended == turn）说明本轮 endTurn 已结算，
@@ -6238,7 +6641,32 @@ def mission_team_move(uid, req):
     # 积分关：占领/移动可能改变计分（RequestMoveTeamHandle 也是
     # CheckEndlessScore 的消费端），带上最新 type5_score。
     t5 = _refresh_type5_score(mid)
-    _persist_battle()
+    credited = False
+    if ev:
+        from . import battle
+        # 资源格沿用服务端既有的每局/点/队标记。战斗格允许败退后重新走入。
+        if "enemy_team_id" in ev:
+            ev_key += ":%d:%d" % (_battle_turn(), len(_BATTLE.get("move_log") or []))
+
+        def apply(d):
+            _persist_battle(draft=d)
+            if not battle.RESUME_ENABLED:
+                d["mission_act_info"] = None
+            if _battle_achievement(d, uid, "teammove_random", {ev_key: 1}):
+                return True, _apply_random_event_wallet(mid, to, pid, ev, d=d)
+            return False, {}
+
+        credited, kv = _commit_battle_action(apply, "battle: random event " + ev_key, before)
+        _save_battle_state()
+    elif transfers:
+        try:
+            battle._commit_contact()
+        except Exception:
+            _BATTLE.clear()
+            _BATTLE.update(before)
+            raise
+    else:
+        _persist_battle()
     # 没有占领变化时不发 new_spot_change（旧版成功响应就是纯 {"ap":N}）。
     # 实机 2026-10-24（mission 31 spot 448）：随机点响应带 new_spot_change
     # 与随机事件键共存时面板照常弹出（先前"两键互斥"假设证伪），
@@ -6252,7 +6680,9 @@ def mission_team_move(uid, req):
     # `CheckAllWinType` → `CheckSpotsType`；把全量点位状态给全，至少保证
     # UI 层拿到的是移动后的真值（旧实现只回两个键）。
     resp = {"ap": _BATTLE["ap"], "type5_score": t5,
-            "spot_act_info": _battle_spot_act()}
+            "spot_act_info": _guard_wire_rows(_battle_spot_act())}
+    if transfers:
+        resp["spot_teleport_result"] = transfers
     # 夜战（special_type==1）的**唯一重画通道**是 night_spots →
     # AnalysisNightSpots（set_belong + UpdateColor，见 battle.py::_night_spots
     # 的 0x20c85c0 实证）。startTurn / startEnemyTurn / endTurn 三个回合态端点
@@ -6288,7 +6718,6 @@ def mission_team_move(uid, req):
                   "enemy_team_id=%s" % (mid, to, pid, ev["enemy_team_id"]),
                   flush=True)
         else:
-            kv = _apply_random_event_wallet(mid, to, pid, ev)
             print("[randomEvent] mid=%s spot=%s team=%s %s key=%s"
                   % (mid, to, pid,
                      json.dumps(kv, ensure_ascii=False, sort_keys=True),
@@ -6303,7 +6732,7 @@ def mission_team_move(uid, req):
     # 回合中途动作，若在这里挂 mission_win_result，客户端会在回合内提前弹
     # 结算面板。battleFinish 的即时胜利结果存 last_result，由下一次
     # startTurn 的 _replay_pending_result 消费。
-    return resp
+    return _achievement_reply(resp, credited)
 
 
 def _battle_finish_should_settle_win(mid, win3):
@@ -6315,15 +6744,196 @@ def _battle_finish_should_settle_win(mid, win3):
     """
     if win3 is not True:
         return False
-    return _mi_int_first(_mission_row(mid) or {}, "win_spot_id") == 0
+    return mid in minigame_t2.KITCHEN or _mi_int_first(_mission_row(mid) or {}, "win_spot_id") == 0
 
 
-class _BattleFinishReply(dict):
-    """成就增量随本次响应跨过清局，实例属性不会成为 JSON 字段。"""
+def _contact_result(req, field):
+    """入口已校验类型。防守接战还必须报告时间和完整阵容。"""
+    name = _FIGHTERS[field]
+    rows = [req[name]] if name == "vehicle" and name in req else req.get(name)
+    if not rows or "current_time" not in req:
+        return None
+    members = sorted([row["id"], row["life"]] for row in rows)
+    return [req["spot_id"], req["if_enemy_die"], req.get("mvp", 0), members,
+            str(req["current_time"]), req.get("boss_hp"), field,
+            req.get("enemy_hp_percent"), [req.get(k) for k in _TARGET_KEYS]]
 
 
-@handler("Mission/battleFinish")
-def mission_battle_finish(uid, req):
+def _bind_defense(contact, result, player):
+    field = contact["field"]
+    ids = {str(i): life for i, life in result[3]}
+    if contact["members"].keys() != ids.keys():
+        return False
+    rows = [r for r in _battle_spot_act() if _mi_int(r, "spot_id") == contact["spot_id"]
+            and all(_fi_int(r.get(k)) == contact[k] for k in ("enemy_instance_id", "enemy_team_id", field))]
+    if len(rows) != 1:
+        return False
+    if field == "vehicle_with_user_id":
+        pool = (player.get("vehicle_with_user_info") or {}).values()
+    else:
+        pool = player.get("gun_with_user_info" if field == "team_id" else "sangvis_with_user_info") or []
+    members = [r for r in pool if str(r.get("id")) in ids]
+    if (len(members) != len(ids) or {str(m["id"]) for m in members} != ids.keys()
+            or any(cap > 0 and ids[k] > cap for k, cap in contact["members"].items())):
+        return False
+    if field != "team_id":
+        config = "sangvis_attack_cost" if field == "sangvis_team_id" else "vehicle_battle_attack_cost"
+        costs = [int(n) for n in _game_config_str(config).split(",") if n.isdecimal()]
+        for member in members:
+            member["life"] = str(ids[str(member["id"])])
+            for name, cost in zip(("ammo", "mre"), costs):
+                if name in member:
+                    member[name] = str(max(0, _fi_int(member[name]) - cost))
+    return True
+
+
+def _player_finish(fn, uid, req, kind):
+    """先区分上一次动作的重发与下一支队伍再战，再处理玩家主动接战。"""
+    spot = req["spot_id"]
+    if str(uid) != str(_BATTLE.get("uid")):
+        return _CONTACT_ERROR
+    trial = rogue_card.draft()
+    if trial is not None:
+        return fn(uid, req, kind=kind)
+    phase = _enemy_phase()
+    book = _BATTLE.get("combat_receipts") or {}
+    key = "%s:%d" % (kind, spot)
+    previous = book.get(key)
+    digest = field.digest(req)
+    units = _unit_at(req, kind)
+    if len(units) > 1:
+        return _CONTACT_ERROR
+    actor = units[0][1] if units else 0
+    if previous and (not phase[0] or previous["phase"] == phase):
+        if previous["digest"] == digest and (not actor or actor == previous["identity"][0]):
+            return deepcopy(previous["reply"])
+        if not actor:
+            return _CONTACT_ERROR
+    if not _combat_phase(uid, req) or event_routes.stale(uid, req):
+        return _CONTACT_ERROR
+    if not actor and (kind in req or "person_id" in req or
+                      (phase[0] not in minigame_t2.GROUP and phase[0] not in zlsr_event.MISSIONS)):
+        return _CONTACT_ERROR
+    target = _battle_target(req)
+    if not target:
+        return _CONTACT_ERROR
+    identity = [actor, target["type"], target["iid"], target["team"]]
+    if previous and previous["phase"] == phase and previous["identity"] == identity:
+        return _CONTACT_ERROR
+    name = _FIGHTERS[kind]
+    if actor and req.get(name):
+        members = [req[name]] if name == "vehicle" else req[name]
+        owned = battle._defense_members(state.load(), kind, actor)
+        if any(str(m["id"]) not in owned for m in members):
+            return _CONTACT_ERROR
+    before, last = deepcopy(_BATTLE), deepcopy(_LAST_MISSION_RESULT)
+    # 模拟作战最后一击、整关经验、奖包与回执也必须在同一份草稿提交。
+    simulation = _simulation_mid(phase[0])
+    draft = state.load() if simulation or (not req["if_enemy_die"] and not zlsr_event.low_finish(phase[0])) else None
+    if simulation:
+        run = _simulation_run(draft)
+        if not run or run.get("payload"):
+            return _CONTACT_ERROR
+    original = field.digest(draft) if draft is not None else None
+    committed = False
+    try:
+        reply = fn(uid, req, kind=kind, draft=draft, target=target)
+        if "__raw_text__" in reply:
+            return reply
+        book[key] = dict(phase=phase, identity=identity, digest=digest, reply=deepcopy(dict(reply)))
+        _BATTLE["combat_receipts"] = book
+        if draft is not None and original != field.digest(draft):
+            battle._commit_contact(draft, kind="combat", origin=before)
+        else:
+            battle._commit_contact()
+        committed = True
+        return reply
+    except _NoAction as rejected:
+        return rejected.args[0]
+    except (OSError, ValueError):
+        if not simulation:
+            raise
+        return _develop_reject("模拟作战保存失败，请重试。")
+    finally:
+        if not committed:
+            _BATTLE.clear()
+            _BATTLE.update(before)
+            _LAST_MISSION_RESULT.clear()
+            _LAST_MISSION_RESULT.update(last)
+
+
+def _enemy_contact_finish(fn):
+    @wraps(fn)
+    def checked(uid, req, *, field="team_id"):
+        from hashlib import sha256
+        from . import battle
+
+        with state._lock:
+            battle._recover_contact()
+            req = _melee_request(req, field)
+            if req is None or _BATTLE.get("range_pending"):
+                return _CONTACT_ERROR
+            pending = battle._pending_contacts()
+            last = _BATTLE.get("enemy_receipt")
+            receipts = _BATTLE.get("enemy_receipts") or {}
+            seen = _BATTLE.get("enemy_seen") or []
+            if not pending and not last and not seen:
+                return _player_finish(fn, uid, req, field)
+            result = _contact_result(req, field)
+            spot = _fi_int(req.get("spot_id")) if isinstance(req, dict) else 0
+            contact = next((x for x in pending.values() if x["spot_id"] == spot), None)
+            if result:
+                fingerprint = sha256(json.dumps(result, separators=(",", ":")).encode()).hexdigest()
+                for receipt in receipts.values():
+                    if (not contact and result == receipt["result"]
+                            and _contact_matches(uid, req, receipt)):
+                        return deepcopy(receipt["reply"])
+                if fingerprint in seen:
+                    return _CONTACT_ERROR
+            if not contact:
+                if pending or (last and ("next" not in last or not _BATTLE.get("mission_id"))):
+                    return _CONTACT_ERROR
+                if (any(x["spot_id"] == spot for x in receipts.values())
+                        and "%s:%d" % (field, spot) not in (_BATTLE.get("combat_receipts") or {})
+                        and (not _unit_at(req, field) or not _battle_target(req))):
+                    return _CONTACT_ERROR
+                return _player_finish(fn, uid, req, field)
+            if (not result or contact["phase"] != _enemy_phase() or contact["field"] != field
+                    or not _contact_matches(uid, req, contact)):
+                return _CONTACT_ERROR
+            draft = state.load()
+            if not _bind_defense(contact, result, draft):
+                return _CONTACT_ERROR
+            before = deepcopy(_BATTLE)
+            committed = False
+            try:
+                reply = fn(uid, req, defense=draft, contact=contact, kind=field)
+                if "key" not in contact:
+                    return reply if "__raw_text__" in reply else _CONTACT_ERROR
+                key = battle._contact_key(spot, contact["enemy_instance_id"])
+                pending.pop(key)
+                _BATTLE["enemy_seen"] = (seen + [fingerprint])[-200:]
+                contact.update(result=result, reply=deepcopy(dict(reply)))
+                # 完整回执以本场流水为键。另一回合回到同一点、甚至复用敌号也不能覆盖。
+                receipts[contact["key"]] = contact
+                while len(receipts) > 200:
+                    receipts.pop(next(iter(receipts)))
+                _BATTLE["enemy_receipts"] = receipts
+                _BATTLE["enemy_receipt"] = {k: contact[k] for k in
+                                            ("phase", "seed", "enemy_instance_id", "enemy_team_id", field)}
+                battle._commit_contact(draft, result_key=contact["key"])
+                committed = True
+                return reply
+            finally:
+                if not committed:
+                    _BATTLE.clear()
+                    _BATTLE.update(before)
+    return checked
+
+
+@_normalize_simulation_replay
+@_enemy_contact_finish
+def _resolve_battle_finish(uid, req, *, defense=None, contact=None, kind="team_id", draft=None, target=None):
     """战斗结算。实抓请求体（2026-10-05，14-1 夜战 teamMove 撞敌 ~15s 后，672B）：
 
       {"spot_id":97238,"if_enemy_die":false,"current_time":...,"boss_hp":0,
@@ -6346,83 +6956,94 @@ def mission_battle_finish(uid, req):
 
     服务端记账（GFL 口径，见记忆 gf-gfl-gameplay-basics / gf-gfl-night-and-failure）：
     - if_enemy_die=true：该点位敌行清零（敌队移除），我方梯队留在点上。
-    - if_enemy_die=false：我方梯队判负撤场——从 spot_act_info 摘掉该队行。
+    - if_enemy_die=false：仅撤我方对应单位，保留点位与目标的独立残血。
     - 每战账本 -1 弹药 -1 口粮（显示 -2/-1）：按 guns[] 的枪实例扣 L1
       （下限 0，字符串口径；补给容量弹药 5 / 口粮 10，见
       GUN_SUPPLY_AMMO/GUN_SUPPLY_MRE 常量注释）。
     响应与 startTurn 同口径（spot_act_info/new_spot_change/ap）——客户端若按
     Contains 读则拿到真值，不读也无害（实测空响应可跑完）。"""
-    spot = int(req.get("spot_id") or 0)
-    enemy_died = bool(req.get("if_enemy_die"))
+    if _BATTLE.get("reset_empty") and not _BATTLE.get("mission_id"):
+        return event_routes.ERROR
+    if event_routes.stale(uid, req):
+        return event_routes.ERROR
     mid = int(_BATTLE.get("mission_id") or 0)
-    _absorb_request_stats(req, endpoint="Mission/battleFinish")
+    trial = rogue_card.draft(mid)
+    if target is None:
+        target = _battle_target(req, contact)
+    if target is None:
+        return _CONTACT_ERROR
+    player = trial.player if trial is not None else defense if contact else draft
+    before = deepcopy(_BATTLE) if req["if_enemy_die"] and player is None else None
+    if mid in rogue_card.MISSIONS:
+        if trial is None or not trial.enemy:
+            return rogue_card.ERROR
+        enemy_died = trial.won
+    elif mid in minigame_t2.GROUP:
+        enemy_died = minigame_t2.combat(mid, req, target)
+        if enemy_died is None:
+            return minigame_t2.ERROR
+    else:
+        enemy_died = req["if_enemy_die"]
+    spot = int(req.get("spot_id") or 0)
+    if contact is None:
+        _absorb_request_stats(req, endpoint="Mission/battleFinish")
     rows = _BATTLE.get("spot_act_info") or []
-    team_row = None
-    unit_row = None
-    for row in rows:
-        if int(row.get("spot_id") or 0) != spot:
-            continue
-        if _battle_unit_key(row):
-            unit_row = row
-        if int(row.get("team_id") or 0):
-            team_row = row
+    actors = _unit_at(req, kind)
+    if len(actors) > 1:
+        return _CONTACT_ERROR
+    unit_row = actors[0][0] if actors else None
+    team_row = unit_row if kind == "team_id" else None
     changed = []          # 本次需要在 new_spot_change 里下发的 spot_id
     night_changed = []    # 夜战 night_spots 只发占领（belong 1）
     # 2026-11-22 v3 起击破处不再 _settle_spot_capture（占领统一延后到
     # Mission/endTurn 结算，用户口径：驻守≠占领）；night_changed 因此恒空，
     # 夜战击破点的 night_spots 改由 endTurn 的 changed 分支下发。
-    ach_enemy_die = 0
+    ach_kills = {}
+    credited = False
     if enemy_died:
-        # 敌队移除：把该点位的敌方字段清零（保留行=空点位，与 _enemy_spot_rows 同构）。
-        killed = False
-        for row in rows:
-            # 白天的全点位行可能把 team 与 enemy 合并在同一行（部署点恰好是
-            # 敌方点位）；这里按 spot_id 清敌方字段，但保留 team_id。
-            if int(row.get("spot_id") or 0) == spot:
-                eteam = int(row.get("enemy_team_id") or 0)
-                if eteam:
-                    killed = True
-                    # 实例会移动，同模板可多次出场。用整数列表随 battle_state 保存。
-                    iid = _fi_int(row.get("enemy_instance_id"))
-                    _forget_enemy_instance(iid or spot)
-                    if (mid > 0 and spot > 0 and iid > 0 and eteam > 0
-                            and _fi_int(req.get("if_enemy_die")) == 1):
-                        from achievement_system import _enemy_team_unit_count
-                        seen = _BATTLE.setdefault("ach_killed_enemy_iids", [])
-                        if iid not in seen:
-                            seen.append(iid)
-                            ach_enemy_die += _enemy_team_unit_count(eteam)
-                    # 5073 的 1303 条件在 12-3 里引用的就是敌队 id
-                    # （9120301 是点位 90128 的 enemy_team_id），记下来供
-                    # 胜利/银牌判定。
-                    killed_teams = _BATTLE.setdefault("killed_enemy_teams", [])
-                    if eteam not in killed_teams:
-                        killed_teams.append(eteam)
-                for k in ("enemy_team_id", "enemy_instance_id", "boss_hp"):
-                    row[k] = 0
-                row["enemy_hp_percent"] = 0.0
-                row["hp_percent"] = 0.0
-                row["enemy_ai"] = 0
-                row["enemy_ai_para"] = ""
-        if killed:
-            _BATTLE["enemy_kills"] = _battle_enemy_kills() + 1
-        # 合围改到回合开始结算（AnalysisDaySpot 演出在 startTurn），见
-        # _settle_surround docstring（实机 2026-11-22 定案）。
+        from achievement_system import _enemy_team_unit_count
+
+        iid, eteam = target["iid"], target["team"]
+        npc = target["type"] != 4
+        # 两类实例可以共用同一个点号，死亡和成就均按各自身份登记。
+        kill_id = "ally:%d" % iid if npc else iid
+        if kill_id in (_BATTLE.get("ach_killed_enemy_iids") or []):
+            return _CONTACT_ERROR
+        try:
+            units = _enemy_team_unit_count(eteam)
+        except ValueError:
+            return {"__raw_text__": "error:202|敌军编制数据不可用，请稍后重试。"}
+        if npc:
+            field.note_death(2, target["row"]["ally_team_id"], iid)
+            for key in ("ally_instances", "mission_ally_spots"):
+                _BATTLE[key] = [a for a in _BATTLE.get(key) or [] if _fi_int(a.get("ally_instance_id")) != iid]
+            for row in rows:
+                if iid in (row.get("ally_instance_ids") or []):
+                    row["ally_instance_ids"].remove(iid)
+        else:
+            event_routes.killed(mid, req, team_row, iid, eteam)
+            field.note_death(1, eteam, iid)
+            _forget_enemy_instance(iid)
+            battle._clear_enemy_fields(target["row"])
+        _BATTLE.setdefault("ach_killed_enemy_iids", []).append(kill_id)
+        if unit_row is not None and units > 0:
+            ach_kills[str(kill_id)] = units
+        _BATTLE["squad_daily_kills"] = _mi_int(_BATTLE, "squad_daily_kills") + units
+        killed_teams = _BATTLE.setdefault("killed_enemy_teams", [])
+        if eteam not in killed_teams:
+            killed_teams.append(eteam)
+        _BATTLE["enemy_kills"] = _battle_enemy_kills() + 1
         changed = list(night_changed)
-        print("[battle] battleFinish spot=%s enemy_died=true team_row=%s"
-              % (spot, "kept" if team_row else "missing"), flush=True)
     else:
-        # 我方判负：梯队撤场（客户端本地同步已撤，服务端跟随）。
-        if team_row is not None:
-            tid = int(team_row.get("team_id") or 0)
-            rows.remove(team_row)
-            if tid:
-                lost = _BATTLE.setdefault("lost_team_ids", [])
-                if tid not in lost:
-                    lost.append(tid)
-            changed = [spot]
-        print("[battle] battleFinish spot=%s enemy_died=false team removed"
-              % spot, flush=True)
+        _remaining_health(target, req)
+        if unit_row is not None:
+            _remove_unit(unit_row, kind, _fi_int(unit_row[kind]), lost=True)
+            if contact is None:
+                changed = [spot]
+    if contact:
+        field.tick(spot, contact["field"], contact[contact["field"]], "battle_count")
+    if trial is not None:
+        rogue_card.record_result(spot)
     # 弹药/口粮账本：每战 -2 弹药 -1 口粮（下限 0）。L1 数值全字符串口径。
     # guns[] 同时是「本场参战枪」的唯一可靠来源，记进账本供结算发枪经验。
     gids = []
@@ -6445,10 +7066,10 @@ def mission_battle_finish(uid, req):
     # guns[]）；队长字段实抓不存在（只有 location/position，未证实），
     # 这里只在请求显式带 leader* 时记录，否则队长加成保持 1（见
     # _battle_leader_gun_id docstring，P0 完成前不臆造）。
-    _req_mvp = _req_int(req, "mvp", 0)
+    _req_mvp = req.get("mvp", 0)
     _req_leader = 0
     for _lk in ("leader_gun_id", "leader", "leader_with_user_id"):
-        _lv = _req_int(req, _lk, 0)
+        _lv = req.get(_lk, 0)
         if _lv:
             _req_leader = _lv
             break
@@ -6457,12 +7078,11 @@ def mission_battle_finish(uid, req):
         _BATTLE["last_mvp"] = str(_req_mvp) if str(_req_mvp) in gids else ""
         _BATTLE["leader_gun_id"] = (
             str(_req_leader) if str(_req_leader) in gids else "")
-    if gids:
+    if gids or ach_kills:
         # 枪生命持久化（第 6 轮）：客户端 battleFinish 上报的 guns[] 带
         # 战斗结束时的 life（重创/受损值，第 5 轮验收实锤：战败重创 2/35
-        # 而 L1 恒 35——客户端显示层走本地消耗轨迹、与 L1 脱钩）。官服语义
-        # = 按上报 life 更新（GFL 生命归零保底 1，不阵亡销毁）。life<1 不
-        # 覆盖（防御异常上报）。与 -1/-1 扣账同一次 mutate（原子）。
+        # 而 L1 恒 35——客户端显示层走本地消耗轨迹、与 L1 脱钩）。防守路径
+        # 已验证开战名单和 Int32 范围，零血照存。主动出击沿用原来的下限。
         life_by_id = {}
         for g in (req.get("guns") or []):
             try:
@@ -6471,6 +7091,7 @@ def mission_battle_finish(uid, req):
                 continue
 
         def apply(l1):
+            nonlocal credited
             n = 0
             for gun in l1.get("gun_with_user_info") or []:
                 if str(gun.get("id")) in gids:
@@ -6485,28 +7106,19 @@ def mission_battle_finish(uid, req):
                     gun["ammo"] = str(ammo)
                     gun["mre"] = str(mre)
                     new_life = life_by_id.get(str(gun.get("id")))
-                    if new_life is not None and new_life >= 1:
+                    if new_life is not None and (new_life >= 1 or defense is not None):
                         gun["life"] = str(new_life)
                     n += 1
+            if ach_kills:
+                credited = _battle_achievement(l1, uid, "enemy_die", ach_kills)
             return n
 
-        n = state.mutate(apply, "battle: spot %s finish -%dammo/-%dmre x%s" % (
-            spot, BATTLE_AMMO_COST, BATTLE_MRE_COST, len(gids)))
-        print("[battle] battleFinish consumed ammo/mre for %s guns" % n, flush=True)
-    # 模拟作战（1101-1503）：击破敌人后按 5235 发一次奖；标记写进战斗账本，
-    # 同一场重复 battleFinish 不会重复入账（mission_start 会复位）。
-    sim_mid = mid
-    if (SIMULATION_MISSION_MIN <= sim_mid <= SIMULATION_MISSION_MAX
-            and enemy_died and not _BATTLE.get("simulation_rewarded")):
-        pkg = state.mutate(lambda d: _simulation_grant(d, sim_mid, 1),
-                           "battle: simulation reward mid=%s" % sim_mid)
-        _BATTLE["simulation_rewarded"] = True
-        if pkg is None:
-            state.log_note("Mission/battleFinish 模拟关卡 %s 无 5235 奖励行" % sim_mid)
+        if player is None:
+            n = _commit_battle_action(apply, "battle: spot %s finish -%dammo/-%dmre x%s" % (
+                spot, BATTLE_AMMO_COST, BATTLE_MRE_COST, len(gids)), before)
         else:
-            state.log_note("Mission/battleFinish 模拟关卡 %s -> %s"
-                           % (sim_mid, json.dumps(pkg, ensure_ascii=False)))
-    # 灰域探查：本场战斗属于灰域点时结算点数/掉落/进度（同 (cycle,map,
+            n = apply(player)
+        print("[battle] battleFinish consumed ammo/mre for %s guns" % n, flush=True)
     # spot,mission) 重放不重复发奖）。胜=击破敌人；失败不推进。
     daily_res = None
     daily_spot = int(_BATTLE.get("daily_spot_id") or 0)
@@ -6539,12 +7151,12 @@ def mission_battle_finish(uid, req):
                   % (daily_spot, daily_res.get("reason")), flush=True)
     # 积分关：击杀/损员记账后重算（下方响应带最新分）。
     _refresh_type5_score(mid)
-    _persist_battle()
-    resp = {"spot_act_info": _battle_spot_act(),
-            "type5_score": _BATTLE.get("type5_score") or 0,
-            "ap": _BATTLE.get("ap") or 0}
-    # RequestBattleFinishHandle 在 Analysics 链之前无保护读 resp["seed"]（0x21681e8），缺键=整条 Analysics 链跳过。
-    resp["seed"] = _BATTLE.get("seed") or 1
+    _refresh_combat_cache(mid)
+    if player is None:
+        _persist_battle()
+    else:
+        _persist_battle(draft=player)
+    resp = _combat_state(mid)
     # 单场结算面板（BATTLE SETTLEMENT）的「作战评级」图标由响应根键
     # `battle_rank` 驱动（2026-12-14 settle_probe 实抓 + 反汇编）：
     #   · BattleResultController::Init(0x233d080) 在 0x233d2b4
@@ -6675,16 +7287,17 @@ def mission_battle_finish(uid, req):
     #   [x8,#0x7c0]），而服务端不新增妖精行；妖精经验只走 fairy_exp。
     #   · free_exp 下发的是 _add_free_exp 的**实加值**（设施 204 上限后），
     #     不显示未入账的数值；重发同一场返回首次记账的实加值。
-    #   · 入账幂等键 = (mission_id, seed, turn, unit_key)，unit_key 取自服务端
-    #     spot_act_info 的作战单位行；标记与入账在同一次 L1 写盘里完成
+    #   · 主动键包括回合、单位、点位和目标种类/实例，防守键沿用接战回执。
+    #     标记与入账在同一次 L1 写盘里完成
     #     （battle_exp_log），不依赖 battle_state.json。
     #   · 面板原本就按 Contains 读这些键（缺键 → +0）。
     #   · battle_gun_ids 在下方 _attach_mission_result 里会被 _finish_battle 清空，
     #     所以快照必须在此处取（同 _guns_before_settle 先例）。
-    _disp_d = state.load()
+    _disp_d = state.load() if player is None else player
     # 本场参战枪：本请求 guns[] 优先（gids 就是这一场），缺省才回退累计账本。
-    _disp_gids = set(gids) or {str(x) for x in
-                               (_BATTLE.get("battle_gun_ids") or [])}
+    _disp_gids = set(gids)
+    if not _disp_gids and contact is None and kind == "team_id":
+        _disp_gids = {str(x) for x in (_BATTLE.get("battle_gun_ids") or [])}
     # A1/A2：逐把枪算本场经验与全局经验（MVP 来自本请求 mvp）。
     _disp_exp = _mission_exp(mid, _battle_ctx(mid, "battle_result"),
                              mvp=_req_mvp, gun_ids=sorted(_disp_gids),
@@ -6732,34 +7345,31 @@ def mission_battle_finish(uid, req):
     # 该梯队的妖精：team_id 命中优先；只有一只候选时直接用（通用：不写死梯队号）。
     _disp_fairy = None
     _disp_fairy_cand = [f for f in _participating_fairy_rows(_disp_d)
-                        if isinstance(f, dict)]
+                        if isinstance(f, dict) and kind == "team_id"]
     for _f in _disp_fairy_cand:
         if str(_f.get("team_id")) in _disp_team_ids:
             _disp_fairy = _f
             break
-    if _disp_fairy is None and len(_disp_fairy_cand) == 1:
+    if not contact and _disp_fairy is None and len(_disp_fairy_cand) == 1:
         _disp_fairy = _disp_fairy_cand[0]
-    # 本场作战单位（幂等键来源）：有参战枪时用梯队行，否则用点位上的
-    # 铁血/机甲/小队单位；没有单位说明该点不是我方战斗点，不入账。
-    _disp_unit = None
-    if _disp_gids and team_row is not None:
-        _disp_unit = team_row
-    elif unit_row is not None:
-        _disp_unit = unit_row
-    _disp_unit_key = _battle_unit_key(_disp_unit)
+    # 同点可以同时存在多种单位，入账键必须使用本次路由实际选中的单位。
+    _disp_unit_key = _battle_unit_key({kind: actors[0][1]}) if actors else ""
     # 逐场入账（第 8 轮裁定）：胜场入账 user/gun/fairy/free，败场 fairy/free；
     # 整关面板的 user_exp 由 _settle_mission_win 另入账一次（客户端
     # AnalysisMissionResult 也会再加一遍）。幂等键与入账在同一次 L1 写盘里完成
     # （battle_exp_log），不依赖 battle_state.json。返回 {"free","user"}；
     # None = 无作战单位、不入账。
     _disp_credit = None
-    if _disp_unit_key and any(int(_disp_exp.get(_k) or 0) for _k in
-                              ("free_exp", "gun_exp", "fairy_exp",
-                               "user_exp")):
+    if defense is not None:
+        kind = contact["field"]
+        _disp_unit_key = "defend:%d:%s:%d:%d:%d" % (
+            contact["phase"][1], kind, contact[kind], spot, contact["enemy_instance_id"])
+    if defense is not None or (_disp_unit_key and any(int(_disp_exp.get(_k) or 0) for _k in
+                              ("free_exp", "gun_exp", "fairy_exp", "user_exp"))):
         _disp_credit = _credit_battle_exp(
             mid, _disp_exp, sorted(_disp_gids), _disp_fairy, spot,
             enemy_died, _disp_unit_key,
-            gun_exp_by_id=_disp_per_gun_exp)
+            gun_exp_by_id=_disp_per_gun_exp, draft=player, contact=contact, target=target)
     _disp_free = None if _disp_credit is None else _disp_credit["free"]
     _disp_user = 0 if _disp_credit is None else _disp_credit["user"]
     # 键名/类型按 BattleResultController::Init 的读法（_bri_full.txt:541/
@@ -6812,7 +7422,7 @@ def mission_battle_finish(uid, req):
     # 证据、客户端梯队弹药走本地存档轨迹——见 _supply_deployed_teams docstring）。
     # 客户端真实 battleFinish 请求 guns[] 只带 id/life（mission_bodies.log
     # 2026-11-22 16:38:46 实抓），不读响应枪行。
-    if gids:
+    if gids and player is None:
         _d3 = state.load()
         _g3 = [g for g in (_d3.get("gun_with_user_info") or [])
                if str(g.get("id")) in gids]
@@ -6828,12 +7438,6 @@ def mission_battle_finish(uid, req):
         # 点数/状态同步给下一次 ReadUserInfo（客户端本路径不强制解析）。
         resp["mission_drop"] = daily_res.get("drop") or daily_data.empty_drop()
         resp.update(_daily_sync_keys())
-    if _mission_special_type(mid) == 1:
-        # 夜战全量真值（幂等）：RequestBattleFinishHandle 的归属通道
-        # AnalysicsSpotChange 只写 SpotAction 数据、不重画，夜战图真正重画
-        # 仍靠下一次 AnalysisNightSpots。这里带上全量 night_spots 让「清敌后
-        # 的归属」在服务端与客户端数据层立刻一致（客户端不读也无害）。
-        resp["night_spots"] = _night_spots_state(mid)
     # 整关结算：最后一队阵亡 → mission_lose_result；敌全灭/占点/回合条件 →
     # mission_win_result。单场记账仍只在本 handler 做。
     # ===== 第 4 轮 T4：battleFinish 不结算 win_spot（HQ/合围）胜利（R3）=====
@@ -6842,29 +7446,37 @@ def mission_battle_finish(uid, req):
     # 而带结算面板的那一场正是最需要它的时候（照搬 _attach_mission_result 里
     # 「参战枪 id 必须在结算清空前捕获」的先例）。只读，不改账本。
     _guns_before_settle = len(_BATTLE.get("battle_gun_ids") or [])
-    if enemy_died and not _BATTLE.get("win_settled"):
+    if defense is not None:
+        # 506 在战斗后继续本轮。等 endEnemyTurn 占点、startTurn 合围，再判断整关。
+        if enemy_died:
+            _note_pending_surround(mid)
+    elif (enemy_died or zlsr_event.low_finish(mid)) and not _BATTLE.get("win_settled"):
         # 合围只登记、不在本回合应用：写入下一次 startTurn 会结算的投影快照。
         _note_pending_surround(mid)
         _win3, _win_reason = _mission_win_check3(mid)
         if _battle_finish_should_settle_win(mid, _win3):
             _BATTLE["win_settled"] = True
-            _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
+            if not _simulation_mid(mid) and not _chapter_mission(mid):
+                _remember_mission_result(mid, "win", _battle_ctx(mid, _win_reason))
             print("[battle] battleFinish 当场判胜（无 win_spot） mid=%s reason=%s"
                   % (mid, _win_reason), flush=True)
         elif _win3 is True:
             print("[battle] battleFinish 暂缓 win_spot 胜利 mid=%s reason=%s"
                   "（等 startTurn）" % (mid, _win_reason), flush=True)
-    if _BATTLE.get("win_settled"):
+    if defense is not None:
+        _out = resp
+    elif _BATTLE.get("win_settled"):
         # 只有“无 win_spot 的即时胜利”才在此 attach/清场；有 win_spot 的
         # 胜利由下一次 Mission/startTurn 的 _attach（mission_win_result）落账。
-        _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
-        _finish_battle(mid)
+        _out = _attach_mission_result(resp, endpoint="Mission/battleFinish", draft=draft)
+        if trial is None and not _chapter_mission(mid) and not _simulation_mid(mid):
+            _finish_battle(mid)
     else:
         # 失败（最后一队阵亡等）没有“下一次 startTurn”可等，仍在此投递
         # mission_lose_result；有 win_spot 的胜利一律跳过（上面的 R3 守卫）。
         _res = _mission_result(mid)
         if _res and _res[0] == "lose":
-            _out = _attach_mission_result(resp, endpoint="Mission/battleFinish")
+            _out = _attach_mission_result(resp, endpoint="Mission/battleFinish", draft=draft)
         else:
             _out = resp
     # T6a 取证：单场战斗结算面板（客户端 BattleResultController，由
@@ -6901,10 +7513,16 @@ def mission_battle_finish(uid, req):
               flush=True)
     except Exception as _e:  # noqa: BLE001 —— 取证日志失败不阻断响应
         print("[battle] battleFinish resp log error: %s" % _e, flush=True)
-    if ach_enemy_die:
-        _out = _BattleFinishReply(_out)
-        _out.ach_enemy_die = ach_enemy_die
-    return _out
+    return _achievement_reply(_out, credited)
+
+
+@handler("Mission/battleFinish")
+@_chapter_action
+@_zlsr_action
+@_zlsr_mini_finish
+@wraps(_resolve_battle_finish)
+def mission_battle_finish(uid, req):
+    return _resolve_battle_finish(uid, req)
 
 
 def _ally_ai_move_codes():
@@ -6946,7 +7564,9 @@ def _ally_next_spot(mid, from_sid, friend_code=0):
         friend_code = int(friend_code or 0)
     except (TypeError, ValueError):
         return 0
-    routes = _map_spot_routes(mid)
+    from . import battle
+    raw = _map_spot_routes(mid)
+    routes = battle._guard_routes(mid, raw, set(raw), 3)
     neighbors = sorted(routes.get(from_sid) or [])
     if not neighbors:
         return 0
@@ -6984,7 +7604,7 @@ def _ally_next_spot(mid, from_sid, friend_code=0):
     return 0
 
 
-def _move_ally_spot_row(iid, frm, to):
+def _move_ally_spot_row(iid, frm, to, *, capture=True):
     """把 ally_instance_ids 从 frm 行搬到 to 行（缺行补一行）。"""
     rows = _BATTLE.get("spot_act_info") or []
     by_spot = {int(r.get("spot_id") or 0): r for r in rows}
@@ -7011,6 +7631,8 @@ def _move_ally_spot_row(iid, frm, to):
     if int(iid) not in ids:
         ids.append(int(iid))
     dst["ally_instance_ids"] = ids
+    if not capture:
+        return
     dst["belong"] = 1
     # 友军走到该点即视为我方控制，同步运行时归属表。否则下一回合 103
     # Expand 仍用 _battle_belong() 把刚走过的点当「非己方」目标，形成
@@ -7027,6 +7649,7 @@ def _move_ally_spot_row(iid, frm, to):
 
 
 @handler("Mission/allyMySideMove")
+@_zlsr_action
 def mission_ally_my_side_move(uid, req):
     """友军（我方盟友）本回合移动。发送链（2026-10-05 反汇编定案）：
     Lua TriggerFriendAllyTeamTurnEvent（CDN assettextlpatch.ab 的 DeploymentController.lua，
@@ -7051,6 +7674,8 @@ def mission_ally_my_side_move(uid, req):
     `_ally_ai_move_codes`）；无论是否移动都返回 all_ally_team_moved=True，
     避免客户端 0.1s 轮询空转（docs 11.6 的 4930 次死循环）。"""
     mid = int(_BATTLE.get("mission_id") or 0)
+    if mid in minigame_t2.DJ or mid in minigame_t2.ISOMER:
+        return minigame_t2.ally_move(mid)
     enabled = _ally_ai_move_codes()
     ally_move = []
     moved_any = False
@@ -7059,6 +7684,8 @@ def mission_ally_my_side_move(uid, req):
         iid = int(a.get("ally_instance_id") or a.get("spot_id") or 0)
         frm = int(a.get("spot_id") or 0)
         cfg = _ally_team_cfg(atid) or {}
+        if cfg.get("initial_type") == 2:
+            continue
         ai = str(cfg.get("ai") or "")
         friend_code = _first_int(ai.split(";")[0] if ai else "", 0)
         if not enabled or friend_code not in enabled:
@@ -7076,7 +7703,7 @@ def mission_ally_my_side_move(uid, req):
             "ally_instance_id": iid,
             "from_spot_id": frm,
             "to_spot_id": to,
-            "hp_percent": float(a.get("hp_percent") or 1.0),
+            "hp_percent": battle._percent(a, "hp_percent"),
             "hostage_id": hf["hostage_id"],
             "hostage_hp": hf["hostage_hp"],
         })
@@ -7095,7 +7722,7 @@ def mission_ally_my_side_move(uid, req):
     }
 
 
-def _abort_top_level_keys(payload, gun_ids=None):
+def _abort_top_level_keys(payload, gun_ids=None, *, draft=None):
     """abortMission 响应顶层附加键（2026-11-22 第 3 轮，NRE 修复）。
 
     实机 logcat（.tmp/acc_r2_logcat.txt 17:58:29.006）实锤：
@@ -7123,9 +7750,12 @@ def _abort_top_level_keys(payload, gun_ids=None):
     if isinstance(payload, dict):
         top["win_type_ids"] = [int(x) for x in
                                (payload.get("win_type_ids") or [])]
+        if "unlock_mission_ids" in payload:
+            top["unlock_mission_ids"] = _int_id_list(payload["unlock_mission_ids"])
     ids = [str(x) for x in (gun_ids or _BATTLE.get("battle_gun_ids") or [])]
     if ids:
-        d = state.load()
+        trial = rogue_card.draft()
+        d = draft if draft is not None else state.load() if trial is None else trial.player
         rows = []
         for g in (d.get("gun_with_user_info") or []):
             if str(g.get("id")) in ids:
@@ -7140,7 +7770,12 @@ def _abort_top_level_keys(payload, gun_ids=None):
 
 
 @handler("Mission/abortMission")
-def mission_abort(uid, req):
+@_chapter_action
+@_contact_stage("abort")
+@event_routes.serialized
+@_zlsr_replay
+@_simulation_step()
+def mission_abort(uid, req, *, simulation=None):
     """终止作战（实抓：空 body，只带 signcode）。清掉战斗账本与 L1 里的进行中记录。
 
     **abortMission 是实机唯一消费整关结果的端点**（battle §1.3）：日志序列是
@@ -7173,6 +7808,18 @@ def mission_abort(uid, req):
     仍显示「作战中」、且不能开始新作战。行内其余字段客户端全按 Contains 读。
     `guns_in_coinMission` 是 RequestAbortMissionHandle 读的第二块，两种结果都带。
     """
+    from . import battle
+    pending = battle._pending_contacts()
+    if pending:
+        if not any(_contact_matches(uid, req, item) for item in pending.values()):
+            return _CONTACT_ERROR
+        mid = _BATTLE["mission_id"]
+        deployed = list(_BATTLE.get("battle_gun_ids") or [])
+        payload = _settle_mission_lose(mid, _battle_ctx(mid, "abort"), "Mission/abortMission", draft=simulation)
+        return {"mission_lose_result": payload, "guns_in_coinMission": [],
+                **_abort_top_level_keys(payload, deployed)}
+    if event_routes.stale(uid, req):
+        return event_routes.ERROR
     mid = int(_BATTLE.get("mission_id") or req.get("mission_id") or 0)
     # 参战枪 id 必须在后续任何 _BATTLE 清空/结算分支之前捕获（第 3 轮
     # abortMission 顶层 guns 键用，见 _abort_top_level_keys）。
@@ -7191,6 +7838,13 @@ def mission_abort(uid, req):
             print("[battle] abortMission top-level keys error: %s" % _e,
                   flush=True)
         return body
+
+    if simulation is not None:
+        res = _mission_result(mid)
+        if res and res[0] == "win":
+            return _abort_resp("win", _settle_mission_win(mid, res[1], "Mission/abortMission", draft=simulation))
+        return _abort_resp("lose", _settle_mission_lose(
+            mid, _battle_ctx(mid, "abort"), "Mission/abortMission", draft=simulation))
 
     if not mid:
         # 实机序列 battleFinish/startEnemyTurn 可能已经结算并清空 _BATTLE，
@@ -7225,9 +7879,17 @@ def mission_abort(uid, req):
     #   sangvisdie_num           → JsonData::get_Int（必须是 int）
     # 给错类型会抛 "Instance of JsonData doesn't hold a string/int"
     # （2026-10-17 实机两轮实证）。
+    if (mid in roast_event.MISSIONS or mid in rogue_card.MISSIONS) and _BATTLE.get("mission_id") == mid:
+        if _BATTLE.get("uid") != str(uid) or str(req.get("mission_id", mid)) != str(mid):
+            return {"__raw_text__": "error:202|当前战局不匹配。"}
+        payload = _settle_mission_lose(mid, _battle_ctx(mid, "abort"), "Mission/abortMission")
+        return _abort_resp("lose", payload)
     if mid:
         # 先按当前战况判定。abortMission 是客户端真正消费结果的端点，
         # 胜利必须回 mission_win_result（否则就是「胜利判负」）。
+        if mid == _BATTLE.get("mission_id") and (mid in event_routes.TRACKED or mid in minigame_t2.GROUP):
+            return _abort_resp("lose", _settle_mission_lose(
+                mid, _battle_ctx(mid, "abort"), "Mission/abortMission"))
         res = _mission_result(mid)
         if res and res[0] == "win":
             payload = _settle_mission_win(mid, res[1], "Mission/abortMission")
@@ -7280,6 +7942,8 @@ def mission_abort(uid, req):
             payload = _settle_mission_win(
                 mid, _battle_ctx(mid, win_reason), "Mission/abortMission")
             return _abort_resp("win", payload)
+        if mid in zlsr_event.TRAINING:
+            return _abort_resp("win", zlsr_event.quit_training(mid))
         if win3 is None:
             # 5073 未知 type / 缺行（或 1404 未上报、1405 无补给线计数器
             # 数据源）：不得默认判负。不 +counter、不发经验/medal；返回 win
@@ -7310,7 +7974,7 @@ def mission_abort(uid, req):
                         "lost_team_ids": [], "hostages": [],
                         "hostage_reported": False, "enemy_kills": 0,
                         "killed_enemy_teams": [], "captured_spots": [],
-                        "ach_killed_enemy_iids": [],
+                        "ach_killed_enemy_iids": [], "squad_daily_kills": 0,
                         "win_spot_start_occupied": False,
                         "win_spot_left": False,
                         # 同 _finish_battle：支援限流账本不能跨局残留。
@@ -7327,7 +7991,11 @@ def mission_abort(uid, req):
 
 
 @handler("Mission/accountMission")
-def mission_account(uid, req):
+@_chapter_action
+@_zlsr_replay
+@_contact_stage("player")
+@_simulation_step()
+def mission_account(uid, req, *, simulation=None):
     """整关结算（RequestAccountMission 0x20963c8；路由见 _urls_full.txt:271）。
 
     请求体没有实抓样本（docs/M5.5 续九只定位到发送器），按容错口径读
@@ -7338,8 +8006,25 @@ def mission_account(uid, req):
     经验入账 + mission_with_user_info 升榜），失败走 _settle_mission_lose
     （只 counter+1）。结算后 _BATTLE 清空、L1 mission_act_info 置 null。
     """
+    if event_routes.stale(uid, req):
+        return event_routes.ERROR
     mid = int(req.get("mission_id") or _BATTLE.get("mission_id") or 0)
-    _absorb_request_stats(req, endpoint="Mission/accountMission")
+    active = _BATTLE.get("mission_id")
+    if _chapter_mission(mid):
+        if (_event_closed(mid) or not _uint(req.get("mission_id", mid), positive=True)
+                or (active and (active != mid or not _BATTLE.get("started")))
+                or (not active and not _cached_mission_result(mid, uid))):
+            return {"__raw_text__": "error:202|当前战局不匹配。"}
+        if not active:
+            _recover_chapter_mail()
+    if (mid in breakout.ENTRIES or _special_locked(mid)
+            or (active in roast_event.MISSIONS and (active != mid or _BATTLE.get("uid") != str(uid)))
+            or (mid in roast_event.MISSIONS and active != mid and not _cached_mission_result(mid, uid))):
+        return {"__raw_text__": "error:202|当前战局不匹配。"}
+    if active in zlsr_event.TRAINING and not _BATTLE.get("started"):
+        return zlsr_event.ERROR
+    if simulation is None and not _chapter_mission(mid):
+        _absorb_request_stats(req, endpoint="Mission/accountMission")
     # 与 _attach_mission_result 同口径：`RequestAccountMissionHandle` 消费整关
     # 结果时同样走 GameData.AnalysisMissionResult → MissionResult.LoadWinTypes，
     # 后者读**响应顶层** win_type_ids；只在 mission_*_result 对象内给会让
@@ -7349,9 +8034,11 @@ def mission_account(uid, req):
     _account_gun_ids = [str(x) for x in (_BATTLE.get("battle_gun_ids") or [])]
 
     def _account_resp(kind, payload):
+        trial = rogue_card.draft(mid)
         body = {"mission_%s_result" % kind: payload,
                 "guns_in_coinMission": [],
-                "user_info": state.ui(state.load()),
+                "user_info": state.ui(simulation if simulation is not None else
+                                      state.load() if trial is None else trial.player),
                 "mission_info": payload.get("mission_info", {})}
         try:
             body.update(_abort_top_level_keys(payload, _account_gun_ids))
@@ -7384,7 +8071,7 @@ def mission_account(uid, req):
     # 同一次胜利可能先由 battleFinish 结算、再被 accountMission 追一次；
     # 直接回缓存结果，避免把已清空的战斗态误判成「无梯队 = 失败」。
     # 缓存按 uid+mission_id 校验；未知胜负（unknown）按胜利结果回放。
-    cached = _cached_mission_result(mid, uid) if mid else None
+    cached = _cached_mission_result(mid, uid) if mid and simulation is None else None
     if cached:
         kind, payload = cached
         payload = _normalize_mission_payload(
@@ -7397,80 +8084,121 @@ def mission_account(uid, req):
     if not mid:
         payload = _mission_payload(0, "lose", {})
         return _account_resp("lose", payload)
+    event_routes.reported(mid, req)
     res = _mission_result(mid)
     if res:
         kind, ctx = res
+    elif simulation is not None or _chapter_mission(mid):
+        return {"__raw_text__": "error:202|尚未达成结算条件。"}
+    elif mid in zlsr_event.SHOWS:
+        return zlsr_event.ERROR
+    elif mid in minigame_t2.ECHO and mid == active:
+        kind, ctx = "win", _battle_ctx(mid, "echo_read")
+    elif mid in minigame_t2.GROUP:
+        return minigame_t2.ERROR
+    elif mid in event_routes.BRANCH:
+        return event_routes.ERROR
+    elif mid in roast_event.MISSIONS or mid in rogue_card.MISSIONS:
+        reason = "roast_incomplete" if mid in roast_event.MISSIONS else "rogue_card_incomplete"
+        kind, ctx = "lose", _battle_ctx(mid, reason)
     else:
         # accountMission 只在客户端判定胜利时发送；服务端没有可判定条件
         # （win_type/win_step 未校准、或结算已被 battleFinish 做掉）时按胜利算。
         kind, ctx = "win", _battle_ctx(mid, "accountMission")
     if kind == "win":
-        payload = _settle_mission_win(mid, ctx, "Mission/accountMission")
+        payload = _settle_mission_win(mid, ctx, "Mission/accountMission", draft=simulation)
     else:
-        payload = _settle_mission_lose(mid, ctx, "Mission/accountMission")
+        payload = _settle_mission_lose(mid, ctx, "Mission/accountMission", draft=simulation)
     return _account_resp(kind, payload)
 
 
-@handler("Mission/withdrawTeam")
-@handler("Mission/withdrawSquad")
-@handler("Mission/withdrawSangvisTeam")
-@handler("Mission/withdrawVehicle")
-def mission_withdraw_team(uid, req):
-    """撤退梯队（RequestWithDraw 0x208ead4，docs/M5_battle_schema.md:30）。
+def _remove_unit(row, kind, unit, *, lost=False):
+    """撤除一支己方单位，保留这个点位与同点其它主队、支援和敌方实例。"""
+    if kind == "squad_instance_id":
+        row["squad_instance_ids"] = [i for i in row["squad_instance_ids"] if _fi_int(i) != unit]
+    else:
+        row[kind] = 0
+    if kind == "team_id":
+        (_BATTLE.get("team_spots") or {}).pop(str(unit), None)
+        ids = _BATTLE.setdefault("lost_team_ids" if lost else "withdrawn_team_ids", [])
+        if unit not in ids:
+            ids.append(unit)
+        return
+    key, aliases = {
+        "squad_instance_id": ("squad_spots", ("squad_instance_id", "squad_team_id", "id")),
+        "sangvis_team_id": ("sangvis_spots", ("sangvis_team_id", "team_id")),
+        "vehicle_with_user_id": ("vehicle_spots", ("vehicle_with_user_id",)),
+    }[kind]
+    if key in _BATTLE:
+        _BATTLE[key] = [r for r in _BATTLE[key]
+                        if next((_fi_int(r.get(k)) for k in aliases if r.get(k)), 0) != unit]
 
-    请求键未实抓：按 {spot_id, person_type, person_id} 容错解析
-    （person_type 1=梯队 / 2=融合势力 / 3=机甲）。把匹配行从 spot_act_info
-    摘掉、记进 withdrawn_team_ids（reinforce 用），并同步 team_spots。
-    撤掉最后一队 → 整关失败（mission_lose_result）。
-    """
-    spot = int(req.get("spot_id") or 0)
-    pid = int(req.get("person_id") or req.get("team_id")
-              or req.get("sangvis_team_id")
-              or req.get("vehicle_with_user_id") or 0)
-    ptype = int(req.get("person_type") or 0)
-    rows = _BATTLE.get("spot_act_info") or []
-    removed = None
-    for row in rows:
-        if spot and int(row.get("spot_id") or 0) == spot:
-            if ptype == 2 and int(row.get("sangvis_team_id") or 0):
-                removed = row
-            elif ptype == 3 and int(row.get("vehicle_with_user_id") or 0):
-                removed = row
-            elif ptype in (0, 1) and int(row.get("team_id") or 0):
-                removed = row
-        elif not spot and pid and (
-                int(row.get("team_id") or 0) == pid
-                or int(row.get("sangvis_team_id") or 0) == pid
-                or int(row.get("vehicle_with_user_id") or 0) == pid):
-            removed = row
-        if removed is not None:
-            break
-    changed = []
-    removed_spot = spot
-    if removed is not None:
-        tid = int(removed.get("team_id") or 0)
-        removed_spot = int(removed.get("spot_id") or spot)
-        rows.remove(removed)
-        if tid:
-            w = _BATTLE.setdefault("withdrawn_team_ids", [])
-            if tid not in w:
-                w.append(tid)
-            (_BATTLE.get("team_spots") or {}).pop(str(tid), None)
-        changed = _spot_change_for([removed_spot])
-        _persist_battle()
-    resp = {"spot_act_info": rows,
-            "ap": _BATTLE.get("ap") or 0,
-            "type5_score": _BATTLE.get("type5_score") or 0}
-    if changed:
-        resp["new_spot_change"] = changed
-    return _attach_mission_result(resp, endpoint="Mission/withdrawTeam")
+
+def _unit_at(req, kind):
+    found = []
+    for row in _battle_spot_act():
+        if "spot_id" in req and req["spot_id"] != _fi_int(row.get("spot_id")):
+            continue
+        units = (row.get("squad_instance_ids") or []) if kind == "squad_instance_id" else [row.get(kind)]
+        for raw in units:
+            unit = _fi_int(raw)
+            if unit > 0 and all(req.get(k, unit) == unit for k in (kind, "person_id")):
+                found.append((row, unit))
+    return found
+
+
+@_chapter_action
+def _withdraw(uid, req, kind, endpoint):
+    if (not _valid_combat_fields(req) or not _combat_phase(uid, req) or event_routes.stale(uid, req)
+            or not any(k in req for k in ("spot_id", kind, "person_id"))
+            or any(k in req and k != kind for k in (*_FIGHTERS, "squad_instance_id"))):
+        return _CONTACT_ERROR
+    found = _unit_at(req, kind)
+    if len(found) != 1:
+        return _CONTACT_ERROR
+    row, unit = found[0]
+    _remove_unit(row, kind, unit)
+    mid = _BATTLE["mission_id"]
+    _refresh_combat_cache(mid)
+    _persist_battle()
+    resp = _combat_state(mid)
+    resp["new_spot_change"] = _spot_change_for([row["spot_id"]])
+    return _attach_mission_result(resp, endpoint=endpoint)
+
+@handler("Mission/withdrawTeam")
+@_zlsr_action
+@_contact_stage("player")
+def mission_withdraw_team(uid, req):
+    return _withdraw(uid, req, "team_id", "Mission/withdrawTeam")
+
+
+@handler("Mission/withdrawSquad")
+@_zlsr_action
+@_contact_stage("player")
+def mission_withdraw_squad(uid, req):
+    return _withdraw(uid, req, "squad_instance_id", "Mission/withdrawSquad")
+
+
+@handler("Mission/withdrawSangvisTeam")
+@_zlsr_action
+@_contact_stage("player")
+def mission_withdraw_sangvis_team(uid, req):
+    return _withdraw(uid, req, "sangvis_team_id", "Mission/withdrawSangvisTeam")
+
+
+@handler("Mission/withdrawVehicle")
+@_zlsr_action
+@_contact_stage("player")
+def mission_withdraw_vehicle(uid, req):
+    return _withdraw(uid, req, "vehicle_with_user_id", "Mission/withdrawVehicle")
 
 
 @handler("Mission/withdrawAlly")
+@_zlsr_action
 def mission_withdraw_ally(uid, req):
     """友军撤退别名。友军链路由另一实现员负责：本批只回合法空响应，
     不修改 ally_instance_info / ally_move（不碰友军状态）。"""
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
 
@@ -7496,7 +8224,7 @@ def _apply_ally_set(req, note):
         print("[ally] %s rejected ally_team_id=%r spot_id=%r"
               % (note, req.get("ally_team_id"), req.get("spot_id")),
               flush=True)
-        return {"spot_act_info": _battle_spot_act(), 
+        return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
                 "ally_instance_info": _ally_instance_rows(),
                 "ap": _BATTLE.get("ap") or 0,
                 "type5_score": _BATTLE.get("type5_score") or 0}
@@ -7506,6 +8234,12 @@ def _apply_ally_set(req, note):
     # 任务 id 取 combinationInfo 刚写的 deploy_mission_id 优先：部署阶段
     # 的 allyMysideSet 会早于 startMission，此时 mission_id 可能还是上一局
     # 的残留值（_finish_battle/abortMission/combinationInfo 都会清账）。
+    existing = next((a for a in _BATTLE.get("ally_instances") or []
+                     if _fi_int(a.get("ally_instance_id")) == iid), None)
+    if existing is not None and _fi_int(existing.get("ally_team_id")) != atid:
+        return _CONTACT_ERROR
+    health = (battle._initial_ally_health(atid) if existing is None else
+              {k: existing[k] for k in ("ally_boss_hp", "ally_enemy_hp_percent") if k in existing})
     mid = (_fi_int(_BATTLE.get("deploy_mission_id"), 0)
            or _fi_int(_BATTLE.get("mission_id"), 0))
     limit = _fi_int(_BATTLE.get("support_limit"), -1)
@@ -7523,7 +8257,7 @@ def _apply_ally_set(req, note):
         if reason:
             print("[ally] %s 拒绝支援队 ally_team=%s reason=%s limit=%s"
                   % (note, atid, reason, limit), flush=True)
-            return {"spot_act_info": _battle_spot_act(),
+            return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
                     
                     "ally_instance_info": _ally_instance_rows(),
                     "result": False, "reason": reason,
@@ -7542,7 +8276,7 @@ def _apply_ally_set(req, note):
     myside = req.get("myside_data")
     if row is None:
         row = {"ally_instance_id": iid, "ally_team_id": atid,
-               "spot_id": sid, "hp_percent": 1.0,
+               "spot_id": sid, "hp_percent": 1.0, **health,
                "mission_myside_data": myside if isinstance(myside, dict)
                else {"list": myside or []}}
         allies.append(row)
@@ -7558,7 +8292,7 @@ def _apply_ally_set(req, note):
             break
     if inst is None:
         inst = {"ally_instance_id": iid, "ally_team_id": atid,
-                "spot_id": sid, "hp_percent": 1.0}
+                "spot_id": sid, "hp_percent": 1.0, **health}
         insts.append(inst)
     else:
         inst.update({"ally_team_id": atid, "spot_id": sid})
@@ -7572,7 +8306,7 @@ def _apply_ally_set(req, note):
     _persist_battle()
     print("[ally] %s ally_team=%s spot=%s instance=%s"
           % (note, atid, sid, iid), flush=True)
-    resp = {"spot_act_info": _battle_spot_act(),
+    resp = {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_instance_info": _ally_instance_rows(),
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
@@ -7581,18 +8315,21 @@ def _apply_ally_set(req, note):
 
 
 @handler("Mission/allyMysideSet")
+@_zlsr_deployment
 def mission_ally_myside_set(uid, req):
     """设置友军梯队落位（URL 表 _urls_full.txt:189）。见 _apply_ally_set。"""
     return _apply_ally_set(req, "allyMysideSet")
 
 
 @handler("Mission/reinforceAllyTeam")
+@_zlsr_deployment
 def mission_reinforce_ally_team(uid, req):
     """友军增援（URL 表 _urls_full.txt:221）。见 _apply_ally_set。"""
     return _apply_ally_set(req, "reinforceAllyTeam")
 
 
 @handler("Mission/friendTeamAi")
+@_zlsr_deployment
 def mission_friend_team_ai(uid, req):
     """好友梯队 AI 切换（请求键 friend_team_id/ai_type，见 RequestFriendAI）。
 
@@ -7604,7 +8341,7 @@ def mission_friend_team_ai(uid, req):
     ai = _arg_int(req.get("ai_type"), 0) or 0
     if tid:
         _BATTLE.setdefault("friend_team_ai", {})[str(tid)] = ai
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_instance_info": _ally_instance_rows(),
             "support_team_ids": list(_BATTLE.get("support_team_ids") or []),
             "ap": _BATTLE.get("ap") or 0,
@@ -7612,6 +8349,7 @@ def mission_friend_team_ai(uid, req):
 
 
 @handler("Mission/allyTeamAi")
+@_zlsr_deployment
 def mission_ally_team_ai(uid, req):
     """友军 AI 切换（请求键 ally_instance_id/ai_type，见 RequestFriendAllyTeamAI）。
 
@@ -7624,7 +8362,7 @@ def mission_ally_team_ai(uid, req):
         for x in _BATTLE.get("ally_instances") or []:
             if int(x.get("ally_instance_id") or 0) == iid:
                 x["ai_type"] = ai
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_instance_info": _ally_instance_rows(),
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
@@ -7654,6 +8392,12 @@ def _move_support_instance(iid, to_spot):
     if not iid or not to_spot or not rows:
         return False
     by_spot = {_arg_int(r.get("spot_id"), 0): r for r in rows}
+    from . import battle
+    mid = _BATTLE.get("mission_id")
+    raw = _map_spot_routes(mid)
+    src = next((k for k, r in by_spot.items() if iid in (r.get("ally_instance_ids") or [])), 0)
+    if to_spot not in by_spot or to_spot not in battle._guard_routes(mid, raw, set(raw), 3).get(src, ()):
+        return False
     for r in rows:
         ids = [x for x in (r.get("ally_instance_ids") or [])
                if _arg_int(x, 0) != iid]
@@ -7671,6 +8415,8 @@ def _move_support_instance(iid, to_spot):
 
 
 @handler("Mission/friendTeamMove")
+@_zlsr_action
+@_contact_stage("player")
 def mission_friend_team_move(uid, req):
     """好友/支援梯队移动（真包键 friend_team_id + to_spot_id）。
 
@@ -7687,22 +8433,24 @@ def mission_friend_team_move(uid, req):
         if _move_support_instance(iid, to):
             entry["spot_id"] = to
             _BATTLE.setdefault("friend_team_spots", {})[str(iid)] = to
+            _persist_battle()
             print("[friend] friendTeamMove iid=%s -> spot=%s" % (iid, to),
                   flush=True)
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_instance_info": _ally_instance_rows(),
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
 
 
 @handler("Mission/friendTeamTurn")
+@_zlsr_deployment
 def mission_friend_team_turn(uid, req):
     """好友梯队回合推进（URL 表有该动作，无独立响应契约）。
 
     好友 AI 在客户端本地模拟；服务端只回当前战场态（含支援实例），
     不推进我方回合号/AP（那些由 Mission/startTurn 负责）。
     """
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ally_instance_info": _ally_instance_rows(),
             "turn": _BATTLE.get("turn") or 1,
             "ap": _BATTLE.get("ap") or 0,
@@ -7710,36 +8458,93 @@ def mission_friend_team_turn(uid, req):
 
 
 @handler("Mission/reinforceTeam")
+@_zlsr_action
+@_contact_stage("player")
 def mission_reinforce_team(uid, req):
-    """增援梯队（URL 表里的 Mission/reinforceTeam）。响应 schema 未实抓：
-    按最小安全口径，只拒绝「已撤退的梯队」（metadata 文案「撤退后当前梯队
-    无法参加」），其余回当前战场态，让客户端本地流程继续。
-    """
-    tid = int(req.get("team_id") or req.get("person_id") or 0)
-    withdrawn = [int(x) for x in (_BATTLE.get("withdrawn_team_ids") or [])
-                 if str(x).lstrip("-").isdigit()]
-    sid = int(req.get("spot_id") or 0)
-    rows = _battle_spot_act()
-    if not tid or tid in withdrawn or not sid or not _BATTLE.get("mission_id"):
+    """506 RequestReinforceHandle 从回包写回 MissionAction.ap。仅战中新落位扣一点。"""
+    try:
+        return _deploy_team(uid, req)
+    except OSError:
+        return {"__raw_text__": "error:202|部署保存失败，请重试。"}
+
+
+def _deploy_team(uid, req):
+    from . import battle
+    denied = {"__raw_text__": "error:202|当前无法部署该梯队。"}
+    if not isinstance(req, dict):
+        return denied
+    raw = req.get("team_id", req.get("person_id"))
+    spot = req.get("spot_id")
+    if (any(type(v) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", str(v))
+            for v in (raw, spot))
+            or str(req.get("person_id", raw)) != str(raw)
+            or str(req.get("person_type", 1)) != "1" or "friend_team_id" in req):
+        return denied
+    tid, sid = int(raw), int(spot)
+    mid = _mi_int(_BATTLE, "mission_id")
+    if (not mid or not _BATTLE.get("started") or str(uid) != _BATTLE.get("uid")
+            or _mi_int(_BATTLE, "turn_ended")
+            or any(str(req[k]) != str(_BATTLE.get(k)) for k in
+                   ("mission_id", "turn", "seed", "battle_started_ns") if k in req)
+            or any(_fi_int(x) == tid for k in ("withdrawn_team_ids", "lost_team_ids")
+                   for x in _BATTLE.get(k) or [])):
+        return denied
+    rows = battle._merge_spot_rows(deepcopy(_battle_spot_act()))
+    found = [r for r in rows if _mi_int(r, "spot_id") == sid]
+    if len(found) > 1 or any(_mi_int(r, "team_id") == tid and _mi_int(r, "spot_id") != sid
+                             for r in rows):
+        return denied
+    dest = found[0] if found else {}
+    if _mi_int(dest, "team_id") == tid:
+        return _mission_fix_state_resp()
+    if str(tid) in (_BATTLE.get("team_spots") or {}):
+        return denied
+    if _mi_int(_BATTLE, "ap") < 1:
+        return {"__raw_text__": "error:202|行动点数不足。"}
+    owner = _BATTLE.get("belong") or {}
+    if (battle._spot_has_friendly_units(dest) or _mi_int(dest, "enemy_team_id")
+            or _mi_int(dest, "enemy_instance_id") or dest.get("squad_instance_ids")
+            or not any(_fi_int(s) == sid and _fi_int(typ) in battle.BATTLE_AP_SPOT_TYPES
+                       and _fi_int(owner.get(sid, owner.get(str(sid), bel))) == 1
+                       for s, bel, typ, *_ in _map_spots(mid))):
+        return denied
+    draft = state.load()
+    if (str(state.ui(draft).get("id")) != str(uid)
+            or not any(_mi_int(g, "team_id") == tid and _mi_int(g, "id") > 0 and _mi_int(g, "gun_id") > 0
+                       for g in draft.get("gun_with_user_info") or [])):
+        return denied
+    # 撤退会移除整行。此处只补回已验证可部署的空点。
+    if not dest:
+        dest = battle._ensure_spot_row(rows, {}, sid)
+    dest["team_id"] = tid
+    career = _career_deployed(mid, rows, draft=draft)
+    before = dict(_BATTLE)
+    try:
+        teams = dict(_BATTLE.get("team_spots") or {})
+        teams[str(tid)] = sid
+        _BATTLE.update(spot_act_info=rows, team_spots=teams, ap=int(_BATTLE["ap"]) - 1)
+        battle._commit_reinforcement(draft, career)
+    except Exception:
+        _BATTLE.update(before)
+        battle._recover_contact(reinforce=True)
+        raise
+    return _mission_fix_state_resp()
+
+
+@_zlsr_action
+def _reinforce_auxiliary(uid, req):
+    """其他兵种仅取战场态。禁止通过同号小队或混入的 team_id 免费落下枪队。"""
+    if not _BATTLE.get("mission_id") or str(uid) != _BATTLE.get("uid"):
         return {}
-    from handlers_impl.battle import _merge_spot_rows, _BATTLE_PERSON_FIELDS
-    _merge_spot_rows(rows)
-    dest = next((r for r in rows if int(r.get("spot_id") or 0)==sid), None)
-    if dest is None or int(dest.get("enemy_team_id") or 0):
-        return {}
-    if any(int(r.get("team_id") or 0)==tid and r is not dest for r in rows):
-        return {}
-    if int(dest.get("team_id") or 0)!=tid:
-        if any(int(dest.get(k) or 0) for k in _BATTLE_PERSON_FIELDS):
-            return {}
-        if not any(int(g.get("team_id") or 0)==tid for g in l1().get("gun_with_user_info", [])):
-            return {}
-        dest["team_id"] = tid
-        _BATTLE.setdefault("team_spots", {})[str(tid)] = sid
-        _persist_battle()
-    return {"spot_act_info": _battle_spot_act(), 
-            "ap": _BATTLE.get("ap") or 0,
-            "type5_score": _BATTLE.get("type5_score") or 0}
+    if "friend_team_id" in req:
+        # 兼容原先仅复取现有队伍状态的请求，不在好友接口新建普通梯队。
+        tid = _fi_int(req.get("team_id") or req.get("person_id"))
+        sid = _mi_int(req, "spot_id")
+        if tid > 0 and sid > 0 and (_BATTLE.get("team_spots") or {}).get(str(tid)) == sid:
+            return _mission_fix_state_resp()
+    elif _mi_int(req, "squad") > 0 and _mi_int(req, "spot") > 0:
+        return _mission_fix_state_resp()
+    return {}
 
 
 def _reinforce_friend_team_guns(req):
@@ -7922,6 +8727,7 @@ def _bump_borrow_team_today(req):
 
 
 @handler("Mission/reinforceFriendTeam")
+@_zlsr_action
 def mission_reinforce_friend_team(uid, req):
     """好友梯队增援回执（实抓请求 requests.log:217404：
 
@@ -7940,7 +8746,7 @@ def mission_reinforce_friend_team(uid, req):
       · friend_sangvisids 非空 → 根键 sangvises/sangvis_chips，不设 guns；
       · 否则 group_id=1 走旧的 guns 枪队分支。
     """
-    out = mission_reinforce_team(uid, req)
+    out = _reinforce_auxiliary(uid, req)
     if out:
         out["ally_instance_info"] = _ally_instance_rows()
         # 铁血分支优先：Friend+0x60 是 SangvisTeam 时客户端只发
@@ -7966,6 +8772,7 @@ def mission_reinforce_friend_team(uid, req):
 
 
 @handler("Mission/supplyTeam")
+@_zlsr_action
 def mission_supply_team(uid, req):
     """梯队补给（机场/补给点；实抓请求见 logs/mission_bodies.log:14839）。
 
@@ -7997,12 +8804,34 @@ def mission_supply_team(uid, req):
         except Exception as _e:  # noqa: BLE001 —— 落账失败不阻断战场态响应
             print("[mission] supplyTeam refill failed team=%s: %s"
                   % (tid, _e), flush=True)
-    return {"spot_act_info": _battle_spot_act(), 
+    return {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
 
 
+@handler("Mission/buildingSkillPerform")
+@_zlsr_action
+def mission_building_skill(uid, req):
+    mid = _mi_int(_BATTLE, "mission_id")
+    if mid in zlsr_event.MISSIONS:
+        return zlsr_event.perform(mid, uid, req)
+    if mid in minigame_t2.GROUP:
+        return minigame_t2.perform(uid, req)
+    if mid in roast_event.MISSIONS:
+        return roast_event.perform(uid, req)
+    if (isinstance(req, dict) and "active_mission_skills" not in req and "building_spot_id" not in req
+            and (mid in event_routes.COLLECT or mid in (11002, 11003))):
+        if event_routes.stale(uid, req):
+            return event_routes.ERROR
+        event_routes.building(mid, req)
+        _persist_battle()
+        return mission_other_skill_perform(uid, req)
+    return field.perform(uid, req)
+
+
 @handler("Mission/saveHostage")
+@_chapter_action
+@_zlsr_action
 def mission_save_hostage(uid, req):
     """救援人质（URL 表 tools/_round2/_urls_full.txt:218）。
 
@@ -8012,6 +8841,8 @@ def mission_save_hostage(uid, req):
     响应回 spot_act_info + hostage_info，客户端按 Contains 读。
     """
     spot = int(req.get("spot_id") or 0)
+    event_routes.rescue(_mi_int(_BATTLE, "mission_id"), spot)
+    zlsr_event.rescue(_mi_int(_BATTLE, "mission_id"), spot)
     hid = int(req.get("hostage_id") or req.get("id") or spot or 0)
     if hid or spot:
         # 收到过上报才允许 1404 用计数判 True/False（见 _win_type_check 1404）。
@@ -8032,13 +8863,15 @@ def mission_save_hostage(uid, req):
             row["hostage_max_hp"] = max(1, int(row.get("hostage_max_hp") or 1))
             break
     _persist_battle()
-    resp = {"spot_act_info": _battle_spot_act(), 
+    resp = {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "hostage_info": {"hostage_id": hid, "spot_id": spot,
                              "hostage_hp": 1, "hostage_max_hp": 1}}
     return _attach_mission_result(resp, endpoint="Mission/saveHostage")
 
 
 @handler("Mission/endTurn")
+@_zlsr_action
+@_contact_stage("finish_player")
 def mission_end_turn(uid, req):
     """我方回合结束（实抓）。
 
@@ -8059,6 +8892,7 @@ def mission_end_turn(uid, req):
     # mission_team_move 在 turn 未推进、且本标记 == 当前 turn 时，把之后才
     # 补报的移动按 late-move 兜底结算，避免 startTurn 的合围/判胜漏格。
     _BATTLE["turn_ended"] = int(_BATTLE.get("turn") or 0)
+    event_routes.end_turn(mid)
     # 回合结束补给（2026-11-25 第 9 轮）：停在己方机场/指挥部上的梯队自动补满
     # 弹药口粮（GFL 口径；实机证明 90001 客户端从不发 Mission/supplyTeam，见
     # battle.py::_auto_supply_on_supply_spots 的取证）。放在占领结算之后：
@@ -8081,7 +8915,7 @@ def mission_end_turn(uid, req):
     #     的 CheckTempGrowSummonSpots hook 调同一个 AnalysisDaySpot(…,1,0)
     #     重画（P0 对比两种通道用；两者不要同时下发，避免重复重画）。
     _persist_battle()
-    resp = {"spot_act_info": _battle_spot_act()}
+    resp = {"spot_act_info": _guard_wire_rows(_battle_spot_act())}
     _put_spot_change(resp, changed)
     if changed:
         _endturn_key = (os.environ.get("GF_ENDTURN_DAY_KEY") or "").strip().lower()
@@ -8158,6 +8992,7 @@ def _forget_enemy_instance(iid):
 
 
 @handler("Mission/startEnemyTurn")
+@_zlsr_action
 def mission_start_enemy_turn(uid, req):
     """敌方回合开始（实抓）。响应键来自 RequestStartEnemyTurnHandle(0x20ced5c)：
     spot_act_info / enemy_instance_info / ally_instance_info（+ change_belong1 /
@@ -8170,30 +9005,48 @@ def mission_start_enemy_turn(uid, req):
     （只做「移动敌人」更新，不建队），所以敌人在**第一个敌回合开始时**才落图
     （2026-10-04 实机日志实证：startMission 后只有「当前设置下，不应该移动敌人」）。
     """
-    from copy import deepcopy
     from . import battle
 
     # 并发重发也只能推进一次。state 的可重入锁允许 _persist_battle 再进 mutate。
     with state._lock:
+        battle._recover_contact()
+        if _BATTLE.get("range_pending"):
+            return _CONTACT_ERROR
         mid = int(_BATTLE.get("mission_id") or 0)
         if not mid:
             return _enemy_turn_response(mid)
-        phase = [mid, _BATTLE.get("battle_started_ns") or _battle_seed(), _battle_turn()]
+        phase = _enemy_phase()
         cached = _BATTLE.get("enemy_turn_cache")
+        pending = battle._pending_contacts()
+        if pending and not any(x["phase"] == phase and _contact_matches(uid, req, x)
+                               for x in pending.values()):
+            return _CONTACT_ERROR
+        if _BATTLE.get("uid") and str(uid) != str(_BATTLE["uid"]):
+            return _CONTACT_ERROR
         if cached and cached["phase"] == phase:
             return deepcopy(cached["response"])
 
-        resp = _enemy_turn_response(mid)
-        # spot_act_info 引用运行时行。快照与账本、返回值分离，位置和回放一起落盘。
-        _BATTLE["enemy_turn_cache"] = {"phase": phase, "response": deepcopy(resp)}
-        if resp["enemy_move"]:
-            battle._persist_battle()
-        else:
-            battle._save_battle_state()
-        return deepcopy(resp)
+        last = _BATTLE.get("enemy_receipt")
+        if last and last["phase"][:2] == phase[:2] and not _BATTLE.get("turn_ended"):
+            return _CONTACT_ERROR
+        before = deepcopy(_BATTLE)
+        try:
+            resp = _enemy_turn_response(mid)
+            # spot_act_info 引用运行时行。快照与账本、返回值分离，位置和回放一起落盘。
+            _BATTLE["enemy_turn_cache"] = {"phase": phase, "response": deepcopy(resp)}
+            if resp["enemy_move"] or resp["ally_move"] or resp["spot_teleport_result"]:
+                battle._persist_battle()
+            else:
+                battle._write_contact_state(battle._BATTLE_STATE_PATH)
+            return deepcopy(resp)
+        except Exception:
+            _BATTLE.clear()
+            _BATTLE.update(before)
+            raise
 
 
 def _enemy_turn_response(mid):
+    from .battle import _hostile_npc_turn
     # ---- 回合开始的「合围」归属结算 ----
     # 规则正本 = battle.py::_settle_surround（敌优先、我方合围可夺取敌方
     # 据点 2→1、敌方合围不碰 belong==1；邻接表来源与行同步细节见其
@@ -8226,14 +9079,26 @@ def _enemy_turn_response(mid):
     # 会 Contains/读取 change_belong2）；不挂 mission_win_result。
     # 规格 A2.2：敌方移动在本端点结算（不改 belong）。必须先生成移动结果，
     # 后面的 enemy_instance_info / night_enemy / spot_act_info 才是移动后的位置。
-    enemy_moves = _enemy_move_turn(mid, "Mission/startEnemyTurn", persist=False)
+    _BATTLE["transfers"] = []
+    player = state.load() if mid and any(any(_fi_int(r.get(k)) > 0 for k in
+                                       ("team_id", "sangvis_team_id", "vehicle_with_user_id"))
+                                       for r in _battle_spot_act()) else None
+    enemy_moves = _enemy_move_turn(mid, "Mission/startEnemyTurn", persist=False, player=player)
+    npc_moves = _hostile_npc_turn(mid)
+    transfers = _BATTLE.pop("transfers")
+    steps = {}
+    for group, key, moves in ((4, "enemy_instance_id", enemy_moves), (5, "ally_instance_id", npc_moves)):
+        ids = [m[key] for m in moves] + [m["target_id"] for m in transfers if m["target_type"] == group]
+        if ids:
+            steps[str(group)] = {str(iid): 1 for iid in ids}
+    _BATTLE["move_steps"] = {str(_battle_turn()): steps} if steps else {}
     resp = {
         "change_belong1": [],
         "change_belong2": [],
         "enemy_move": enemy_moves,
-        # 客户端 AnalysicsEnemyAllyMove 同时读 ally_move（规格 A1.2）；本轮
-        # 无敌方/友军回合移动联动，给空数组保持 schema 完整。
-        "ally_move": [],
+        "ally_move": npc_moves,
+        "target_moved_step": deepcopy(_BATTLE["move_steps"]),
+        "spot_teleport_result": transfers,
         "enemy_instance_info": _enemy_instance_map(mid),
         "ally_instance_info": _ally_instance_rows(),
         # 出兵点刷敌：只有 GF_SUMMON_ENEMY=1 且本图 5002→5031→5030
@@ -8244,11 +9109,11 @@ def _enemy_turn_response(mid):
         # (0x20ced5c) 是夜战路径 AnalysisNightSpots 的消费者之一。这里只做
         # 幂等重画，不含任何归属变化（T4 后敌回合不再改 belong）。
         "night_spots": _night_spots_state(mid),
-        "night_ally": [],
+        "night_ally": minigame_t2.night_ally(mid),
         "fairy_effect": [],
         # 积分关：敌回合开始也刷一次分（Contains 保护的可选键）。
         "type5_score": _refresh_type5_score(mid),
-        "spot_act_info": _battle_spot_act(),
+        "spot_act_info": _guard_wire_rows(_battle_spot_act()),
     }
     # 验收取证（第 26 轮，C5a 通道）：mission_bodies.log 只落请求体、
     # requests.log 只落 resp 字节数，验收员无法核对「startEnemyTurn 的
@@ -8476,3 +9341,7 @@ def friend_team_guns(uid, req):
 if (os.path.basename(sys.argv[0] or "").lower() == "gfserver.py"
         and os.environ.get("GF_STARTUP_SUPPLY", "1") != "0"):
     _startup_supply_all_teams()
+
+
+# battle 已从磁盘恢复普通战局。补完已提交的活动回执后再接收请求。
+rogue_card.recover()

@@ -1363,6 +1363,147 @@ def t_enemy_ai_route_and_team_ai():
        "201 路线下一跳")
 
 
+def t_enemy_mission_default():
+    """506 队伍策略 0 时另查驻守和关卡默认。1-6 有随机阻挡链，2-1 只向指挥部进攻。"""
+    from handlers_impl import common
+    b, _ = _battle_modules_a2()
+    points = common._stc_zip_rows(5002)
+    if points:
+        eq(b._initial_boss_hp(27), 500, "1-6 普通稻草人")
+        eq(b._initial_boss_hp(49), 2400, "紧急稻草人")
+        eq(b._initial_boss_hp(26), 0, "非首领不得带首领血量")
+        eq(b._initial_boss_hp(1231501), 10000, "同编组多首领不求和")
+        eq(b._initial_boss_hp(27, 0.02), 10)
+
+    def play(mid, seed, *, missing=False, support=None):
+        spots = [(r[0], r[9], r[2], r[4], r[7], r[21]) for r in points if r[1] == mid]
+        rows = [_enemy_test_row(i, owner, team, i if team else 0)
+                for i, owner, _, _, team, _ in spots]
+        if support is not None:
+            next(r for r in rows if r["spot_id"] == support)["squad_instance_ids"] = [7]
+        game = dict(mission_id=mid, spot_act_info=rows, seed=seed, turn=1,
+                    belong={r["spot_id"]: r["belong"] for r in rows})
+        with (patch.dict(b._BATTLE, game, clear=True), patch.object(b, "_battle_settle_log"),
+              patch.object(b, "_map_spots", return_value=spots)):
+            if missing:
+                with patch.object(b, "_stc_objs", return_value=[]):
+                    moves = b._enemy_move_turn(mid, persist=False)
+            else:
+                moves = b._enemy_move_turn(mid, persist=False)
+            occupied = [r["spot_id"] for r in rows if r["enemy_team_id"]]
+            eq(len(set(occupied)), sum(bool(x[4]) for x in spots), "敌人重合或丢失")
+            return {m["from_spot_id"]: m["to_spot_id"] for m in moves}
+
+    for mid in (5, 6, 7):
+        eq(play(mid, 7), {}, "第一章待机图不能套用随机移动")
+    eq(play(8, 7, missing=True), {}, "缺失敌队表不能被当作默认策略")
+    eq(play(8, 7)[117], 115)
+    eq(play(4, 1)[55], 50)
+    eq(50 in play(4, 1, support=50).values(), False, "敌方不能与重装小队叠放")
+    eq(play(9, 7)[126], 125)
+    eq(play(10, 7), play(10, 7), "同局同轮种子回放")
+    eq(play(10, 1)[147], 146, "1-6 首领没有驻守标记，出口空闲时可移动")
+    choices = set()
+    for seed in range(1, 13):
+        moves = play(10, seed)
+        choices.add(moves[138])
+        eq(moves.get(140), None if moves[138] == 137 else 137, "先动的队伍会占用后续路径")
+        eq(moves[141], 138, "已腾空的节点可供下一队进入")
+    eq(choices, {137, 142}, "随机分岔两路均可达")
+    attack = play(15, 7)
+    eq([attack[i] for i in (204, 206, 208, 347)], [203, 205, 346, 209])
+    eq(attack[209] in (206, 208), True)
+    eq(271 in play(20, 7), False, "独立驻守标志优先")
+    eq(play(11, 7) != {}, True, "紧急 1-1 的进攻策略")
+    with patch.object(b, "_mission_row", return_value={"enemy_ai_type": -1, "special_type": 0}):
+        eq(play(90001, 7), {}, "缺夜战标记的未知值不能套白天策略")
+    eq(play(90001, 7, missing=True), {}, "夜战也不能对缺表队伍猜测行动")
+    eq(play(90001, 1)[1308], 1310, "夜战 -1 对应 5089 的 ai_random")
+    eq(play(10001, 1)[1145], 1149, "活动图使用本图默认")
+    eq(play(1101, 1)[941], 938, "有图模拟作战使用本图默认")
+
+
+def t_enemy_patrol_alert_and_lock():
+    """巡逻往返、临时接敌后归位，106 按实时友军位置改道。"""
+    b, _ = _battle_modules_a2()
+    routes = {1: {2}, 2: {1, 3, 4}, 3: {2}, 4: {2, 5}, 5: {4}}
+    rows = [_enemy_test_row(1, 2, 700, 10)] + [_enemy_test_row(s) for s in range(2, 6)]
+    case = dict(mission_id=105, seed=3, turn=1, spot_act_info=rows, belong={1: 2, 2: 2})
+
+    def step():
+        moves = b._enemy_move_turn(105, persist=False)
+        b._BATTLE["turn"] += 1
+        return [x["to_spot_id"] for x in moves]
+
+    with (patch.dict(b._BATTLE, case, clear=True), patch.object(b, "_battle_settle_log"),
+          patch.object(b, "_map_spot_routes", return_value=routes),
+          patch.object(b, "_enemy_team_ai", return_value=(201, "1,2,3|750000")) as ai):
+        eq([step() for _ in range(5)], [[2], [3], [2], [1], [2]])
+        eq(b._guard_wire_rows(rows)[1]["enemy_ai_para"], "750000@1,2,3")
+        eq(rows[1]["enemy_ai_para"], "1,2,3|750000")
+        rows[3]["team_id"] = 1
+        eq(step(), [4], "侧面一格有梯队，应偏离巡逻线接敌")
+        eq(b._BATTLE.pop("enemy_contacts")["4:10"]["spot_id"], 4)
+        rows[3]["team_id"], rows[4]["team_id"] = 0, 1
+        eq(step(), [2], "不可追出两格")
+        eq(step(), [3], "归队后沿离开前方向续走")
+        ai.return_value = (106, "541400:15")
+        eq(step(), [], "目标 NPC 不在场")
+        rows[4]["team_id"] = 0
+        npc = dict(ally_team_id=541400, spot_id=4)
+        b._BATTLE["ally_instances"] = [npc]
+        rows[3]["ally_instance_ids"] = [77]
+        eq(step(), [2])
+        eq(step(), [], "不能用普通梯队协议覆盖指定 NPC")
+        rows[3]["ally_instance_ids"], npc["spot_id"] = [], 5
+        rows[4]["ally_instance_ids"] = [77]
+        eq(step(), [4], "锁定跟随 NPC 移动")
+        npc["hp_percent"] = 0
+        eq(step(), [])
+    eq(b._enemy_team_ai(2648), (101, "11695,11696,11708,11707,11695"), "跨图点号")
+    eq(b._enemy_team_ai(6513502), (101, "66597,66572,66578,66588,66597"))
+    eq(b._enemy_team_ai(612302)[1].split(",")[10], "79318")
+
+
+def t_enemy_npc_side():
+    """殊死突围的 5338 由 5061 第三段驱动。不得在我方回合先行染蓝。"""
+    b, s = _battle_modules_a2()
+    cfg = b._ally_team_cfg(9910001)
+    eq((cfg["initial_type"], cfg["ai"], cfg["ai_content"]), (2, "101;0;101", "5338,5337;0;5338,5337"))
+    npc = dict(spot_id=5338, ally_team_id=9910001, ally_instance_id=5338, hp_percent=1.0)
+    rows = [_enemy_test_row(5338, 2, ally_instance_ids=[5338]), _enemy_test_row(5337, 3)]
+    case = dict(mission_id=100, turn=1, seed=7, spot_act_info=rows, belong={5338: 2, 5337: 3},
+                mission_ally_spots=[dict(npc)], ally_instances=[dict(npc)])
+    with (patch.dict(b._BATTLE, case, clear=True),
+          patch.object(b, "_map_spot_extra", return_value={"ally_team_id": 9910001}),
+          patch.object(b, "_map_spot_routes", return_value={5338: {5337}, 5337: {5338}}),
+          patch.object(b, "_battle_settle_log"), patch.object(b, "_persist_battle"),
+          patch.object(s, "_persist_battle"), patch.object(s, "_refresh_type5_score", return_value=0)):
+        b._attach_ally_spot_rows(rows, 100)
+        eq(rows[0]["belong"], 2, "敌方 NPC 出生点不得变蓝")
+        with patch.object(b, "_map_spots", return_value=[(5338, 2, 2, "5337", 0, 0)]):
+            extra = b._attach_ally_spot_rows([dict(rows[1])], 100)
+            eq(extra[-1]["belong"], 2, "补行也须保留出生地原色")
+        eq(b._capture_projection(100)[5338], 2)
+        eq(s.mission_ally_my_side_move("77", {})["ally_move"], [])
+        rows[1]["squad_instance_ids"] = [7]
+        eq(b._hostile_npc_turn(100), [], "重装占位不可当成空地")
+        rows[1]["squad_instance_ids"] = []
+        moves = b._hostile_npc_turn(100)
+        eq([(x["ally_instance_id"], x["from_spot_id"], x["to_spot_id"]) for x in moves],
+           [(5338, 5338, 5337)])
+        eq((rows[0]["ally_instance_ids"], rows[1]["ally_instance_ids"]), ([], [5338]))
+        eq([case[key][0]["spot_id"] for key in ("ally_instances", "mission_ally_spots")], [5337, 5337])
+        eq((rows[1]["belong"], case["belong"][5337]), (3, 3))
+        eq(b._enemy_capture_settle(100), [5337])
+        eq((rows[1]["belong"], case["belong"][5337]), (2, 2))
+        eq(b._capture_projection(100)[5337], 2)
+        eq(b._settle_spot_capture(100), [])
+        eq(case["belong"][5337], 2, "我方结束回合不能收走敌对 NPC 的点")
+        rows[0]["ally_instance_ids"] = [77]
+        eq(b._settle_spot_capture(100), [5338], "我方友军仍应占领")
+
+
 def t_enemy_move_ledger_identity_and_log():
     """A2.1/A2.2：101 同 team 多实例保留 enemy_instance_id、旧点清空、新点
     写入且 belong 不变、落盘/日志、night_enemy from=旧/to=新。"""
@@ -1481,7 +1622,7 @@ def t_enemy_move_ledger_identity_and_log():
 
 
 def t_enemy_move_101_blocked_and_collision():
-    """A2.2：101/201 禁止进入己方点、禁止两个敌实例同点（已规划占位）。"""
+    """101/201 只沿相邻路线接战，两个敌实例仍不能同点。"""
     bmod, _smod = _battle_modules_a2()
     battle_dict = bmod._BATTLE
     saved_contents = dict(battle_dict)
@@ -1525,7 +1666,7 @@ def t_enemy_move_101_blocked_and_collision():
         eq(int(rows[1].get("enemy_instance_id") or 0), 10, "11 被实例 10 占据")
         eq(int(rows[3].get("enemy_instance_id") or 0), 20, "冲突实例应原地")
         eq(int(rows[4].get("enemy_instance_id") or 0), 30, "实例 30 原地")
-        # 2) 下一跳是己方单位所在点 → 原地不动。
+        # 2) 10→13 中间隔着 11，不能越点接战。
         logs[:] = []
         persists[:] = []
         rows2 = [
@@ -1536,12 +1677,11 @@ def t_enemy_move_101_blocked_and_collision():
         battle_dict["spot_act_info"] = rows2
         patch("_enemy_team_ai", lambda tid: (101, "10,13"))
         moves2 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
-        eq(moves2, [], "禁止移动到有己方单位的点位")
-        eq(int(rows2[0].get("enemy_instance_id") or 0), 10, "被己方阻挡原地")
+        eq(moves2, [], "禁止跨越 11 直接接战")
+        eq(int(rows2[0].get("enemy_instance_id") or 0), 10, "非邻接原地")
         eq(logs, [], "被阻挡无 enemy_move 日志")
         eq(persists, [], "被阻挡不落盘")
-        # 3) 101/201 口径：ai_content 路线本身是权威，下一项不要求 5002 邻接；
-        #    下一项不在本图（越界）则原地不动（不跳过继续找）。
+        # 3) 路线不能跳过非邻接空点或越界。补齐邻接后正常移动。
         rows3 = [
             _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
             _enemy_test_row(15, belong=3),
@@ -1551,8 +1691,11 @@ def t_enemy_move_101_blocked_and_collision():
         patch("_map_spot_routes", lambda mid: {10: set(), 15: set()})
         patch("_enemy_team_ai", lambda tid: (101, "10,15"))
         moves3 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
+        eq((moves3, logs, persists), ([], [], []), "101 不能跳过无路空点")
+        patch("_map_spot_routes", lambda mid: {10: {15}, 15: set()})
+        moves3 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
         eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves3],
-           [(10, 15)], "101 下一项非邻接仍按路线移动")
+           [(10, 15)], "101 邻接下一项按路线移动")
         rows4 = [
             _enemy_test_row(10, belong=2, team=700, iid=10, ai=101),
         ]
@@ -1562,6 +1705,21 @@ def t_enemy_move_101_blocked_and_collision():
         moves4 = handlers._enemy_move_turn(90005, "Mission/startEnemyTurn")
         eq(moves4, [], "101 下一项不在本图应原地不动")
         eq(int(rows4[0].get("enemy_instance_id") or 0), 10, "越界不移动")
+        # 4) 两队同时冲向同一驻点，首个合法实例接战。驻点不变色。
+        patch("_map_spot_routes", lambda mid: {10: {11}, 11: {10, 20}, 20: {11}})
+        patch("_enemy_team_ai", lambda tid: (201, "10,11,20,11|512"))
+        battle_dict["belong"] = {10: 2, 11: 1, 20: 2}
+        battle_dict["spot_act_info"] = [
+            _enemy_test_row(10, 2, 700, 10), _enemy_test_row(11, 1, team_id=1),
+            _enemy_test_row(20, 2, 700, 20)]
+        battle_dict["enemy_turn_moves"] = {}
+        logs.clear()
+        persists.clear()
+        moves5 = handlers._enemy_move_turn(90005)
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves5], [(10, 11)])
+        eq(battle_dict["enemy_contacts"]["11:10"]["team_id"], 1)
+        eq(battle_dict["spot_act_info"][2]["enemy_instance_id"], 20)
+        eq((battle_dict["belong"][11], len(logs), persists), (1, 1, [1]))
     finally:
         for name, val in reversed(saved_attrs):
             setattr(bmod, name, val)
@@ -1576,6 +1734,7 @@ def t_enemy_move_103_bfs_and_occupancy():
     battle_dict = bmod._BATTLE
     saved_contents = dict(battle_dict)
     saved_attrs = []
+    writes = []
 
     def patch(name, value):
         saved_attrs.append((name, getattr(bmod, name)))
@@ -1591,8 +1750,9 @@ def t_enemy_move_103_bfs_and_occupancy():
         patch("_map_spot_routes", lambda m: routes)
         patch("_enemy_team_ai",
               lambda tid: tuple(ai_map.get(int(tid), (0, ""))))
-        patch("_battle_settle_log", lambda *a, **k: None)
-        patch("_persist_battle", lambda: None)
+        writes.clear()
+        patch("_battle_settle_log", lambda *a, **k: writes.append(a[0]))
+        patch("_persist_battle", lambda: writes.append("save"))
         return handlers._enemy_move_turn(mid, "Mission/startEnemyTurn")
 
     try:
@@ -1622,6 +1782,13 @@ def t_enemy_move_103_bfs_and_occupancy():
                            {1: 2, 2: 2, 3: 3, 4: 3}, {800: (103, "")})
         eq(moves_b, [], "103 不应穿过己方占位")
         eq(int(rows_b[0].get("enemy_instance_id") or 0), 1, "被己方阻挡原地")
+        eq(writes, [], "中转被挡不写")
+        rows_b[1]["belong"] = 1
+        attack = run_case(rows_b, {1: {2}, 2: {1, 3}, 3: {2}},
+                          {1: 2, 2: 1, 3: 3}, {800: (103, "")})
+        eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in attack], [(1, 2)])
+        eq((battle_dict["enemy_contacts"]["2:1"]["spot_id"], rows_b[1]["team_id"],
+            rows_b[1]["belong"], writes), (2, 1, 1, ["enemy_move", "save"]))
         # c) 最近目标路径被其它敌方占位 → 绕到另一条可达路 (5→6)，走 5。
         rows_c = [
             _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
@@ -1653,7 +1820,7 @@ def t_enemy_move_103_bfs_and_occupancy():
            [(1, 3), (2, 4)], "两 103 实例应占不同点且确定性")
         eq(int(rows_d[2].get("enemy_instance_id") or 0), 1, "3 归实例 1")
         eq(int(rows_d[3].get("enemy_instance_id") or 0), 2, "4 归实例 2")
-        # e) 反向边也按 5002 邻接处理（2→1 / 3→2 使 1-2-3 连通）。
+        # e) 5002.c4 只给出边。同一条链先验反向不可走，再验正向首跳。
         rows_e = [
             _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
             _enemy_test_row(2, belong=2),
@@ -1663,8 +1830,11 @@ def t_enemy_move_103_bfs_and_occupancy():
             rows_e,
             {1: set(), 2: {1}, 3: {2}},
             {1: 2, 2: 2, 3: 3}, {800: (103, "")})
+        eq(moves_e, [], "103 不能靠邻点指向自己逆行")
+        moves_e = run_case(rows_e, {1: {2}, 2: {3}, 3: set()},
+                           {1: 2, 2: 2, 3: 3}, {800: (103, "")})
         eq([(m["enemy_instance_id"], m["to_spot_id"]) for m in moves_e],
-           [(1, 2)], "103 反向邻接边应可通行")
+           [(1, 2)], "103 可沿正向连通链前进一步")
         # f) 孤立点/无路 → 原地不动。
         rows_f = [
             _enemy_test_row(1, belong=2, team=800, iid=1, ai=103),
@@ -1673,11 +1843,1504 @@ def t_enemy_move_103_bfs_and_occupancy():
         moves_f = run_case(
             rows_f, {1: set(), 2: set()}, {1: 2, 2: 3}, {800: (103, "")})
         eq(moves_f, [], "无路应原地不动")
+        eq(writes, [], "无路不写")
     finally:
         for name, val in reversed(saved_attrs):
             setattr(bmod, name, val)
         battle_dict.clear()
         battle_dict.update(saved_contents)
+
+
+@contextmanager
+def _enemy_contact_case(*, level_two=False):
+    """两队防守。敌 1 和 3 争点 2，敌 6 的独立移动不能要求客户端另发续步。"""
+    b, s = _battle_modules_a2()
+    rows = [_enemy_test_row(1, 2, 3, 1), _enemy_test_row(2, 1, team_id=1),
+            _enemy_test_row(3, 2, 4, 3), _enemy_test_row(4, 1, team_id=2),
+            _enemy_test_row(5, 3), _enemy_test_row(6, 3, 5, 6)]
+    routes = {1: {2}, 2: {1, 3}, 3: {2, 6}, 4: set(), 5: {6}, 6: {3, 5}}
+    spots = [(i, row["belong"], 1 if i == 4 else 2, "", row["enemy_team_id"], 0)
+             for i, row in enumerate(rows, 1)]
+    player = dict(user_info={"id": "77", "experience": "0", "level": "1"}, user_record={},
+                  gun_with_user_info=[dict(id=str(gid), team_id=str(tid), gun_id="29", number="1",
+                                           gun_level="1", gun_exp="0", ammo="5", mre="10", life="50")
+                                      for gid, tid in ((701, 1), (702, 2))])
+    if level_two:
+        # Lv2 累计 100，本场 MVP 得 156，仍低于 Lv3 的 300。单独核战损写回。
+        player["gun_with_user_info"][0].update(gun_level="2", gun_exp="100")
+    ai = {3: (102, "1"), 4: (101, "3,2"), 5: (101, "6,5")}
+    case = dict(mission_id=6, uid="77", turn=1, turn_ended=1, seed=7, battle_started_ns=7788,
+                spot_act_info=rows, ap=1, started=True, had_teams=True, team_spots={"1": 2, "2": 4},
+                belong={row["spot_id"]: row["belong"] for row in rows}, guard_home={"1": 1})
+    with (_isolated_player(player) as state, patch.dict(b._BATTLE, case, clear=True),
+          patch.dict(s._LAST_MISSION_RESULT, {}, clear=True),
+          patch.object(b, "_BATTLE_STATE_PATH", state.L1_FILE.parent / "battle_state.json"),
+          patch.object(b, "_map_spot_routes", return_value=routes),
+          patch.object(b, "_map_spots", return_value=spots),
+          patch.object(s, "_map_spots", return_value=spots),
+          patch.object(b, "_enemy_team_ai", side_effect=lambda tid: ai.get(tid, (0, ""))),
+          patch.object(b, "_battle_settle_log"), patch.object(s, "_battle_settle_log")):
+        b._save_battle_state()
+        yield b, state
+
+
+def t_reinforce_ap():
+    """普通梯队战中落位、余额、续战与重发走同一个账本。"""
+    b, s = _battle_modules_a2()
+    data = dict(user_info={"id": "42"}, user_record={},
+                gun_with_user_info=[dict(id=str(i), gun_id="29", team_id=str(i))
+                                    for i in (1, 2, 3)])
+    rows = [_enemy_test_row(i, 1, team_id=1 if i == 9 else 0) for i in (9, 12, 15)]
+    spots = [(9, 1, 1, "12", 0, 0), (12, 1, 3, "9", 0, 0), (15, 2, 3, "", 0, 0)]
+    board = dict(mission_id=2, turn=1, ap=1, started=True, seed=5, battle_started_ns=90,
+                 spot_act_info=rows, team_spots={"1": 9}, belong={9: 1, 12: 1, 15: 1})
+    board["uid"] = data["user_info"]["id"]
+    action = "Mission/reinforceTeam"
+    req = dict(team_id=2, spot_id=12)
+    with (_isolated_player(data) as state, patch.dict(b._BATTLE, board, clear=True),
+          patch.object(b, "_BATTLE_STATE_PATH", state.L1_FILE.parent / "board.json"),
+          patch.object(b, "RESUME_ENABLED", True),
+          patch.object(s, "_map_spots", return_value=spots)):
+        with _no_factory_writes(state):
+            handlers.dispatch("Mission/reinforceSquad", "42", dict(spot=12, squad=2))
+            handlers.dispatch("Mission/reinforceFriendTeam", "42", dict(req, friend_team_id=-1))
+            eq((b._BATTLE["ap"], b._BATTLE["team_spots"], rows[1]["team_id"]), (1, {"1": 9}, 0))
+            for bad in (dict(req, team_id=True), dict(req, team_id=1), dict(req, spot_id=9),
+                        dict(req, team_id=4), dict(req, turn=2)):
+                _gateway_request(state, action, bad, "当前无法部署该梯队。")
+        out = _gateway_request(state, action, req)
+        eq(out["ap"], 0)
+        eq([x["spot_id"] for x in out["spot_act_info"] if x["team_id"] == 2], [12])
+        rec = state.load()["mission_act_info"]
+        eq((rec["ap"], json.loads(rec["ally1_add"])), ("0", {"1": 9, "2": 12}))
+        b._BATTLE.clear()
+        b._load_battle_state()
+        eq(_gateway_request(state, action, req), out)
+        with _no_factory_writes(state):
+            _gateway_request(state, action, dict(team_id=3, spot_id=15), "行动点数不足。")
+        eq(b._BATTLE["ap"], 0)
+        eq(state.load()["_career_quests"]["events"]["reinforce_team2"], 1)
+
+
+def t_enemy_contact_round():
+    """506 接战可跨重启回放，守军胜负先于占领。不同敌军不能共用一份结算。"""
+    from copy import deepcopy
+
+    def call(name, req=None, uid="77"):
+        return handlers.dispatch("Mission/" + name, uid, req or {})
+
+    for won in (True, False):
+        with _enemy_contact_case(level_two=won) as (b, state), ThreadPoolExecutor(2) as pool:
+            board = b._BATTLE
+            a, again = list(pool.map(lambda _: call("startEnemyTurn"), range(2)))
+            eq(a, again)
+            eq([(m["enemy_instance_id"], m["from_spot_id"], m["to_spot_id"])
+                for m in a["enemy_move"]], [(1, 1, 2), (6, 6, 5)])
+            eq(a["enemy_instance_info"]["1"]["spot_id"], 2)
+            eq(a["spot_act_info"][1]["team_id"], 1)
+            eq("enemy_contact" in json.dumps(a), False)
+            board.clear()
+            b._load_battle_state()
+            eq(call("startEnemyTurn"), a)
+            req = dict(spot_id=2, if_enemy_die=won, mvp=701, current_time=123,
+                       guns=[dict(id=701, life=41 if won else 0)])
+            before = deepcopy(board)
+            files = (state.L1_FILE, b._BATTLE_STATE_PATH)
+            contents = [p.read_bytes() for p in files]
+            with patch.object(state, "save", wraps=state.save) as save:
+                for name in ("endEnemyTurn", "startTurn", "endTurn", "teamMove",
+                             "withdrawTeam", "accountMission"):
+                    eq("__raw_text__" in call(name, {"spot_id": 2}), True, name)
+                eq(call("enemyTurnMove")["spot_act_info"], a["spot_act_info"])
+                for bad in (dict(spot_id=1), dict(if_enemy_die="0"), dict(team_id=2),
+                            dict(battle_started_ns=7), dict(turn=2), dict(enemy_instance_id=3),
+                            dict(guns=[]), dict(guns=[dict(id=702, life=10)], mvp=702),
+                            dict(guns=req["guns"] * 2), dict(current_time=None)):
+                    eq("__raw_text__" in call("battleFinish", dict(req, **bad)), True)
+                eq("__raw_text__" in call("battleFinish", req, "78"), True)
+                short = dict(req)
+                short.pop("current_time")
+                eq("__raw_text__" in call("battleFinish", short), True)
+                eq(board, before)
+                eq([p.read_bytes() for p in files], contents)
+                eq(save.call_count, 0)
+                first, second = list(pool.map(lambda _: call("battleFinish", req), range(2)))
+                eq(first, second)
+                eq(save.call_count, 1)
+            saved = state.load()
+            one, two = saved["gun_with_user_info"]
+            eq((one["ammo"], one["mre"], one["life"]), ("4", "9", "41" if won else "0"))
+            eq((two["ammo"], two["mre"], two["life"]), ("5", "10", "50"))
+            eq((one["gun_level"], one["gun_exp"]), ("2", "256") if won else ("1", "0"))
+            eq(len(saved["battle_exp_log"]), 1)
+            eq((board["turn"], board["ap"], b._battle_belong()[2]), (1, 1, 1))
+            target = board["spot_act_info"][1]
+            eq((target["team_id"], target["enemy_instance_id"]), (1, 0) if won else (0, 1))
+            eq("1" in board["team_spots"], won)
+            eq("change_belong" in first, False)
+            eq("__raw_text__" in call("battleFinish", dict(req, if_enemy_die=not won)), True)
+            eq("__raw_text__" in call("startTurn"), True)
+            board.clear()
+            b._load_battle_state()
+            eq(call("battleFinish", req), first)
+            eq(state.load(), saved)
+            end = call("endEnemyTurn")
+            eq(end["change_belong"], {"5": 2} if won else {"2": 2, "5": 2})
+            eq(call("endEnemyTurn"), end)
+            nxt = call("startTurn")
+            eq((board["turn"], nxt["ap"]), (2, 3 if won else 2))
+            eq(call("startTurn"), nxt)
+            eq(board["turn"], 2)
+            if won:
+                call("endTurn")
+                moves = call("startEnemyTurn")["enemy_move"]
+                eq([(m["enemy_instance_id"], m["from_spot_id"], m["to_spot_id"])
+                    for m in moves], [(3, 3, 2), (6, 5, 6)], "按本轮优先序，接战无需排到最后")
+                eq(board["enemy_contacts"]["2:3"]["enemy_instance_id"], 3)
+                board.clear()
+                b._load_battle_state()
+                eq("__raw_text__" in call("battleFinish", req), True)
+                eq(state.load()["gun_with_user_info"][0]["ammo"], "4")
+                eq("battle_rank" in call("battleFinish", dict(req, current_time=456)), True)
+                eq(state.load()["gun_with_user_info"][0]["ammo"], "3")
+
+
+def t_enemy_contact_commit():
+    """L1 替换前失败零扣费，替换后战局保存中断可按同笔流水恢复。"""
+    from pathlib import Path
+
+    for after in (False, True):
+        with _enemy_contact_case() as (b, state):
+            handlers.mission_start_enemy_turn("77", {})
+            req = dict(spot_id=2, if_enemy_die=True, current_time=123, guns=[dict(id=701, life=40)])
+            target = b._BATTLE_STATE_PATH if after else state.L1_FILE
+            replace = Path.replace
+
+            def fail(path, dest):
+                if dest == target:
+                    raise OSError("contact commit")
+                return replace(path, dest)
+
+            with patch.object(Path, "replace", fail):
+                try:
+                    handlers.mission_battle_finish("77", req)
+                except OSError as exc:
+                    eq(str(exc), "contact commit")
+                else:
+                    raise AssertionError("替换失败不可回成功")
+            eq(state.load()["gun_with_user_info"][0]["ammo"], "4" if after else "5")
+            b._BATTLE.clear()
+            b._load_battle_state()
+            eq(bool(b._BATTLE.get("enemy_contacts")), not after)
+            eq("battle_rank" in handlers.mission_battle_finish("77", req), True)
+            eq(state.load()["gun_with_user_info"][0]["ammo"], "4")
+            eq(len(state.load()["battle_exp_log"]), 1)
+
+
+@contextmanager
+def board506(mid, start, **extra):
+    from handlers_impl.common import _stc_zip_rows
+    b, s = _battle_modules_a2()
+    data = dict(user_info={"id": "77", "experience": "0", "level": "1"}, user_record={},
+                gun_with_user_info=[dict(id="701", team_id="1", ammo="5", mre="10", life="50",
+                                         gun_id="29", number="1", gun_level="1", gun_exp="0")])
+    points = {r[0]: r for r in _stc_zip_rows(5002) if r[1] == mid}
+    assert start in points, "缺少战术地图表"
+    spots = [(r[0], r[9], r[2], r[4], 0, r[21]) for r in points.values()]
+    rows = {k: _enemy_test_row(k, v[9], team_id=int(k == start)) for k, v in points.items()}
+    case = dict(mission_id=mid, seed=7, battle_started_ns=1234, started=True,
+                spot_id=start, turn=1, ap=25, spot_act_info=list(rows.values()),
+                team_spots={"1": start}, belong={k: v[9] for k, v in points.items()}, **extra)
+    case["uid"] = data["user_info"]["id"]
+    with (_isolated_player(data) as state, patch.dict(b._BATTLE, case, clear=True),
+          patch.object(b, "_BATTLE_STATE_PATH", state.L1_FILE.parent / "map.json"),
+          patch.object(b, "_map_spots", return_value=spots), patch.object(s, "_map_spots", return_value=spots),
+          patch.object(b, "_map_spot_extra", side_effect=lambda m, i: {"ally_team_id": points[i][8]}),
+          patch.object(b, "_battle_settle_log"), patch.object(s, "_battle_settle_log")):
+        yield b, rows, state
+
+
+def act506(name, **req):
+    return handlers.dispatch("Mission/" + name, "77", req)
+
+
+def control506(src, site, skill, *targets):
+    return act506("buildingSkillPerform", trigger_type=99901, trigger_person_info={"team_id": 1},
+                  trigger_person_spot=src, building_spot_id=site,
+                  active_mission_skills={str(skill): list(targets)})
+
+
+def marks506(reply, site):
+    return sorted(r["special_spot_config_id"] for r in reply["fairy_skill_on_spot"][str(site)].values())
+
+
+def t_defense_batch():
+    with _enemy_contact_case() as (b, state):
+        rows = b._BATTLE["spot_act_info"]
+        rows[1].update(squad_instance_ids=[11], ally_instance_ids=[12])
+        with (patch.object(b, "_map_spot_routes", return_value={1: {2}, 3: {4}, 6: {1}}),
+              patch.object(b, "_enemy_team_ai", side_effect=lambda i: (101, {3:"1,2", 4:"3,4", 5:"6,1"}[i]))):
+            out = act506("startEnemyTurn")
+        eq([(m["from_spot_id"], m["to_spot_id"]) for m in out["enemy_move"]], [(1, 2), (3, 4), (6, 1)])
+        eq(out["target_moved_step"], {"1": {"4": {"1": 1, "3": 1, "6": 1}}})
+        eq(act506("enemyTurnMove")["target_moved_step"], out["target_moved_step"])
+        req = dict(spot_id=4, if_enemy_die=True, current_time=123, guns=[dict(id=702, life=30)])
+        first = act506("battleFinish", **req)
+        eq("battle_rank" in first, True)
+        eq(act506("startEnemyTurn")["enemy_move"], [])
+        eq("__raw_text__" in act506("endEnemyTurn"), True)
+        b._BATTLE.clear()
+        b._load_battle_state()
+        eq(act506("battleFinish", **req), first)
+        eq("__raw_text__" in act506("battleFinish", **req, boss_hp=17), True)
+        second = act506("battleFinish", spot_id=2, if_enemy_die=False, current_time=123,
+                        guns=[dict(id=701, life=0)])
+        eq("battle_rank" in second, True)
+        eq(act506("battleFinish", **req), first)
+        eq(len(state.load()["battle_exp_log"]), 2)
+        eq([r["ammo"] for r in state.load()["gun_with_user_info"]], ["4", "4"])
+        eq("change_belong" in act506("endEnemyTurn"), True)
+
+
+def t_defense_snapshot():
+    with _enemy_contact_case() as (b, state):
+        data = state.load()
+        gid = 2**53 + 1
+        data["gun_with_user_info"][0]["id"] = str(gid)
+        state.save(data, "synthetic")
+        act506("startEnemyTurn")
+        data = state.load()
+        data["gun_with_user_info"][1]["team_id"] = "1"
+        state.save(data, "synthetic")
+        req = dict(spot_id=2, if_enemy_die=True, mvp=723, current_time=123, boss_hp=0)
+        eq("__raw_text__" in act506("battleFinish", guns=[dict(id=gid-1, life=42)], **req), True)
+        result = act506("battleFinish", guns=[dict(id=gid, life=0)], **req)
+        eq("battle_rank" in result, True)
+        eq(state.load()["gun_with_user_info"][0]["life"], "0")
+        eq("change_belong" in act506("endEnemyTurn"), True)
+        eq("ap" in act506("startTurn"), True)
+
+
+def t_defense_route(kind, won=False):
+    with _enemy_contact_case() as (b, state):
+        row = b._BATTLE["spot_act_info"][1]
+        data = state.load()
+        if kind == "sangvis":
+            row.update(team_id=0, sangvis_team_id=1)
+            data["sangvis_team_with_user_info"] = [{"team_id":"1", "info":{"1":{"sangvis_with_user_id":"901"}}}]
+            data["sangvis_with_user_info"] = [dict(id="901", life="56", ammo="5", mre="9")]
+            unit = dict(sangvises=[dict(id=901, life=23)])
+        else:
+            row.update(team_id=0, vehicle_with_user_id=901)
+            data["vehicle_with_user_info"] = {"8": dict(id="901", life="56", ammo="5", mre="9")}
+            unit = dict(vehicle=dict(id=901, life=23))
+        b._BATTLE["team_spots"].pop("1")
+        state.save(data, "synthetic")
+        out = act506("startEnemyTurn")
+        eq(any(r["to_spot_id"] == 2 for r in out["enemy_move"]), True)
+        b._BATTLE["battle_gun_ids"] = ["701"]
+        req = dict(spot_id=2, if_enemy_die=won, current_time=123, **unit)
+        eq("__raw_text__" in act506("battleFinish", **req), True)
+        result = act506(kind + "BattleFinish", **req)
+        eq("battle_rank" in result, True)
+        eq(act506(kind + "BattleFinish", **req), result)
+        saved = state.load()
+        member = saved[kind + "_with_user_info"][0 if kind == "sangvis" else "8"]
+        eq([member[k] for k in ("life", "ammo", "mre")], ["23", "3", "8"])
+        eq(saved["gun_with_user_info"], data["gun_with_user_info"])
+        eq(result.get("gun_exp", []), [])
+        row = b._BATTLE["spot_act_info"][1]
+        eq((row["sangvis_team_id"], row["vehicle_with_user_id"], row["enemy_instance_id"]),
+           (1, 0, 0) if won and kind == "sangvis" else (0, 901, 0) if won else (0, 0, 1))
+
+
+def t_defense_modes(mid):
+    with _enemy_contact_case() as (b, state):
+        b._BATTLE["mission_id"] = mid
+        out = act506("startEnemyTurn")
+        eq(any(x["to_spot_id"] == 2 for x in out["enemy_move"]), True)
+
+
+def t_defense_follow():
+    with _enemy_contact_case() as (b, state):
+        with (patch.object(b, "_map_spot_routes", return_value={1:{3}, 3:{6}, 6:{5}}),
+              patch.object(b, "_enemy_team_ai", side_effect=lambda i: (101, {3:"1,3", 4:"3,6", 5:"6,5"}[i]))):
+            out = act506("startEnemyTurn")
+        eq([(m["from_spot_id"], m["to_spot_id"]) for m in out["enemy_move"]], [(6, 5), (3, 6), (1, 3)])
+
+
+def t_gate_four():
+    with board506(10411, 91043) as (b, rows, state):
+        raw = b._map_spot_routes(10411)
+        eq(b._guard_routes(10411, raw, set(raw))[91025], set())
+        last = 91043
+        for skill, site in enumerate((91043, 91039, 91053, 91048), 9362302):
+            rows = {r["spot_id"]: r for r in b._BATTLE["spot_act_info"]}
+            rows[last]["team_id"] = 0
+            rows[site]["team_id"] = 1
+            b._BATTLE["team_spots"]["1"] = last = site
+            eq("__raw_text__" in control506(site, site, 9362301), True)
+            reply = control506(site, site, skill)
+            eq(marks506(reply, 91026), [1000001, 1020100, 1020101])
+        reply = control506(last, last, 9362301)
+        eq(marks506(reply, 91026), [1020100])
+        eq(reply["building_info"]["91026"]["building_id"], 362305)
+        eq(control506(last, last, 9362301), reply)
+        b._BATTLE.clear()
+        b._load_battle_state()
+        eq(b._guard_routes(10411, raw, set(raw))[91025], {91026})
+
+
+def t_gate_toggle():
+    with board506(10233, 10999) as (b, rows, state):
+        control506(10999, 10999, 1010104)
+        raw = b._map_spot_routes(10233)
+        for skill, ids in ((1020106, [1020100]), (1020107, [1000001, 1000004, 1000005, 1020100, 1020101])):
+            result = control506(10999, 11005, skill)
+            eq(marks506(result, 11005), ids)
+            eq(11005 in b._guard_routes(10233, raw, set(raw))[11003], skill == 1020106)
+
+
+def t_gate_break():
+    with board506(11487, 68858) as (b, rows, state):
+        rows[68858].update(team_id=0, vehicle_with_user_id=901)
+        data = state.load()
+        data["vehicle_with_user_info"] = {"8": dict(id="901", life="56", heavy_damage="105", ammo="4", mre="5")}
+        state.save(data, "synthetic")
+        raw = b._map_spot_routes(11487)
+        eq(b._guard_routes(11487, raw, set(raw))[68860], set())
+        req = dict(vehicle_with_user_id=901, vehicle_spot=68858, building_spot_id=68859)
+        reply = act506("vehicleAttackBuilding", **req)
+        eq(reply["building_defender"], 0)
+        eq(marks506(reply, 68859), [])
+        eq(b._guard_routes(11487, raw, set(raw))[68860], {68859})
+        eq(68859 in b._guard_routes(11487, raw, set(raw))[68858], False)
+        eq(act506("teamMove", person_type=3, person_id=901, from_spot_id=68858, to_spot_id=68859)["result"], False)
+
+
+def t_guard_prefix(ai):
+    with _enemy_contact_case() as (b, state):
+        row = b._BATTLE["spot_act_info"][0]
+        raw, wire = ("1,2|750000", "750000@1,2") if ai == 201 else ("2|780012", "780012@1,2")
+        row.update(enemy_ai=ai, enemy_ai_para=raw)
+        projected = b._guard_wire_rows([row])
+        eq(projected[0]["enemy_ai_para"], wire)
+        eq(b._guard_wire_rows(projected), projected)
+        eq(row["enemy_ai_para"], raw)
+
+
+def t_npc_transfer(mid):
+    path = {11700: (9700301, 900016, 900015, 900028, 900024, 900025, 900019, 900005, 900001, 900002),
+            11706: (9701901, 900049, 900048, 900061, 900057, 900058, 900052, 900038, 900034, 900035)}[mid]
+    team, iid, *steps = path
+    unit = dict(spot_id=iid, ally_team_id=team, ally_instance_id=iid, hp_percent=1.0)
+    with board506(mid, iid, mission_ally_spots=[dict(unit)], ally_instances=[unit]) as (b, rows, state):
+        rows[iid].update(team_id=0, ally_instance_ids=[iid])
+        b._BATTLE["team_spots"] = {}
+        for n, dest in enumerate(steps, 1):
+            b._BATTLE["turn"] = n
+            src = unit["spot_id"]
+            reply = act506("startEnemyTurn")
+            eq(unit["spot_id"], dest)
+            if n in (2, 5):
+                eq(reply.get("spot_teleport_result"), [dict(from_spot_id=src, to_spot_id=dest,
+                                                           target_id=iid, target_type=5)])
+                eq(reply["ally_move"], [])
+            else:
+                eq([r["to_spot_id"] for r in reply["ally_move"]], [dest])
+            eq(act506("startEnemyTurn"), reply)
+
+
+def t_defense_interrupted_pair():
+    """一场的提交点不能据另一场是否待结来推断。"""
+    from pathlib import Path
+
+    for after in (False, True):
+        with _enemy_contact_case() as (b, state):
+            with (patch.object(b, "_map_spot_routes", return_value={1: {2}, 3: {4}, 6: {1}}),
+                  patch.object(b, "_enemy_team_ai", side_effect=lambda i: (101, {3: "1,2", 4: "3,4", 5: "6,1"}[i]))):
+                act506("startEnemyTurn")
+            target = b._BATTLE_STATE_PATH if after else state.L1_FILE
+            replace = Path.replace
+
+            def fail(path, dest):
+                if dest == target:
+                    raise OSError("interrupted defense")
+                return replace(path, dest)
+
+            def finish(site):
+                return act506("battleFinish", spot_id=site, current_time=123, if_enemy_die=True,
+                              guns=[dict(id=700 + site // 2, life=40)])
+
+            with patch.object(Path, "replace", fail):
+                try:
+                    finish(2)
+                except OSError as exc:
+                    eq(str(exc), "interrupted defense")
+                else:
+                    raise AssertionError("不应正常返回")
+            b._BATTLE.clear()
+            b._load_battle_state()
+            eq(sorted(b._pending_contacts()), ["4:3"] if after else ["2:1", "4:3"])
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                a, c, d, e = pool.map(finish, (2, 4, 2, 4))
+            eq((a, c), (d, e))
+            eq(("battle_rank" in a, "battle_rank" in c), (True, True))
+            eq(len(state.load()["battle_exp_log"]), 2)
+            eq([g["ammo"] for g in state.load()["gun_with_user_info"]], ["4", "4"])
+            eq(len(b._BATTLE["enemy_receipts"]), 2)
+
+
+def t_defense_exit():
+    with _enemy_contact_case() as (b, state):
+        act506("startEnemyTurn")
+        before = state.load()
+        for row in ([], [dict(id=True, life=1)], [dict(id=701, life=-1)], [dict(id=701, life=2**31)],
+                    [dict(id=701, life=1)] * 2, [dict(id=701.0, life=5)]):
+            bad = act506("battleFinish", spot_id=2, if_enemy_die=True, guns=row, current_time=123)
+            eq("__raw_text__" in bad, True)
+        eq("__raw_text__" in act506("abortMission", turn=99), True)
+        eq(len(b._pending_contacts()), 1)
+        eq(state.load(), before)
+        eq("mission_lose_result" in act506("abortMission"), True)
+        eq((b._BATTLE.get("mission_id"), b._pending_contacts()), (0, {}))
+        eq(state.load().get("battle_exp_log") or {}, {})
+        after = state.load()
+        late = act506("battleFinish", spot_id=2, if_enemy_die=True, current_time=123,
+                      guns=[dict(id=701, life=30)])
+        eq("__raw_text__" in late, True)
+        eq(state.load(), after)
+
+
+def t_defense_awards():
+    for mid in (1101, 1201, 1501, 1301, 10056):
+        with _enemy_contact_case() as (b, state):
+            b._BATTLE.update(mission_id=mid, gf_route=dict(epoch=0, kills={}))
+            if mid == 10056:
+                b._BATTLE["spot_act_info"][0].update(enemy_team_id=1615, enemy_ai=102, enemy_ai_para="1")
+            act506("startEnemyTurn")
+            if mid == 1301:
+                eq(b._pending_contacts(), {})
+                continue
+            req = dict(spot_id=2, if_enemy_die=True, current_time=123, guns=[dict(id=701, life=40)])
+            with patch.object(state, "save", wraps=state.save) as save:
+                result = act506("battleFinish", **req)
+                eq("battle_rank" in result, True)
+                eq(save.call_count, 1)
+            committed = state.load()
+            b._BATTLE.clear()
+            b._load_battle_state()
+            eq(act506("battleFinish", **req), result)
+            eq(state.load(), committed)
+            if mid == 10056:
+                eq(b._BATTLE["gf_route"]["kills"], {"1": "1"})
+            else:
+                # 敌方接战尚未整关判胜。单场 507 可以入账，模拟通关奖励和进度不能先发。
+                eq("mission_win_result" in result, False)
+                eq(handlers._item_num(committed, {1101: 511, 1201: 9, 1501: 45}[mid]), 0)
+                eq(_sim_books(committed)[0], 0)
+                eq(committed.get("quest_progress", {}).get("daily", {}).get("coin_mission", 0), 0)
+
+
+def t_gate_sources():
+    from handlers_impl import battle_field as field
+
+    for mid, site, blocked in ((10952, 60001, True), (10351, 13264, False), (10225, 11213, True),
+                               (10325, 80243, True), (10503, 91780, False), (10818, 74309, True)):
+        with board506(mid, site) as (b, rows, state):
+            eq(site in field.closed_spots(mid, 4), blocked)
+            field.current(mid)["buildings"][str(site)]["defender"] = 0
+            eq(site in field.closed_spots(mid, 4), blocked and mid != 10818)
+    with board506(11480, 68141):
+        eq([68141 in field.closed_spots(11480, k) for k in (1, 4, 10)], [True, True, False])
+
+
+def t_gate_repath():
+    with board506(10233, 10999) as (b, rows, state):
+        control506(10999, 10999, 1010104)
+        rows[11003].update(enemy_instance_id=3, enemy_team_id=3)
+        raw = {11003: {11005}, 11005: {11006}, 11006: set()}
+        hq = [(11006, 1, 1, "", 0, 0)]
+        with (patch.object(b, "_map_spot_routes", return_value=raw), patch.object(b, "_map_spots", return_value=hq),
+              patch.object(b, "_mission_enemy_defaults", return_value=(3, {3})),
+              patch.object(b, "_enemy_team_ai", return_value=(0, ""))):
+            for _ in range(2):
+                eq(b._enemy_move_turn(10233, persist=False), [])
+                control506(10999, 11005, 1020106)
+                eq(b._enemy_hq_steps(10233, b._guard_routes(10233, raw, set(raw)))[11003], 2)
+                eq(marks506(control506(10999, 11005, 1020107), 11005),
+                   [1000001, 1000004, 1000005, 1020100, 1020101])
+            control506(10999, 11005, 1020106)
+            eq([m["to_spot_id"] for m in b._enemy_move_turn(10233, persist=False)], [11005])
+
+
+def t_gate_artillery():
+    unit = dict(spot_id=68856, ally_team_id=6000034, ally_instance_id=68856, hp_percent=1.0)
+    with board506(11487, 68858, ally_instances=[unit]) as (b, rows, state):
+        rows[68856]["ally_instance_ids"] = [68856]
+        req = dict(vehicle_with_user_id=0, vehicle_spot=68856, building_spot_id=68859)
+        first = act506("vehicleAttackBuilding", **req)
+        eq(first["building_defender"], 40)
+        eq(first["vehicle_resource"], dict(ammo=38, mre=39))
+        eq(act506("vehicleAttackBuilding", **req), first)
+        eq(marks506(first, 68859), [6005007])
+        b._BATTLE.clear()
+        b._load_battle_state()
+        b._BATTLE["turn"] = 2
+        last = act506("vehicleAttackBuilding", **req)
+        eq(last["vehicle_resource"], dict(ammo=36, mre=38))
+        eq(last["building_defender"], 0)
+        eq(marks506(last, 68859), [])
+    for kind in ("squad", "sangvis"):
+        with board506(11487, 68858) as (b, rows, state):
+            player = state.load()
+            item = dict(id="901", ammo="4", mre="4", squad_id="1", sangvis_id="1001", pow="110")
+            player[kind + "_with_user_info"] = [item]
+            if kind == "squad":
+                rows[68858].update(team_id=0, squad_instance_ids=[901])
+            else:
+                rows[68858].update(team_id=0, sangvis_team_id=2)
+                player["sangvis_team_with_user_info"] = [dict(team_id=2, info={"1": dict(sangvis_with_user_id=901)})]
+            state.save(player, "synthetic")
+            req = {kind + "_with_user_id": 901, kind + "_spot": 68858, "building_spot_id": 68859}
+            attack = kind + "AttackBuilding"
+            eq("__raw_text__" in act506(attack, **dict(req, **{kind + "_spot": 68860})), True)
+            result = act506(attack, **req)
+            eq(result["building_defender"], 0)
+            eq(act506(attack, **req), result)
+            eq(state.load()[kind + "_with_user_info"][0]["ammo"], "2")
+
+
+def t_gate_death():
+    with board506(580001, 78125) as (b, rows, state):
+        req = dict(building_missionskills_on_death_k={"78122": [0]})
+        eq("__raw_text__" in act506("buildingSkillPerformOnDeath", **req), True)
+        row = next(r for r in b._BATTLE["spot_act_info"] if r["spot_id"] == 78125)
+        row.update(enemy_instance_id=78125, enemy_team_id=78001)
+        act506("battleFinish", spot_id=78125, if_enemy_die=True, current_time=123, guns=[dict(id=701, life=30)])
+        eq("__raw_text__" in act506("buildingSkillPerformOnDeath",
+                                    building_missionskills_on_death_k={"78122": [1]}), True)
+        result = act506("buildingSkillPerformOnDeath", **req)
+        eq([r["buff_id"] for r in result["fairy_skill_on_team"]["1"].values()], [78001])
+        eq(act506("buildingSkillPerformOnDeath", **req), result)
+    ally = dict(ally_instance_id=68350, ally_team_id=6580118, spot_id=68350, hp_percent=1)
+    with board506(11385, 68337, ally_instances=[ally]) as (b, rows, state):
+        req = dict(building_missionskills_on_death_k={"68337": [8]})
+        eq("__raw_text__" in act506("buildingSkillPerformOnDeath", **req), True)
+        b._BATTLE["ally_instances"][0]["hp_percent"] = 0
+        result = act506("buildingSkillPerformOnDeath", **req)
+        eq(6580107 in marks506(result, 68337), True)
+
+
+def t_guard_hide():
+    from handlers_impl import battle_field as field
+    for ai in (201, 202):
+        with board506(11886, 87403) as (b, rows, state):
+            rows[87391].update(enemy_instance_id=87391, enemy_team_id=3)
+            rule = "87391,87403|750000" if ai == 201 else "1|750000"
+            control506(87403, 87403, 750000)
+            with patch.object(b, "_enemy_team_ai", return_value=(ai, rule)):
+                eq(b._enemy_move_turn(11886, persist=False), [])
+                rows[87403]["team_id"] = 2
+                eq(field.hidden_spots(rows, "750000"), set())
+                rows[87403]["team_id"] = 1
+                eq(field.hidden_spots(rows, "780012"), set())
+                b._BATTLE["turn"] = 3
+                eq([r["to_spot_id"] for r in b._enemy_move_turn(11886, persist=False)], [87403])
+
+
+def t_transfer_player():
+    from handlers_impl import battle_field as field
+    with board506(11700, 900015) as (b, rows, state):
+        # 同一入口的 c22 只给阵营 2，控制台则通往另一个点。
+        eq("__raw_text__" in control506(900015, 900015, 9700301, 900028), True)
+        data = field.current(11700)
+        data["marks"]["900020"]["999"] = dict(special_spot_config_id=381902, start_turn=1,
+                                             battle_count=0, move_count=0)
+        eq(900020 in field.closed_spots(11700, 1), False)
+        eq("__raw_text__" in control506(900015, 900015, 9700301, 900020), True)
+        del field.current(11700)["marks"]["900020"]["999"]
+        result = control506(900015, 900015, 9700301, 900020)
+        eq(result["spot_teleport_result"], [dict(from_spot_id=900015, to_spot_id=900020,
+                                                 target_type=1, target_id=1)])
+        eq(b._BATTLE["team_spots"]["1"], 900020)
+        eq(control506(900015, 900015, 9700301, 900020), result)
+    with board506(11370, 95624) as (b, rows, state):
+        # 主技能本身不是传送，附属技能 95838008 才有 c19=2。
+        transfer = control506(95624, 95624, 95838004)["spot_teleport_result"]
+        eq([m["to_spot_id"] for m in transfer], [95614])
+    with board506(10825, 64339) as (b, rows, state):
+        result = act506("teamMove", person_type=1, person_id=1, from_spot_id=64339, to_spot_id=64340)
+        eq(result["spot_teleport_result"], [dict(from_spot_id=64340, to_spot_id=64366,
+                                                 target_type=1, target_id=1)])
+        eq(b._BATTLE["team_spots"]["1"], 64366)
+        eq(field._auto(field.current(10825), 64366, 1), set())
+
+
+def t_defense_followup():
+    with _enemy_contact_case() as (b, state):
+        act506("startEnemyTurn")
+        req = dict(spot_id=2, if_enemy_die=True, current_time=123, guns=[dict(id=701, life=41)])
+        act506("battleFinish", **req)
+        eq([e["enemy_instance_id"] for e in act506("startEnemyTurn")["night_enemy"]], [3, 6])
+        eq(b._pending_contacts(), {})
+        step = act506("enemyTurnMove")
+        eq([(m["enemy_instance_id"], m["from_spot_id"], m["to_spot_id"]) for m in step["enemy_move"]],
+           [(3, 3, 2)])
+        eq(step["target_moved_step"], {"1": {"4": {"1": 1, "3": 1, "6": 1}}})
+        eq(list(b._pending_contacts()), ["2:3"])
+        b._BATTLE.clear()
+        b._load_battle_state()
+        eq(act506("enemyTurnMove"), step)
+        eq("__raw_text__" in act506("battleFinish", **req), True)
+        eq("battle_rank" in act506("battleFinish", **dict(req, current_time=124)), True)
+        eq(act506("enemyTurnMove")["enemy_move"], [])
+        eq(len(state.load()["battle_exp_log"]), 2)
+        eq(state.load()["gun_with_user_info"][0]["ammo"], "3")
+        eq("change_belong" in act506("endEnemyTurn"), True)
+
+
+@contextmanager
+def _hp_board(mid=10, sid=147, npc=0):
+    """合成局只保留一个交战点、援军和远程发起点，角色、编组和 NPC 查真实静态表。"""
+    import event_control
+    from handlers_impl import battle_settle as bs
+
+    with (_enemy_contact_case() as (b, state),
+          patch.object(event_control, "open_campaigns", return_value={"c_-56", "c_-31", "c_-38"}),
+          patch.object(bs, "_rotate_battle_evidence_logs"),
+          patch.object(bs, "MISSION_REWARD_LEDGER_FILE", str(state.L1_FILE.parent / "reward.json"))):
+        board = b._BATTLE
+        allies, instances = b._build_ally_state([dict(spot_id=sid, ally_team_id=npc)] if npc else [])
+        row = _enemy_test_row(sid, 2, 0 if npc else 27, 0 if npc else sid, team_id=1,
+                              boss_hp=0 if npc else 500, hp_percent=0.7, enemy_hp_percent=0.7,
+                              ally_instance_ids=[sid] if npc else [])
+        rows = [row, _enemy_test_row(4, 1, team_id=2), _enemy_test_row(5, 1, vehicle_with_user_id=901)]
+        board.update(mission_id=mid, turn_ended=0, spot_act_info=rows, team_spots={"1": sid, "2": 4},
+                     guard_home={}, ally_instances=instances, mission_ally_spots=allies,
+                     vehicle_spots=[dict(spot_id=5, vehicle_with_user_id=901)],
+                     belong={sid: 2, 4: 1, 5: 1})
+        data = state.load()
+        data["vehicle_with_user_info"] = {"8": dict(id="901", life="56", ammo="5", mre="9")}
+        state.save(data, "synthetic")
+        b._save_battle_state()
+        yield b, row, state
+
+
+def _hp_snapshot(b, state):
+    from copy import deepcopy
+    return deepcopy(b._BATTLE), state.L1_FILE.read_bytes(), b._BATTLE_STATE_PATH.read_bytes()
+
+
+def t_hp_tables():
+    """缺表、损坏、同时间同长度换包均不得套用旧索引或在拒单前扣票。"""
+    import struct
+    import zipfile
+    from handlers_impl import common, event_routes, battle_settle as bs
+
+    with _hp_board() as (b, row, state):
+        eq(b._initial_boss_hp(6003410), 0)
+        eq(b._initial_boss_hp(0), 0)
+        eq(b._initial_boss_hp(27), 500)
+        eq(b._ally_team_cfg(750001)["enemy_team_id"], 0)
+        with zipfile.ZipFile(common.STC_PACKAGE_FILE) as source:
+            tables = {int(os.path.basename(n)[:-4]): source.read(n) for n in source.namelist()
+                      if os.path.basename(n) in ("5003.stc", "5025.stc")}
+        path = state.L1_FILE.parent / "tables.zip"
+
+        def write(entries):
+            with zipfile.ZipFile(path, "w") as z:
+                for key, blob in entries.items():
+                    z.writestr("%s.stc" % key, blob)
+            os.utime(path, (123456, 123456))
+
+        before = _hp_snapshot(b, state)
+        with (patch.object(common, "STC_PACKAGE_FILE", path), patch.object(bs.daily_data, "enabled", return_value=True),
+              patch.object(bs.daily_data, "start_battle", return_value={"ok": False}) as charge):
+            def reject(table):
+                response = act506("startMission", mission_id=10, spots=[dict(spot_id=147, team_id=1)],
+                                  daily_param={"spot_id": 2})
+                reason = response.get("__raw_text__", "")
+                eq(reason.startswith("error:202|") and table in reason and str(path) not in reason, True, table)
+                charge.assert_not_called()
+                eq(_hp_snapshot(b, state), before)
+
+            reject("5003")
+            path.write_bytes(b"invalid")
+            reject("5025")
+            for key, raw in tables.items():
+                write({k: v for k, v in tables.items() if k != key})
+                reject(str(key))
+                for blob in (raw[:-1], b"\x00\x00" + raw[2:], raw[:6] + struct.pack("<I", 2) + raw[10:],
+                             raw[:11] + b"\x09" + raw[12:]):
+                    write({**tables, key: blob})
+                    reject(str(key))
+            b._BATTLE.update(mission_id=10087, gf_route={"line": 1}, turn=5)
+            unchanged = _hp_snapshot(b, state)
+            with patch.object(event_routes, "stale", return_value=False):
+                eq("5025" in act506("startTurn").get("__raw_text__", ""), True)
+            eq(_hp_snapshot(b, state), unchanged)
+            write(tables)
+            eq(b._initial_boss_hp(27), 500)
+            changed = bytearray(tables[5003])
+            offset = struct.unpack_from("<I", changed, 25)[0]
+            position = next(i for i in range(offset, len(changed), 40)
+                            if struct.unpack_from("<iii", changed, i) == (122, 27, 90002))
+            struct.pack_into("<i", changed, position + 8, 90003)
+            write({**tables, 5003: changed})
+            eq(b._initial_boss_hp(27), 2400)
+            with path.open("r+b") as f:
+                f.seek(100)
+                old = f.read(1)
+                f.seek(100)
+                f.write(bytes([old[0] ^ 1]))
+            os.utime(path, (123456, 123456))
+            row.update(enemy_team_id=0, enemy_instance_id=0, team_id=0)
+            previous = dict(row)
+            try:
+                event_routes._place([row], {147: 1716})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("缺表仍刷敌")
+            eq(row, previous)
+
+
+def t_hp_projection():
+    """0.0、旧行别名和弱化首发覆盖昼夜、移动与地雷伤害。"""
+    from handlers_impl import event_routes, minigame_t2 as t2
+    with _hp_board() as (b, row, state):
+        row.update(enemy_hp_percent=0.0, hp_percent=0.0)
+        eq(b._enemy_row_hp_percent(row), 0.0)
+        eq(b._enemy_row_hp_percent(dict(enemy_hp_percent=None, hp_percent=0.0)), 0.0)
+        eq(b._enemy_row_hp_percent({}), 1.0)
+        b._fairy_hit_enemy([147], 0.7)
+        for item in (row, b._enemy_spot_rows(10)[0], b._night_enemy_rows(10)[0], b._enemy_instance_map(10)["147"]):
+            eq((item["boss_hp"], item["enemy_hp_percent"], item["hp_percent"]), (500, 0.0, 0.0))
+        with (patch.dict(b._BATTLE, dict(mission_id=0, spot_act_info=[])),
+              patch.object(b, "_map_spots", return_value=[(147, 2, 2, "", 27, 0)]),
+              patch.dict(os.environ, GF_WEAK_ENEMY="1")):
+            for item in (b._spot_act_rows(10)[0], b._enemy_spot_rows(10)[0],
+                         b._night_enemy_rows(10)[0], b._enemy_instance_rows(10)[0]):
+                eq((item["boss_hp"], item["enemy_hp_percent"], item["hp_percent"]), (10, 0.02, 0.02))
+        extra = _enemy_test_row(6157)
+        event_routes._place([extra], {6157: 1716})
+        eq((extra["boss_hp"], extra["enemy_hp_percent"], extra["hp_percent"]), (220000, 1.0, 1.0))
+        extra.update(boss_hp=12, enemy_hp_percent=0.0, hp_percent=0.0)
+        event_routes._place([extra], {6157: 1716})
+        eq(extra["boss_hp"], 12)
+        merged = b._merge_spot_rows([dict(row), _enemy_test_row(147, hp_percent=1.0)])
+        eq((merged[0]["boss_hp"], merged[0]["enemy_hp_percent"], merged[0]["hp_percent"]), (500, 0.0, 0.0))
+        eq(len(b._merge_spot_rows([dict(row), dict(row, enemy_instance_id=99)])), 2)
+        row.update(enemy_team_id=0, enemy_instance_id=0)
+        t2._spawn_enemy(147, 6431101)
+        eq((row["boss_hp"], row["enemy_hp_percent"], row["hp_percent"]), (70, 1.0, 1.0))
+        row.update(boss_hp=10, enemy_hp_percent=0.0, hp_percent=0.0)
+        t2._spawn_enemy(147, 6431101)
+        eq((row["boss_hp"], row["enemy_hp_percent"]), (10, 0.0))
+        t2._spawn_ally(147, 750001)
+        t2._spawn_ally(147, 750001)
+        eq(len(b._BATTLE["ally_instances"]), 1)
+        eq(b._ally_instance_rows()["147"]["ally_boss_hp"], 0)
+        for a in b._BATTLE["ally_instances"]:
+            a.update(hp_percent=0.0, ally_enemy_hp_percent=0.0)
+        ally = b._ally_instance_rows()["147"]
+        eq((ally["hp_percent"], ally["ally_enemy_hp_percent"]), (0.0, 0.0))
+    with _enemy_contact_case() as (b, state):
+        b._BATTLE["spot_act_info"][0].update(enemy_hp_percent=0.0, hp_percent=0.0, boss_hp=132)
+        active = act506("startEnemyTurn")["spot_act_info"][1]
+        eq((active["boss_hp"], active["enemy_hp_percent"], active["hp_percent"]), (132, 0.0, 0.0))
+
+
+def t_hp_melee():
+    """三条近战只撤己方、保 P。没有唯一实例或标量不合法时零变更。"""
+    for action, kind in (("battleFinish", "team_id"), ("sangvisBattleFinish", "sangvis_team_id"),
+                         ("vehicleBattleFinish", "vehicle_with_user_id")):
+        with _hp_board() as (b, row, state):
+            row.update(team_id=1, sangvis_team_id=7, vehicle_with_user_id=8, squad_instance_ids=[71])
+            first = dict(spot_id=147, if_enemy_die=False, boss_hp=132)
+            out = act506(action, **first)
+            eq("battle_rank" in out, True)
+            eq((row[kind], row["boss_hp"], row["enemy_hp_percent"], row["hp_percent"]), (0, 132, 0.7, 0.7))
+            for k, v in (("team_id", 1), ("sangvis_team_id", 7), ("vehicle_with_user_id", 8)):
+                if kind != k:
+                    eq(row[k], v)
+            eq(row["squad_instance_ids"], [71])
+            eq(act506(action, **first), out)
+            eq("__raw_text__" in act506(action, **dict(first, boss_hp=130)), True)
+    with _hp_board() as (b, row, state):
+        req = dict(spot_id=147, if_enemy_die=False, boss_hp=132)
+        row["enemy_instance_id"] = 2**53 + 1
+        other = dict(row, enemy_instance_id=2**53, team_id=0)
+        b._BATTLE["spot_act_info"].append(other)
+        before = _hp_snapshot(b, state)
+        eq("__raw_text__" in act506("battleFinish", **req), True)
+        eq(_hp_snapshot(b, state), before)
+        result = act506("battleFinish", enemy_instance_id=2**53 + 1, **req)
+        eq("battle_rank" in result, True)
+        eq((row["boss_hp"], other["boss_hp"]), (132, 500))
+    for extra in ({}, dict(boss_hp=0), dict(boss_hp=501)):
+        with _hp_board() as (b, row, state):
+            row["boss_hp"] = 132
+            eq("battle_rank" in act506("battleFinish", spot_id=147, if_enemy_die=0, **extra), True)
+            eq((row["boss_hp"], row["enemy_hp_percent"]), (132, 0.7))
+
+
+def t_hp_invalid():
+    with _hp_board() as (b, row, state):
+        req = dict(spot_id=147, if_enemy_die=False, boss_hp=132)
+        before = _hp_snapshot(b, state)
+        for key, bad in (("if_enemy_die", ["0", "1", None, 2, -1, 0.0]),
+                         ("boss_hp", [True, -1, 2**31, 1.5]), ("spot_id", [True, 147.0, -1, 2**31]),
+                         ("enemy_instance_id", [True, -1, 147.0, 2**63, 148]),
+                         ("enemy_hp_percent", [False, -0.01, 1.01, float("nan"), float("inf"), "0.5"]),
+                         ("mvp", [True, -1, 2**63]), ("guns", [[dict(id=701.0, life=2)], [dict(id=701, life=-2)]])):
+            for value in bad:
+                eq("__raw_text__" in act506("battleFinish", **{**req, key: value}), True, key)
+                eq(_hp_snapshot(b, state), before)
+        row.update(boss_hp=0, enemy_team_id=6003410)
+        eq("battle_rank" in act506("battleFinish", **dict(req, boss_hp=0)), True)
+        eq((row["boss_hp"], row["enemy_hp_percent"]), (0, 0.7))
+
+
+def t_hp_npc():
+    """敌对和第三方优先看实例阵营。残血、死亡与同点普通敌分别记账。"""
+    for side, typ in ((2, 5), (0, 6)):
+        with _hp_board(10488, 61267, 6380200) as (b, row, state):
+            for a in b._BATTLE["ally_instances"] + b._BATTLE["mission_ally_spots"]:
+                a.update(current_type=side, ally_enemy_hp_percent=0.0)
+            row.update(enemy_team_id=27, enemy_instance_id=61267, boss_hp=500)
+            first = act506("startEnemyTurn")
+            npc = first["ally_instance_info"]["61267"]
+            eq((npc["ally_type"], npc["ally_boss_hp"], npc["ally_enemy"]), (side, 100000, 6380206))
+            req = dict(spot_id=61267, if_enemy_die=False, boss_hp=10000)
+            before = _hp_snapshot(b, state)
+            eq("__raw_text__" in act506("battleFinish", **req), True)
+            eq(_hp_snapshot(b, state), before)
+            req.update(target_type=typ, target_id=61267)
+            out = act506("battleFinish", **req)
+            eq((row["team_id"], row["ally_instance_ids"], row["boss_hp"]), (0, [61267], 500))
+            for instance in b._BATTLE["ally_instances"] + b._BATTLE["mission_ally_spots"]:
+                eq((instance["ally_boss_hp"], instance["ally_enemy_hp_percent"], instance["hp_percent"]),
+                   (10000, 0.0, 1.0))
+            b._BATTLE.clear()
+            b._load_battle_state()
+            eq(act506("battleFinish", **req), out)
+            replay = act506("startEnemyTurn")
+            eq(replay["ally_instance_info"], out["ally_instance_info"])
+            eq(replay["ally_instance_info"]["61267"]["ally_boss_hp"], 10000)
+            eq(replay["enemy_instance_info"]["61267"]["boss_hp"], 500)
+    with _hp_board(10488, 61267, 6380200) as (b, row, state):
+        out = act506("battleFinish", spot_id=61267, if_enemy_die=0, boss_hp=10000)
+        eq(out["ally_instance_info"]["61267"]["ally_boss_hp"], 10000)
+        eq(row in b._battle_spot_act(), True)
+    with _hp_board(10488, 61267, 6380200) as (b, row, state):
+        b._BATTLE["ally_instances"][0]["current_type"] = 1
+        before = _hp_snapshot(b, state)
+        eq("__raw_text__" in act506("battleFinish", spot_id=61267, if_enemy_die=True), True)
+        eq(_hp_snapshot(b, state), before)
+
+
+def t_hp_t2():
+    from handlers_impl import minigame_t2 as t2
+    with _hp_board(11236, 67832, 6560008) as (b, row, state):
+        b._BATTLE["mini"] = {}
+        with patch.object(b, "_map_spot_extra", return_value=dict(ally_team_id=6560008)):
+            out = act506("battleFinish", spot_id=67832, boss_hp=870, if_enemy_die=False)
+            eq(out["ally_instance_info"]["67832"]["ally_boss_hp"], 870)
+            eq(row["ally_instance_ids"], [67832])
+            row["team_id"] = 2
+            b._BATTLE["team_spots"] = {"2": 67832}
+            win = act506("battleFinish", spot_id=67832, if_enemy_die=1, boss_hp=0)
+            eq(win["ally_instance_info"], {})
+            eq(row["ally_instance_ids"], [])
+            eq(b._BATTLE["mini"]["challenge"], 6560401)
+    with _hp_board(10247, 11470, 2261) as (b, row, state):
+        b._BATTLE["mini"] = {}
+        b._BATTLE["spot_act_info"].extend([_enemy_test_row(11468), _enemy_test_row(11467)])
+        t2._spawn_ally(11467, 2260)
+        b._BATTLE["ally_instances"][0].update(ally_boss_hp=132, ally_enemy_hp_percent=0.0)
+        t2.switch_side(10247)
+        t2.switch_side(10247)
+        enemy = b._enemy_instance_map(10247)["11468"]
+        eq((enemy["enemy_team_id"], enemy["boss_hp"], enemy["enemy_hp_percent"]), (315501, 132, 0.0))
+        eq(row["ally_instance_ids"], [])
+        eq(b._ally_instance_rows()["11467"]["ally_type"], 1)
+
+
+def t_hp_card():
+    """卡牌可击破 NPC。和普通敌一样，已消费战果修改 B 或目标必须冲突。"""
+    for npc in (True, False):
+        with _rogue_battle_case(11659) as (b, state, common, req):
+            if npc:
+                sid = 601522
+                allies, units = b._build_ally_state([dict(spot_id=sid, ally_team_id=690101)])
+                b._BATTLE.update(ally_instances=units, mission_ally_spots=allies, team_spots={"1": sid})
+                for r in b._battle_spot_act():
+                    r["team_id"] = 0
+                b._battle_spot_act().append(_enemy_test_row(sid, 2, team_id=1, ally_instance_ids=[sid]))
+                req.update(spot_id=sid, target_type=5, target_id=sid)
+                eq(b._ally_instance_rows()[str(sid)]["ally_boss_hp"], 8000)
+            req.update(boss_hp=0)
+            out = act506("battleFinish", **req)
+            eq("battle_rank" in out, True)
+            eq(act506("battleFinish", **req), out)
+            before = _hp_snapshot(b, state)
+            for extra in (dict(boss_hp=1), dict(target_type=6), dict(target_id=123)):
+                eq("__raw_text__" in act506("battleFinish", **dict(req, **extra)), True)
+            eq(_hp_snapshot(b, state), before)
+            if npc:
+                eq(out["ally_instance_info"], {})
+                eq(len(out["enemy_instance_info"]), 2)
+
+
+def t_hp_withdraw():
+    """四路真实注册入口只收到 spot_id 也应精准撤退；多小队须明确实例。"""
+    with _hp_board(10488, 61267, 6380200) as (b, row, state):
+        row.update(sangvis_team_id=8, vehicle_with_user_id=9, squad_instance_ids=[11, 12],
+                   enemy_team_id=27, enemy_instance_id=61267, boss_hp=132)
+        b._BATTLE.update(squad_spots=[dict(id=i, spot_id=61267) for i in (11, 12)],
+                         sangvis_spots=[dict(team_id=8, spot_id=61267)],
+                         vehicle_spots=[dict(vehicle_with_user_id=9, spot_id=61267)])
+        for a in b._BATTLE["ally_instances"] + b._BATTLE["mission_ally_spots"]:
+            a.update(ally_boss_hp=10000, ally_enemy_hp_percent=0.0)
+        before = _hp_snapshot(b, state)
+        for action, bad in (("withdrawSquad", {}), ("withdrawTeam", {"team_id": 2}),
+                            ("withdrawVehicle", {"person_id": True})):
+            eq("__raw_text__" in act506(action, spot_id=61267, **bad), True)
+            eq(_hp_snapshot(b, state), before)
+        for action, extra, new in (("withdrawSquad", {"squad_instance_id": 11}, (1, 8, 9, [12])),
+                                   ("withdrawSquad", {}, (1, 8, 9, [])),
+                                   ("withdrawSangvisTeam", {}, (1, 0, 9, [])),
+                                   ("withdrawVehicle", {}, (1, 0, 0, [])),
+                                   ("withdrawTeam", {}, (0, 0, 0, []))):
+            result = act506(action, spot_id=61267, **extra)
+            eq((row["team_id"], row["sangvis_team_id"], row["vehicle_with_user_id"], row["squad_instance_ids"]), new)
+            eq((row["boss_hp"], row["enemy_hp_percent"], row["ally_instance_ids"]), (132, 0.7, [61267]))
+            eq(row in b._battle_spot_act(), True)
+            eq(result["ally_instance_info"]["61267"]["ally_boss_hp"], 10000)
+        for key in ("squad_spots", "vehicle_spots", "sangvis_spots"):
+            eq(b._BATTLE[key], [])
+        eq(b._BATTLE["team_spots"], {"2": 4})
+        eq(b._BATTLE["withdrawn_team_ids"], [1])
+
+
+def t_hp_range():
+    """载具远程只能结算本次部署和对应实例，两种 NPC 及纯首领 P=0 均存活。"""
+    from handlers_impl import battle_settle as bs
+    for typ in (4, 5, 6):
+        mid, sid, npc = (10, 147, 0) if typ == 4 else (10488, 61267, 6380200)
+        with _hp_board(mid, sid, npc) as (b, row, state), patch.object(bs, "_mission_special_type", return_value=1):
+            iid = 2**53 + typ
+            if npc:
+                row["ally_instance_ids"] = [iid]
+                for a in b._BATTLE["ally_instances"] + b._BATTLE["mission_ally_spots"]:
+                    a.update(ally_instance_id=iid, current_type=2 if typ == 5 else 0)
+            else:
+                row["enemy_instance_id"] = iid
+            row["team_id"] = 0
+            act506("startEnemyTurn")
+            aim = dict(target_type=typ, target_id=iid)
+            start = dict(from_spot_id=5, to_spot_id=sid)
+            p = 0.0 if npc else 0.25
+            hp = 10000 if npc else 132
+            result = dict(spot_id=sid, **aim, boss_hp=hp, enemy_hp_percent=p)
+            finish = dict(against_info=result, myforce_info={"if_withdraw": True})
+            before = _hp_snapshot(b, state)
+            eq("__raw_text__" in act506("vehicleRangeAtkFinish", **finish), True)
+            for bad in (dict(seed=6), dict(vehicle_with_user_id=9), dict(from_spot_id=4),
+                        dict(to_spot_id=4), dict(target_id=iid+1), dict(target_type=1), dict(enemy_team_id=5)):
+                eq("__raw_text__" in act506("vehicleRangeAtk", **dict(start, **bad)), True)
+            eq(_hp_snapshot(b, state), before)
+            with patch.object(b, "_defense_members", return_value={}):
+                eq("__raw_text__" in act506("vehicleRangeAtk", **start), True)
+            eq(_hp_snapshot(b, state), before)
+            first = act506("vehicleRangeAtk", **start)
+            eq(first["seed"], 7)
+            eq(act506("vehicleRangeAtk", **start), first)
+            b._BATTLE.clear()
+            b._load_battle_state()
+            pending = _hp_snapshot(b, state)
+            for bad in (dict(target_id=iid+1), dict(target_id=float(iid)), dict(target_type=4 if npc else 5),
+                        dict(spot_id=4), dict(enemy_team_id=1), dict(boss_hp=True), dict(boss_hp=-1),
+                        dict(boss_hp=2**31), dict(enemy_hp_percent=1.1), dict(enemy_hp_percent=float("nan"))):
+                eq("__raw_text__" in act506("vehicleRangeAtkFinish", against_info=dict(result, **bad)), True)
+            field = "ally_enemy" if npc else "enemy_team_id"
+            target = b._BATTLE["ally_instances"][0] if npc else b._battle_spot_act()[0]
+            with patch.dict(target, {field: 26}):
+                eq("__raw_text__" in act506("vehicleRangeAtkFinish", **finish), True)
+            eq("__raw_text__" in act506("startTurn"), True)
+            eq(_hp_snapshot(b, state), pending)
+            with ThreadPoolExecutor(2) as pool:
+                left, right = pool.map(lambda _: act506("vehicleRangeAtkFinish", **finish), range(2))
+            eq(left, right)
+            eq({"spot_act_info", "enemy_instance_info", "ally_instance_info", "seed", "ap",
+                "type5_score", "night_enemy", "night_spots"} <= left.keys(), True)
+            eq(left["seed"], 7)
+            b._BATTLE.clear()
+            b._load_battle_state()
+            eq(act506("vehicleRangeAtkFinish", **finish), left)
+            after = _hp_snapshot(b, state)
+            for bad in (dict(boss_hp=hp-1), dict(enemy_hp_percent=0.4)):
+                eq("__raw_text__" in act506("vehicleRangeAtkFinish", against_info=dict(result, **bad)), True)
+            eq(_hp_snapshot(b, state), after)
+            eq(state.L1_FILE.read_bytes(), before[1])
+            eq(b._BATTLE.get("enemy_kills", 0), 0)
+            for out in (left, act506("startEnemyTurn")):
+                if npc:
+                    unit = out["ally_instance_info"][str(iid)]
+                    eq((unit["ally_boss_hp"], unit["ally_enemy_hp_percent"], unit["hp_percent"]), (hp, 0.0, 1.0))
+                else:
+                    for item in (out["enemy_instance_info"][str(iid)], out["night_enemy"][0], out["spot_act_info"][0]):
+                        eq((item["boss_hp"], item["enemy_hp_percent"], item["hp_percent"]), (hp, p, p))
+
+
+def t_hp_night():
+    """在 1-6 实际编组上强制夜战分支。使用本轮缓存、磁盘恢复和第二队再战。"""
+    from handlers_impl import battle_settle as bs
+    with (_hp_board() as (b, row, state), patch.object(bs, "_mission_special_type", return_value=1),
+          patch.object(b, "_map_spots", return_value=[(147, 2, 2, "", 27, 0), (4, 1, 1, "", 0, 0)]),
+          patch.object(bs, "_map_spots", b._map_spots)):
+        start = act506("startMission", mission_id=10, spots=[dict(spot_id=4, team_id=2)])
+        eq(start["night_enemy"][0]["boss_hp"], 500)
+        row = next(r for r in b._battle_spot_act() if r["spot_id"] == 147)
+        row.update(team_id=1, enemy_hp_percent=0.7, hp_percent=0.7)
+        b._BATTLE["team_spots"]["1"] = 147
+
+        def verify(out, hp):
+            pos = next(r for r in out["spot_act_info"] if r["spot_id"] == 147)
+            for item in (pos, out["enemy_instance_info"]["147"], out["night_enemy"][0]):
+                eq((item["boss_hp"], item["enemy_hp_percent"], item["hp_percent"]), (hp, 0.7, 0.7))
+
+        verify(act506("startEnemyTurn"), 500)
+        lost = dict(spot_id=147, if_enemy_die=False, boss_hp=132, current_time=123,
+                    guns=[dict(id=701, life=31)])
+        with ThreadPoolExecutor(3) as pool:
+            a, c, d = pool.map(lambda _: act506("battleFinish", **lost), range(3))
+        eq((a, c), (c, d))
+        verify(a, 132)
+        verify(act506("startEnemyTurn"), 132)
+        b._BATTLE.clear()
+        b._load_battle_state()
+        verify(act506("startEnemyTurn"), 132)
+        eq(act506("battleFinish", **lost), a)
+        eq(state.load()["gun_with_user_info"][0]["ammo"], "4")
+        for r in b._battle_spot_act():
+            r["team_id"] = 2 if r["spot_id"] == 147 else 0
+        b._BATTLE["team_spots"] = {"2": 147}
+        win = act506("battleFinish", spot_id=147, if_enemy_die=True, boss_hp=0, current_time=124,
+                     guns=[dict(id=702, life=20)])
+        for result in (win, act506("startEnemyTurn")):
+            eq((result["enemy_instance_info"], result["night_enemy"]), ({}, []))
+            enemy = next(r for r in result["spot_act_info"] if r["spot_id"] == 147)
+            eq((enemy["enemy_team_id"], enemy["boss_hp"], enemy["enemy_hp_percent"]), (0, 0, 0.0))
+        b._BATTLE.clear()
+        b._load_battle_state()
+        eq(act506("startEnemyTurn")["night_enemy"], [])
+
+
+def t_hp_recovery():
+    """故障分别注入 L1 替换前、L1 已提交和远程战局替换前。"""
+    from pathlib import Path
+    for stage in ("player", "board", "range", "terminal"):
+        with _hp_board() as (b, row, state):
+            route = "battleFinish"
+            req = dict(spot_id=147, if_enemy_die=False, boss_hp=132, guns=[dict(id=701, life=31)])
+            if stage == "terminal":
+                b._BATTLE.update(spot_act_info=[row], team_spots={"1": 147})
+                b._save_battle_state()
+            if stage == "range":
+                route = "vehicleRangeAtkFinish"
+                aim = dict(spot_id=147, target_type=4, target_id=147)
+                eq("seed" in act506("vehicleRangeAtk", from_spot_id=5, to_spot_id=147), True)
+                req = dict(against_info=dict(aim, boss_hp=132, enemy_hp_percent=0.0))
+            before = _hp_snapshot(b, state)
+            dest = state.L1_FILE if stage == "player" else b._BATTLE_STATE_PATH
+            replace = Path.replace
+
+            def fail(path, target):
+                if dest == target:
+                    raise OSError("interrupted health commit")
+                return replace(path, target)
+
+            with patch.object(Path, "replace", fail):
+                try:
+                    act506(route, **req)
+                except OSError as exc:
+                    eq(str(exc), "interrupted health commit")
+                else:
+                    raise AssertionError("替换被中断仍返回成功")
+            eq(b._BATTLE_STATE_PATH.read_bytes(), before[2])
+            if stage not in ("board", "terminal"):
+                eq(_hp_snapshot(b, state), before)
+            b._BATTLE.clear()
+            b._load_battle_state()
+            if stage == "terminal":
+                eq(bool(b._BATTLE.get("mission_id")), False)
+            else:
+                eq(b._battle_spot_act()[0]["boss_hp"], 132 if stage == "board" else 500)
+            out = act506(route, **req)
+            eq(act506(route, **req), out)
+            eq(out["enemy_instance_info"]["147"]["boss_hp"], 132)
+            if stage == "terminal":
+                eq("mission_lose_result" in out, True)
+            eq(state.load()["gun_with_user_info"][0]["ammo"], "5" if stage == "range" else "4")
+
+
+def t_hp_contact():
+    """敌回合已锁定的是实例 1，即使此时同点另有一行也不能写到实例 8。"""
+    with _enemy_contact_case() as (b, state):
+        source = b._battle_spot_act()[0]
+        source.update(enemy_team_id=27, enemy_ai=102, enemy_ai_para="1",
+                      boss_hp=500, enemy_hp_percent=0.7, hp_percent=0.7)
+        act506("startEnemyTurn")
+        eq(sorted(b._pending_contacts()), ["2:1"])
+        other = _enemy_test_row(2, 2, 27, 8, boss_hp=500)
+        b._battle_spot_act().append(other)
+        req = dict(spot_id=2, if_enemy_die=False, boss_hp=132, current_time=123, guns=[dict(id=701, life=30)])
+        before = _hp_snapshot(b, state)
+        for bad in (dict(target_id=8), dict(enemy_instance_id=8), dict(target_type=5)):
+            eq("__raw_text__" in act506("battleFinish", **dict(req, **bad)), True)
+            eq(_hp_snapshot(b, state), before)
+        out = act506("battleFinish", **req)
+        eq("battle_rank" in out, True)
+        eq(other["boss_hp"], 500)
+        eq(act506("battleFinish", **req), out)
+        eq("__raw_text__" in act506("battleFinish", **dict(req, boss_hp=130)), True)
+        b._BATTLE.clear()
+        b._load_battle_state()
+        cached = act506("startEnemyTurn")
+        enemies = cached["enemy_instance_info"]
+        eq((enemies["1"]["boss_hp"], enemies["1"]["enemy_hp_percent"], enemies["8"]["boss_hp"]),
+           (132, 0.7, 500))
+        eq(state.load()["gun_with_user_info"][0]["ammo"], "4")
+
+
+@contextmanager
+def _rogue_battle_case(mid):
+    """合成部署。取 5002 的敌点与编队，不依赖开发机的地图缓存。"""
+    import event_control
+    from handlers_impl import battle as b, battle_settle as bs, common
+
+    enemies = {11321: [(3600157, 590121)], 11322: [(3600165, 590241), (3600197, 590242)],
+               11659: [(601525, 690104), (601531, 690104)]}[mid]
+    spots = [(sid, 2, 2, "", team, 0) for sid, team in enemies]
+    first = enemies[0][0]
+    player = dict(user_info=dict(id="77", level="1", experience="0", mp="10"), user_record={},
+                  gun_with_user_info=[dict(id="701", team_id="1", gun_id="29", number="1",
+                                           gun_level="2", gun_exp="100", ammo="5", mre="10", life="50")],
+                  mission_key_with_user_info={"1132100": "1", "1167100": "1"})
+    with (_isolated_player(player) as state, patch.dict(b._BATTLE, {}, clear=True),
+          patch.dict(bs._LAST_MISSION_RESULT, {}, clear=True),
+          patch.object(b, "_BATTLE_STATE_PATH", state.L1_FILE.parent / "battle_state.json"),
+          patch.object(bs, "MISSION_REWARD_LEDGER_FILE", str(state.L1_FILE.parent / "rewards.json")),
+          patch.object(event_control, "open_campaigns", return_value={"c_-59", "c_-69"}),
+          patch.object(b, "_map_spots", return_value=spots), patch.object(bs, "_map_spots", return_value=spots),
+          patch.object(b, "_battle_settle_log"), patch.object(bs, "_battle_settle_log"),
+          patch.object(bs, "_rotate_battle_evidence_logs")):
+        opened = handlers.dispatch("Mission/startMission", "77", dict(
+            mission_id=mid, spots=[dict(spot_id=first, team_id=1)]))
+        eq(opened.get("mission_id"), mid)
+        req = dict(spot_id=first, if_enemy_die=True, current_time=123, guns=[dict(id=701, life=41)])
+        yield b, state, common, req
+
+
+def t_rogue_battle_result():
+    """错误胜负与编制拒单均不改存档。每个敌实例只记一次，卡牌同模板的下一队仍可战斗。"""
+    from copy import deepcopy
+    import achievement_system as ach
+
+    for mid in (11322, 11659):
+        with _rogue_battle_case(mid) as (b, state, common, req):
+            def finish(data):
+                return handlers.dispatch("Mission/battleFinish", "77", data)
+
+            def snapshot():
+                return (deepcopy(b._BATTLE), state.L1_FILE.read_bytes(), b._BATTLE_STATE_PATH.read_bytes(),
+                        common._MAIL_PATH.read_bytes())
+
+            before = snapshot()
+            with patch.object(state, "save", wraps=state.save) as save:
+                for bad in ("True", "False", "x", "0", "1", None, 2, 1.0, [], {}):
+                    eq("__raw_text__" in finish(dict(req, if_enemy_die=bad)), True)
+                eq("__raw_text__" in finish(dict(req, enemy_instance_id=99)), True)
+                if mid == 11322:
+                    eq("__raw_text__" in finish(dict(req, spot_id=3600197)), True)
+                with patch.object(ach, "_enemy_team_unit_count", side_effect=ValueError("5003")):
+                    eq(set(finish(req)), {"__raw_text__"})
+                eq(snapshot(), before)
+                save.assert_not_called()
+            with ThreadPoolExecutor(3) as pool, patch.object(state, "save", wraps=state.save) as save:
+                replies = list(pool.map(finish, [req, dict(req), dict(req, if_enemy_die=1)]))
+                eq(save.call_count, 1)
+            eq(replies[1:], [replies[0], replies[0]])
+            eq(b._BATTLE["enemy_kills"], 1)
+            eq(state.load()["gun_with_user_info"][0]["ammo"], "4")
+            eq(int(state.load()["achievement_progress"]["enemy_die"]), 1 if mid == 11322 else 12)
+            if mid == 11322:
+                run = replies[0]["gf_rogue_card"]
+                eq((run["kills"], run["stage"], run["failed"]), (1, 2, False))
+            else:
+                second = finish(dict(req, spot_id=601531, enemy_instance_id=601531, guns=[]))
+                eq(second["mission_win_result"]["enemydie_num"], "2")
+        for loss in (False, 0):
+            with _rogue_battle_case(mid) as (b, state, common, req):
+                out = handlers.dispatch("Mission/battleFinish", "77", dict(req, if_enemy_die=loss))
+                eq(out["mission_lose_result"]["enemydie_num"], "0")
+                eq(json.loads(common._MAIL_PATH.read_bytes()), [])
+
+
+def t_rogue_battle_commit():
+    """终局战斗、首胜与领信跨文件中断，重启和重发不多扣也不多发。"""
+    from pathlib import Path
+
+    with _rogue_battle_case(11321) as (b, state, common, req):
+        replace = Path.replace
+
+        def interrupt(path, dest):
+            if dest == target:
+                raise OSError("interrupted")
+            return replace(path, dest)
+
+        claim = {"mail_with_user_id": "1"}
+        for target, route, body in ((state.L1_FILE, "Mission/battleFinish", req),
+                                    (common._MAIL_PATH, "Mission/battleFinish", req),
+                                    (common._MAIL_PATH, "Index/getResourceInMail", claim)):
+            with patch.object(Path, "replace", interrupt):
+                try:
+                    handlers.dispatch(route, "77", body)
+                except OSError as exc:
+                    eq(str(exc), "interrupted")
+                else:
+                    raise AssertionError("替换失败不可返回成功")
+            if target == state.L1_FILE:
+                eq(state.load()["gun_with_user_info"][0]["ammo"], "5")
+                eq(json.loads(common._MAIL_PATH.read_bytes()), [])
+            elif body is req:
+                b._BATTLE.clear()
+                b._load_battle_state()
+                reply = handlers.dispatch(route, "77", body)
+                eq(reply["mission_win_result"]["mission_id"], 11321)
+                eq(len(json.loads(common._MAIL_PATH.read_bytes())), 1)
+                eq(common._item_num(state.load(), 9026), 1)
+                eq(state.load()["gun_with_user_info"][0]["ammo"], "4")
+            else:
+                eq(state.load()["user_info"]["mp"], "210")
+                handlers.dispatch("Index/quickGetResourceInMails", "77", {})
+                eq(state.load()["user_info"]["mp"], "210")
+                eq(json.loads(common._MAIL_PATH.read_bytes())[0]["if_received"], "1")
+
+
+def t_rogue_reset_targets():
+    """活动重置必须明确指定本关或本组。错误输入不能清局，无局重发只回执。"""
+    from copy import deepcopy
+
+    for mid, group, other in ((11322, 26, 34), (11659, 34, 26)):
+        for route, field, target, wrong in (
+                ("Mission/weakReset", "mission_id", mid, mid + 1),
+                ("Mission/missionGroupReset", "mission_group_id", group, other)):
+            with _rogue_battle_case(mid) as (b, state, common, _):
+                before = deepcopy(b._BATTLE), state.L1_FILE.read_bytes(), b._BATTLE_STATE_PATH.read_bytes()
+                body = {field: target}
+                with patch.object(state, "save", wraps=state.save) as save:
+                    for bad in ({}, {"mission_id": mid, "mission_group_id": group}, {field: wrong},
+                                {field: True}, {field: -1}, {field: 0}, {field: target + 0.5}):
+                        eq("__raw_text__" in handlers.dispatch(route, "77", bad), True)
+                    eq("__raw_text__" in handlers.dispatch(route, "88", body), True)
+                    eq((b._BATTLE, state.L1_FILE.read_bytes(), b._BATTLE_STATE_PATH.read_bytes()), before)
+                    save.assert_not_called()
+                    eq(handlers.dispatch(route, "77", body), {})
+                    eq(b._BATTLE["mission_id"], 0)
+                    eq(handlers.dispatch(route, "77", {field: str(target)}), {})
+                    eq("__raw_text__" in handlers.dispatch(route, "88", body), True)
+                    eq(save.call_count, 1)
+                    eq(json.loads(common._MAIL_PATH.read_bytes()), [])
+
+
+_EVENT_RESETS = (("Mission/missionGroupReset", {"mission_group_id": 4}, 10106),
+                 ("Mission/weakReset", {"mission_id": 10110}, 10110),
+                 ("Mission/weakResetCampaign", {"campaign": -57}, 11262))
+
+
+@contextmanager
+def _event_reset_case(mid, *, locked=False, active=None, deploy=None):
+    import event_control
+    from handlers_impl import battle as b, battle_settle as bs
+
+    active = mid if active is None else active
+    deploy = mid if deploy is None else deploy
+    rows = [dict(mission_id=str(m), is_open="1", is_close="0", win_counter="2", cycle_win_count="1")
+            for m in (10106, 10108, 10109, 10110, 10111, 10120, 11269, 11286)]
+    if locked:
+        rows = [r for r in rows if int(r["mission_id"]) not in (mid, 11286)]
+    d = dict(user_info={"id": "42"}, mission_act_info={"mission_id": str(active or mid)},
+             mission_with_user_info=rows, gf_event_run=71, gf_zlsr={"last_run": 73},
+             gf_ct={"4": {"epoch": 2, "won": {"10106": "101061", "10108": "10108",
+                                              "10109": "10109", "10110": "1011001"}}},
+             mission_key_with_user_info={"10156": "1", "101061": "1", "10108": "1", "10109": "1",
+                                         "1011001": "1", "10145": "1", "10150": "1", "1014401": "2",
+                                         "1126100": "1", "1126200": "7", "1126700": "1", "1128301": "1"},
+             item_with_user_info=[dict(item_id="9020", number="5"), dict(item_id="9021", number="7")])
+    result = dict(uid="42", mission_id=mid, kind="win", payload={"mission_id": mid})
+    battle = dict(uid="42", mission_id=active, deploy_mission_id=deploy, battle_started_ns=79,
+                  last_result=result, support_limit=3, support_team_ids=[2], support_result={"limit": 3})
+    with (_isolated_player(d) as state, patch.dict(b._BATTLE, battle, clear=True),
+          patch.dict(bs._LAST_MISSION_RESULT, result, clear=True),
+          patch.object(b, "_BATTLE_STATE_PATH", state.L1_FILE.parent / "battle_state.json"),
+          patch.object(event_control, "open_campaigns", return_value={"c_-24", "c_-57"})):
+        b._save_battle_state()
+        yield b, bs, state
+
+
+def t_event_reset_reject():
+    """关闭、无权、越界及 11269 只有演出胜场的旧档，不可成功或隐式写回。"""
+    import event_control
+
+    for route, req, mid in _EVENT_RESETS:
+        with _event_reset_case(mid, locked=True) as (b, bs, state), _no_factory_writes(state):
+            raw = b._BATTLE_STATE_PATH.read_bytes()
+            error = "活动未开启或进度不符。" if mid == 11262 else "该活动进度或战局已变更。"
+            _gateway_request(state, route, req, error)
+            eq(b._BATTLE_STATE_PATH.read_bytes(), raw)
+        with _event_reset_case(mid) as (b, bs, state), _no_factory_writes(state):
+            field = next(iter(req))
+            before = b._BATTLE_STATE_PATH.read_bytes()
+            for bad in ({}, {field: True}, {field: 0}, {field: -1}, {field: float(req[field])},
+                        {field: 99999999999}, {field: 1}, {field: 10157}, dict(req, battle_started_ns=1)):
+                eq("__raw_text__" in handlers.dispatch(route, "42", bad), True)
+            eq("__raw_text__" in handlers.dispatch(route, "43", req), True)
+            with patch.object(event_control, "open_campaigns", return_value=set()):
+                eq("__raw_text__" in handlers.dispatch(route, "42", req), True)
+            eq(b._BATTLE_STATE_PATH.read_bytes(), before)
+            eq(b._BATTLE["mission_id"], mid)
+            eq(bs._LAST_MISSION_RESULT["mission_id"], mid)
+
+
+def t_event_reset_replay():
+    """重置一次提交，失效旧局、回执和无关卡号的迟到战斗，重启重发不清新部署。"""
+    for route, req, mid in _EVENT_RESETS:
+        with _event_reset_case(mid) as (b, bs, state):
+            old = b._BATTLE_STATE_PATH.read_bytes()
+            with patch.object(state, "save", wraps=state.save) as save, ThreadPoolExecutor(3) as pool:
+                replies = list(pool.map(lambda _: handlers.dispatch(route, "42", req), range(3)))
+                eq(save.call_count, 1)
+            eq(replies[1:], [replies[0], replies[0]])
+            data = state.load()
+            eq((data["mission_act_info"], data["gf_event_run"], data["gf_zlsr"]["last_run"]), (None, 71, 73))
+            eq([r["win_counter"] for r in data["mission_with_user_info"]], ["2"] * 8)
+            eq(data["mission_key_with_user_info"]["1014401"], "2")
+            eq((b._BATTLE["mission_id"], b._BATTLE["deploy_mission_id"]), (0, 0))
+            eq(bs._cached_mission_result(mid, "42"), None)
+            if mid == 11262:
+                eq(replies[0]["user_all_item"], {str(i): {"item_id": i, "number": 5 if i == 9020 else 0}
+                                                 for i in range(9020, 9026)})
+                keys = replies[0]["user_all_mission_key"]
+                eq([keys[k] for k in ("1126100", "1126200", "1126700", "1128301")], [1, 0, 0, 1])
+            else:
+                keys = replies[0]["mission_key_with_user_info"]
+                eq([keys[k] for k in ("101061", "1011001", "10145", "10150")],
+                   ["1" if mid == 10110 else "0", "0", "1", "1"])
+                eq(data["mission_key_with_user_info"]["1011001"], "1")
+            b._BATTLE_STATE_PATH.write_bytes(old)
+            b._BATTLE.clear()
+            b._load_battle_state()
+            with _no_factory_writes(state):
+                eq(bool(b._BATTLE.get("mission_id")), False)
+                eq(bs._cached_mission_result(mid, "42"), None)
+                eq("__raw_text__" in handlers.dispatch("Mission/battleFinish", "42",
+                                                       {"spot_id": 7239, "if_enemy_die": False}), True)
+                eq("__raw_text__" in handlers.dispatch("Mission/accountMission", "42", {"mission_id": mid}), True)
+                eq(handlers.dispatch("Mission/combinationInfo", "42", {"mission_id": mid})["mission_id"], mid)
+                eq(handlers.dispatch(route, "42", req), replies[0])
+                eq(b._BATTLE["deploy_mission_id"], mid)
+        # 面板可直接重置，此时可能没有任何战场、部署、回执或登录续战记录。
+        with _event_reset_case(mid, active=0, deploy=0) as (b, bs, state):
+            data = state.load()
+            data["mission_act_info"] = None
+            state.save(data)
+            b._BATTLE.clear()
+            bs._LAST_MISSION_RESULT.clear()
+            b._save_battle_state()
+            eq("__raw_text__" in handlers.dispatch(route, "42", req), False)
+            b._BATTLE.clear()
+            b._load_battle_state()
+            with _no_factory_writes(state):
+                eq("__raw_text__" in handlers.dispatch("Mission/battleFinish", "42",
+                                                       {"spot_id": 7239, "if_enemy_die": True}), True)
+
+
+def t_event_reset_prefix():
+    """弱回溯只丢弃确实过期的同章前缀，撤销续战须同时匹配关卡和种子。"""
+    for epoch, resume, seed, cleared in ((1, 10108, 89, True), (2, 10108, 89, False),
+                                         (1, 10108, 97, False), (1, 10120, 89, False)):
+        with _event_reset_case(10110, active=10108, deploy=10120) as (b, bs, state):
+            info = dict(mission_id=str(resume), seed=str(seed))
+            state.save(dict(state.load(), mission_act_info=info))
+            last = dict(uid="42", mission_id=10120, kind="win", payload={"mission_id": 10120})
+            b._BATTLE.update(gf_route={"epoch": epoch}, seed=89, last_result=last, started=True)
+            bs._LAST_MISSION_RESULT.update(last)
+            b._save_battle_state()
+            with patch.object(state, "save", wraps=state.save) as save:
+                for target in (10110, 10109):
+                    req = {"mission_id": target}
+                    reply = handlers.dispatch("Mission/weakReset", "42", req)
+                    eq("__raw_text__" in reply, False)
+                    eq(handlers.dispatch("Mission/weakReset", "42", req), reply)
+                eq(save.call_count, 2)
+            eq(state.load()["mission_act_info"], None if cleared else info)
+            eq(state.load()["gf_ct"]["4"]["won"], {"10106": "101061", "10108": "10108"})
+            for _ in range(2):
+                eq(b._BATTLE.get("mission_id") or 0, 10108 if epoch == 2 else 0)
+                eq((b._BATTLE["deploy_mission_id"], b._BATTLE["support_team_ids"]), (10120, [2]))
+                eq(bs._cached_mission_result(10120, "42"), ("win", {"mission_id": 10120}))
+                b._BATTLE.clear()
+                bs._LAST_MISSION_RESULT.clear()
+                b._load_battle_state()
+
+    from handlers_impl import event_routes
+    for seed, value, match in (("1", 1, True), (2147483646, "2147483646", True),
+                               ("0", "0", False), (-1, "-1", False), (True, True, False),
+                               (1.0, 1.0, False), ("01", "01", False), (2147483647, "2147483647", False),
+                               ("x", "x", False), (None, None, False), (89, [1], False)):
+        with _event_reset_case(10110, active=10108) as (b, bs, state):
+            info = value if isinstance(value, list) else dict(mission_id="10108", seed=value)
+            state.save(dict(state.load(), mission_act_info=info))
+            b._BATTLE.update(gf_route={"epoch": 1}, seed=seed)
+            view = state.load()
+            event_routes.project(view)
+            eq(view["mission_act_info"], None if match else info)
+            reply = handlers.dispatch("Mission/weakReset", "42", {"mission_id": 10110})
+            eq("__raw_text__" in reply, False)
+            eq(state.load()["mission_act_info"], None if match else info)
+
+
+def t_event_reset_failure():
+    """替换战场或玩家失败时保留原档，恢复后能从同一局继续；外章部署和支援不能被清。"""
+    from pathlib import Path
+
+    for route, req, mid in _EVENT_RESETS:
+        with _event_reset_case(mid, deploy=10120) as (b, bs, state):
+            replace = Path.replace
+
+            def interrupt(path, dest):
+                if dest == target:
+                    raise OSError("interrupted")
+                return replace(path, dest)
+
+            for target in (b._BATTLE_STATE_PATH, state.L1_FILE):
+                before = state.L1_FILE.read_bytes(), b._BATTLE_STATE_PATH.read_bytes()
+                with patch.object(Path, "replace", interrupt):
+                    try:
+                        handlers.dispatch(route, "42", req)
+                    except OSError as exc:
+                        eq(str(exc), "interrupted")
+                    else:
+                        raise AssertionError("替换失败不可返回重置成功")
+                eq((state.L1_FILE.read_bytes(), b._BATTLE_STATE_PATH.read_bytes()), before)
+                eq((b._BATTLE["mission_id"], bs._LAST_MISSION_RESULT["mission_id"]), (mid, mid))
+            eq("__raw_text__" in handlers.dispatch(route, "42", req), False)
+            eq((b._BATTLE["mission_id"], b._BATTLE["deploy_mission_id"], b._BATTLE["support_team_ids"]),
+               (0, 10120, [2]))
 
 
 def t_enemy_turn_endpoints_ledger_timing():
@@ -1707,7 +3370,8 @@ def t_enemy_turn_endpoints_ledger_timing():
             "belong": {10: 2, 11: 3, 20: 2},
             "spot_act_info": rows, "ally_instances": [], "team_spots": {},
         })
-        ai_map = {700: (101, "10,11"), 701: (0, "")}
+        # 第二轮必须静止，明确由 20 的待机队挡住下一跳，不能把巡逻终点当永久停靠。
+        ai_map = {700: (101, "10,11,20"), 701: (1, "0")}
         patch(bmod, "_map_spot_routes",
               lambda mid: {10: {11}, 11: {10, 20}, 20: {11}})
         patch(bmod, "_enemy_team_ai",
@@ -1807,7 +3471,7 @@ def t_enemy_turn_endpoints_ledger_timing():
             raise AssertionError("startTurn 不应重复结算占领")
         ms_src = inspect.getsource(handlers.mission_start)
         i_clear = ms_src.find('_BATTLE["spot_act_info"] = []')
-        i_enemy = ms_src.find("rows += _enemy_spot_rows(mid)")
+        i_enemy = ms_src.find("rows += _enemy_spot_rows(mid, index=index)")
         if not (0 <= i_clear < i_enemy):
             raise AssertionError(
                 "mission_start 必须先清空运行时账本再走静态敌行初始化")
