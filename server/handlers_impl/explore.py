@@ -1992,6 +1992,8 @@ def explore_start(uid, req):
         if ex.get("is_auto") in (None, ""):
             ex["is_auto"] = "1"
         _quest_tick(d, "explore")
+        if team.get("guns"):
+            _rb_tick(d, "explore_first_times")
         return row
 
     row = state.mutate(apply, "Explore/start tt=%s"
@@ -2105,7 +2107,10 @@ def explore_get_reward(uid, req):
             except (TypeError, ValueError):
                 continue
             _merge_package(pkg, _mail_row_package(m))
-        _grant_package(d, pkg)
+        # 多封已经落定的邮件可以包含不同模板。
+        _grant_package(d, pkg, selected=True)
+        if ids:
+            _rb_tick(d, "explore_get_prize")
         pend_ids = {str(i) for i in ids}
         mails[:] = [m for m in mails if str(m.get("id")) not in pend_ids]
         return {"get_list": ids, "out": pkg}
@@ -2117,6 +2122,20 @@ def explore_get_reward(uid, req):
     state.log_note("Index/getExploreMail 领取 %d 封 out=%s"
                    % (len(res["get_list"]), json.dumps(res["out"], ensure_ascii=False)))
     return res
+
+
+def _mall_month(now):
+    return time.strftime("%Y%m", time.gmtime(now + 8 * 3600))
+
+
+def _explore_bought(d, month):
+    bought = dict((d.get("explore_info") or {}).get("mall_bought") or {})
+    if bought and d.get("_explore_mall_month") != month:
+        # 5055 只有 clear_cycle=3 的六项限购按月补货，永久限购不清。
+        for row in _explore_mall_rows():
+            if row.get("clear_cycle") == 3:
+                bought.pop(str(row["id"]), None)
+    return bought
 
 
 @handler("Explore/getMallList")
@@ -2145,8 +2164,8 @@ def explore_mall_list(uid, req):
     其余 type 行点击闸门读的是 d_end_time（下面发 now+SPAN，未来，不会过期），
     n_time 发 "-1"（永不失效的哨兵，非 type2 行没有别的读者）。
     """
-    bought = (l1().get("explore_info") or {}).get("mall_bought") or {}
     now = state.now()
+    bought = _explore_bought(state.load(), _mall_month(now))
     out = []
     for r in _explore_mall_shelf():
         mid = int(r["id"])
@@ -2173,47 +2192,59 @@ def explore_buy(uid, req):
     先看 status==1，再逐项 Package::GetPackage 合并进该行 package；status!=1 弹
     连接失败框。客户端买成功自己 num += exchangeNum，服务端不要重复累加。
     """
-    mid = int(req.get("mall_id") or 0)
+    from .shop import _positive_count
+    failed = {"status": 0, "prize": []}
     try:
-        num = max(1, int(req.get("num") or 1))
-    except (TypeError, ValueError):
-        num = 1
+        mid = _positive_count(req.get("mall_id"))
+        num = _positive_count(req.get("num", 1))
+    except ValueError:
+        return failed
     row = _explore_mall_by_id().get(mid)
     if row is None:
-        state.log_note("Explore/buy 未知 mall_id=%s（客户端本地表里没有）" % mid)
-        return {"status": 0, "prize": []}
+        return failed
     cost = _explore_mall_cost(row)
+    if not cost or any(each <= 0 for _, each in cost):
+        return failed
     quota = int(row.get("quota") or 0)
     prize_id = str(row.get("prize_id") or "0")
 
+    class Rejected(Exception):
+        pass
+
     def apply(d):
-        ex = _explore_info(d)
-        got = dict(ex.get("mall_bought") or {})
+        month = _mall_month(state.now())
+        got = _explore_bought(d, month)
         have = int(got.get(str(mid)) or 0)
         if quota > 0 and have + num > quota:
-            return None
-        if cost:
-            need = {}
-            for iid, each in cost:                 # 多段代价（'a-1|b-2'）逐段累加
-                need[iid] = need.get(iid, 0) + each * num
-            for iid in sorted(need):
-                if _item_num(d, iid) < need[iid]:
-                    return None
-            for iid in sorted(need):
-                state.add_item(d, iid, -need[iid])
-        pkg = _prize_package(prize_id)
-        _grant_package(d, pkg)
+            raise Rejected
+        need = {}
+        for iid, each in cost:
+            need[iid] = need.get(iid, 0) + each * num
+        if any(_item_num(d, iid) < n for iid, n in need.items()):
+            raise Rejected
+        for iid, n in need.items():
+            state.add_item(d, iid, -n)
+        # 家具和装备要逐份生成不同的实例号，客户端逐包读取。
+        prizes = []
+        for _ in range(num):
+            pkg = _prize_package(prize_id, require_full=True)
+            if not pkg:
+                raise Rejected
+            _grant_package(d, pkg)
+            prizes.append(pkg)
+        _rb_tick(d, "explore_change_item")
+        if any(i == 46 and n > 0 for i, n in _item_chunks(prizes[0].get("item_ids"))):
+            _rb_tick(d, "exchange_squad_report")
         got[str(mid)] = have + num
-        ex["mall_bought"] = got
-        return pkg
+        _explore_info(d)["mall_bought"] = got
+        d["_explore_mall_month"] = month
+        return prizes
 
-    pkg = state.mutate(apply, "Explore/buy mall_id=%s x%d cost=%s"
-                       % (mid, num, cost))
-    if pkg is None:
-        return {"status": 0, "prize": []}
-    state.log_note("Explore/buy mall_id=%s x%d -> %s"
-                   % (mid, num, json.dumps(pkg, ensure_ascii=False)))
-    return {"status": 1, "prize": [pkg]}
+    try:
+        prizes = state.mutate(apply, "Explore/buy mall_id=%s x%d cost=%s" % (mid, num, cost))
+    except Rejected:
+        return failed
+    return {"status": 1, "prize": prizes}
 
 
 # ================================================== 兵棋 FlightChess（问题 6）
@@ -2363,7 +2394,7 @@ def _chess_pool():
 
 def _chess_grant_gift(d, gid, num):
     """礼物入账（gift_with_user_info 行 {item_id, number}，与 _gift_consume 同形）。"""
-    gifts = d.setdefault("gift_with_user_info", [])
+    gifts = state.rows_list(d, "gift_with_user_info")
     for r in gifts:
         if isinstance(r, dict) and str(r.get("item_id")) == str(gid):
             r["number"] = str(int(r.get("number") or 0) + int(num))
@@ -2789,89 +2820,271 @@ def chess_set_team(uid, req):
 #     共 17 条 'Theater/*' 字面量（本轮 grep 实跑）。
 #   · 信封判据：Request 类的回调后缀 SuccessHandleData ⇒ 明文 ack（回 []，
 #     进 PLAIN_ACK_ROUTES）；SuccessJsonHandleData ⇒ 标准 '#'+gzip JSON 信封。
-#   · L1 现状（server/content/player/l1.json 实读）：theater_exercise_info =
-#     {"theater_construction_info": []}、theater_with_user_info = []；且
-#     data/stc/ 下**没有任何 theater 静态表**（本轮 ls 实跑）⇒ 本段只回
-#     「结构合法的空骨架 + 已实证键的回显」，不造数值、不造奖励。
-#
-# 接线：本段 9 条明文 ack 需由接线脚本统一写进 gfserver.PLAIN_ACK_ROUTES
-# （本 ask 不改 gfserver.py）；各 handler 已调 _ensure_plain_ack（运行时也生效）：
-#   Theater/startTheaterBattle  Theater/team          Theater/teams
-#   Theater/vote                Theater/startTheaterExercise
-#   Theater/finishExercise      Theater/abortExercise  Theater/withdrawExercise
-#   Theater/makeConstruction
-
+# 506 的大厅读 theater_event_log 对象。选区接受时预扣一次，战斗各波沿用该行动。
 THEATER_INFO_KEY = "theater_exercise_info"
 THEATER_USER_KEY = "theater_with_user_info"
+_THEATER_BOOK = "_gf_theater"
+_THEATER_POINTS = ("battle_pt", "construction_pt", "incident_pt")
+_THEATER_ARRAYS = {
+    "theater_incident_info": ("incident_id",),
+    "theater_construction_info": ("construction_group_id", "lv", "init_pt", "pt", "user_pt", "theater_id"),
+    "theater_area_type2_log": ("theater_area_id", "best_pt"),
+}
 
 
-def _theater_block(d):
-    """取 L1 的 theater_exercise_info（dict）；类型不符就换成空 dict。
-
-    只在 state.mutate 的 apply 里调用（会写 d）；只读路径请直接用
-    `d.get(THEATER_INFO_KEY)` 判类型，避免 load() 出来的临时对象被误当已落盘。
-    """
-    blk = d.get(THEATER_INFO_KEY)
-    if not isinstance(blk, dict):
-        blk = {}
-        d[THEATER_INFO_KEY] = blk
-    return blk
-
-
-def _theater_num(src, key, default=0):
-    """从 dict 取整数标量（字符串 / 浮点口径都吃）；缺失或坏值回 default。"""
-    try:
-        v = (src or {}).get(key)
-        if v is None or v == "":
-            return default
-        return int(float(v))
-    except (TypeError, ValueError):
-        return default
-
-
-def _theater_container(blk, key, kind):
-    """从 theater_exercise_info 取容器：kind='list' 要 list、'dict' 要 dict。
-
-    类型不符或缺失时回同类**空**容器（不造元素、不造键）。
-    """
-    v = (blk or {}).get(key) if isinstance(blk, dict) else None
-    if kind == "list":
-        return v if isinstance(v, list) else []
-    return v if isinstance(v, dict) else {}
+def _theater_config(now):
+    """event_control 发布后的 5043 已改写起止时间。不要每次请求再滚动延长窗口。"""
+    import event_control
+    with event_control.locked_events():
+        selected = event_control.load_state()["theater"]
+        if selected < 0:
+            return None
+        for r in _stc_zip_rows("5043"):
+            if len(r) < 10 or (selected and selected != r[0]):
+                continue
+            try:
+                begin, end = (datetime.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+                              .replace(tzinfo=event_control.BJ_TZ).timestamp() for s in r[2:4])
+                if not begin <= now < end:
+                    continue
+                start, settle = map(int, r[9].split(","))
+                zones = [int(i) for i in r[6].split(",")] + [int(r[7])]
+                if not (0 <= settle < start < 24 and type(r[8]) is int and r[8] > 0):
+                    return None
+                tables = {z[0]: z for z in _stc_zip_rows("5040") if len(z) > 9 and z[9] == r[0]}
+                areas = {a[0]: a[31] for a in _stc_zip_rows("5041") if len(a) > 31}
+                by_area = {int(a): z for z in zones for a in tables[z][4].split(",")}
+                if not by_area or any(areas.get(a) != z for a, z in by_area.items()):
+                    return None
+            except (TypeError, ValueError, KeyError, AttributeError):
+                return None
+            day = _bj_day_start(now - settle * 3600) + settle * 3600
+            return dict(eid=r[0], cap=r[8], day=day, zones=zones, areas=by_area,
+                        open=now >= day + (start - settle) * 3600)
+    return None
 
 
-def _theater_rows(d):
-    """theater_with_user_info 归一成 [dict,…]（L1 里是数组，兼容单 dict 形态）。"""
-    raw = d.get(THEATER_USER_KEY)
+def _theater_rows(raw):
     if isinstance(raw, dict):
-        return [raw]
-    if isinstance(raw, list):
-        return [r for r in raw if isinstance(r, dict)]
+        raw = [raw] if "theater_id" in raw else raw.values()
+    elif not isinstance(raw, list):
+        return []
+    return [row for row in raw if isinstance(row, dict)]
+
+
+def _theater_num(row, key, default=0):
+    value = row.get(key)
+    if type(value) in (str, int) and str(value).isascii() and str(value).isdigit() and len(str(value)) <= 19:
+        return int(value)
+    return default
+
+
+def _theater_import(d, cfg):
+    """旧块只认同活动的日志和各区进度。无日键的合法余额只继承一次，不能把 0 当缺失。"""
+    eid, zones = cfg["eid"], cfg["zones"]
+    block = d.get(THEATER_INFO_KEY)
+    block = block if isinstance(block, dict) else {}
+    # 老版本有时只写外层活动号，没有编号的残留块最多在首次建账时导入。
+    fallback = 0 if d[_THEATER_BOOK] else eid
+    nested = block.get("theater_event_log")
+    if isinstance(nested, dict):
+        fallback = _theater_num(nested, "theater_event_id", fallback)
+    if _theater_num(block, "theater_event_id", fallback) != eid:
+        block = {}
+    legacy = block.get("theater_event_log", d.get("theater_event_log"))
+    if isinstance(legacy, list):
+        legacy = next((v for v in legacy if isinstance(v, dict)
+                       and _theater_num(v, "theater_event_id") == eid), None)
+    if not isinstance(legacy, dict) or _theater_num(legacy, "theater_event_id", eid if block else fallback) != eid:
+        legacy = {}
+    rows = _theater_rows(d.get(THEATER_USER_KEY)) + _theater_rows(block.get("theater_info"))
+    rows = [v for v in rows if _theater_num(v, "theater_event_id", eid) == eid
+            and _theater_num(v, "theater_id") in zones]
+    by_zone = {_theater_num(v, "theater_id"): v for v in rows}
+    public = []
+    for z in zones:
+        v = by_zone.get(z, {})
+        opened = v.get("is_open", z != zones[-1]) in (True, 1, "1", "true")
+        public.append(dict(theater_id=z, battle_pt=_theater_num(v, "battle_pt"), is_open=opened))
+    sources = [legacy, block] + rows
+
+    def read(k, default=0):
+        return next((_theater_num(v, k, default) for v in sources if k in v), default)
+
+    day = cfg["day"]
+    last = read("last_withdraw_time")
+    used = read("theater_cycle_withdraw_num") if last >= day else 0
+    ap = min(cfg["cap"], read("ap", cfg["cap"]))
+    log = dict(theater_event_id=eid, ap=ap, last_withdraw_time=last,
+               theater_cycle_withdraw_num=used, **{k: read(k) for k in _THEATER_POINTS})
+    votes = block.get("theater_vote")
+    # 没有本账本的预扣凭据，旧战局不能产生退款；仍保留可识别的未结束区域。
+    area = _theater_num(block, "theater_area_id")
+    entry = dict(day=day, log=log, area=area if area in cfg["areas"] else 0,
+                 votes=votes if isinstance(votes, dict) else {},
+                 theater_info=public, theater_teams_info=_theater_rows(block.get("theater_teams_info")))
+    for name, keys in _THEATER_ARRAYS.items():
+        entry[name] = [{k: _theater_num(row, k) for k in keys}
+                       for row in _theater_rows(block.get(name)) if _theater_num(row, keys[0])
+                       and ("theater_id" not in keys or _theater_num(row, "theater_id") in zones)
+                       and ("theater_area_id" not in keys or _theater_num(row, "theater_area_id") in cfg["areas"])]
+    return entry
+
+
+def _theater_view(entry):
+    from copy import deepcopy
+    from .index import _strip_private_l1
+    view = {"theater_event_log": dict(entry["log"]), "theater_info": entry["theater_info"],
+            "theater_teams_info": deepcopy(entry["theater_teams_info"]),
+            **{key: entry[key] for key in _THEATER_ARRAYS}}
+    _strip_private_l1(view["theater_teams_info"])
+    return view
+
+
+def _theater_login(d):
+    """只在公开副本生成，旧行动块中的投票记录与日键不随登录返回。"""
+    if not any(k in d for k in (_THEATER_BOOK, THEATER_INFO_KEY, THEATER_USER_KEY, "theater_event_log")):
+        return
+    cfg = _theater_config(state.now())
+    book = d.get(_THEATER_BOOK)
+    entry = book.get(str(cfg["eid"])) if cfg and isinstance(book, dict) else None
+    d.pop(THEATER_INFO_KEY, None)
+    d.pop("theater_event_log", None)
+    d[THEATER_USER_KEY] = []
+    if not _theater_valid(entry, cfg) or entry["day"] != cfg["day"]:
+        return
+    log = d["theater_event_log"] = dict(entry["log"])
+    d[THEATER_USER_KEY] = [dict(v, ap=log["ap"], theater_event_id=cfg["eid"])
+                           for v in entry["theater_info"]]
+    area = entry.get("area")
+    if area and area in cfg["areas"]:
+        d[THEATER_INFO_KEY] = dict(theater_area_id=area, theater_id=cfg["areas"][area],
+                                   theater_construction_info=entry["theater_construction_info"],
+                                   **entry.get("battle", {"theater_teams": entry["theater_teams_info"],
+                                                          "squads": [], "if_fairy": 0}))
+
+
+def _theater_valid(entry, cfg):
+    if not isinstance(entry, dict) or not isinstance(entry.get("log"), dict):
+        return False
+    log = entry["log"]
+    keys = (*_THEATER_POINTS, "theater_event_id", "ap", "last_withdraw_time", "theater_cycle_withdraw_num")
+    return (set(log) == set(keys) and all(type(log[k]) is int and log[k] >= 0 for k in keys)
+            and log["theater_event_id"] == cfg["eid"] and log["ap"] <= cfg["cap"]
+            and type(entry.get("day")) is int and entry["day"] <= cfg["day"]
+            and type(entry.get("area")) is int and (not entry["area"] or entry["area"] in cfg["areas"])
+            and isinstance(entry.get("votes"), dict)
+            and all(isinstance(entry.get(k), list) for k in ("theater_info", "theater_teams_info", *_THEATER_ARRAYS)))
+
+
+def _theater_action(req, action):
+    now = state.now()
+    cfg = _theater_config(now)
+    if not cfg or _develop_number(req, "theater_event_id", minimum=1, default=cfg["eid"]) != cfg["eid"]:
+        return _develop_reject("战区活动未开放或活动编号无效。")
+    eid = str(cfg["eid"])
+
+    def apply(d):
+        book = d.setdefault(_THEATER_BOOK, {})
+        if not isinstance(book, dict):
+            raise _NoAction(_develop_reject("战区记录异常。"))
+        changed = eid not in book
+        if changed:
+            book[eid] = _theater_import(d, cfg)
+        entry = book[eid]
+        if not _theater_valid(entry, cfg):
+            raise _NoAction(_develop_reject("战区记录异常。"))
+        log = entry["log"]
+        if entry["day"] < cfg["day"]:
+            log.update(ap=cfg["cap"], theater_cycle_withdraw_num=0)
+            entry.update(day=cfg["day"], area=0, paid=False)
+            entry.pop("battle", None)
+            changed = True
+        if action in ("data", "balance", "login"):
+            result = _theater_view(entry)
+            if action == "balance":
+                result.update(log)
+                result[THEATER_USER_KEY] = entry["theater_info"]
+            if not changed:
+                raise _NoAction(result)
+            return result
+        area = _develop_number(req, "theater_area_id", minimum=1, default=entry["area"])
+        if action == "vote":
+            return _theater_scout(d, entry, req)
+        if action in ("startTheaterExercise", "startTheaterBattle") and not cfg["open"]:
+            raise _NoAction(_develop_reject("战区结算期间无法出击。"))
+        if action == "startTheaterExercise":
+            if entry["area"]:
+                raise _NoAction(_develop_reject("已有进行中的战区行动。"))
+            zone = cfg["areas"].get(area)
+            if not any(v["theater_id"] == zone and v["is_open"] for v in entry["theater_info"]):
+                raise _NoAction(_develop_reject("请选择已开放的战区区域。"))
+            if log["ap"] <= 0:
+                raise _NoAction(_develop_reject("战区行动次数不足。"))
+            log["ap"] -= 1
+            entry.update(area=area, paid=True)
+            return []
+        if not area or area != entry["area"]:
+            raise _NoAction(_develop_reject("没有匹配的战区行动。"))
+        if action == "startTheaterBattle":
+            # 2644b80 开始各波时已有行动对象。重发或下一波均不再扣 AP。
+            teams = req.get("theater_teams")
+            squads = req.get("squads")
+            fairy = _develop_number(req, "if_fairy", maximum=1)
+            if (not isinstance(teams, (list, dict)) or not teams
+                    or (isinstance(teams, list) and not all(isinstance(v, dict) and v for v in teams))
+                    or not isinstance(squads, list) or not all(type(n) is int and n >= 0 for n in squads)
+                    or fairy is None):
+                raise _NoAction(_develop_reject("战区出战队伍无效。"))
+            battle = dict(theater_teams=teams, squads=squads, if_fairy=fairy)
+            if entry.get("battle") == battle:
+                raise _NoAction([])
+            entry["battle"] = battle
+            return []
+        if action == "withdrawExercise":
+            if (entry.get("paid") is not True or log["ap"] >= cfg["cap"]
+                    or log["theater_cycle_withdraw_num"] >= _game_config_int("theater_free_retry")):
+                raise _NoAction(_develop_reject("战区撤退次数不足或不可退点。"))
+            log["ap"] += 1
+            log["last_withdraw_time"] = now
+            log["theater_cycle_withdraw_num"] += 1
+        # 结束、中止和撤退互斥。只结清本次行动，不据客户端上报生成分数或奖励。
+        entry.update(area=0, paid=False)
+        entry.pop("battle", None)
+        return []
+
+    return _commit_action(apply, "Theater/%s event=%s" % (action, eid))
+
+
+def settle_theater_now():
+    """有战区历史的玩家重登时先日切，首次进入仍由 data 建账。"""
+    d = l1()
+    if any(d.get(k) for k in (_THEATER_BOOK, THEATER_USER_KEY, THEATER_INFO_KEY, "theater_event_log")):
+        _theater_action({}, "login")
+
+
+def _theater_scout(d, entry, req):
+    incident = _develop_number(req, "incident_id", minimum=1)
+    selection = _develop_number(req, "selection_id", minimum=1)
+    num = _develop_number(req, "num", minimum=1)
+    event = next((r for r in _stc_zip_rows("5062") if len(r) > 6 and r[0] == incident), None)
+    price = next((r for r in _stc_zip_rows("5059") if len(r) > 4 and r[0] == selection), None)
+    if (not num or not event or not price or str(selection) not in str(event[6]).split(",")
+            or str(incident) in entry["votes"] or not str(price[3]).isdigit() or int(price[3]) <= 0
+            or any(row["incident_id"] == incident for row in entry["theater_incident_info"])):
+        raise _NoAction(_develop_reject("战区侦察参数无效或已投票。"))
+    cost = num * int(price[3])
+    if _item_num(d, price[4]) < cost:
+        raise _NoAction(_develop_reject("战区侦察材料不足。"))
+    state.add_item(d, price[4], -cost)
+    entry["votes"][str(incident)] = str(selection)
+    entry["theater_incident_info"].append(dict(incident_id=incident))
     return []
 
 
 @handler("Theater/startTheaterBattle")
 def theater_start_battle(uid, req):
-    """战争剧场开战。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:330 `static+0xa58
-        'Theater/startTheaterBattle'`；
-      · 信封：probe.py requrl 95495 输出 RequestUrls+#0xa58 →
-        RequestTheaterBattleStart.Request；该类方法表为 Request/SuccessHandleData
-        （findmethod.py RequestTheater 列表，meta 95495/95496）⇒ SuccessHandleData
-        后缀 ⇒ 明文 ack，回 "[]"；
-      · 请求键：keyscan 95495 --all → 'theater_teams' / 'squads' / 'if_fairy'
-        （其余为 '...' 噪声）。
-    请求键：theater_teams / squads / if_fairy。
-    响应键：无（CheckONE 只校验原文 "[]"）。
-    落账：**不动盘**——开战会话的账本结构（敌方行 / 点位 / 剩余场次）没有任何
-    实证，造一套只会在 endTheaterBattle 里对不上；这里只留痕。
-    """
-    _ensure_plain_ack("Theater/startTheaterBattle")
-    state.log_note("Theater/startTheaterBattle req=%r"
-                   % (json.dumps(req, ensure_ascii=False)[:200],))
-    return []
+    return _theater_action(req, "startTheaterBattle")
 
 
 @handler("Theater/team")
@@ -2919,94 +3132,17 @@ def theater_teams(uid, req):
 
 @handler("Theater/vote")
 def theater_vote(uid, req):
-    """战争剧场事件投票。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:334 `static+0xa78 'Theater/vote'`；
-      · 信封：probe.py requrl 95511 输出 RequestUrls+#0xa78，而 95511 =
-        RequestTheaterInvestigation.Request（findmethod.py RequestTheater 列表）；
-        静态表里没有独立的 investigation 路由，这解释了 17 条里为什么只有 vote。
-        该类方法表为 Request/SuccessHandleData（meta 95511/95512）⇒ 明文 ack；
-      · 请求键：keyscan 95511 --all → 'incident_id' / 'selection_id'。
-    请求键：incident_id / selection_id。
-    响应键：无。
-    落账：幂等——theater_exercise_info.theater_vote 是 {incident_id: selection_id}
-    字典，同一 incident 只记第一次（重复投票不覆盖、不报错）；缺 incident_id 时
-    只回 [] 不落盘。键名 theater_vote 是本段新增的服务端私有键（客户端不读）。
-    """
-    _ensure_plain_ack("Theater/vote")
-    incident = str(req.get("incident_id") or "").strip()
-    selection = str(req.get("selection_id") or "").strip()
-    if not incident:
-        state.log_note("Theater/vote 缺 incident_id（幂等跳过）req=%r"
-                       % (json.dumps(req, ensure_ascii=False)[:200],))
-        return []
-
-    def apply(d):
-        blk = _theater_block(d)
-        votes = blk.get("theater_vote")
-        if not isinstance(votes, dict):
-            votes = {}
-            blk["theater_vote"] = votes
-        if incident in votes:
-            return "dup"
-        votes[incident] = selection
-        return "set"
-
-    res = state.mutate(apply, "Theater/vote incident=%s selection=%s"
-                       % (incident, selection))
-    state.log_note("Theater/vote incident=%s selection=%s -> %s"
-                   % (incident, selection, res))
-    return []
+    return _theater_action(req, "vote")
 
 
 @handler("Theater/startTheaterExercise")
 def theater_start_exercise(uid, req):
-    """战争剧场演习开始。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:332 `static+0xa68
-        'Theater/startTheaterExercise'`；
-      · probe.py urldisp 0xa68 全部命中 DeploymentController::CheckBuild /
-        TarkovEffect / GameData::ReadCatchData / ReadUserInfo / XLua 委托，
-        无 RequestTheater* 类；findmethod.py 的 ExerciseStart /
-        TheaterExerciseStart / RequestTheaterExercise 均 hits=0
-        ⇒ 发送方在 UI 层，无 Request 类可定信封。
-    请求键：无实证。
-    响应键：无实证。
-    信封：判 plain 属最小安全选择（同 Theater/teams 的理由）。
-    落账：不动盘（没有演习会话的账本结构）。
-    """
-    _ensure_plain_ack("Theater/startTheaterExercise")
-    state.log_note("Theater/startTheaterExercise 请求（未实证，回明文 []）req=%r"
-                   % (json.dumps(req, ensure_ascii=False)[:200],))
-    return []
+    return _theater_action(req, "startTheaterExercise")
 
 
 @handler("Theater/balance")
 def theater_balance(uid, req):
-    """战争剧场余额刷新。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:339 `static+0xaa0 'Theater/balance'`；
-      · 信封：类 RequestTheaterBalance（findmethod.py RequestTheater 列表，
-        meta 95525 Request / 95526 SuccessJsonHandleData）⇒ 标准 JSON 信封；
-      · 请求键：keyscan 95525 --all 无输出；
-      · 响应键：keyscan 95526 无 get_Item（方法仅 0x120 字节）
-        ⇒ 两侧键集均无实证。
-    请求键：无。
-    响应键：**无实证**。按同族 Explore/balance（handlers.py:4695）的口径，把
-    theater_with_user_info 的**首行**平铺到顶层、并把原数组嵌套保留一份
-    （Explore/balance 回 dict 可直平铺；这里是行数组，只能取首行 —— 「取首行」
-    属推断，行数组里哪一行无证据，实机验证后再定形）。
-    L1 侧 theater_with_user_info 当前是空数组 ⇒ 实机只回空对象 + 空嵌套。
-    """
-    d = state.load()
-    rows = _theater_rows(d)
-    out = dict(rows[0]) if rows else {}
-    raw = d.get(THEATER_USER_KEY)
-    out[THEATER_USER_KEY] = raw if isinstance(raw, (list, dict)) else []
-    return out
+    return _theater_action(req, "balance")
 
 
 @handler("Theater/bossBattle")
@@ -3046,80 +3182,19 @@ def theater_construction_cur_pt(uid, req):
       · 请求键：keyscan 95519 --all 只出 '...' ⇒ 留空。
     请求键：无实证。
     响应键：construction_group_id / lv / init_pt / pt。
-    取值：从 L1 theater_exercise_info.theater_construction_info 的**首行**读
-    （L1 现有形状就是数组，行内键与响应键同名）；无行时全部回 0 —— 不造进度。
     """
-    blk = state.load().get(THEATER_INFO_KEY)
-    rows = _theater_container(blk, "theater_construction_info", "list")
-    row = rows[0] if rows and isinstance(rows[0], dict) else {}
-    return {"construction_group_id": _theater_num(row, "construction_group_id", 0),
-            "lv": _theater_num(row, "lv", 0),
-            "init_pt": _theater_num(row, "init_pt", 0),
-            "pt": _theater_num(row, "pt", 0)}
+    data = _theater_action(req, "data")
+    if "__raw_text__" in data:
+        return data
+    rows = data["theater_construction_info"]
+    return {k: rows[0][k] if rows else 0 for k in ("construction_group_id", "lv", "init_pt", "pt")}
 
 
 @handler("Theater/data")
 def theater_data(uid, req):
-    """战争剧场主数据（进图/刷新主界面）。**信封 = JSON（'#'+gzip）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:337 `static+0xa90 'Theater/data'`；
-      · 信封：probe.py requrl 95523 输出 RequestUrls+#0xa90 →
-        RequestTheaterData.Request；方法表 Request/SuccessJsonHandleData
-        （meta 95523/95524）⇒ JSON 信封；
-      · 请求键：keyscan 95523 → 'theater_event_id'；
-      · 响应键：keyscan 95524（76 条 get_Item，去重 23 个，其中
-        construction_group_id/lv/init_pt/pt/incident_id 是嵌套行内键，见
-        Theater/constructionCurPt 与 theater_construction_info）。
-    请求键：theater_event_id。
-    响应键：theater_info / theater_teams_info / theater_incident_info /
-    theater_construction_info / theater_event_log / theater_area_type2_log /
-    theater_id / theater_area_id / battle_pt / construction_pt / incident_pt /
-    best_pt / user_pt / ap / is_open / last_withdraw_time /
-    theater_cycle_withdraw_num。
-    建档：l1 侧 theater_with_user_info = [] ⇒ 必须有服务端行才有内容可回。这里
-    只做**最小建档**：把请求里的 theater_event_id 记进 theater_exercise_info
-    （幂等，值来自请求、不派生），其余容器与标量一律取 L1 现有值或安全空值
-    （空数组 / 空对象 / 0）。容器形态（list 还是 dict）与 is_open 的标量类型
-    keyscan 未给出，按「空数组给日志类、空对象给 info 类、is_open 给布尔」
-    下发，**契约未实证，实机验证后再定形**。
-    """
-    eid = str(req.get("theater_event_id") or "").strip()
-    if eid:
-        cur = state.load().get(THEATER_INFO_KEY)
-        cur_eid = str((cur or {}).get("theater_event_id") or "") \
-            if isinstance(cur, dict) else ""
-        if cur_eid != eid:
-            def apply(d):
-                _theater_block(d)["theater_event_id"] = eid
-                return eid
-            state.mutate(apply, "Theater/data 建档 theater_event_id=%s" % eid)
-    blk = state.load().get(THEATER_INFO_KEY)
-    if not isinstance(blk, dict):
-        blk = {}
-    return {
-        "theater_info": _theater_container(blk, "theater_info", "dict"),
-        "theater_teams_info": _theater_container(blk, "theater_teams_info", "list"),
-        "theater_incident_info": _theater_container(blk, "theater_incident_info",
-                                                   "list"),
-        "theater_construction_info": _theater_container(
-            blk, "theater_construction_info", "list"),
-        "theater_event_log": _theater_container(blk, "theater_event_log", "list"),
-        "theater_area_type2_log": _theater_container(
-            blk, "theater_area_type2_log", "list"),
-        "theater_id": _theater_num(blk, "theater_id", 0),
-        "theater_area_id": _theater_num(blk, "theater_area_id", 0),
-        "battle_pt": _theater_num(blk, "battle_pt", 0),
-        "construction_pt": _theater_num(blk, "construction_pt", 0),
-        "incident_pt": _theater_num(blk, "incident_pt", 0),
-        "best_pt": _theater_num(blk, "best_pt", 0),
-        "user_pt": _theater_num(blk, "user_pt", 0),
-        "ap": _theater_num(blk, "ap", 0),
-        "is_open": bool(_theater_num(blk, "is_open", 0)),
-        "last_withdraw_time": _theater_num(blk, "last_withdraw_time", 0),
-        "theater_cycle_withdraw_num": _theater_num(
-            blk, "theater_cycle_withdraw_num", 0),
-    }
+    if not _develop_number(req, "theater_event_id", minimum=1):
+        return _develop_reject("战区活动编号无效。")
+    return _theater_action(req, "data")
 
 
 @handler("Theater/endTheaterBattle")
@@ -3154,74 +3229,17 @@ def theater_end_battle(uid, req):
 
 @handler("Theater/finishExercise")
 def theater_finish_exercise(uid, req):
-    """战争剧场演习结算。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:343 `static+0xac0
-        'Theater/finishExercise'`；
-      · 信封：probe.py requrl 95508 输出 RequestUrls+#0xac0 →
-        RequestTheaterExerciseFinish.Request；方法表 Request/SuccessHandleData
-        （meta 95508/95509）⇒ 明文 ack；
-      · 请求键：keyscan 95508 --all 只出 '...' ⇒ 留空。
-    请求键：无实证。
-    响应键：无。
-    落账：**不发奖、不消费场次**——与 Mission/endTrialExercise 不同，Theater
-    演习的付费会话 / 奖励阶梯 / 场次计数在 L1 与静态表里都无实证，凭空造一套
-    会话只会把奖励发错；只留痕，等实机抓到请求体与奖励表再定形。
-    """
-    _ensure_plain_ack("Theater/finishExercise")
-    state.log_note("Theater/finishExercise 请求（无奖励口径，回明文 []）req=%r"
-                   % (json.dumps(req, ensure_ascii=False)[:200],))
-    return []
+    return _theater_action(req, "finishExercise")
 
 
 @handler("Theater/abortExercise")
 def theater_abort_exercise(uid, req):
-    """战争剧场演习中止。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:340 `static+0xaa8
-        'Theater/abortExercise'`；
-      · probe.py urldisp 0xaa8 只命中 DeploymentController::RequestStartMission /
-        BattleController::RequestSangvisSimulatorBattleFinish 等，无 RequestTheater*
-        类；findmethod.py 无 AbortExercise 类 ⇒ 发送方在 UI 层，信封与键均无实证。
-    请求键：无实证。
-    响应键：无实证。
-    信封：判 plain 属最小安全选择（同 Theater/teams 的理由）。
-    落账：不动盘（没有演习会话可中止）。
-    """
-    _ensure_plain_ack("Theater/abortExercise")
-    state.log_note("Theater/abortExercise 请求（未实证，回明文 []）req=%r"
-                   % (json.dumps(req, ensure_ascii=False)[:200],))
-    return []
+    return _theater_action(req, "abortExercise")
 
 
 @handler("Theater/withdrawExercise")
 def theater_withdraw_exercise(uid, req):
-    """战争剧场演习撤退。**信封 = 明文 ack（响应必须是 "[]"）**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:341 `static+0xab0
-        'Theater/withdrawExercise'`；
-      · 信封：probe.py requrl 95513 输出 RequestUrls+#0xab0 →
-        RequestTheaterBattleWithdraw.Request；方法表 Request/SuccessHandleData
-        （meta 95513/95514）⇒ 明文 ack；
-      · 请求键：keyscan 95513 --all 只出 '...' ⇒ 留空。
-    请求键：无实证。
-    响应键：无。
-    落账：只把 last_withdraw_time 记成当前时间（Theater/data 的响应键里有这个
-    键，语义与 Mission/abortTrial 的 last_battle_finish_time 同族：撤回/中止
-    时打时间戳）。不动其它字段——撤回是否退还次数无实证。
-    """
-    _ensure_plain_ack("Theater/withdrawExercise")
-    now = state.now()
-
-    def apply(d):
-        _theater_block(d)["last_withdraw_time"] = now
-        return now
-
-    state.mutate(apply, "Theater/withdrawExercise last_withdraw_time=%s" % now)
-    return []
+    return _theater_action(req, "withdrawExercise")
 
 
 @handler("Theater/makeConstruction")
