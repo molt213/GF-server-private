@@ -1325,30 +1325,29 @@ def mall_gem_to_resource(uid, req):
         return {"status": 0}
     price = int(good.get("gemprice") or 0) * num
 
+    reply = {"status": 1}
+
     def apply(d):
         u = state.ui(d)
         if int(u.get("gem") or 0) < price:
             return None
         if price:
             state.add_res(d, gem=-price)
-        return _grant_good(d, good, num)
+        return _grant_good(d, good, num, reply=reply)
 
-    got = state.mutate(apply, "Mall/gemToResource id=%s num=%d price=%d"
+    got = _mall_transaction(good, num, apply, "Mall/gemToResource id=%s num=%d price=%d"
                               % (mid, num, price))
     if got is None:
         return {"status": 0}
     state.log_note("Mall/gemToResource id=%s -> %s"
                    % (mid, json.dumps(got, ensure_ascii=False)))
-    return {"status": 1}
+    return reply
 
 
-def _mall_req_ids(req):
+def _mall_req_ids(req, *, single=False):
     """请求里的 mall_list → [(mall_id(str), num)]（键名与容器形状都做兼容）。
 
-    `mall_list` 是 RequestClothes（clsfields meta 12067，字段 mallList）与
-    RequestBuyVehicleSkin（meta 12217，字段 mallList）的**唯一**请求字段，
-    但 JSON 键名与容器形状没有键名级实证（keyscan 109382 / 109333 只打出
-    无关 UI 路径串，symmap 方法归属错位）→ 这里同时吃：
+    载具皮肤和旧制服单件调用共用。制服原生 mall_ids 由购买入口单独校验。
       · list：元素是 dict{id|mall_id, num} 或裸 id；
       · dict：单行对象（含 id/mall_id）或 {id: num} 表；
       · JSON 字符串（先 json.loads）。
@@ -1369,7 +1368,16 @@ def _mall_req_ids(req):
         try:
             raw = json.loads(raw)
         except (TypeError, ValueError):
+            if single:
+                return []
             raw = None
+    # 旧制服只接受单件，不能跳过一项坏 ID 后把残单当成单件成交。
+    if single and raw is not None:
+        if isinstance(raw, list):
+            if len(raw) != 1:
+                return []
+        elif not isinstance(raw, dict) or ("id" not in raw and "mall_id" not in raw and len(raw) != 1):
+            return []
     out = []
 
     def add(mid, num=1):
@@ -1377,10 +1385,10 @@ def _mall_req_ids(req):
         if not s.isdigit():
             return
         try:
-            n = int(num)
-        except (TypeError, ValueError):
-            n = 1
-        out.append((s, max(1, n)))
+            n = _positive_count(num)
+        except ValueError:
+            n = 0
+        out.append((s, n))
 
     if isinstance(raw, list):
         for item in raw:
@@ -1388,7 +1396,7 @@ def _mall_req_ids(req):
                 mid = item.get("id")
                 if mid is None:
                     mid = item.get("mall_id")
-                add(mid, item.get("num") or 1)
+                add(mid, item.get("num", 1))
             else:
                 add(item, 1)
     elif isinstance(raw, dict):
@@ -1396,16 +1404,16 @@ def _mall_req_ids(req):
             mid = raw.get("id")
             if mid is None:
                 mid = raw.get("mall_id")
-            add(mid, raw.get("num") or 1)
+            add(mid, raw.get("num", 1))
         else:
             for mid, num in raw.items():
                 add(mid, num)
-    if not out and isinstance(req, dict):
+    if not out and isinstance(req, dict) and (not single or raw is None):
         mid = req.get("id")
         if mid is None:
             mid = req.get("mall_id")
         if mid is not None:
-            add(mid, req.get("num") or 1)
+            add(mid, req.get("num", 1))
     return out
 
 
@@ -1417,7 +1425,7 @@ def _mall_info_row(mall_id):
     无行回 None。
     """
     mid = str(mall_id or "")
-    for row in stc("mall_info"):
+    for row in _shelf():
         if str(row.get("id")) == mid:
             return _gem_convert(dict(row))
     return None
@@ -1461,68 +1469,94 @@ def mall_buy_uniform(uid, req):
     0x430→134 GemBuyRes = mall_gem_to_resource handlers.py:6451、
     0x438→135 GemBuyItem = mall_gem_to_item handlers.py:6295）。
 
-    请求键：`mall_list`（RequestClothes 字段 mallList；JSON 键名未做键名级
-    实证，容器形状见 _mall_req_ids）。requiredKeys 空 → 解析不出按 status=0。
-    响应键：**无实证** —— keyscan 109383 --all 只打出无关 UI 路径串
-    'Img_Tips'（symmap 方法归属错位）→ 按同族购买端点 mall_gem_to_giftbag
-    （handlers.py:6244；MallGood::RequestBuyGoodHandle 以 status==1 为成功
-    判据）的 status 口径回 `{"status":1}` / `{"status":0}`。实机验证后再定形。
+    506 RequestClothes.Request 109382 发送 mall_ids 字符串数组。109383
+    核对 status 后按下标把等长同序的 prize 逐件交给 Package.GetPackage 入库。
+    只回制服 ID 和获得时间，避开 506 对非空 color_get 的死循环。
 
     落账：商品 = mall_info 里 id==mall_id 且 prize 带制服的 type=66 行
     （实测 120/120 行的 prize_all.commander_uniform 非空，且这些行没有任何
-    其它奖励列）；制服 id 经 _uniform_ids（handlers.py:5921，表
-    chess_uniform_prize 319 行，91211→"1211" 实测）解析。落账行形状逐键照
+    其它奖励列）；按 chess_uniform_prize 解析并核对 5079 第 24 列。
+    例如 91211→"1211"。落账行形状逐键照
     _grant_package 的制服分支（handlers.py:4711-4722；L1
     commander_uniform_info 42 行同形）：{user_id, commander_uniform_id,
     color_get:[], get_color_num:"0", create_time}。幂等：已拥有同 id 时
     不扣钻、回 status=0（重复购买不该白扣）。
     """
-    pairs = _mall_req_ids(req)
-    if not pairs:
-        state.log_note("Mall/buyUniform 无可解析 mall_list req=%r"
-                       % (str(req)[:200],))
-        return {"status": 0}
-    mid, num = pairs[0]
-    good = _mall_info_row(mid)
-    if good is None:
-        return {"status": 0}
-    uids = _uniform_ids(good.get("prize_id"))
-    if not uids:
-        state.log_note("Mall/buyUniform id=%s 非制服商品 prize_id=%s"
-                       % (mid, good.get("prize_id")))
-        return {"status": 0}
-    price = int(good.get("gemprice") or 0) * num
-    cu_id = str(uids[0])
-    have = {str(r.get("commander_uniform_id"))
-            for r in (l1().get("commander_uniform_info") or [])
-            if isinstance(r, dict)}
-    if cu_id in have:
-        state.log_note("Mall/buyUniform id=%s 制服 %s 已拥有，不重复成交"
-                       % (mid, cu_id))
-        return {"status": 0}
+    reject = {"status": 0}
+    if isinstance(req, dict) and "mall_ids" in req:
+        ids = req["mall_ids"]
+        legacy = {"id", "mall_id", "num", "mall_list", "mallList", "mall_data", "mallData"}
+        if (legacy.intersection(req) or not isinstance(ids, list) or not ids
+                or any(not isinstance(mid, str) for mid in ids)):
+            return reject
+    else:
+        pairs = _mall_req_ids(req, single=True)
+        if len(pairs) != 1 or pairs[0][1] != 1:
+            return reject
+        ids = [pairs[0][0]]
+    try:
+        mids = [str(_positive_count(i)) for i in ids]
+    except ValueError:
+        return reject
+    if len(set(mids)) != len(mids):
+        return reject
 
-    def apply(d):
+    def grant_uniform(d, cu_id):
         u = state.ui(d)
-        if int(u.get("gem") or 0) < price:
-            return None
-        if price:
-            state.add_res(d, gem=-price)
         rows = d.get("commander_uniform_info")
         if not isinstance(rows, list):
             rows = d["commander_uniform_info"] = []
+        created = int(state.now())
         rows.append({"user_id": str(u.get("id") or 0),
                      "commander_uniform_id": cu_id,
                      "color_get": [], "get_color_num": "0",
-                     "create_time": str(int(state.now()))})
-        return cu_id
+                     "create_time": str(created)})
+        return {"commander_uniform_id": int(cu_id), "create_time": created}
 
-    got = state.mutate(apply, "Mall/buyUniform id=%s uniform=%s price=%d"
-                              % (mid, cu_id, price))
-    if got is None:
-        return {"status": 0}
-    state.log_note("Mall/buyUniform id=%s -> commander_uniform %s"
-                   % (mid, cu_id))
-    return {"status": 1}
+    def purchase(d):
+        rows = d.get("commander_uniform_info")
+        if rows is not None and (not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)):
+            raise _NoAction(reject)
+        now = state.now()
+        uniforms = []
+        total = 0
+        try:
+            access = _mall_access(d)
+            shelf = {str(r["id"]): r for r in _shelf()}
+            prizes = stc("chess_uniform_prize")
+            if not isinstance(prizes, dict):
+                raise _NoAction(reject)
+            for mid in mids:
+                good = shelf.get(mid)
+                if (not good or str(good.get("type")) != "66" or str(good.get("pay_type")) != "0"
+                        or (int(mid) >= 1000000 and not mall_store.policy(good))
+                        or not _mall_open(good, access) or _mall_quota(d, good, now, access)[0] != 1):
+                    raise _NoAction(reject)
+                # 每件只有一个制服。不能从损坏的逗号串里挑出第一项就扣款。
+                pid = str(good.get("prize_id"))
+                cid = str(_positive_count(prizes.get(pid)))
+                prize = _prize_all_row(pid)
+                if (not isinstance(prize, dict) or str(prize.get("commander_uniform")) != cid
+                        or cid in uniforms or ("commander_uniform", cid) in access[1]):
+                    raise _NoAction(reject)
+                uniforms.append(cid)
+                total += _positive_count(good.get("gemprice"))
+        except (OSError, ValueError):
+            raise _NoAction(reject)
+        if _fi_int(state.ui(d).get("gem")) < total:
+            raise _NoAction(reject)
+
+        state.add_res(d, gem=-total)
+        # type 66 固定终身限购一次，前面的 _mall_quota 已核过别名组无购买记录。
+        history = d.setdefault("_mall_purchases", {})
+        packages = []
+        for mid, cid in zip(mids, uniforms):
+            item = grant_uniform(d, cid)
+            packages.append({"commander_uniform": [item]})
+            history[mid] = dict(period=0, count=1, day=_bj_day_start(now), today=1, total=1)
+        return {"status": 1, "prize": packages}
+
+    return _commit_action(purchase, "Mall/buyUniform ids=" + ",".join(mids))
 
 
 @handler("Mall/buyVehicleSkin")
@@ -1551,13 +1585,13 @@ def mall_buy_vehicle_skin(uid, req):
     留痕），避免白扣钻。商品没有任何可发奖励列时同样不成交。
     """
     pairs = _mall_req_ids(req)
-    if not pairs:
+    if len(pairs) != 1 or pairs[0][1] <= 0:
         state.log_note("Mall/buyVehicleSkin 无可解析 mall_list req=%r"
                        % (str(req)[:200],))
         return {"status": 0}
     mid, num = pairs[0]
     good = _mall_info_row(mid)
-    if good is None:
+    if good is None or str(good.get("type")) != "88":
         return {"status": 0}
     if str(good.get("skin") or "0") not in ("0", ""):
         state.log_note("Mall/buyVehicleSkin id=%s skin=%s 载具皮肤入账表未实证，"
@@ -1578,7 +1612,7 @@ def mall_buy_vehicle_skin(uid, req):
             state.add_res(d, gem=-price)
         return _grant_good(d, good, num)
 
-    got = state.mutate(apply, "Mall/buyVehicleSkin id=%s num=%d price=%d"
+    got = _mall_transaction(good, num, apply, "Mall/buyVehicleSkin id=%s num=%d price=%d"
                               % (mid, num, price))
     if got is None:
         return {"status": 0}
