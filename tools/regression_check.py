@@ -4860,15 +4860,18 @@ def _memory_player(d):
                           log_note=lambda msg: None)
 
 
-def t_equip_partial_accounting():
-    """3 个槽里妖精占一个，请求 5 件时只滚 2 次单件配方，回包仍须有 5 项。"""
+def t_equip_batch_accounting():
+    """3 槽妖精占一个，5 件整单拒绝，2 件照常扣发并按实造数记任务。"""
     from handlers_impl import train, common
     per = dict(mp=10, ammo=20, mre=30, part=0)
     for quick in (0, 1):
-        d = _player()
+        d = _equip_order_seed(5)
         d["_fairy_build_pending"] = {"3": "21"}
+        with _isolated_player(d) as state, _no_factory_writes(state):
+            _gateway_request(state, "Equip/developMulti", dict(per, build_multi=5, build_quick=quick),
+                             "无法制造，请检查栏位、资源与契约。")
         with _memory_player(d), patch.object(train, "roll_equip_id", return_value=1) as roll:
-            resp = handlers.equip_develop_multi("42", dict(per, build_multi=5, build_quick=quick))
+            resp = handlers.equip_develop_multi("42", dict(per, build_multi=2, build_quick=quick))
             eq([c.kwargs["costs"] for c in roll.call_args_list], [per, per])
             for k, v in per.items():
                 eq(d["explore_info"][k], str(5000 - 2 * v))
@@ -4878,10 +4881,10 @@ def t_equip_partial_accounting():
             eq(d["quest_progress"]["daily"]["develop_equip"], 2)
             if quick:
                 eq(len(d["equip_with_user_info"]), 2)
-                eq([bool(r.get("equip_with_user")) for r in resp], [True, True, False, False, False])
+                eq([bool(r.get("equip_with_user")) for r in resp], [True, True])
                 eq(d["_equip_build_pending"], {})
             else:
-                eq([r["slot"] for r in resp["equip_ids"]], [1, 5, 0, 0, 0])
+                eq([r["slot"] for r in resp["equip_ids"]], [1, 5])
                 eq(len(resp["equip_with_user_add_list"]), 2)
                 handlers.equip_develop_multi("42", dict(per, build_multi=2))
                 eq(common._item_num(d, 2), 3, "无空槽不得扣费")
