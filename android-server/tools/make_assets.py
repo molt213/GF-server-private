@@ -208,7 +208,10 @@ def _clean_obj(v):
     if isinstance(v, list):
         return [_clean_obj(x) for x in v]
     if isinstance(v, dict):
-        return {_clean_obj(k): _clean_obj(val) for k, val in v.items()}
+        return {_clean_obj(k): _clean_obj(val) for k, val in v.items()
+                if k not in {"_gf_first_recharge", "_bp_wallet_revision", "_gf_theater", "theater_vote",
+                             "_monthlycard2_pending_days", "_monthlycard2_base_pending",
+                             "_monthlycard_held_days"}}
     return v
 
 

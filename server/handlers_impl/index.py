@@ -3940,17 +3940,39 @@ def _attendance_period(first, last):
     return rows
 
 
+def _attendance_reward_int(value):
+    """签到奖励数值 → int：保持旧 int(float(v or 0)) 截断口径，但非数字、
+    非有限浮点（inf/'1e999'/nan）与溢出回 0，不抛 OverflowError/ValueError。"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(f):
+        return 0
+    try:
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _grant_attendance(d, row):
     """按 AttendanceInfo 构造器二选一，非零 prize_id 优先于行内奖励。"""
     from .common import _int_csv, _item_chunks, _prize_all_row
 
-    pid = int(row.get("prize_id") or 0)
+    if not isinstance(row, dict):
+        return
+    pid = _attendance_reward_int(row.get("prize_id"))
+
     if pid:
         # 5079 的七列投影缺 bp_pay，不能用它结清整格。
         row = _prize_all_row(pid)
         if not row or "bp_pay" not in row or "item_ids" not in row:
             raise ValueError("incomplete attendance prize %d" % pid)
-    pkg = dict(row, gun_id=_int_csv(row.get("gun_id")))
+    pkg = dict(row)
+    for field in ("gem", "core", "mp", "ammo", "mre", "part", "bp_pay", "gem_pay", "user_exp"):
+        if field in pkg:
+            pkg[field] = max(0, _attendance_reward_int(pkg[field]))
+    pkg["gun_id"] = [gid for gid in _int_csv(row.get("gun_id")) if gid > 0]
     _grant_package(d, pkg)
     # 2702 同时给道具 10603 和演习体力。通用发包只处理前者。
     bp_pay = int(pkg.get("bp_pay") or 0)
@@ -3978,40 +4000,55 @@ def _attendance_all_rows():
     return rows
 
 
-def _attendance_progress(rec, day_start, ym):
-    """返回本月已领数 N、下次可签时间 T 和今日是否可领。只读，异常时保留证据。"""
-    def number(key):
-        value = rec.get(key)
-        if value is None or value == "":
-            return 0
-        # 不把坏值、浮点数或布尔值当作新档的零，时间须能由 506 的有符号整数表示。
-        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
-            value = int(value)
-        return value if type(value) is int and 0 <= value <= 2147483647 else -1
+def _attendance_stored_number(rec, key):
+    value = rec.get(key)
+    if value is None or value == "":
+        return 0
+    # 服务器时间不受客户端 Int32 限制；只对下发的时间做投影。
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 253402271999 else -1
 
-    count = number("attendance_type1_day")
-    claimed = number("attendance_claim_day")
-    next_time = number("attendance_type1_time")
+
+def _attendance_claim_evidence(rec, day_start):
+    """登录迁移、投影和领取共用的 (N, T, 可信领取日, 领取月)。"""
+    count, claimed, next_time = (_attendance_stored_number(rec, key) for key in
+                                 ("attendance_type1_day", "attendance_claim_day", "attendance_type1_time"))
     marker = rec.get("attendance_claim_ym")
-    if count == claimed == next_time == 0 and marker in (None, ""):
-        return 0, 0, True
-
     # 旧档 T 是次日零点。先减一天再判月份，否则上月最后一次领取会占用本月第一格。
     if claimed == 0 and next_time > 86400:
         claimed = next_time - 86400
-    blocked = max(0, count), max(0, next_time), False
+    blocked = max(0, count), max(0, next_time), 0, None
     if (count <= 0 or not 0 < claimed <= day_start or _bj_day_start(claimed) != claimed
             or next_time not in (0, claimed + 86400)):
         return blocked
     previous = _attendance_date(claimed)
     previous_ym = previous.strftime("%Y-%m")
-    # 按领取月份验证 N，不能先按本月天数截断上月的 31，也不能清除不可信的旧月记录。
+    # 已验证的领取日 + 对应月首日锚点 + 未带新账月份，才识别为旧 C+1。
+    legacy_month_start = claimed - (previous.day - 1) * 86400
+    if (marker in (None, "") and _attendance_stored_number(rec, "seven_period_start") == legacy_month_start
+            and 2 <= count <= previous.day + 1):
+        count -= 1
     if count > previous.day or marker not in (None, "", previous_ym):
         return blocked
-    next_time = claimed + 86400
-    if previous_ym != ym:
-        return 0, next_time, True
-    return count, next_time, claimed < day_start
+    return count, claimed + 86400, claimed, previous_ym
+
+
+def _attendance_wire_time(value):
+    return min(max(0, value), (1 << 31) - 1)
+
+
+def _attendance_progress(rec, day_start, ym):
+    """返回本月已领数 N、下次可签时间 T 和今日是否可领。只读，异常时保留证据。"""
+    count, next_time, claimed, previous_ym = _attendance_claim_evidence(rec, day_start)
+    if claimed:
+        return (count, next_time, claimed < day_start) if previous_ym == ym else (0, next_time, True)
+    if (count in (0, 1) and all(_attendance_stored_number(rec, key) == 0 for key in
+                                 ("attendance_claim_day", "attendance_type1_time"))
+            and _attendance_stored_number(rec, "attendance_type1_day") in (0, 1)
+            and rec.get("attendance_claim_ym") in (None, "")):
+        return 0, 0, True
+    return count, next_time, False
 
 
 def _attendance_display_day(count, days, next_time, end):
@@ -4034,7 +4071,7 @@ def prepare_attendance_login(text):
     first, last = _attendance_month(day_start)
     count, next_time, _ = _attendance_progress(rec, day_start, first.strftime("%Y-%m"))
     cursor = _attendance_display_day(count, last.day, next_time, int(last.timestamp()))
-    for key, value in (("attendance_type1_day", cursor), ("attendance_type1_time", next_time)):
+    for key, value in (("attendance_type1_day", cursor), ("attendance_type1_time", _attendance_wire_time(next_time))):
         rec[key] = value if type(rec.get(key)) is int else str(value)
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
@@ -4096,8 +4133,8 @@ def attendance(uid, req):
 
     def _num(key, default=0):
         try:
-            return int(float(rec_now.get(key) or default))
-        except (TypeError, ValueError):
+            return _attendance_wire_time(int(float(rec_now.get(key) or default)))
+        except (TypeError, ValueError, OverflowError):
             return default
 
     return {"gf_signed_day": signed,
@@ -4110,7 +4147,7 @@ def attendance(uid, req):
             "seven_attendance_days": str(rec_now.get("seven_attendance_days") or ""),
             "attendance_type1": all_rows,
             "attendant1": {"attendance_type1_day": cursor,
-                           "attendance_type1_time": next_time},
+                           "attendance_type1_time": _attendance_wire_time(next_time)},
             "attendance_type2": [],
             "attendant2": {}}
 
@@ -4143,23 +4180,100 @@ def fetter_org_info(uid, req):
         resp["org_info_with_user"] = d["org_info_with_user"]
     return resp
 
-def prepare_battlepass_login(text):
-    """只改登录副本。506 先后从背包和协议读同一物品，均需当期总值。"""
+_PRIVATE_L1_KEYS = frozenset({
+    "_career_quests", "_target_train", "_manual_read", "_gf_bingo", "_gf_bikini_vote",
+    "_gf_rogue_card", "gf_zlsr", "_gf_breakout", "gf_ct", "gf_event_run", "va11_reward_steps",
+    "_achievement_meta", "main_quest_mailed", "quest_progress", "_build_pending", "_equip_build_pending",
+    "_fairy_build_pending", "_factory_retired", "_equip_rescue_ts", "battlepass_pt_base",
+    "_squad_guide_paid", "_quick_develop_paid",
+    "attendance_claim_day", "attendance_claim_ym", "_mall_purchases", "_explore_mall_month",
+    "_monthlycard2_pending_days", "_monthlycard2_base_pending", "_monthlycard_held_days",
+    "_bp_wallet_revision",
+    "_gf_first_recharge", "_gf_theater", "theater_vote",
+})
+
+
+def _strip_private_l1(d):
+    """只清理解析后的响应副本。嵌套副本同样按键处理，奖包的 user_exp 仍公开。"""
+    changed = False
+    pending = [d]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            for key in node.keys() & _PRIVATE_L1_KEYS:
+                del node[key]
+                changed = True
+            user = node.get("user_info")
+            if isinstance(user, dict) and "user_exp" in user:
+                del user["user_exp"]
+                changed = True
+            pending.extend(node.values())
+    return changed
+
+
+def _login_cache_data(d):
+    """同一份登录副本生成公开缓存，另返本次活动、签到所需原值。"""
+    from .common import migrate_buggy_commander_experience
+    # 首页成就结算晚于登录。只在副本上修正可确定的旧经验。
+    migrate_buggy_commander_experience(d)
+    inputs = {k: d[k] for k in ("_gf_breakout", "gf_ct") if k in d}
+    rec = d.get("user_record")
+    claims = ({k: rec[k] for k in ("attendance_claim_day", "attendance_claim_ym") if k in rec}
+              if isinstance(rec, dict) else {})
+    # 旧档可能只有累计积分，尚无当期行和基数。可选投影失败也须保留当期口径。
+    seasonal = ("battlepass_pt_base" in d or "battlepass_pt_item" in d
+                or any(isinstance(row, dict) and str(row.get("item_id")) == "10606"
+                       for row in d.get("item_with_user_info") or []))
+    if seasonal:
+        _login_battlepass_points(d)
+    from .explore import _theater_login
+    from .shop import _project_sangvis_chips
+    theater = "_gf_theater" in d
+    _theater_login(d)
+    _project_sangvis_chips(d)
+    _strip_private_l1(d)
+    if claims:
+        inputs["user_record"] = {**rec, **claims}
+    return inputs, seasonal or bool(inputs) or theater
+
+
+def _login_public_data(text, *, battlepass=False):
     d = json.loads(text)
-    # Index/index 最后一个登录响应钩子。仅移除 L1 副本中的服务端生涯账。
-    d.pop("_career_quests", None)
+    if not isinstance(d, dict):
+        raise ValueError("invalid login projection")
+    if battlepass or "battlepass_pt_base" in d:
+        _login_battlepass_points(d)
+    if "_gf_theater" in d:
+        from .explore import _theater_login
+        _theater_login(d)
+    _strip_private_l1(d)
+    record = d.get("user_record")
+    if isinstance(record, dict):
+        record["function_unlock"] = str(record.get("function_unlock") or "")
+    d.setdefault("targettrain_collect_user_info", [])
+    return d
+
+
+def _login_battlepass_points(d):
+    """506 从背包和协议读同一物品。剥离当期基数之前，先把两处都投影成当期总值。"""
     view = d["battlepass_pt_item"] = _bp_pt_view(d)
     amount = view["10606"]
+    found = False
     for it in d.get("item_with_user_info") or []:
-        if str(it.get("item_id")) == "10606":
+        if isinstance(it, dict) and str(it.get("item_id")) == "10606":
             it["number"] = amount
-            break
-    else:
-        # 旧档有积分却缺物品行时，给客户端已有键覆盖逻辑补一行。
-        if int(amount) > 0:
-            d.setdefault("item_with_user_info", []).append({
-                "id": state.next_id(d, "item_with_user_info"), "item_id": "10606",
-                "number": amount, "last_recover_time": "0"})
+            found = True
+    # 旧档有积分却缺物品行时，给客户端已有键覆盖逻辑补一行。
+    if not found and int(amount) > 0:
+        d.setdefault("item_with_user_info", []).append({
+            "id": state.next_id(d, "item_with_user_info"), "item_id": "10606",
+            "number": amount, "last_recover_time": "0"})
+
+
+def prepare_battlepass_login(text):
+    d = _login_public_data(text, battlepass=True)
     return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
 
 
