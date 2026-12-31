@@ -5,6 +5,7 @@
     （gfserver.py 所在目录）拼出，且文件名是字面量。
   · 写操作用固定临时文件 + Path.replace 原子替换。
 """
+import functools
 import json
 import os
 import re
@@ -24,6 +25,72 @@ _SNAPSHOT_NAME_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z0-9_]+[.]json$")
 
 def admin_lock():
     return _ADMIN_LOCK
+
+
+@functools.lru_cache(maxsize=1)
+def extension():
+    """补充目录随服务包更新，进程内只读。旧安装没有补充表时保留原货架。"""
+    path = Path(_BASE, "data", "stc", "mall_extension.json")
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_bytes())
+    groups = {}
+    for old, mid in data["aliases"].items():
+        groups.setdefault(mid, [mid]).append(old)
+    data["groups"] = groups
+    return data
+
+
+def policy(row):
+    return extension().get("rules", {}).get(str(row.get("id")), {})
+
+
+def fixed_reason(row):
+    if str(row.get("id")) in ("98007", "98008", "98009"):
+        return "有效期内限购一次"
+    if (policy(row).get("once") or str(row.get("type")) in ("66", "88")
+            or str(row.get("skin") or "0") != "0"):
+        return "一次性解锁"
+    return ""
+
+
+def limit_row(row, override=None):
+    item = dict(row)
+    item.pop("_origin", None)
+    reason = fixed_reason(item)
+    if reason:
+        override = 1
+    if override is not None:
+        if type(override) is not int or not 1 <= override <= 999:
+            raise ValueError("限购次数应为 1 至 999 的整数")
+        item.update(quota=str(2000 + override), daily_quota="0", special_daily_quota="0")
+        if not reason:
+            item["_mall_limit"] = override
+    return item
+
+
+def active_rows(rows):
+    """仅为打包时已核对的旧货架补货。自选列表、旧快照均按实际选择去重。"""
+    data = extension()
+    if not data:
+        return rows
+    keys = [str(r["id"]) for r in rows]
+    if keys == data["original"] and rows and not rows[0].get("_mall_saved"):
+        return _initial_rows()
+    if not any(k in data["aliases"] for k in keys):
+        return rows
+    selected = {}
+    for row in rows:
+        mid = str(row["id"])
+        key = data["aliases"].get(mid, mid)
+        selected[key] = dict(row, id=key)
+    return list(selected.values())
+
+
+@functools.lru_cache(maxsize=1)
+def _initial_rows():
+    catalog = {r["id"]: r for r in load_catalog()}
+    return [limit_row(catalog[mid]) for mid in extension()["initial"]]
 
 
 def load_mall(default=None):
@@ -67,13 +134,17 @@ def load_catalog():
             return []
         rows = []
         positions = {}
-        for origin, source in (("official", full), ("custom", custom)):
+        data = extension()
+        for origin, source in (("official", full), ("custom", custom),
+                               ("custom", data.get("extra", []))):
             for row in source:
                 if not isinstance(row, dict):
                     continue
                 item = dict(row)
                 item["_origin"] = origin
                 rid = str(item.get("id") or "")
+                if rid in data.get("aliases", {}) or str(item.get("type")) == "9":
+                    continue
                 if rid and rid in positions:
                     rows[positions[rid]] = item
                 else:
