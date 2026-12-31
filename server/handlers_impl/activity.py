@@ -2064,28 +2064,33 @@ def _new_sangvis_row(d, sangvis_id):
     is_collect（另有 location / position，本服既有 128 行都不带这两键，
     保持一致）。命名与 L1 既有行同口径，id 走 state.next_id。
 
-    取值口径同 `_new_gun_row`（本仓库既有的新单位约定）：Lv1 / exp 0，
-    其余取该行的最小合法值；**不臆造数值**——life 给 100（与 _new_gun_row
-    查不到表时的兵底值同一常量），客户端会在自己那边按 SangvisGunInfo 重算。
+    未解析从 0 开始。按类型初始星和解析第 0 行初始化生命。
     """
+    from .sangvis import _sangvis_star, _sangvis_max_life, _sangvis_skill_max
     uid = str(state.ui(d).get("id") or "")
-    return {
+    star = _sangvis_star(sangvis_id)
+    row = {
         "id": state.next_id(d, "sangvis_with_user_info"),
         "user_id": uid,
         "sangvis_id": str(sangvis_id),
         "sangvis_exp": "0", "sangvis_level": "1",
-        "sangvis_advance": "0", "sangvis_resolution": "1",
-        "sangvis_resolution_level": "1", "sangvis_shape_n": "0",
+        "sangvis_advance": str(star), "sangvis_resolution": "0",
+        "sangvis_resolution_level": "0", "number": "1", "sangvis_shape_n": "0",
         "sangvis_is_special": "0",
         "skill1": "1", "skill2": "0", "skill3": "0", "skill_advance": "0",
         "chip1": "0", "chip2": "0",
         "can_click": "1", "favor": "0",
         "favor_toplimit": "1000000", "max_favor": "0",
-        "life": "100", "sign": "0",
+        "sign": "0",
         "soul_bond": "0", "soul_bond_time": "0",
         "skin": "0", "special_effect": "0",
         "is_locked": "0", "is_collect": "0",
     }
+    if star:
+        for i in (1, 2, 3):
+            row["skill%d" % i] = "1" if _sangvis_skill_max(sangvis_id, i) else "0"
+    row["life"] = str(_sangvis_max_life(row, star) or 100)
+    return row
 
 
 def _empty_package():
@@ -3238,6 +3243,9 @@ def _daily_info(charge):
 def _daily_sync_keys():
     """startMission/battleFinish/simu 响应里附带的灰域状态（客户端 Contains
     保护，供 GameData::ReadUserInfo → MissionAction::ReadDailyExploreData）。"""
+    # 506 RefreshAllData/RefreshMapStatus 取 daily_pt_item 的首键作积分道具。
+    # 跨档、进度奖的 3 号券已在 L1 入账，mission_drop 也没有通用道具入口。
+    # 未证实独立增量协议前保留单键，完整背包在下一次登录时同步。
     payload = daily_data.index_payload()
     return {"daily_status_with_user_info":
             payload.get("daily_status_with_user_info") or {},

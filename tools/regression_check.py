@@ -5719,7 +5719,7 @@ def t_intelligence_point_group():
 
 
 def t_va11_tips_rewards():
-    """调酒奖励限活动期间每档八次，重复步骤仍回文本 1，不覆盖普通 tips。"""
+    """调酒仅在活动期间按对应胜场解锁，重复步骤仍回文本 1，不覆盖普通 tips。"""
     import event_control
     from handlers_impl import common
     campaigns = {}
