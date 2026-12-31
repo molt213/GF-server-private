@@ -111,10 +111,13 @@ final class Payload {
                     "data/cdn/android3060/IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine.ab",
                     "data/cdn/android3060/MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander.ab"));
 
-    // 仅保留本机热补丁对应的两项。证书、Python、其他 CODE_EXTRA 始终按 APK 更新。
+    // 仅保护外置清单、Lua、活动目录和两份语言包。证书、Python 和其他项仍随 APK 更新。
     private static boolean keepLocal(File dir, String rel) {
-        if (!rel.equals("data/cdn/ResConfigLocal") &&
-                !rel.equals("data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab")) {
+        if (!"data/cdn/ResConfigLocal".equals(rel) &&
+                !"data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab".equals(rel) &&
+                !"data/events_catalog.json".equals(rel) &&
+                !"data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab".equals(rel) &&
+                !"data/cdn/android3060/vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage.ab".equals(rel)) {
             return false;
         }
         File file = new File(dir, rel);
