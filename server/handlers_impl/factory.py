@@ -1329,14 +1329,14 @@ def _gift_skin(item_id):
 
 def _gift_poster_furniture(item_id):
     """5087 poster 列（第 8 列，下标 7）= 该礼物绑定的海报**家具 id**，
-    且必须是 5015 家具表里存在的 id；不满足回 0。
+    且必须是 5071 家具表里存在的 id；不满足回 0。
 
-    数据实证：5087 全部 890 个 skin>0 行里 876 行的 poster 落在 5015
+    数据实证：5087 全部 890 个 skin>0 行里 876 行的 poster 落在 5071
     （如 id 1 → 30001 'poster_pm_halloween'，classes=300 海报类）；
     仅礼物 201-214（皮肤 201-214）这 14 行 poster=0。
     客户端 RequestSendGift.SuccessJsonHandleData 用响应里的 furniture_id
     建 Furniture 并 Furniture::get_info（0x26297cc），0 会 NRE（见
-    Dorm/skinToGun 注释），所以 poster 无效时调用方要退回玩家已有家具。
+    Dorm/skinToGun 注释），人形装扮的无效映射必须在成功回调前拒绝。
     """
     try:
         table = stc("5087")
@@ -1361,10 +1361,13 @@ def _gift_poster_furniture(item_id):
     return 0
 
 
-def _gift_consume(d, item_id, num):
+def _gift_consume(d, item_id, num, *, skin=False):
     """礼物库存扣减；库存不足/无该行/无 gift_with_user_info 键 → False 且**不改动**
     （不 setdefault、不写负数）。gift_with_user_info 行 {item_id, number}，实测
     2026-10-11：蛋奶草莓芝士 100003 在这里，不在 item_with_user_info。"""
+    # 人形、妖精、铁血共用扣礼。装扮只能由校验过收件人和奖品的专用入口消费。
+    if not skin and (_gift_row_type(item_id) not in (1, 3, 4) or _gift_skin(item_id)):
+        return False
     gifts = d.get("gift_with_user_info")
     if not isinstance(gifts, list):
         return False
@@ -3456,7 +3459,7 @@ def dorm_gift_to_gun(uid, req):
       · 因此：本次礼物 exp>0 且确实入账时，响应顶层补
         "gun_with_user_id"=人形实例 id 与 "gun_exp"=入账后总经验，两值都取
         state.mutate 成功之后 reload 存档里同一把枪的最新行；exp==0 的普通
-        /皮肤礼物响应保持原样（不加这两键）。
+        好感礼物响应保持原样（不加这两键）。
 
     G-S5 加固（2026-10-12 复核）：
       · 参数解析包 try/except，脏参数（item_id='abc'、num='1.5'）回 {"status": 0}
@@ -3465,8 +3468,7 @@ def dorm_gift_to_gun(uid, req):
       · **先扣库存再加好感**，库存不足/无 gift 行 → 回 {"status": 0} 且零改动
         （旧代码把库存写成负数、或行缺失时白送好感）；
       · 无有效收益时拒单。网关将 status=0 转成 error:202，跳过本地扣减。
-      · 皮肤礼物（5087.skin>0）：客户端本地加 GunSkin；服务端同事务持久化
-        （未拥有 → add_skin；已拥有 → 黑卡本体 +1），否则重登回退。"""
+      · 装扮由 Dorm/skinToGun 结算，普通赠礼回调不处理海报或装扮。"""
     if not isinstance(req, dict) or ("fairy_with_user_id" in req) == ("gun_with_user_id" in req):
         return {"status": 0}
     if "fairy_with_user_id" in req:
@@ -3493,36 +3495,24 @@ def dorm_gift_to_gun(uid, req):
         return {"status": 0}
     add = favor * num
     gift_xp = gift_exp * num
-    skin = _gift_skin(item_id)
 
     def apply(d):
         gun = _gun_row_by_id(d, gun_key)
         if gun is None:
             raise _GiftReject
         gain = _gift_favor_gain(gun, add)
-        # 有好感或皮肤收益时不要求经验也能入账。
-        if not (gain or skin or _advance_gun_exp(dict(gun), gift_xp)):
+        if not (gain or _advance_gun_exp(dict(gun), gift_xp)):
             raise _GiftReject
         if not _gift_consume(d, item_id, num):
             raise _GiftReject
         credited = _advance_gun_exp(gun, gift_xp, d) if gift_xp > 0 else 0
         if gain:
             gun["favor"] = str(_fi_int(gun.get("favor")) + gain)
-        if skin:
-            # 5087.skin 的解锁/补偿由客户端本地完成（0x2629b24 的列表谓词：
-            # 已拥有 → blackCardExchange+1；未拥有 → 加 GunSkin）。服务端必须
-            # 落同一结果，否则重登皮肤消失/黑卡数回退（INDEX_SKIN_CONTRACT
-            # §7.3 第 4 条）。已拥有时补的是黑卡本体（道具 43），镜像
-            # user_info.blackCardExchange 随之 +1。
-            skins = d.get("skin_with_user_info")
-            if isinstance(skins, dict) and str(skin) in skins:
-                state.add_item(d, ITEM_SKIN_EXCHANGE, 1)
-                _sync_blackcard_mirror(d)
-            else:
-                state.add_skin(d, skin)
         # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
         # num 是个数，任务按次记。
         _quest_tick(d, "gift")
+        if credited and str(item_id) == "200001":
+            _rb_tick(d, "gun_getexp", n=num)
         return gun, credited, gain
 
     try:
@@ -3562,125 +3552,185 @@ def dorm_gift_to_gun(uid, req):
     return resp
 
 
-# 同一进程内，拒单的临时家具也已占用客户端实例 ID。只在 state._lock 内更新。
+def _skin_gift_info(item_id):
+    """5087 礼物 → 5048 装扮 → 5071 海报。返回 (装扮, 适配人形, 海报, 好感)。"""
+    try:
+        table = stc("5087")
+        rows = table["rows"] if isinstance(table, dict) else table
+        matches = [r for r in rows if r and r[0] == item_id]
+        if len(matches) != 1 or matches[0][2] != 2:
+            return None
+        favor, fit, skin, poster = matches[0][4:8]
+        if (any(type(v) is not int for v in (favor, fit, skin, poster))
+                or not 0 < favor <= 2147483647 or not 0 < skin <= 2147483647 or skin != item_id):
+            return None
+        fits = [r["fit_gun"] for r in stc("skin") if r["id"] == skin]
+        if fits != [fit] or type(fits[0]) is not int:
+            return None
+        if fit < 0 and poster == 0:  # 非人形装扮走 skinToNpc
+            return skin, fit, poster, favor
+        if fit <= 0 or not _stc_5005_row(fit) or not 0 < poster <= 2147483647:
+            return None
+        # 海报有不同套装分类，以实际家具类型和映射为准，不拼接装扮号。
+        if [f["type"] for f in _furniture_rows() if f["id"] == poster] != [303]:
+            return None
+        if any(r and r[7] == poster and r[0] != item_id for r in rows):
+            return None
+        return skin, fit, poster, favor
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def _mutate_skin_transaction(apply, note):
+    """装扮获取、赠送共用。L1 替换后追加日志失败时，锁内回读确认本次提交。"""
+    submitted = None
+
+    def mutate(d):
+        nonlocal submitted
+        result = apply(d)
+        submitted = d, result
+        return result
+
+    with state._lock:
+        try:
+            return state.mutate(mutate, note)
+        except OSError:
+            if submitted is None:
+                raise
+            # 和 state.save 使用同一种 JSON 表示，含整数字典键、布尔值和列表。
+            if json.dumps(state.load(), ensure_ascii=False) != json.dumps(submitted[0], ensure_ascii=False):
+                state.L1_TMP.unlink(missing_ok=True)
+                raise
+            logging.getLogger(__name__).warning("装扮事务已落盘，变更日志写入失败")
+            return submitted[1]
+
+
+def _skin_number(value, maximum=2147483647):
+    """506 的整数或等值十进制串。实例 ID 用 Int64，其余数值用 Int32。"""
+    if type(value) not in (int, str):
+        return None
+    text = str(value)
+    if not text.isascii() or not text.isdecimal() or len(text) > 19:
+        return None
+    number = int(text)
+    return number if number <= maximum else None
+
+
+def _skin_gift_target(d, uid, gun_key, fit):
+    user = d.get("user_info")
+    if not uid or not isinstance(user, dict) or str(user.get("id")) != str(uid):
+        return None
+    guns = d.get("gun_with_user_info")
+    if not isinstance(guns, list):
+        return None
+    targets = [g for g in guns if isinstance(g, dict) and str(g.get("id")) == str(gun_key)]
+    if len(targets) != 1:
+        return None
+    gun = targets[0]
+    gid = _skin_number(gun.get("gun_id"))
+    if (str(gun.get("user_id", uid)) != str(uid)
+            or _skin_number(gun.get("favor", 0)) is None
+            or _skin_number(gun.get("soul_bond", 0), 1) is None
+            or _skin_number(gun.get("if_modification", 0), 3) is None):
+        return None
+    # 只有 5005 中真实存在的改造型号才能回查本体。不能只减偏移认领任意编号。
+    if gid == fit or (gid and _mindupdate_base_id(gid) == fit and _stc_5005_row(gid)):
+        return gun
+    return None
+
+
+# 保留旧处理器内部的拒单占号，网关不向客户端发出拒单家具。
 _skin_gift_furniture_seq = 0
 
 
 @handler("Dorm/skinToGun")
 def dorm_skin_to_gun(uid, req):
-    """皮肤礼物赠送（2026-10-28 实抓 {"item_id":11602,
-    "gun_with_user_id":203399536,"num":1}；请求体三键 item_id/
-    gun_with_user_id/num 由 RequestSendGift.Request 0x2629224-0x262934c
-    逐键写出，端点字面量 0x2629384 `ldr [x9,#0x8b0]`='Dorm/skinToGun'）。
-
-    `Dorm/skinToGun` 是客户端字符串表里的真实端点：送礼面板对“装扮礼物”
-    走这条，普通礼物才走 Dorm/giftToGun。
-
-    U04 白屏机理（二进制复核 2026-10-31，替代旧“取不到 gun_with_user_info
-    抛 NRE”的错口径 —— SuccessJsonHandleData 根本不读 gun_with_user_info）：
-    RequestSendGift.SuccessJsonHandleData(0x2629434) 读响应四键 ——
-      · adjutant_skin_item（可选，0x26294d4 Contains 缺省跳过）；
-      · skin_add_favor（0x26296b4，仅当按 gun_with_user_id 查到枪时累加）；
-      · dorm_with_user_id（0x7b283e0 槽，0x262974c）→ 新 Furniture 实例 id；
-      · furniture_id（0x7ab2278 槽，0x26297a0）→ 静态家具 id；
-    然后 Furniture::get_info(furniture_id)（0x26297cc）。两个 id 键缺了都按
-    0 解析（本包 LitJson 缺键 get_Item 非空、get_Int 得 0，不 NRE）；
-    get_info(0) 失败打两遍「家具静态信息不存在!!」后，错误分支里二次
-    get_info 判空在 0x2629858 抛 NRE（crashlog.txt:13657-13670，
-    2026-10-28 15:18:01 与 2026-10-30 18:26:43 两块，正是 U04 白屏点；
-    响应补 0 也不行，furniture_id 必须是 5015 家具表里存在的 id）。
-    所以本端点**所有**返回（含 {"status":0} 失败档）都带一对合法的
-    (dorm_with_user_id, furniture_id)。失败只借用静态家具 ID，
-    实例 ID 必须新分配（0x262998c 的 Add 早于图鉴 Contains）。
-
-    语义与 giftToGun 的 skin 分支相同（INDEX_SKIN_CONTRACT §7.3）：
-      · 5087 必须存在该行（否则不知道要解锁什么皮肤，拒绝）；
-      · 先扣 gift_with_user_info 库存（不足/缺行 → {"status":0}，零改动）；
-      · favor += 5087.favor × num（装扮礼物 favor 列通常为 0，照常累加）；
-      · 5087.skin 未拥有 → add_skin；已拥有 → 黑卡本体 +1。
-    另按 5087.poster（列 8）发海报家具（876/890 个皮肤礼物行都绑定一个
-    5015 内的有效家具 id）：每次赠送都**新分配实例 id** 入
-    furniture_with_user_info（收纳库，dorm=0/-1,-1）并刷新图鉴；
-    poster=0 的 14 行（礼物 201-214）退回玩家第一件已有家具的静态 id，
-    实例仍新发。dorm_with_user_id 的官方语义无离线实抓佐证，这里按客户端
-    本地建 Furniture(+0x10=实例 id,+0x18=静态 id) 再 Add 进 tBaseDatas 的
-    用法对齐（Add 按实例 id 去重，旧实例 id 会抛「数据中存在重复id！」
-    白屏，见上）；皮肤到账是本事务 add_skin 落的，家具只是海报赠品。
+    """506 RequestSendGift 固定扣一件。失败须由网关在成功回调前拦截。
+    成功先按 skin_add_favor 累加，随后 SettleDormFavor 写入绝对好感；
+    家具先 Add 实例再查图鉴，必须提供新的 Int32 实例号及实际海报。
     """
-    global _skin_gift_furniture_seq
+    req = req if isinstance(req, dict) else {}
+    item_id = _skin_number(req.get("item_id"))
+    gun_key = _skin_number(req.get("gun_with_user_id"), 9223372036854775807)
+    num = _skin_number(req.get("num"))
+    info = _skin_gift_info(item_id) if item_id and gun_key and num == 1 else None
 
-    if not isinstance(req, dict):
-        req = {}
-    raw_item = req.get("item_id")
-    raw_num = req.get("num")
-    if raw_num in (None, ""):
-        raw_num = 1
-    # 兼容整数字符串，避免 int(1.5) 或 int(True) 误扣一个礼物。
-    item_id = _fi_int(raw_item) if type(raw_item) in (int, str) else 0
-    num = _fi_int(raw_num) if type(raw_num) in (int, str) else 0
-    gun_key = str(req.get("gun_with_user_id") or "")
-    favor = _gift_favor(item_id) if item_id > 0 and num > 0 else None
-    skin = _gift_skin(item_id) if favor is not None else 0
-    poster = _gift_poster_furniture(item_id) if skin else 0
-
-    # mutate 在回调返回 None 时仍保存。用同一把可重入锁，仅成功写一次，
-    # 响应也取这次事务的快照，避免解锁后重读到下一笔赠礼。
-    with state._lock:
-        try:
-            d = state.load()
-        except (OSError, ValueError):
-            if skin:
-                raise
-            d = {}
-        gun = _gun_row_by_id(d, gun_key) if skin else None
-        accepted = gun is not None and _gift_consume(d, item_id, num)
-        rows = d.get("furniture_with_user_info")
-        if not isinstance(rows, list):
-            rows = []
-        static_fid = poster if accepted else 0
+    def apply(d):
+        global _skin_gift_furniture_seq
+        rows = d.get("furniture_with_user_info", [])
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            raise _GiftReject(0)
         last_id = max(_skin_gift_furniture_seq, _fi_int(d.get("furniture_id_seq")))
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            last_id = max(last_id, _fi_int(r.get("id")))
-            if static_fid <= 0:
-                static_fid = _fi_int(r.get("furniture_id"))
-        if static_fid <= 0:
-            static_fid = 101
-        next_id = last_id + 1
-        _skin_gift_furniture_seq = next_id
-        if not accepted:
-            return {"status": 0, "dorm_with_user_id": next_id, "furniture_id": static_fid}
+        for row in rows:
+            last_id = max(last_id, _fi_int(row.get("id")))
+        if last_id >= 2147483647:
+            raise _GiftReject(0)
+        next_id = _skin_gift_furniture_seq = last_id + 1
 
-        add = favor * num
-        if add:
-            _favor_add(gun, add)
-        skins = d.get("skin_with_user_info")
-        if isinstance(skins, dict) and str(skin) in skins:
+        if not info or info[1] <= 0:
+            raise _GiftReject(next_id)
+        skin, fit, poster, favor = info
+        gun = _skin_gift_target(d, uid, gun_key, fit)
+        skins = d.get("skin_with_user_info", {})
+        if gun is None or (not isinstance(skins, dict) and skins != []):
+            raise _GiftReject(next_id)
+        gifts = d.get("gift_with_user_info")
+        if not isinstance(gifts, list):
+            raise _GiftReject(next_id)
+        stock = [r for r in gifts if isinstance(r, dict) and str(r.get("item_id")) == str(item_id)]
+        if (len(stock) != 1 or not _skin_number(stock[0].get("number"))
+                or str(stock[0].get("user_id", uid)) != str(uid)):
+            raise _GiftReject(next_id)
+
+        duplicate = str(skin) in skins
+        if duplicate:
+            owned = skins[str(skin)]
+            if (not isinstance(owned, dict) or str(owned.get("skin_id", skin)) != str(skin)
+                    or str(owned.get("user_id", uid)) != str(uid)):
+                raise _GiftReject(next_id)
+            from .social import ITEM_BLACKCARD_PIECE
+            items = d.get("item_with_user_info", [])
+            if not isinstance(items, list) or any(not isinstance(r, dict) for r in items):
+                raise _GiftReject(next_id)
+            for code, limit in ((ITEM_SKIN_EXCHANGE, 2147483646), (ITEM_BLACKCARD_PIECE, 2147483647)):
+                cards = [r for r in items if _skin_number(r.get("item_id")) == code]
+                if len(cards) > 1 or (cards and (
+                        str(cards[0]["item_id"]) != str(code) or str(cards[0].get("user_id", uid)) != str(uid)
+                        or _skin_number(cards[0].get("number"), limit) is None)):
+                    raise _GiftReject(next_id)
+        if not _gift_consume(d, item_id, 1, skin=True):
+            raise _GiftReject(next_id)
+        gain = _gift_favor_gain(gun, favor)
+        after = _fi_int(gun.get("favor")) + gain
+        if gain:
+            gun["favor"] = str(after)
+        if duplicate:
             state.add_item(d, ITEM_SKIN_EXCHANGE, 1)
             _sync_blackcard_mirror(d)
         else:
             state.add_skin(d, skin)
         d["furniture_with_user_info"] = rows
         rows.append({"id": str(next_id), "dorm": "0", "x": -1, "y": -1,
-                     "furniture_id": str(static_fid)})
+                     "furniture_id": str(poster)})
         d["furniture_id_seq"] = next_id
         _refresh_dorm_meta(d)
-        state.save(d, "Dorm/skinToGun gun=%s item=%d num=%d skin=%d"
-                   % (gun_key, item_id, num, skin))
-    return {"gun_with_user_info": d.get("gun_with_user_info", []),
-            "gift_with_user_info": d.get("gift_with_user_info", []),
-            "item_with_user_info": d.get("item_with_user_info", []),
-            "skin_with_user_info": d.get("skin_with_user_info", {}),
-            "user_info": state.ui(d),
-            "all_favorup_gun": [{"gun_with_user_id": int(gun_key),
-                                  "favor_afteradd": int(gun.get("favor") or 0)}],
-            "add_favor": int(add),
-            "gf_gift_after": {"gun_with_user_id": int(gun_key),
-                              "gun_level": int(gun.get("gun_level") or 1),
-                              "gun_exp": int(gun.get("gun_exp") or 0),
-                              "favor": int(gun.get("favor") or 0),
-                              "life": int(gun.get("life") or 0),
-                              "max_life": int(gun.get("life") or 0)},
-            "dorm_with_user_id": next_id,
-            "furniture_id": static_fid}
+        return {"gun_with_user_info": d["gun_with_user_info"],
+                "gift_with_user_info": gifts,
+                "item_with_user_info": d.get("item_with_user_info", []),
+                "skin_with_user_info": d["skin_with_user_info"],
+                "user_info": state.ui(d),
+                "all_favorup_gun": [{"gun_with_user_id": gun_key, "favor_afteradd": after}],
+                "skin_add_favor": gain, "add_favor": gain,
+                "gf_gift_after": {"gun_with_user_id": gun_key,
+                                  "gun_level": int(gun.get("gun_level") or 1),
+                                  "gun_exp": int(gun.get("gun_exp") or 0),
+                                  "favor": after,
+                                  "life": int(gun.get("life") or 0),
+                                  "max_life": int(gun.get("life") or 0)},
+                "dorm_with_user_id": next_id, "furniture_id": poster}
+
+    try:
+        note = "Dorm/skinToGun gun=%s item=%s num=1 skin=%s" % (gun_key, item_id, info[0] if info else 0)
+        return _mutate_skin_transaction(apply, note)
+    except _GiftReject as exc:
+        return {"status": 0, "dorm_with_user_id": exc.args[0]}

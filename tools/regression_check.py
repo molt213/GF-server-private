@@ -6057,6 +6057,70 @@ def t_skin_gift_reject():
         eq(saved["gift_with_user_info"][0]["number"], "0")
 
 
+def t_skin_gift_settlement():
+    """506 装扮单件结算，实际增量、指定实例、真实重复与旁路拒单。"""
+    data = dict(user_info={"id": "42"}, furniture_id_seq=30, skin_with_user_info={},
+                gun_with_user_info=[dict(id="8", gun_id="390", favor="500000"),
+                                    dict(id="9", gun_id="390", favor="980000", favor_toplimit="2000000")],
+                sangvis_with_user_info=[dict(id="7", favor="500000")],
+                gift_with_user_info=[dict(item_id="8502", number="2")])
+    req = dict(item_id=8502, gun_with_user_id=9, num=1)
+    failed = "装扮赠送失败，请检查赠送对象和礼物库存。"
+    ordinary = "赠送失败，请检查目标的好感、经验上限和礼物数量。"
+    with _isolated_player(data) as state:
+        with _no_factory_writes(state):
+            for bad in (dict(req, num=2), dict(req, num=None), dict(req, gun_with_user_id=390)):
+                _gateway_request(state, "Dorm/skinToGun", bad, failed)
+            _gateway_request(state, "Dorm/skinToNpc", dict(item_id=8502, npc_id=1, num=1), failed)
+            _gateway_request(state, "Dorm/giftToGun", req, ordinary)
+            _gateway_request(state, "Dorm/giftToSangvis", dict(item_id=8502, sangvis_with_user_id=7, num=1), ordinary)
+        ids = []
+        for gain, cards in ((20000, 0), (0, 1)):
+            resp = _gateway_request(state, "Dorm/skinToGun", req)
+            saved = state.load()
+            eq((type(resp["skin_add_favor"]), resp["skin_add_favor"], resp["add_favor"]), (int, gain, gain))
+            eq(resp["all_favorup_gun"], [dict(gun_with_user_id=9, favor_afteradd=1000000)])
+            eq(resp["gf_gift_after"]["favor"], 1000000)
+            eq([g["favor"] for g in saved["gun_with_user_info"]], ["500000", "1000000"])
+            eq((saved["gift_with_user_info"][0]["number"], handlers._item_num(saved, 43)), (str(1 - cards), cards))
+            eq(saved["skin_with_user_info"]["8502"]["skin_id"], "8502")
+            eq(resp["furniture_id"], 38502)
+            ids.append(resp["dorm_with_user_id"])
+            eq(saved["furniture_id_seq"], ids[-1])
+            eq(saved["furniture_with_user_info"],
+               [dict(id=str(i), furniture_id="38502", dorm="0", x=-1, y=-1) for i in ids])
+            eq(saved["furniture_collect_info"], [{"furniture_id": "38502"}])
+            eq((_achievement_count(state, "different_skin"), _achievement_count(state, "favor100_gun")), (1, 1))
+        eq(ids[1] > ids[0] > 30, True)
+        eq(saved["user_info"]["blackCardExchange"], "1")
+        with _no_factory_writes(state):
+            _gateway_request(state, "Dorm/skinToGun", req, failed)
+
+
+def t_kalina_skin():
+    """格琳娜换装只改穿着，等级解锁不能覆盖玩家的选择。"""
+    action = "Dorm/changeSkin"
+    name = "kalina_with_user_info"
+    data = dict(user_info={"id": "42"}, user_record={},
+                kalina_with_user_info=dict(level="5", favor="1050", skin="0"),
+                skin_with_user_info={str(i): dict(skin_id=str(i)) for i in (205, 210)},
+                gun_with_user_info=[dict(id="9", gun_id="390", skin="8502")])
+    req = dict(gun_with_user_id="-1", skin_id=205)
+    with _isolated_player(data) as state:
+        with _no_factory_writes(state):
+            for bad in (201, 206, 210, -1, None, True, 0.0, " 0"):
+                _gateway_request(state, action, dict(req, skin_id=bad), "请选择已解锁的格琳娜装扮。")
+        _gateway_request(state, action, req, ack=True)
+        eq(state.load()[name]["skin"], "205")
+        eq(_gateway_request(state, "Dorm/kalinaFavorUpLevel", {}), {"level": 6})
+        eq(state.load()[name]["skin"], "205")
+        for sid in ("201", 0):
+            _gateway_request(state, action, dict(req, skin_id=sid), ack=True)
+            eq(state.load()[name]["skin"], str(sid))
+        for key in ("gun_with_user_info", "skin_with_user_info"):
+            eq(state.load()[key], data[key])
+
+
 def t_skin_gift_race():
     """十二次并发只成功一笔，临时 ID 避开大于序号的旧实例。"""
     from handlers_impl import factory

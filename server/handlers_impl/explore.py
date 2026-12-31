@@ -1,10 +1,13 @@
 """营地/咖啡厅/小游戏域 handlers —— 原样自 server/handlers.py 搬运（分节 2665-3176 咖啡厅/特效/卡琳娜/每日答谢、3177-3611 验收修复（2026-10-14）、3612-3674 咖啡厅笔记薄、4740-6280 前进营地（Explore，含 5140 优势名单池子段）、34383-34426 兵棋 FlightChess（问题 6）、34427-34948 兵棋（Chess）、40548-41083 战争剧场（Theater）。段内混入的 3675-3929 活动抽奖/信件段归 activity、兵棋段中间的「预设与纪录」段属编队预设域，留在原文件未搬；_game_config_int 与 _package 四件套（_package/_merge_package/_grant_package/_prize_package）及其专属辅助 _scale_package/_uniform_ids_of/_prize_all_row/_int_csv/_fairy_reward_entries/_parse_fairy_reward/_uniform_ids 按总规则上提 .common，此处只 import 不带定义）。"""
+import datetime
 import json
 import os
 import time
 
 import state
 
+from .common import (_rb_tick, _bj_day_start, _stc_zip_rows, _develop_number,
+                     _develop_reject, _commit_action, _NoAction)
 from .common import l1, stc, handler, _package, _grant_package, _prize_package, _merge_package, _item_chunks, _save_mails, mails_content, _stc_objs, _quest_tick, _game_config_int, _game_config_str, _item_num, _PKG_KEYS, _PKG_LIST_KEYS, _ensure_plain_ack, _req_int, MAIL_FILE
 
 
@@ -86,7 +89,7 @@ def _kalina_table():
 
 
 def _kalina_apply_level(k):
-    """按 kalina_favor_info 把 level/skin 推到当前 favor 应到的档位（幂等）。
+    """按 kalina_favor_info 升级。只为没有穿着记录的旧档初始化装扮。
     返回 (新 level, 是否变化)。客户端判定（Data::CanKalinaFavorLevelUp
     VA 0x21ac178 的 lambda）就是「minFavor ≤ favor 的最大档 > 当前 level」。"""
     favor = int(k.get("favor") or 0)
@@ -109,7 +112,7 @@ def _kalina_apply_level(k):
     k["level"] = str(best)
     if best_favor is not None:
         k["last_favor"] = str(best_favor)      # 仅展示用
-    if skin:
+    if skin and "skin" not in k:
         k["skin"] = str(skin)
     return best, True
 
@@ -346,6 +349,7 @@ def coffeeshop_unlock(uid, req):
         d["coffeeshop_unlocked"] = all_ids
         pkg = _prize_full_package(_prize_full_row(row.get("prize_id")))
         _grant_package(d, pkg)
+        _rb_tick(d, "coffeeshop_" + kind)
         return pkg
 
     pkg = state.mutate(apply, "Dorm/coffeeshop_unlock %s id=%s cost=%s-%s"
@@ -454,7 +458,7 @@ def dorm_kalina_favor(uid, req):
     """点卡琳娜（无参）。客户端 RequestClickKalina.SuccessHandleData 不读响应键，
     只本地 favor/click_num 自增 → 服务端必须自己记账（见本节注释）：
     每日 ≤ kalina_favor_n(5) 次、每次 + kalina_favor_click(5)，
-    并按 kalina_favor_info 阈值升级（含 lv6/20/30 的 skin 切换）。
+    并按 kalina_favor_info 阈值升级（lv6/20/30 解锁装扮，保留当前穿着）。
     """
     now = state.now()
     cfg_max = _game_config_int("kalina_favor_n", 5)

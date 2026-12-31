@@ -1947,8 +1947,11 @@ def game_setting(uid, req):
         st = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
     if isinstance(st, str) and st:
         def apply(d):
-            ug = d.setdefault("user_game_setting", {})
-            ug["uid"] = str(state.ui(d).get("user_id") or ug.get("uid") or "")
+            ug = d.get("user_game_setting")
+            if not isinstance(ug, dict):
+                ug = d["user_game_setting"] = {}
+            user = state.ui(d)
+            ug["uid"] = str(user.get("user_id") or ug.get("uid") or user.get("id") or uid)
             ug["settings"] = st
         state.mutate(apply, "Index/gameSetting len=%d" % len(st))
     return []
@@ -2005,12 +2008,35 @@ def cosmetic_buy(uid, req):
     return {"user_info": state.ui(d)}
 
 
+def record_medals(d, items):
+    """只登记本次到账的活动勋章物品。累计数量和时间与领信一起提交。"""
+    awards = [(i, n) for i, n in items if 149 <= i <= 154 and n > 0]
+    if not awards:
+        return
+    by_item = {int(r["item_id"]): int(r["id"]) for r in stc("medal_info")}
+    now = str(state.now())
+    rows = d.setdefault("medal_with_user_info", [])
+    for item, count in awards:
+        mid = by_item[item]
+        row = next((r for r in _rows_of(d, "medal_with_user_info") if _mi_int(r, "medal_id") == mid), None)
+        if row is None:
+            row = dict(first_time=now, user_id=str(state.ui(d)["id"]))
+            if isinstance(rows, dict):
+                rows[str(mid)] = row
+            else:
+                rows.append(row)
+        row.update(medal_id=mid, num=_mi_int(row, "num") + count, last_time=now, update_time=now)
+
+
 @handler("Dorm/Medal")
 def dorm_medal(uid, req):
     """勋章展示数据（实抓请求 {"uid":...}，玩家详情/基地管理勋章墙）。
     回 L1 勋章两块（medal_with_user_info + user_friend_info.medal）。"""
     d = l1()
-    return {"medal_with_user_info": d.get("medal_with_user_info", []),
+    # 506 RequestUpdateMedal 按整数读取编号和数量，时间字段用字符串。
+    rows = [dict(r, medal_id=_mi_int(r, "medal_id"), num=_mi_int(r, "num"))
+            for r in _rows_of(d, "medal_with_user_info")]
+    return {"medal_with_user_info": rows,
             "user_friend_info": d.get("user_friend_info", {})}
 
 
@@ -2020,9 +2046,56 @@ def dorm_plain_ack(uid, req):
     return []
 
 
+def _kalina_skin_available(d, k, uid, sid):
+    """5048 限定角色，衣柜与好感等级分别是独立的解锁来源。"""
+    if sid == "0":
+        return True
+    rows = stc("skin")
+    if not isinstance(rows, list) or not any(
+            isinstance(r, dict) and str(r.get("id")) == sid
+            and str(r.get("fit_gun")) == "-1" and str(r.get("is_hidden")) == "0"
+            for r in rows):
+        return False
+    skins = d.get("skin_with_user_info")
+    owned = skins.get(sid) if isinstance(skins, dict) else None
+    if (isinstance(owned, dict) and str(owned.get("skin_id", sid)) == sid
+            and str(owned.get("user_id", uid)) == uid):
+        return True
+    from .explore import _kalina_table
+    level = _fi_int(k.get("level"))
+    return any(isinstance(r, dict) and str(r.get("skin_id")) == sid
+               and 0 < _fi_int(r.get("level")) <= level for r in _kalina_table())
+
+
+def _change_kalina_skin(uid, req):
+    """506 RequestChangeSkin 负号分支，重登从 kalina_with_user_info.skin 回读。"""
+    denied = {"__raw_text__": "error:202|请选择已解锁的格琳娜装扮。"}
+    raw = req.get("skin_id")
+    if (str(req.get("gun_with_user_id")) != "-1" or type(raw) not in (str, int)
+            or not re.fullmatch(r"0|[1-9][0-9]{0,8}", str(raw))):
+        return denied
+    sid, owner = str(raw), str(uid)
+    try:
+        with state._lock:
+            d = state.load()
+            k = d.get("kalina_with_user_info", {})
+            if (not owner or str(d.get("user_info", {}).get("id", "")) != owner
+                    or not isinstance(k, dict) or str(k.get("user_id", owner)) != owner
+                    or not _kalina_skin_available(d, k, owner, sid)):
+                return denied
+            if str(k.get("skin")) != sid:
+                k.setdefault("user_id", owner)
+                k["skin"] = sid
+                d["kalina_with_user_info"] = k
+                state.save(d, "Dorm/changeSkin Kalina skin=" + sid)
+    except (OSError, ValueError):
+        return {"__raw_text__": "error:202|装扮保存失败，请重试。"}
+    return []
+
+
 @handler("Dorm/changeSkin")
 def dorm_change_skin(uid, req):
-    """人形换装（RequestChangeSkin → Dorm/changeSkin）。
+    """人形及格琳娜换装（RequestChangeSkin → Dorm/changeSkin）。
 
     请求 {"gun_with_user_id": <string>, "skin_id": <int>}：
       · RequestChangeSkin::Request(0x27e851c-0x27e8648) 写两个键 ——
@@ -2042,6 +2115,8 @@ def dorm_change_skin(uid, req):
     点『幻影尖兵』预览生效但 L1 gun.skin 仍 5701）。未拥有的 skin id 拒绝
     落库（客户端只会列已拥有；默认装扮也在 skin_with_user_info 里）。
     """
+    if str(req.get("gun_with_user_id", "")).strip().startswith("-"):
+        return _change_kalina_skin(uid, req)
     try:
         gun_key = str(req.get("gun_with_user_id") or "")
         skin_id = int(req.get("skin_id") or 0)
