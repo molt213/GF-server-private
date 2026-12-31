@@ -3686,6 +3686,8 @@ def dorm_gift_to_sangvis(uid, req):
         # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
         # 与 Dorm/giftToGun 同口径；铁血送礼也算「送礼」。
         _quest_tick(d, "gift")
+        if credited and str(item_id) == "400001":
+            _rb_tick(d, "sangvis_getexp", n=num)
         return {"favor": favor_now, "exp": exp_now, "add": gain}
 
     try:

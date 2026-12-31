@@ -1,11 +1,15 @@
 """handlers.py 融合势力域原文搬运：融合势力(G7/G8)、融合势力进阶/技能(G8)、融合势力解析(Sangvis/resolution)、融合势力(Sangvis)补齐批 11 条、Gun 族 12 条补齐(2026-11-19)、铁血(sangvis)升级曲线 stc 5105（源：server/handlers.py 8922-9258 / 9722-10100+10537-10656 / 11032-11173 / 35196-35877 / 37788-38363 / 34170-34237；段内混入的 Dorm/skinRead 与 Battlepass 整块 10103-10534、Dorm/giftToSangvis 与兵棋 FlightChess 34240-34376、Equip/presetList+Equip/preset 35880-35972、灰域探查 Daily 整块 35975-36352 属别域留在原文件未搬；_SANGVIS_CHIP_FALLBACK/_upgrade_acts/UPGRADE_ACT_KEY/_pay_quick_train/_apply_sangvis_skill_act/_sangvis_str_row/_sangvis_duplicate_row/_fix_rows/_free_fix_slot/QUICK_FIX_ITEM/_fi_int/gun_preset_to_team 等残留互引名按总规则上提 .common，此处只 import 不带定义）。"""
 import json
 import math
+import struct
 
 import state
 
+from .common import _stc_zip_rows, _game_config_str, _rb_tick, _achievement_reply, _achievement_tick
+from .common import (_change_locks, _commit_action, _NoAction, _develop_number,
+                     _develop_reject, _instance_key)
 from .common import l1, stc, handler, _stc_rows, _quest_tick, _ensure_plain_ack, _item_num, _game_config_int, _fi_int, _bj_day_start, _grant_package, _package, _req_int
-from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
+from .factory import _upgrade_act_type, _sangvis_skill_field  # 缺 type 旧训练行的统一类型推断
 
 # ---------------------------------------------------------------- 融合势力（G7/G8）
 # 5093（StcSangvis_chip）不在盘时用 _SANGVIS_CHIP_FALLBACK（14 行，取自
@@ -17,8 +21,7 @@ SANGVIS_BATTERY_ITEM = 506
 SANGVIS_ADVANCE_ITEM = 514
 SANGVIS_SKILL_COIN_1 = 515
 SANGVIS_SKILL_COIN_2 = 516
-# 快速完成芯片开发的钻石价：game_config.sangvis_accelerate_chip_dev = 333，
-# 官方单位未定案 → 暂按「剩余秒 / 333 向上取整」估算（S8 推断值，待实机对账）。
+# 506 GetQuickFinishGemCost 先向上取整到分钟，再按千分比取整。
 SANGVIS_CHIP_ACCELERATE = 333
 # 5093（StcSangvis_chip）列 2 = unlock_furniture_level（从
 # data/cdn/stc_package.zip 的 5093.stc 实解，14 行全量）。5093.json 不在盘时
@@ -33,32 +36,17 @@ _SANGVIS_CHIP_UNLOCK_FALLBACK = {
 # （requests.log:158722/158725 实证）；3 秒内的同单位请求视为重复，不再 +1。
 SANGVIS_ADVANCE_DEBOUNCE = 3
 _SANGVIS_ADVANCE_LAST = {}
-_SANGVIS_ADVANCE_FALLBACK = {
-    1: ("", "", "", 1),
-    2: ("514:50", "", "", 10),
-    3: ("514:70", "514:100", "", 30),
-    4: ("514:100", "514:150", "514:300", 70),
-    5: ("514:200", "514:300", "514:450", 90),
-}
-# 5096（StcSangvis_resolution，330 行 ×25 列）的 66 个 group（每组 lv 0..4）。
-# 表不在盘时用它做「该单位是否有解析度配置」的校验；消耗仍以 5095 为准。
-_SANGVIS_RESOLUTION_GROUPS = frozenset([
-    100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
-    114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
-    128, 129, 130, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212,
-    213, 214, 215, 216, 217, 218, 301, 302, 303, 304, 305, 306, 307, 308,
-    309, 310, 801, 802, 803, 804, 805, 806, 807, 808,
-])
-# 融合势力技能训练轮廓（5001 里没有可直接引用的 sangvis 技能组；先按
-# 1-5 级 0 秒 / 6-10 级 36000 秒，币种 item 515/516。全部集中在此常量，
-# 实抓 5001 对应组后只改这里）。
-_SANGVIS_SKILL_PROFILE = (
-    (0, 0, 0), (0, SANGVIS_SKILL_COIN_1, 100),
-    (0, SANGVIS_SKILL_COIN_1, 200), (0, SANGVIS_SKILL_COIN_1, 300),
-    (0, SANGVIS_SKILL_COIN_1, 400), (36000, SANGVIS_SKILL_COIN_2, 100),
-    (36000, SANGVIS_SKILL_COIN_2, 200), (36000, SANGVIS_SKILL_COIN_2, 300),
-    (36000, SANGVIS_SKILL_COIN_2, 400), (36000, SANGVIS_SKILL_COIN_2, 500),
-)
+
+
+def _sangvis_table(name):
+    # 5097、5046 有展开表，其余通常仅随客户端 ZIP 分发。
+    return _stc_rows(name) or _stc_zip_rows(name)
+
+
+def _sangvis_config(name, ident, last):
+    return next((r for r in _sangvis_table(name)
+                 if isinstance(r, (list, tuple)) and len(r) > last
+                 and str(r[0]) == str(ident)), None)
 
 
 def _sangvis_chip_cfg(chip_id):
@@ -74,7 +62,7 @@ def _sangvis_chip_cfg(chip_id):
         cid = int(chip_id)
     except (TypeError, ValueError):
         return {}
-    for r in _stc_rows("5093"):
+    for r in _sangvis_table("5093"):
         try:
             if int(r[0]) == cid:
                 return {"chip_id": cid,
@@ -97,15 +85,6 @@ def _sangvis_chip_cfg(chip_id):
             "item_value": str(item_value or "")}
 
 
-def _sangvis_chip_info(chip_id):
-    """chip_id → (battery, dev_time, item_value, special_num)。"""
-    cfg = _sangvis_chip_cfg(chip_id)
-    if not cfg:
-        return None
-    return (cfg["battery"], cfg["dev_time"], cfg["item_value"],
-            cfg["special_num"])
-
-
 def _sangvis_build_level(d):
     """资料室/建筑 902 的当前等级（研发芯片的 unlock_furniture_level 闸门）。"""
     for r in d.get("outhouse_establish_info") or []:
@@ -118,9 +97,11 @@ def _sangvis_build_level(d):
 
 
 def _sangvis_chip_acts(d):
-    acts = d.get("sangvis_chip_research_act_info")
-    if not isinstance(acts, list):
-        acts = d["sangvis_chip_research_act_info"] = []
+    acts = d.setdefault("sangvis_chip_research_act_info", [])
+    held = d.get("sangvis_chip_with_user_info", [])
+    if any(not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)
+           for rows in (acts, held)):
+        raise _NoAction(_develop_reject("芯片库或研发队列异常。"))
     return acts
 
 
@@ -131,15 +112,11 @@ def _sangvis_chip_owned(d, chip_id):
     return False
 
 
-def _sangvis_chip_payload(d, chip_id=0, action=None):
-    """芯片开发类响应超集（响应键未实抓，见 ask unresolved）。"""
-    return {"sangvis_chip_with_user_info":
-                d.get("sangvis_chip_with_user_info", []),
-            "sangvis_chip_research_action": action if action is not None
-                else _sangvis_chip_acts(d),
-            "sangvis_chip_research_act_info":
-                d.get("sangvis_chip_research_act_info", []),
-            "chip_id": int(chip_id or 0),
+def _sangvis_chip_payload(d, chip_id, cost_gem):
+    return {"sangvis_chip_with_user_info": d.get("sangvis_chip_with_user_info", []),
+            "sangvis_chip_research_action": d.get("sangvis_chip_research_act_info", []),
+            "sangvis_chip_research_act_info": d.get("sangvis_chip_research_act_info", []),
+            "chip_id": chip_id, "cost_gem": cost_gem,
             "item_with_user_info": d.get("item_with_user_info", []),
             "user_info": state.ui(d)}
 
@@ -158,93 +135,66 @@ def _sangvis_item_pairs(text):
 
 
 def _sangvis_quick_gem(seconds):
-    """快速开发/完成芯片的钻石价（S8 推断：ceil(剩余秒 / 333)）。"""
-    sec = max(0, int(seconds))
-    return max(0, int(math.ceil(sec / float(SANGVIS_CHIP_ACCELERATE))))
+    rate = _game_config_int("sangvis_accelerate_chip_dev", SANGVIS_CHIP_ACCELERATE)
+    return math.ceil(math.ceil(max(seconds, 0) / 60) * rate / 1000)
+
+
+def _chip_materials(raw):
+    # 506 select_item 是物品号到数量的对象，兼容旧 selectItemNumMap 和 ["id:num"]。
+    if isinstance(raw, dict):
+        pairs = raw.items()
+    elif isinstance(raw, list):
+        pairs = []
+        for part in raw:
+            if not isinstance(part, str) or part.count(":") != 1:
+                return None
+            pairs.append(part.split(":"))
+    else:
+        return None
+    costs = {}
+    for key, value in pairs:
+        item = _instance_key(key)
+        count = _instance_key(value)
+        if not item or not count or int(item) == SANGVIS_BATTERY_ITEM:
+            return None
+        costs[int(item)] = costs.get(int(item), 0) + int(count)
+    return costs
 
 
 @handler("Sangvis/developChip")
 def sangvis_develop_chip(uid, req):
-    """芯片开发（实抓 {"chip_id":4001,"if_quick":0}，requests.log:158152/158154）。
-
-    G7：校验 5093；扣 item 506（Battery）× 列 8；材料列 15 形如
-    "30001:1"——5000 表没有 30001 这个 item id，故只按请求
-    selectItemNumMap 实扣，未给则只扣电池并留痕（ask unresolved）。
-    写 sangvis_chip_research_act_info；if_quick=1 立即入库并按剩余时间扣钻石。
-    响应回芯片整表 + act + chip_id 超集（响应键待实抓）。
-    """
-    raw = req.get("chip_id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("chipCfgId")
-    try:
-        chip_id = int(raw or 0)
-    except (TypeError, ValueError):
-        chip_id = 0
-    try:
-        quick = bool(int(req.get("if_quick") or 0))
-    except (TypeError, ValueError):
-        quick = False
-    info = _sangvis_chip_info(chip_id)
-    if info is None:
-        state.log_note("Sangvis/developChip 未知 chip=%s req=%s"
-                       % (chip_id, str(req)[:200]))
-        return _sangvis_chip_payload(l1(), chip_id)
-
-    battery, dev_time, item_value, _special = info
+    """只有实际扣料、排队或立即入库后才让 506 走 CheckONE。"""
+    chip_id = _develop_number(req, "chip_id", "chipCfgId", minimum=1)
+    quick = _develop_number(req, "if_quick", default=0, maximum=1)
+    cfg = _sangvis_chip_cfg(chip_id)
+    if not cfg or quick is None:
+        return _develop_reject("芯片研发参数无效。")
+    raw = req.get("select_item", req.get("selectItemNumMap"))
+    if "select_item" not in req and "selectItemNumMap" not in req:
+        raw = dict(_sangvis_item_pairs(cfg["item_value"]))
+    materials = _chip_materials(raw)
+    if materials is None or (cfg["item_value"] and not materials):
+        return _develop_reject("芯片研发材料无效。")
+    gems = _sangvis_quick_gem(cfg["dev_time"]) if quick else 0
 
     def apply(d):
-        if _sangvis_chip_owned(d, chip_id):
-            return {"why": "owned", "act": None}
         acts = _sangvis_chip_acts(d)
-        for a in acts:
-            if isinstance(a, dict) and str(a.get("chip_id")) == str(chip_id):
-                return {"why": "running", "act": a}
-        # 902（资料室/研发建筑）等级闸门：SangvisChipCfg.UnlockBuildLevel。
-        cfg = _sangvis_chip_cfg(chip_id)
-        need_lv = int(cfg.get("unlock") or 0)
-        have_lv = _sangvis_build_level(d)
-        if have_lv < need_lv:
-            return {"why": "build-level:%d<%d" % (have_lv, need_lv),
-                    "act": None}
-        have = _item_num(d, SANGVIS_BATTERY_ITEM)
-        if have < battery:
-            return {"why": "no-battery:%d<%d" % (have, battery), "act": None}
-        # 材料：优先 selectItemNumMap（实扣），否则只记录 5093 的占位串
-        raw_map = req.get("selectItemNumMap")
-        pairs = []
-        if isinstance(raw_map, dict):
-            for k, v in raw_map.items():
-                try:
-                    pairs.append((int(k), int(v)))
-                except (TypeError, ValueError):
-                    continue
-        elif isinstance(raw_map, list):
-            pairs = _sangvis_item_pairs(",".join(str(x) for x in raw_map))
-        if not pairs:
-            pairs = _sangvis_item_pairs(item_value)
-        paid = []
-        unresolved = []
-        for iid, num in pairs:
-            if num <= 0:
-                continue
-            if _item_num(d, iid) < num:
-                unresolved.append(iid)
-                continue
-            state.add_item(d, iid, -num)
-            paid.append((iid, num))
-        state.add_item(d, SANGVIS_BATTERY_ITEM, -battery)
+        if (_sangvis_chip_owned(d, chip_id)
+                or any(str(a.get("chip_id")) == str(chip_id) for a in acts)):
+            raise _NoAction(_develop_reject("芯片已拥有或正在研发。"))
+        if _sangvis_build_level(d) < cfg["unlock"]:
+            raise _NoAction(_develop_reject("研发设施等级不足。"))
+        costs = {SANGVIS_BATTERY_ITEM: cfg["battery"], **materials}
+        if (any(_item_num(d, item) < n for item, n in costs.items())
+                or _fi_int(state.ui(d).get("gem")) < gems):
+            raise _NoAction(_develop_reject("芯片研发材料或钻石不足。"))
+        for item, n in costs.items():
+            state.add_item(d, item, -n)
         now = state.now()
-        end = now + max(0, dev_time)
         if quick:
-            gems = _sangvis_quick_gem(dev_time)
-            have_gem = int(state.ui(d).get("gem") or 0)
-            take = min(have_gem, gems)
-            if take:
-                state.add_res(d, gem=-take)
-            if take < gems:
-                state.log_note("Sangvis/developChip 钻石不足：需 %d 有 %d 实扣 %d"
-                               % (gems, have_gem, take))
-            end = now
+            state.add_res(d, gem=-gems)
+        end = now if quick else now + cfg["dev_time"]
+        battery, paid = cfg["battery"], list(materials.items())
         act = {"id": state.next_id(d, "sangvis_chip_research_act_info"),
                "chip_id": str(chip_id), "user_id": state.ui(d).get("id"),
                "start_time": str(now), "end_time": str(end),
@@ -260,347 +210,276 @@ def sangvis_develop_chip(uid, req):
                               "chip_slot": "0"})
         else:
             acts.append(act)
-        return {"why": "", "act": act, "paid": paid,
-                "unresolved": unresolved}
+        return []
 
-    res = state.mutate(apply, "Sangvis/developChip chip=%s quick=%s"
-                             % (chip_id, quick))
-    if not isinstance(res, dict):
-        res = {"why": "err", "act": None}
-    if res.get("why"):
-        state.log_note("Sangvis/developChip 未落账 chip=%s 原因=%s"
-                       % (chip_id, res["why"]))
-    print("[sangvis] developChip chip=%s battery=%s dev_time=%s quick=%s "
-          "materials=%s unresolved=%s %s"
-          % (chip_id, battery, dev_time, quick, res.get("paid"),
-             res.get("unresolved"), res.get("why")), flush=True)
-    d = state.load()
-    return _sangvis_chip_payload(d, chip_id)
+    return _commit_action(apply, "Sangvis/developChip chip=%s quick=%s" % (chip_id, quick))
 
 
 @handler("Sangvis/finishDevelop")
 def sangvis_finish_develop(uid, req):
-    """芯片开发完成/快速完成（客户端 RequestSangvisChipResearchFinish）。
-
-    到点后把 {user_id, chip_id, dev_time, sangvis_with_user_id:"0",
-    chip_slot:"0"} 追加进 sangvis_chip_with_user_info（L1 实测 13 行、list），
-    移除 act；if_quick=1 时按剩余时间扣钻石并立即入库。重复 finish 幂等。
-    """
-    raw = req.get("chip_id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("chipCfgId")
-    try:
-        chip_id = int(raw or 0)
-    except (TypeError, ValueError):
-        chip_id = 0
-    try:
-        quick = bool(int(req.get("if_quick") or 0))
-    except (TypeError, ValueError):
-        quick = False
+    """506 快完只发 chip_id。保留旧显式 if_quick=0 的到期校验。"""
+    chip_id = _develop_number(req, "chip_id", "chipCfgId", minimum=1)
+    native = isinstance(req, dict) and "chip_id" in req
+    quick = _develop_number(req, "if_quick", default=int(native), maximum=1)
+    if not chip_id or quick is None:
+        return _develop_reject("芯片结算参数无效。")
 
     def apply(d):
         acts = _sangvis_chip_acts(d)
-        act = None
-        for a in acts:
-            if isinstance(a, dict) and str(a.get("chip_id")) == str(chip_id):
-                act = a
-                break
-        if act is None:
-            return {"why": "owned" if _sangvis_chip_owned(d, chip_id)
-                    else "no-act", "gems": 0}
+        act = next((a for a in acts if str(a.get("chip_id")) == str(chip_id)), None)
+        if _sangvis_chip_owned(d, chip_id):
+            raise _NoAction(_sangvis_chip_payload(d, chip_id, 0))
+        if not act or _fi_int(act.get("end_time")) <= 0:
+            raise _NoAction(_develop_reject("未找到芯片研发队列。"))
         now = state.now()
-        try:
-            end = int(act.get("end_time") or 0)
-        except (TypeError, ValueError):
-            end = 0
-        if not quick and end > now:
-            return {"why": "not-due", "gems": 0, "act": act}
-        gems = 0
-        if quick and end > now:
-            gems = _sangvis_quick_gem(end - now)
-            have = int(state.ui(d).get("gem") or 0)
-            take = min(have, gems)
-            if take:
-                state.add_res(d, gem=-take)
-            if take < gems:
-                state.log_note("Sangvis/finishDevelop 钻石不足：需 %d 有 %d "
-                               "实扣 %d" % (gems, have, take))
+        remaining = int(act["end_time"]) - now
+        if not quick and remaining > 0:
+            raise _NoAction(_develop_reject("芯片研发尚未完成。"))
+        gems = _sangvis_quick_gem(remaining)
+        if _fi_int(state.ui(d).get("gem")) < gems:
+            raise _NoAction(_develop_reject("快速完成钻石不足。"))
+        if gems:
+            state.add_res(d, gem=-gems)
         owned = d.setdefault("sangvis_chip_with_user_info", [])
         if not any(str(r.get("chip_id")) == str(chip_id) for r in owned):
             owned.append({"user_id": state.ui(d).get("id"),
                           "chip_id": str(chip_id), "dev_time": str(now),
                           "sangvis_with_user_id": "0", "chip_slot": "0"})
         acts.remove(act)
-        return {"why": "", "gems": gems, "chip_id": chip_id}
+        return _sangvis_chip_payload(d, chip_id, gems)
 
-    res = state.mutate(apply, "Sangvis/finishDevelop chip=%s quick=%s"
-                             % (chip_id, quick))
-    if not isinstance(res, dict):
-        res = {"why": "err", "gems": 0}
-    if res.get("why") not in ("", "owned"):
-        state.log_note("Sangvis/finishDevelop chip=%s %s"
-                       % (chip_id, res.get("why")))
-    print("[sangvis] finishDevelop chip=%s quick=%s gems=%s %s"
-          % (chip_id, quick, res.get("gems"), res.get("why")), flush=True)
-    d = state.load()
-    return _sangvis_chip_payload(d, chip_id)
+    return _commit_action(apply, "Sangvis/finishDevelop chip=%s quick=%s" % (chip_id, quick))
 
 
-# ---------------------------------------------------------------- 融合势力进阶/技能（G8）
+def _sangvis_type_row(sid):
+    cfg = _sangvis_config("5094", sid, 9)
+    return _sangvis_config("5097", cfg[9], 20) if cfg else None
+
+
 def _sangvis_star(sangvis_id):
-    """星级 = sangvis_id//1000 夹到 1..3（1001→1 普通 / 2001→2 精英 /
-    3001→3 BOSS）。"""
-    try:
-        return min(3, max(1, int(sangvis_id) // 1000))
-    except (TypeError, ValueError):
-        return 1
-
-
-def _sangvis_type_row(star):
-    """5097 行：star3→BOSS(1) / star2→精英(2) / star1→普通(3)。"""
-    want = {3: 1, 2: 2, 1: 3}.get(int(star or 1), 3)
-    for r in _stc_rows("5097"):
-        try:
-            if int(r[0]) == want:
-                return r
-        except (IndexError, TypeError, ValueError):
-            continue
-    return None
-
-
-def _sangvis_default_advance(sangvis_id):
-    r = _sangvis_type_row(_sangvis_star(sangvis_id))
-    try:
-        return int(r[16] or 1)
-    except (IndexError, TypeError, ValueError):
-        return 1
+    kind = _sangvis_type_row(sangvis_id)
+    return _fi_int(kind[16]) if kind and kind[16] in (1, 2, 3) else 0
 
 
 def _sangvis_skill_max(sangvis_id, skill=1):
-    """技能上限：5097 skills_max_lv（列 20）的非零最大值（BOSS 10 / 精英 5 /
-    普通 5）。取不到回退 10。"""
-    r = _sangvis_type_row(_sangvis_star(sangvis_id))
-    if r is not None:
-        try:
-            vals = [int(x) for x in str(r[20] or "").split(",") if x]
-            vals = [v for v in vals if v > 0]
-            if vals:
-                return max(vals)
-        except (ValueError, TypeError):
-            pass
-    return 10
-
-
-def _sangvis_advance_row(level):
-    """5095 行 → (star1, star2, star3, unlock_lv)；缺表用回退。"""
-    for r in _stc_rows("5095"):
-        try:
-            if int(r[0]) == int(level):
-                return (str(r[1] or ""), str(r[2] or ""), str(r[3] or ""),
-                        int(r[4] or 0))
-        except (IndexError, TypeError, ValueError):
-            continue
-    return _SANGVIS_ADVANCE_FALLBACK.get(int(level))
-
-
-def _sangvis_advance_cost(level, star):
-    row = _sangvis_advance_row(level)
-    if not row:
-        return None
-    text = row[star - 1] if 1 <= star <= 3 else ""
-    if not text:
-        return None
-    pairs = _sangvis_item_pairs(text)
-    return pairs[0] if pairs else None
-
-
-def _sangvis_group_rows(sangvis_id):
-    """5096（StcSangvis_resolution）里该单位的 0..4 级行。
-
-    L1 sangvis_id（1001/2001/3001）→ 5096 的 group_id
-    （1001→101 / 2001→201 / 3001→301，即 (id//1000)*100 + id%100）。
-    表只用于校验/留痕（每级上限 4），不参与进阶消耗（消耗在 5095）。
-    """
-    try:
-        sid = int(sangvis_id)
-        # 3001 → 301 / 1001 → 101 / 2001 → 201（5096 的 group_id 段）
-        gid = (sid // 1000) * 100 + (sid % 100)
-        if not gid:
-            gid = sid // 10
-    except (TypeError, ValueError):
-        return []
-    out = []
-    for r in _stc_rows("5096"):
-        try:
-            if int(r[1]) == gid:
-                out.append(r)
-        except (IndexError, TypeError, ValueError):
-            continue
-    if not out and gid in _SANGVIS_RESOLUTION_GROUPS:
-        # 5096 不在盘：回 5 个等级占位（0..4），只用于校验/日志
-        out = [(gid, lv) for lv in range(5)]
-    return out
+    kind = _sangvis_type_row(sangvis_id)
+    caps = str(kind[20]).split(",") if kind else []
+    if len(caps) != 4 or skill not in (1, 2, 3, 4):
+        return 0
+    cfg = _sangvis_config("5094", sangvis_id, 21)
+    if not cfg or _fi_int(cfg[(17, 19, 20, 21)[skill - 1]]) <= 0:
+        return 0
+    return _fi_int(caps[skill - 1])
 
 
 def _sangvis_row(d, key):
-    for r in d.get("sangvis_with_user_info") or []:
-        if str(r.get("id")) == str(key):
-            return r
+    matches = [r for r in d.get("sangvis_with_user_info") or []
+               if isinstance(r, dict) and key and str(r.get("id")) == str(key)]
+    owner = (d.get("user_info") or {}).get("id")
+    if len(matches) == 1 and str(matches[0].get("user_id", owner)) == str(owner):
+        return matches[0]
     return None
 
 
 def _sangvis_in_team(d, key):
-    for t in d.get("sangvis_team_with_user_info") or []:
-        info = t.get("info") if isinstance(t, dict) else None
-        if not isinstance(info, dict):
+    for team in d.get("sangvis_team_with_user_info") or []:
+        info = team.get("info") if isinstance(team, dict) else None
+        if isinstance(info, dict):
+            info = info.values()
+        elif not isinstance(info, list):
             continue
-        for v in info.values():
-            if isinstance(v, dict) and \
-                    str(v.get("sangvis_with_user_id") or "0") == str(key) \
-                    and str(key) not in ("", "0"):
-                return True
+        if any(isinstance(v, dict) and str(v.get("sangvis_with_user_id")) == str(key)
+               for v in info):
+            return True
     return False
+
+
+def _sangvis_busy(d, row):
+    key = str(row["id"])
+    return (_fi_int(row.get("status", 0), -1) != 0
+            or any(isinstance(a, dict) and str(a.get("sangvis_with_user_id")) == key
+                   for name in (UPGRADE_ACT_KEY, "fix_act_info") for a in d.get(name) or []))
+
+
+def _sangvis_reject(reason):
+    raise _NoAction(_develop_reject(reason))
+
+
+def _sangvis_available(d, key):
+    row = _sangvis_row(d, key)
+    if not row:
+        _sangvis_reject("融合势力单位不存在或归属异常。")
+    if str(row.get("is_locked", 0)) != "0":
+        _sangvis_reject("融合势力单位已锁定。")
+    if (_sangvis_in_team(d, key) or _sangvis_busy(d, row)
+            or any(_fi_int(row.get(k)) for k in ("team_id", "sangvis_team_id"))):
+        _sangvis_reject("融合势力单位在队或使用中。")
+    return row
+
+
+def _sangvis_resolution_level(row):
+    return _develop_number(row, "sangvis_resolution", "sangvis_resolution_level",
+                           default=0, maximum=4)
+
+
+def _sangvis_resolution_row(cfg, lv):
+    if cfg and lv is not None:
+        return next((r for r in _sangvis_table("5096")
+                     if isinstance(r, (list, tuple)) and len(r) > 6
+                     and r[1] == cfg[12] and r[2] == lv), None)
+
+
+def _sv_float(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _sangvis_max_life(row, star):
+    """506 SangvisGun.UpdateData 315b718–315b89c，单精度逐项相乘，再加解析基础生命并乘编制。"""
+    sid = row.get("sangvis_id")
+    cfg = _sangvis_config("5094", sid, 39)
+    kind = _sangvis_type_row(sid)
+    advance = _sangvis_config("5095", star, 5)
+    resolution = _sangvis_resolution_row(cfg, _sangvis_resolution_level(row))
+    if not all((cfg, kind, advance, resolution)):
+        return 0
+    try:
+        level = int(row["sangvis_level"])
+        shape = min(5, max(1, int(row.get("sangvis_shape_n", 0))))
+        shapes = dict(_sangvis_item_pairs(_game_config_str("sangvis_shape_val")))
+        base = _game_config_int("sangvis_base_lv")
+        if not 1 <= level <= 100 or min(base, cfg[11], resolution[5], resolution[6]) <= 0:
+            return 0
+        hp = base + level - 1
+        for factor in (cfg[30], cfg[39], shapes[shape], advance[5], kind[2]):
+            if factor <= 0:
+                return 0
+            hp = _sv_float(hp * factor)
+        hp = _sv_float(_sv_float(hp / 100000000) / cfg[11])
+        hp = _sv_float(_sv_float(hp + resolution[6]) * resolution[5])
+        # 3a55598 先对单精度的千倍值保留两位小数，除 1000 后向上取整。
+        return math.ceil(round(_sv_float(hp * 1000), 2) / 1000)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return 0
+
+
+def _sangvis_sync_life(row, old_max, star):
+    new_max = _sangvis_max_life(row, star)
+    hp = _develop_number(row, "life")
+    if not old_max or not new_max or hp is None:
+        _sangvis_reject("融合势力生命或属性配置异常。")
+    # 282d360/380/384 为 fdiv、fmul、fcvtps。修复后的满血哨兵同样封顶。
+    row["life"] = str(min(new_max, math.ceil(_sv_float(_sv_float(hp / old_max) * new_max))))
 
 
 @handler("Sangvis/advance")
 def sangvis_advance(uid, req):
-    """融合势力进阶（RequestSangvisSangvisAdvance）。实抓 body 只有
-    {"sangvis_with_user_id":8686163}（requests.log:158722/158725）。
-
-    按 5097 default_advance_lv + 5095 行推断目标等级：
-      cur = max(L1.sangvis_advance, 默认等级)；cur>=5 → 拒绝；
-      下一行 star{星级} 的 item 514 数量（星级 = sangvis_id//1000 夹 1..3）。
-    目标锁定/在队/材料不足/C 该星级无 cost → 整单拒绝并留痕。响应回更新后的
-    整行 + needBossPerform + 整表（响应键未定，先回超集）。
-    """
-    key = str(req.get("sangvis_with_user_id") or "")
-    need_boss = bool(req.get("needBossPerform"))
+    """506 只发实例号。成功读 JSON status，失败须在保存前中止。"""
+    key = _instance_key(req.get("sangvis_with_user_id")) if isinstance(req, dict) else None
 
     def apply(d):
-        row = _sangvis_row(d, key)
-        if row is None:
-            return {"why": "no-sangvis"}
-        now = state.now()
-        prev = _SANGVIS_ADVANCE_LAST.get(key)
-        if prev and now - prev[0] < SANGVIS_ADVANCE_DEBOUNCE:
-            return {"why": "duplicate"}
-        if str(row.get("is_locked") or "0") == "1":
-            return {"why": "target-locked"}
-        if _sangvis_in_team(d, key):
-            return {"why": "in-team"}
+        row = _sangvis_available(d, key)
         sid = row.get("sangvis_id")
-        star = _sangvis_star(sid)
-        try:
-            cur = int(row.get("sangvis_advance") or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        cur = max(cur, _sangvis_default_advance(sid))
+        base = _sangvis_star(sid)
+        raw = _develop_number(row, "sangvis_advance", default=0, maximum=5)
+        if not base or raw is None:
+            _sangvis_reject("融合势力星级或类型配置异常。")
+        cur = max(raw, base)
         target = cur + 1
         if target > 5:
-            return {"why": "max-advance"}
-        cost = _sangvis_advance_cost(target, star)
-        if not cost:
-            return {"why": "no-cost star=%d lv=%d" % (star, target)}
-        iid, need = cost
-        have = _item_num(d, iid)
-        if have < need:
-            return {"why": "no-item:%d<%d" % (have, need)}
-        state.add_item(d, iid, -need)
+            _sangvis_reject("融合势力单位已满星。")
+        prev = _SANGVIS_ADVANCE_LAST.get((str(uid), key))
+        if prev and prev[1] == cur and 0 <= state.now() - prev[0] < SANGVIS_ADVANCE_DEBOUNCE:
+            _sangvis_reject("刚完成进阶，请确认当前星级。")
+        cfg = _sangvis_config("5095", target, 5)
+        cost = _sangvis_item_pairs(cfg[base]) if cfg else []
+        if (len(cost) != 1 or cost[0][0] != SANGVIS_ADVANCE_ITEM or cost[0][1] <= 0
+                or cfg[base] != "%d:%d" % cost[0] or type(cfg[4]) is not int or cfg[4] <= 0):
+            _sangvis_reject("融合势力进阶配置异常。")
+        if (_develop_number(row, "sangvis_level", minimum=1, maximum=100) or 0) < cfg[4]:
+            _sangvis_reject("进阶需要达到%d级。" % cfg[4])
+        item, need = cost[0]
+        if _item_num(d, item) < need:
+            _sangvis_reject("融合势力进阶材料不足。")
+        _sangvis_sync_life(row, _sangvis_max_life(row, cur), target)
         row["sangvis_advance"] = str(target)
-        _SANGVIS_ADVANCE_LAST[key] = (now, target)
-        return {"why": "", "old": cur, "new": target, "star": star,
-                "item": iid, "paid": need, "row": row,
-                "resolution_rows": len(_sangvis_group_rows(sid))}
+        if (target == _sangvis_type_row(sid)[12] and _sangvis_skill_max(sid, 4)
+                and not _fi_int(row.get("skill_advance"))):
+            row["skill_advance"] = "1"
+        state.add_item(d, item, -need)
+        _rb_tick(d, "sangvis_advance")
+        return {"status": True, "sangvis_with_user": row,
+                "needBossPerform": base == 3 and target == 5}
 
-    res = state.mutate(apply, "Sangvis/advance sv=%s" % key)
-    if not isinstance(res, dict):
-        res = {"why": "err"}
-    if res.get("why"):
-        state.log_note("Sangvis/advance 未落账 sv=%s 原因=%s"
-                       % (key, res["why"]))
-    print("[sangvis] advance sv=%s %s->%s star=%s item=%s paid=%s "
-          "resolution_rows=%s needBoss=%s %s"
-          % (key, res.get("old"), res.get("new"), res.get("star"),
-             res.get("item"), res.get("paid"), res.get("resolution_rows"),
-             need_boss, res.get("why")), flush=True)
-    d = state.load()
-    row = _sangvis_row(d, key)
-    return {"sangvis_with_user": row or {},
-            "sangvis_with_user_info": d.get("sangvis_with_user_info", []),
-            "needBossPerform": need_boss,
-            "item_with_user_info": d.get("item_with_user_info", []),
-            "user_info": state.ui(d)}
+    with state._lock:
+        res = _commit_action(apply, "Sangvis/advance sv=%s" % key)
+        if res.get("status"):
+            new = int(res["sangvis_with_user"]["sangvis_advance"])
+            _SANGVIS_ADVANCE_LAST[str(uid), key] = (state.now(), new)
+        return res
 
 
-def _sangvis_skill_plan(cur, to_level):
-    """(总时长, 计时级数, {item_id: 数量})；越界 → None。"""
-    if to_level <= cur or to_level > len(_SANGVIS_SKILL_PROFILE):
+def _sangvis_skill_plan(sid, skill, cur, target):
+    """按配置的技能组逐目标级累计费用，不能拿 BOSS 的一技能轮廓套所有单位。"""
+    cfg = _sangvis_config("5094", sid, 21)
+    if not cfg:
         return None
-    dur, timed, coins = 0, 0, {}
-    for lv in range(cur + 1, to_level + 1):
-        t, iid, num = _SANGVIS_SKILL_PROFILE[lv - 1]
-        dur += t
-        if t > 0:
-            timed += 1
-        if iid and num:
-            coins[iid] = coins.get(iid, 0) + num
+    group = cfg[(17, 19, 20, 21)[skill - 1]]
+    table, cols = "5001", (2, 3, 40, 41, 52)
+    if skill == 2:
+        if cfg[18] == 2:
+            table, cols = "5046", (5, 6, 7, 8, 9)
+        elif cfg[18] == 3:
+            squad = _sangvis_config("5006", group, 33)
+            group = squad[33] if squad else 0
+        elif cfg[18] != 1:
+            return None
+    if not group:
+        return None
+    gi, li, ci, ni, ti = cols
+    rows = {r[li]: r for r in _sangvis_table(table)
+            if isinstance(r, (list, tuple)) and len(r) > ti and r[gi] == group}
+    dur = timed = 0
+    coins = {}
+    for level in range(cur + 1, target + 1):
+        r = rows.get(level)
+        if not r:
+            return None
+        item = {4: SANGVIS_SKILL_COIN_1, 5: SANGVIS_SKILL_COIN_2}.get(r[ci])
+        amount, seconds = r[ni], r[ti]
+        if not item or type(amount) is not int or amount <= 0 or type(seconds) is not int or seconds < 0:
+            return None
+        coins[item] = coins.get(item, 0) + amount
+        dur += seconds
+        timed += int(seconds > 0)
     return dur, timed, coins
 
 
-def _sangvis_upgrade_key(req):
-    raw = req.get("sangvis_with_user_id")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("currentSelectSangvis")
-    if isinstance(raw, dict):
-        raw = raw.get("sangvis_with_user_id") or raw.get("id") or 0
-    key = str(raw or "")
-    raw = req.get("skill")
-    if raw in (None, "", 0, "0"):
-        raw = req.get("currentSelectSkill")
-    skill = 1
-    if isinstance(raw, dict):
-        raw = raw.get("skill") or raw.get("skill_index") or raw.get("id") or 1
-    try:
-        iv = int(raw)
-        if 1 <= iv <= 3:
-            skill = iv
-    except (TypeError, ValueError):
-        pass
-    try:
-        slot = int(req.get("upgrade_slot") or req.get("currentSlotId")
-                   or req.get("slot") or 1)
-    except (TypeError, ValueError):
-        slot = 1
-    try:
-        to_level = int(req.get("skill_to_level") or req.get("to_level")
-                       or req.get("target_level") or req.get("level") or 0)
-    except (TypeError, ValueError):
-        to_level = 0
-    try:
-        quick = bool(int(req.get("if_quick") or req.get("trainIfQuick") or 0))
-    except (TypeError, ValueError):
-        quick = False
-    return key, skill, slot, to_level, quick
-
-
-def _settle_sangvis_upgrade(d, slot, force_quick=False):
+def _settle_sangvis_upgrade(d, slot, force_quick=False, req=None):
     acts = _upgrade_acts(d)
-    for a in list(acts):
-        if _upgrade_act_type(a) != "3" or \
-                str(a.get("upgrade_slot")) != str(slot):
-            continue
-        try:
-            due = int(a.get("end_time") or 0)
-            timed = int(a.get("timed") or 0)
-        except (TypeError, ValueError):
-            due, timed = 0, 0
-        if not force_quick and due > state.now():
+    matches = [a for a in acts if _develop_number(a, "upgrade_slot") == slot]
+    if len(matches) != 1 or _upgrade_act_type(matches[0]) != "3":
+        return "no-act"
+    act = matches[0]
+    # 如果调用方额外给出了目标信息，也要和当前任务匹配。506 只传用户、槽号和快速标记。
+    for name in ("sangvis_with_user_id", "skill", "to_level", "end_time"):
+        if req and name in req and str(req[name]) != str(act.get(name)):
+            return "bad-act"
+    due = _develop_number(act, "end_time", minimum=1)
+    if not due or _develop_number(act, "timed", default=0) is None:
+        return "bad-act"
+    early = due > state.now()
+    if early:
+        if not force_quick:
             return "not-due"
-        paid = _pay_quick_train(d, timed) if force_quick else 0
-        _apply_sangvis_skill_act(d, a)
-        acts.remove(a)
-        return "done quick=%s timed=%d paid=%d" % (force_quick, timed, paid)
-    return "no-act"
+        # 282e700–282e718：队列加速只减一张，和开训直升不同。
+        if _item_num(d, 8) < 1:
+            return "no-item"
+    if not _apply_sangvis_skill_act(d, act):
+        return "bad-act"
+    if early:
+        state.add_item(d, 8, -1)
+    acts.remove(act)
+    return "done"
 
 
 def _sangvis_upgrade_payload(d, key=0):
@@ -612,120 +491,111 @@ def _sangvis_upgrade_payload(d, key=0):
             "user_info": state.ui(d)}
 
 
+def _check_sangvis_training(d, uid, req, slot):
+    user = state.ui(d)
+    if str(user.get("id")) != str(uid) or str(req.get("user_id", uid)) != str(uid):
+        _sangvis_reject("训练归属不符。")
+    acts = d.get(UPGRADE_ACT_KEY, [])
+    if not isinstance(acts, list) or any(not isinstance(a, dict) for a in acts):
+        _sangvis_reject("训练队列异常。")
+    # gemToMax 的第 10 项写 max_upgrade_slot，兼容旧档 upgrade_slot。
+    field = "max_upgrade_slot" if "max_upgrade_slot" in user else "upgrade_slot"
+    limit = _develop_number(user, field, minimum=1, maximum=4, default=2)
+    if not limit or slot > limit:
+        _sangvis_reject("训练槽尚未解锁。")
+
+
 @handler("Sangvis/skillUpgrade")
 def sangvis_skill_upgrade(uid, req):
-    """融合势力技能训练开始（RequestSangvisSkillStartTraining 字段
-    currentSelectSkill/currentSelectSangvis/currentSlotId）。
-
-    写 upgrade_act_info type=3（G8）：end_time=now+Σ时长、timed=计时级数；
-    训练币 item 515/516（5000: sangvis_skill_coin1/2），不足按持有点到为止；
-    if_quick/全 0 秒立即置 skillN 并按 timed 扣 item 8。上限取 5097
-    skills_max_lv。响应回整行+act 超集（响应键待实抓）。
-    """
-    key, skill, slot, to_level, quick = _sangvis_upgrade_key(req)
-    try:
-        raw = req.get("sangvis_with_user_id") or req.get("currentSelectSangvis")
-        if isinstance(raw, dict):
-            raw = raw.get("sangvis_with_user_id") or raw.get("id") or 0
-        key_int = int(raw or 0)
-    except (TypeError, ValueError):
-        key_int = 0
+    """506 RequestSangvisBeginTrainingHandle 28754f8 检查 CheckONE。"""
+    if not isinstance(req, dict):
+        return _develop_reject("融合势力训练参数无效。")
+    # 旧界面的选择对象只用于兼容键，不能用来替代非法的原生参数。
+    legacy = req.get("currentSelectSangvis")
+    if isinstance(legacy, dict):
+        legacy = legacy.get("sangvis_with_user_id", legacy.get("id"))
+    key = _instance_key(req.get("sangvis_with_user_id", legacy))
+    selected = req.get("currentSelectSkill")
+    if isinstance(selected, dict):
+        selected = selected.get("skill", selected.get("skill_index", selected.get("id")))
+        req = dict(req, currentSelectSkill=selected)
+    skill = _develop_number(req, "skill", "currentSelectSkill", minimum=1, maximum=4)
+    slot = _develop_number(req, "upgrade_slot", "currentSlotId", "slot", minimum=1)
+    target = _develop_number(req, "to_level", "skill_to_level", "target_level", "level", minimum=2)
+    quick = _develop_number(req, "if_quick", "trainIfQuick", maximum=1)
+    if not key or not skill or not slot or not target or quick is None:
+        return _develop_reject("融合势力训练参数无效。")
 
     def apply(d):
-        row = _sangvis_row(d, key)
-        if row is None:
-            return "no-sangvis"
-        if str(row.get("is_locked") or "0") == "1":
-            return "target-locked"
-        if _sangvis_in_team(d, key):
-            return "in-team"
-        field = "skill%d" % skill
-        try:
-            cur = int(row.get(field) or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        cap = _sangvis_skill_max(row.get("sangvis_id"), skill)
-        target = min(to_level or cur + 1, cap)
-        if target <= cur:
-            return "noop"
-        plan = _sangvis_skill_plan(cur, target)
-        if plan is None:
-            return "no-cfg"
-        dur, timed, coins = plan
-        for iid, need in coins.items():
-            have = _item_num(d, iid)
-            take = min(have, need)
-            if take:
-                state.add_item(d, iid, -take)
-            if take < need:
-                state.log_note("Sangvis/skillUpgrade item %d 不足：需 %d 有 %d "
-                               "实扣 %d" % (iid, need, have, take))
+        _check_sangvis_training(d, uid, req, slot)
         acts = _upgrade_acts(d)
-        for a in list(acts):
-            if _upgrade_act_type(a) == "3" and \
-                    str(a.get("upgrade_slot")) == str(slot):
-                acts.remove(a)
-        if dur <= 0 or quick:
-            row[field] = str(max(cur, target))
-            paid = _pay_quick_train(d, timed) if quick else 0
-            # 立即完成不走 _apply_sangvis_skill_act，任务进度在这里补记
-            # （口径同该函数：upgrade + upgrade_skill）。
+        if any(_develop_number(a, "upgrade_slot") == slot for a in acts):
+            _sangvis_reject("训练槽已占用。")
+        row = _sangvis_available(d, key)
+        sid = row.get("sangvis_id")
+        if skill == 4:
+            kind = _sangvis_type_row(sid)
+            star = _develop_number(row, "sangvis_advance", default=0, maximum=5)
+            if not kind or star is None or max(star, _sangvis_star(sid)) < kind[12]:
+                _sangvis_reject("第四技能尚未解锁。")
+        field = _sangvis_skill_field(skill)
+        cur = _develop_number(row, field, default=0)
+        if cur is None or not max(1, cur) < target <= _sangvis_skill_max(sid, skill):
+            _sangvis_reject("技能不存在、已满级或目标等级无效。")
+        plan = _sangvis_skill_plan(sid, skill, max(1, cur), target)
+        if not plan:
+            _sangvis_reject("技能训练配置缺失。")
+        dur, timed, coins = plan
+        if quick and timed:
+            coins[8] = timed
+        if any(_item_num(d, item) < count for item, count in coins.items()):
+            _sangvis_reject("技能训练资料或快速训练契约不足。")
+        for item, count in coins.items():
+            state.add_item(d, item, -count)
+        if quick or not dur:
+            row[field] = str(target)
             _quest_tick(d, "upgrade", "upgrade_skill")
-            return "done quick=%s timed=%d coins=%s paid8=%d" % (
-                quick, timed, coins, paid)
-        acts.append({
-            "user_id": state.ui(d).get("id"),
-            "gun_with_user_id": "0", "skill": str(skill),
-            "upgrade_slot": str(slot), "fairy_with_user_id": "0",
-            "sangvis_with_user_id": key,
-            "end_time": str(state.now() + dur), "type": "3",
-            "to_level": str(target), "timed": str(timed), "dur": str(dur),
-            "coins": json.dumps(coins, sort_keys=True)})
-        return "start %d->%d dur=%d timed=%d coins=%s" % (
-            cur, target, dur, timed, coins)
+        else:
+            acts.append({
+                "user_id": state.ui(d).get("id"),
+                "gun_with_user_id": "0", "skill": str(skill),
+                "upgrade_slot": str(slot), "fairy_with_user_id": "0",
+                "sangvis_with_user_id": key,
+                "end_time": str(state.now() + dur), "type": "3",
+                "to_level": str(target), "timed": str(timed), "dur": str(dur),
+                "coins": json.dumps(coins, sort_keys=True)})
+        return []
 
-    res = state.mutate(apply, "Sangvis/skillUpgrade sv=%s skill=%s slot=%s"
-                       % (key, skill, slot))
-    state.log_note("Sangvis/skillUpgrade -> %s" % res)
-    print("[sangvis] skillUpgrade sv=%s skill=%s slot=%s to=%s -> %s"
-          % (key, skill, slot, to_level, res), flush=True)
-    d = state.load()
-    return _sangvis_upgrade_payload(d, key)
+    return _commit_action(apply, "Sangvis/skillUpgrade sv=%s skill=%s slot=%s" % (key, skill, slot))
 
 
 @handler("Sangvis/finishUpgrade")
 def sangvis_finish_upgrade(uid, req):
     """融合势力技能训练正常完成（实抓 {"user_id":9900001,"upgrade_slot":1,
     "if_quick":0}，crashlog:129-135）。到点才结算 type=3；if_quick=1 走快速
-    完成并扣 item 8。响应回整表+act 超集（响应键待实抓）。"""
-    try:
-        slot = int(req.get("upgrade_slot") or req.get("currentSlotId") or 1)
-    except (TypeError, ValueError):
-        slot = 1
-    try:
-        quick = bool(int(req.get("if_quick") or 0))
-    except (TypeError, ValueError):
-        quick = False
-    res = state.mutate(lambda d: _settle_sangvis_upgrade(d, slot, quick),
-                       "Sangvis/finishUpgrade slot=%s quick=%s"
-                       % (slot, quick))
-    state.log_note("Sangvis/finishUpgrade slot=%s -> %s" % (slot, res))
-    d = state.load()
-    return _sangvis_upgrade_payload(d, 0)
+    完成并扣 item 8。两种成功均为 CheckONE，拒单保留队列。"""
+    slot = _develop_number(req, "upgrade_slot", "currentSlotId", minimum=1)
+    quick = _develop_number(req, "if_quick", maximum=1)
+    if slot is None or quick is None:
+        return _develop_reject("训练槽位或参数无效。")
+
+    def apply(d):
+        _check_sangvis_training(d, uid, req, slot)
+        result = _settle_sangvis_upgrade(d, slot, bool(quick), req)
+        if result != "done":
+            _sangvis_reject("请确认训练队列、完成时间及快速训练契约。")
+        return []
+
+    return _commit_action(apply, "Sangvis/finishUpgrade slot=%s quick=%s" % (slot, quick))
 
 
 @handler("Sangvis/quickUpgrade")
 def sangvis_quick_upgrade(uid, req):
-    """融合势力技能训练快速完成：结算 type=3、按计时级数扣 item 8。"""
-    try:
-        slot = int(req.get("upgrade_slot") or req.get("currentSlotId") or 1)
-    except (TypeError, ValueError):
-        slot = 1
-    res = state.mutate(lambda d: _settle_sangvis_upgrade(d, slot, True),
-                       "Sangvis/quickUpgrade slot=%s" % slot)
-    state.log_note("Sangvis/quickUpgrade slot=%s -> %s" % (slot, res))
-    d = state.load()
-    return _sangvis_upgrade_payload(d, 0)
+    """旧快速完成入口仍返回 JSON。"""
+    if not isinstance(req, dict):
+        return _develop_reject("训练参数无效。")
+    result = sangvis_finish_upgrade(uid, dict(req, if_quick=1))
+    return result if result else _sangvis_upgrade_payload(state.load(), 0)
 
 
 @handler("Sangvis/duplicateIndex")
@@ -876,122 +746,48 @@ SANGVIS_DUPLICATE_ROWS = {
 #   · **不要**为了「补列表」而把响应做成带 sangvis_list 的对象——本端点不走
 #     Package::GetPackage（sangvis_list 只在通用回包应用器 meta 66565 里读），
 #     加了也没用。
-SANGVIS_RESOLUTION_MAX = 4      # 解析度上限（依据见 _sangvis_resolution_max）
-
-
-def _sangvis_resolution_max():
-    """解析度等级上限。表在盘上就用表，不在就用默认 4。
-
-    默认值 4 的依据（三方一致，都不依赖 server/data/stc）：
-      ① stc 5096 = Cmd.StcSangvis_resolution（330 行 25 列），
-         `python tools/stc_table_extract.py --dump 5096` 解析后统计：
-         **66 个 group 的最大 lv 全部是 4**（每组最大 lv 取值分布 = {4: 66}），
-         且 unlock_num 在 lv1..4 都是 1（每升 1 级吃 1 个副本）；
-      ② 客户端 CombineController.RequestAddSangvisResolutionHandle（meta 78377）
-         造的是 **4 元素** resolutionEffect 数组、下标取 resolutionLevel-1
-         → 等级有效范围 1..4；
-      ③ L1 实测 134 行的 sangvis_resolution_level 最大就是 4。
-    5096 的 group_id（100..1xx）与 L1 的 sangvis_id（如 2008）不是同一命名空间，
-    但既然每组上限都是 4，就不需要这个映射。
-    """
-    mx = 0
-    try:
-        rows = stc("5096")
-    except OSError:
-        rows = None
-    if isinstance(rows, dict):
-        rows = rows.get("rows") or []
-    for r in rows or []:
-        try:
-            mx = max(mx, int(r[2] or 0))          # 列 2 = lv
-        except (IndexError, TypeError, ValueError):
-            continue
-    return mx or SANGVIS_RESOLUTION_MAX
-
-
 @handler("Sangvis/resolution")
 def sangvis_resolution(uid, req):
-    """融合势力（铁血）解析度提升。请求（实抓，见本节顶部注释）：
-      {"sangvis_with_user_id":12557150,"sangvis_list":[12096932]}
-
-    **响应 = 明文 ack []**（已挂 gfserver.PLAIN_ACK_ROUTES）。客户端不解析响应
-    体，回 '#'+gzip 会 CheckONE 失败 → 弹「程序运行错误」且本地 +1 不执行 →
-    回调 `resolutionEffect[resolutionLevel-1]` 下标 -1 → IndexOutOfRangeException。
-
-    落账（契约 rules②）：吃 sangvis_list 里的副本（从 sangvis_with_user_info
-    删除）+ 目标 `sangvis_resolution_level` 与 `sangvis_resolution` 各 +1
-    —— L1 实测 134 行里这两列的取值分布**完全一致**
-    （{4:78, 0:44, 1:9, 3:2, 2:1}），所以两个一起加；等级按
-    _sangvis_resolution_max() 封顶（本档 = 4）。
-
-    边界（全部整单不改动 + 留痕）：目标不存在 / 目标锁定 / sangvis_list 为空 /
-    副本不存在 / 副本锁定 / 副本就是目标自身 / 已达等级上限。
-    """
-    key = str(req.get("sangvis_with_user_id") or "")
-    raw = req.get("sangvis_list")
-    if isinstance(raw, dict):
-        raw = list(raw.keys())
-    elif not isinstance(raw, list):
-        raw = [raw] if raw else []
-    foods = []
-    for x in raw:
-        k = str(x.get("sangvis_with_user_id") if isinstance(x, dict) else x)
-        if k and k not in ("", "0") and k not in foods:
-            foods.append(k)
-
-    def find(rows, k):
-        for r in rows:
-            if isinstance(r, dict) and str(r.get("id")) == k:
-                return r
-        return None
+    key = _instance_key(req.get("sangvis_with_user_id")) if isinstance(req, dict) else None
+    raw = req.get("sangvis_list") if key else None
+    foods = [_instance_key(v) for v in raw] if isinstance(raw, list) else []
+    if not foods or None in foods or key in foods or len(set(foods)) != len(foods):
+        return _develop_reject("请选择有效且不重复的解析素材。")
 
     def apply(d):
-        rows = d.get("sangvis_with_user_info")
-        if not isinstance(rows, list):
-            return "no-table"
-        target = find(rows, key)
-        if target is None:
-            return "no-target"
-        if str(target.get("is_locked") or "0") == "1":
-            return "target-locked"
-        if not foods:
-            return "no-material"
-        for k in foods:
-            if k == key:
-                return "self-food"
-            hit = find(rows, k)
-            if hit is None:
-                return "missing-food:%s" % k
-            if str(hit.get("is_locked") or "0") == "1":
-                return "locked-food:%s" % k
-        try:
-            lv = int(target.get("sangvis_resolution_level") or 0)
-        except (TypeError, ValueError):
-            lv = 0
-        mx = _sangvis_resolution_max()
-        if lv >= mx:
-            return "max-level:%d" % mx
-        for k in foods:                       # 吃掉的副本从表里移除
-            for i, r in enumerate(rows):
-                if isinstance(r, dict) and str(r.get("id")) == k:
-                    rows.pop(i)
-                    break
-        try:
-            val = int(target.get("sangvis_resolution") or 0)
-        except (TypeError, ValueError):
-            val = lv
-        target["sangvis_resolution_level"] = str(lv + 1)
-        # 两列在 L1 里始终相等；取 max 保单调，不把脏数据写成降级
-        target["sangvis_resolution"] = str(max(val, lv) + 1)
-        return "lv=%d eaten=%d" % (lv + 1, len(foods))
+        row = _sangvis_available(d, key)
+        sid = row.get("sangvis_id")
+        lv = _sangvis_resolution_level(row)
+        cfg = _sangvis_config("5094", sid, 12)
+        target = _sangvis_resolution_row(cfg, lv + 1) if lv is not None and lv < 4 else None
+        if not target or not _sangvis_resolution_row(cfg, lv) or _fi_int(target[5]) <= 0:
+            _sangvis_reject("解析已满级或配置异常。")
+        if len(foods) != target[3]:
+            _sangvis_reject("解析素材数量不符。")
+        chips = d.get("sangvis_chip_with_user_info", [])
+        if not isinstance(chips, list) or any(not isinstance(c, dict) for c in chips):
+            _sangvis_reject("芯片归属异常，无法解析。")
+        for ident in foods:
+            food = _sangvis_available(d, ident)
+            if str(food.get("sangvis_id")) != str(sid):
+                _sangvis_reject("解析素材必须为同一型号。")
+            if (any(_fi_int(food.get(k)) for k in ("chip1", "chip2"))
+                    or any(str(c.get("sangvis_with_user_id")) == ident
+                           for c in chips)):
+                _sangvis_reject("请先卸下素材的战术芯片。")
+        advance = _develop_number(row, "sangvis_advance", default=0, maximum=5)
+        if advance is None or not _sangvis_star(sid):
+            _sangvis_reject("融合势力星级或类型配置异常。")
+        star = max(_sangvis_star(sid), advance)
+        old_max = _sangvis_max_life(row, star)
+        row["sangvis_resolution"] = row["sangvis_resolution_level"] = str(lv + 1)
+        row["number"] = str(target[5])
+        _sangvis_sync_life(row, old_max, star)
+        d["sangvis_with_user_info"] = [r for r in d["sangvis_with_user_info"]
+                                       if str(r.get("id")) not in foods]
+        return []
 
-    res = state.mutate(apply, "Sangvis/resolution target=%s food=%s"
-                             % (key, foods))
-    state.log_note("Sangvis/resolution target=%s food=%s -> %s"
-                   % (key, foods, res))
-    print("[sangvis] resolution target=%s food=%s -> %s" % (key, foods, res),
-          flush=True)
-    return []
+    return _commit_action(apply, "Sangvis/resolution sv=%s" % key)
 
 
 # ---------------------------------------------------------------- 融合势力（Sangvis）补齐批
@@ -1008,10 +804,7 @@ def _sangvis_fix_duration():
     `fix_time_sangvis`(0x7989838) 与 `fix_time_sangvis2`(0x7a32ba0) 两条配置，
     再按 `basicSangvisTypeData` 的 mp_fix_ratio 等系数做「基值 + 二次项」合成
     （0x315ed84-0x315ed98：`s1 = basic[0x44] * s11 * missing / maxLife`）。
-    **服务端拿不到 maxLife**（L1 sangvis 行无 max_life 字段、server/data/stc 也
-    没有等级→生命上限表，同 dorm_gift_to_sangvis 的 blocked 注释
-    handlers.py:33659），所以无法按缺失比例缩放 —— 只取配置基值 10800 秒，
-    与 Gun 侧 fixcost.fallback_duration 的「退化近似」同性质。
+    此处沿用修复时长基值 10800 秒，进阶生命按 _sangvis_max_life 独立计算。
     """
     text = ""
     try:
@@ -1351,18 +1144,7 @@ def sangvis_contract(uid, req):
 
 @handler("Sangvis/changeSkin")
 def sangvis_change_skin(uid, req):
-    """铁血换装。
-
-    信封：**plain** —— `RequestSangvisChangeSkin::SuccessHandleData`（meta 95671 /
-    VA 0x2822444）方法名以 SuccessHandleData 结尾（项目定案判据），方法体在磁盘上
-    是密文（本轮 `python tools/dis_one.py 95671` 只打出方法头、无指令行）→
-    必须 return [] 且进 PLAIN_ACK_ROUTES。
-
-    请求键：`sangvis_with_user_id` / `skin_id`。类字段实证 gun/skin
-    （clsfields --exact RequestSangvisChangeSkin → F: gun, skin），键名按同族
-    实测口径：Dorm/changeSkin 实抓 {gun_with_user_id, skin_id}
-    （handlers.py:27420），Fairy/changeSkin 实抓 {fairy_with_user_id, skin_id}
-    （handlers.py:16237）。
+    """506 发 skin，兼容旧 skin_id。只有显式的零才还原默认外观。
     响应键：无（明文 ack）。
 
     必须落库：L1 sangvis_with_user_info 行确有 `skin` 字段（save-2184747 实测
@@ -1371,49 +1153,24 @@ def sangvis_change_skin(uid, req):
     （铁血 skin 取值 0/1，而该表键是 4-5 位数字的普通皮肤 id，不含 "1"），
     照 Dorm/changeSkin 的校验会把所有铁血换装拒掉。
     """
-    _ensure_plain_ack("Sangvis/changeSkin")
-    key = str(req.get("sangvis_with_user_id") or "")
-    try:
-        skin = int(req.get("skin_id") or 0)
-    except (TypeError, ValueError):
-        skin = 0
-    if not key:
-        return []
+    key = _instance_key(req.get("sangvis_with_user_id")) if isinstance(req, dict) else None
+    skin = _develop_number(req, "skin", "skin_id")
+    if not key or skin is None:
+        return _develop_reject("换装参数无效。")
 
     def apply(d):
         row = _sangvis_row(d, key)
         if row is None:
-            return None
+            raise _NoAction(_develop_reject("未找到换装单位。"))
         row["skin"] = str(skin)
-        return skin
+        return []
 
-    out = state.mutate(apply, "Sangvis/changeSkin sv=%s skin=%d" % (key, skin))
-    if out is None:
-        state.log_note("Sangvis/changeSkin 未找到实例 sv=%s" % key)
-    else:
-        state.log_note("Sangvis/changeSkin sv=%s -> skin=%d" % (key, skin))
-    return []
+    return _commit_action(apply, "Sangvis/changeSkin")
 
 
 @handler("Sangvis/changeLock")
 def sangvis_change_lock(uid, req):
-    """铁血上锁/解锁。**最小安全骨架 —— 契约未实证，实机验证后再定形。**
-
-    信封：**plain**（按同族处置，非本端点实证）——
-      · URL 实证：`tools/_simrecon_requrls_map.out:408 static+0xcc8
-        'Sangvis/changeLock'`（字段 RequestUrls.SangvisChangeLock）；
-      · metadata 里**没有任何 Request*Sangvis*Lock / ChangeLock 类**（遍历 382 个
-        Request* 类型，含 lock 字段的只有 RequestLockMails / RequestChangeFairyLock /
-        RequestSquadAddUnLockProgress / RequestSquadChipLock，均非 Sangvis）；
-        lit_xref 对该槽报 0 个代码引用点（方法体加密）→ **请求键名无任何实证**。
-    同族信封证据本身分歧：Fairy/changeLock（handlers.py:16227，明文）vs
-    Chip/changeLock（handlers.py:9651）/ Equip/changeLock（handlers.py:36874，回整表）。
-    无法判定 → 只注册明文 []、**不改 L1**，与 Fairy/changeLock 的既有处置一致。
-    响应键：无（明文 ack）。
-    """
-    _ensure_plain_ack("Sangvis/changeLock")
-    state.log_note("Sangvis/changeLock 键未实证，仅留痕 req=%r" % (req,))
-    return []
+    return _change_locks(req, "sangvis_with_user_info")
 
 
 @handler("Sangvis/setPosition")
@@ -2059,6 +1816,22 @@ def gun_set_collect(uid, req):
 _WISH_CODES = ("wishGunDevelop", "wishGunDevelopReturn", "wishGunDevelopReturnSP")
 
 
+def _wish_cond_params(event):
+    """事件 condition 的 "key:value" 段解析：键与值都 strip（与 _wish_config
+    同口径；带空格的坏/旧配置，例如 "gun_pool: 20,46"，也能解析到键）。
+
+    公开 helper 对非 dict event（int/list/None）按空事件处理返回 {}，
+    与注释“坏配置安全”一致（不抛 AttributeError）。"""
+    out = {}
+    ev = event if isinstance(event, dict) else {}
+    cond = str(ev.get("condition") or "")
+    for chunk in cond.split(";"):
+        if ":" in chunk:
+            key, val = chunk.split(":", 1)
+            out[key.strip()] = val.strip()
+    return out
+
+
 def _wish_params(d, event, now):
     """登录、选枪、构筑共用活动有效期和按枪号对齐的条件。"""
     if not isinstance(event, dict) or event.get("code") not in _WISH_CODES:
@@ -2077,7 +1850,7 @@ def _wish_params(d, event, now):
                 return
             if not _fi_int(info.get("rt_start_time")) <= now <= _fi_int(info.get("rt_end_time"), now):
                 return
-    cfg = dict(x.split(":", 1) for x in str(event.get("condition") or "").split(";") if ":" in x)
+    cfg = _wish_cond_params(event)
     pool = cfg.get("gun_pool", "").split(",")
     pity = cfg.get("wish_griffin_num", "").split(",")
     weights = cfg.get("rank_weight_add_num", "").split(",")
@@ -2179,7 +1952,8 @@ def _wish_config(d, eid, target, now=None):
     cost = {k: _fi_int(formula.get(k)) for k in ("mp","ammo","mre","part")}
     if min(cost.values()) > 0:
         pity = int(cfg["wish_griffin_num"].split(",")[pool.index(target)])
-        return event, cost, pity, int(cfg["wish_gun_num"])
+        # 选配方和快建计费使用同一份已校验的活动条件，不改写存档中的活动行。
+        return dict(event, develop_type=cfg["develop_type"]), cost, pity, int(cfg["wish_gun_num"])
 
 
 def _wish_remaining(wins, target, limit):
@@ -2240,13 +2014,13 @@ def gun_set_wish_gun(uid, req):
 def gun_wish_gun_develop(uid, req):
     from . import index, factory, common
     if not isinstance(req, dict):
-        return {"_wish_error": "slots"}
+        return {"_wish_error": "slots", "develop_result": None, "wish_gun_with_user": None}
     eid = str(req.get("event_id") or "")
     slots = req.get("build_slots")
     quick = str(req.get("if_quick",0)) == "1"
     if (not isinstance(slots,list) or not slots or any(type(s) is not int or s<1 for s in slots)
             or len(set(slots))!=len(slots) or str(req.get("if_quick",0)) not in ("0","1")):
-        return {"_wish_error": "slots"}
+        return {"_wish_error": "slots", "develop_result": None, "wish_gun_with_user": None}
     tier_notes = []
     def build(d):
         row = _wish_row(d,eid)
@@ -2254,7 +2028,7 @@ def gun_wish_gun_develop(uid, req):
         cfg = _wish_config(d,eid,target)
         if not cfg:
             raise _WishReject("event or selection")
-        _, cost, _, limit = cfg
+        event, cost, _, limit = cfg
         counts, wins = (_wish_counts(row.get(k)) for k in ("wish_gun_count","wish_gun_num"))
         remaining = _wish_remaining(wins, target, limit)
         if not remaining:
@@ -2268,7 +2042,11 @@ def gun_wish_gun_develop(uid, req):
         if quick and len(d.get("gun_with_user_info",[]))+n>int(u["maxgun"]):
             raise _WishReject("capacity")
         total = {k:v*n for k,v in cost.items()}
-        if not factory._wallet_payable(d,total)[0] or _item_num(d,1)<n or (quick and _item_num(d,3)<n):
+        tickets = n if quick else 0
+        if quick and event["develop_type"] == "2":
+            tickets *= max(1, _game_config_int("special_develop_quickInput", 10))
+        if (not factory._wallet_payable(d,total)[0] or _item_num(d,1)<n
+                or (quick and _item_num(d,3) < tickets)):
             raise _WishReject("funds")
         result = []
         import random
@@ -2294,12 +2072,12 @@ def gun_wish_gun_develop(uid, req):
                 counts[target] = 0
             result.append(dict(slot=slot,gun_id=int(gid),wish_gun=int(target) if hit else 0,
                                gun_with_user_id=0))
-        if any(not r["gun_id"] for r in result):
+        if any(r["gun_id"] <= 0 for r in result):
             raise _WishReject("pool")
         state.add_wallet(d,**{k:-v for k,v in total.items()})
         state.add_item(d,1,-n)
         if quick:
-            state.add_item(d,3,-n)
+            state.add_item(d,3,-tickets)
         for r in result:
             gid, slot = r["gun_id"], str(r["slot"])
             if quick:
@@ -2310,12 +2088,14 @@ def gun_wish_gun_develop(uid, req):
             else:
                 d.setdefault("_build_pending",{})[slot] = str(gid)
                 d.setdefault("develop_act_info",[]).append(dict(
-                    id=state.next_id(d,"develop_act_info"),develop_type="0",item_type="0",
+                    id=state.next_id(d,"develop_act_info"),item_type="0",
+                    develop_type="2" if event["develop_type"] == "2" else "0",
                     build_slot=slot,start_time=str(state.now()),gun_id=str(gid),
                     wish_gun=str(r["wish_gun"]),is_produce=False))
         for key, values in (("wish_gun_count",counts),("wish_gun_num",wins)):
             row[key] = ",".join(f"{k}:{v}" for k,v in values.items())
         _quest_tick(d,"develop_gun","develop_all",n=n)
+        _achievement_tick(d, "develop_gun", len(result), uid=uid)
         _wish_rates(d,row,cfg,counts.get(target,0))
         # 506 先按 event_id 查找活动，再读目标、概率和计数。数字串可由 get_Int 读取。
         info = {k:str(row[k]) for k in ("event_id","wish_gun","wish_gun_probability",
@@ -2325,10 +2105,10 @@ def gun_wish_gun_develop(uid, req):
     try:
         reply = state.mutate(build,"Gun/wishGunDevelop event="+eid)
     except _WishReject as exc:
-        return {"_wish_error": str(exc)}
+        return {"_wish_error": str(exc), "develop_result": None, "wish_gun_with_user": None}
     for note in tier_notes:
         state.log_note(note)
-    return reply
+    return _achievement_reply(reply)
 
 
 
@@ -2736,7 +2516,8 @@ def sangvis_duplicate_battlefinish(uid, req):
                "recover": 0, "granted": False, "replay": False}
         # 先把到期的 603 时间恢复结算掉（写盘由本次 mutate 承载）
         refilled = _sangvis_bp_recover(d)
-        if use not in (1, 2, 3) or not if_win:
+        if (use not in (1, 2, 3) or if_win != 1 or
+                ("challenge_type" in req and str(req["challenge_type"]) not in ("1", "2", "3"))):
             return out
         day = str(_bj_day_start(state.now()))
         done = set(str(rec.get("sangvis_duplicate_battle_claimed")
@@ -2756,6 +2537,13 @@ def sangvis_duplicate_battlefinish(uid, req):
         award = _sangvis_award_for(use, _sangvis_selected_key(rec, use))
         if award is None:
             return out
+        recover = refilled and _sangvis_bp_free(d) >= SANGVIS_BP_CAP
+        required = _sangvis_bp_cost({}, use)
+        if any(k in req and str(req[k]) != str(required) for k in ("costbp", "cost_bp", "bp_cost")):
+            return out
+        if not recover and (cost != required or cost <= 0 or
+                            _sangvis_bp_free(d) + _sangvis_bp_charge(d) < cost):
+            return out
         atype = int(award.get("reward_type") or 0)
         aid = int(award.get("reward_id") or 0)
         anum = int(award.get("reward_num") or 0)
@@ -2765,7 +2553,7 @@ def sangvis_duplicate_battlefinish(uid, req):
         else:                            # 5000 item
             pkg["item_ids"] = "%d-%d" % (aid, anum)
         _grant_package(d, pkg)
-        if refilled and _sangvis_bp_free(d) >= SANGVIS_BP_CAP:
+        if recover:
             # 本次恢复到满：发 recover 键；客户端会跳过本地扣减，所以服务端
             # 也不再扣（否则顶栏 6 与真实背包不一致）。
             out["recover"] = 1
@@ -2784,6 +2572,9 @@ def sangvis_duplicate_battlefinish(uid, req):
         # 上面的重放分支（ck in done）与败局/无效 type 都已 return，
         # 不会重复计数。
         _quest_tick(d, "sangvis_exercise")
+        # 400001 成长碟 / 514 培养皿 / 515、516 训练密钥。
+        _rb_tick(d, {1: "sangvis_exercise_exp", 2: "sangvis_exercise_star",
+                     3: "sangvis_exercise_analysis"}[use])
         # 5189 identity=7「累计完成12次模拟作战或融合演习」
         # （type=combat_simulation, count=12，官方文案含融合演习）：
         # 与 sangvis_exercise 同处成功首胜分支记一次；5188 identity=14

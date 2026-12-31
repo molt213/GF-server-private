@@ -1809,7 +1809,7 @@ def _sangvis_reward_type_for_catalog(sangvis_id):
     """图鉴 id → 5100.reward_type（1/2 BOSS、3 精英、5 普通）。
 
     同一图鉴 id 在 5100 里可能有多条（不同池），取出现次数最多的一种；
-    5100 查不到时按图鉴 id//1000 的星级回退（3→BOSS、2→精英、1→普通）。
+    5100 查不到时按 5094→5097 初始星回退（3→BOSS、2→精英、1→普通）。
     """
     counts = {}
     for r in sangvis_reward_map().values():
@@ -1874,6 +1874,7 @@ def sangvis_retire(uid, req):
     sangvis_capture_collect_info（图鉴）**不删**。
     """
     _ensure_plain_ack("Sangvis/retireSangvis")
+    from .sangvis import _sangvis_busy
     ids = _retire_sangvis_ids(req)
     if not ids:
         return []
@@ -1894,6 +1895,9 @@ def sangvis_retire(uid, req):
                 skipped.append({"id": key, "why": "in-team"})
                 continue
             sid = row.get("sangvis_id")
+            if _sangvis_busy(d, row):
+                skipped.append({"id": key, "why": "busy"})
+                continue
             rt = _sangvis_reward_type_for_catalog(sid)
             # 解绑芯片（先解芯片再删单位，避免留下悬空引用）
             for c in d.get("sangvis_chip_with_user_info") or []:
@@ -1999,7 +2003,11 @@ def _grant_sangvis_mall_prize(d, prize_id, num=1):
         has_prize = bool(int(pmp or 0) or int(pammo or 0) or int(pmre or 0)
                          or int(ppart or 0) or gun_ok or _item_chunks(items))
         if has_prize:
-            return _grant_prize(d, pid, num)
+            pkg = _prize_for_grant(pid, num)
+            if not pkg:
+                return [{"mall_prize_missing": pid}]
+            _grant_present(d, pkg)
+            return [{"package": pkg}]
     skin = None
     try:
         for r in stc("skin"):
@@ -2023,50 +2031,32 @@ def _grant_sangvis_mall_prize(d, prize_id, num=1):
 
 
 def _sangvis_mall_parse(req):
-    """交换请求 → [(mall_id(str), num)]。兼容 mallData / id / mall_id / mallId。"""
-    raw = None
-    if isinstance(req, list):
-        raw = req
-    elif isinstance(req, dict):
+    """保留三种 id 和列表/映射两种请求；任一行无效，整单拒绝。"""
+    raw = req
+    if isinstance(req, dict):
         for key in ("mallData", "mall_data", "mallList", "mall_list"):
-            if req.get(key) is not None:
-                raw = req.get(key)
+            if key in req:
+                raw = req[key]
                 break
-    out = []
-
-    def add(item):
-        if isinstance(item, dict):
-            mid = (item.get("id") or item.get("mall_id")
-                   or item.get("mallId"))
-            try:
-                num = int(item.get("num") or item.get("count") or 1)
-            except (TypeError, ValueError):
-                num = 1
-        else:
-            mid, num = item, 1
-        s = str(mid or "")
-        if s.isdigit() and num > 0:
-            out.append((s, num))
-
-    if isinstance(raw, str):
-        try:
+    try:
+        if isinstance(raw, str):
             raw = json.loads(raw)
-        except (TypeError, ValueError):
-            raw = None
-    if isinstance(raw, list):
+        if isinstance(raw, dict):
+            raw = ([raw] if any(k in raw for k in ("id", "mall_id", "mallId")) else
+                   [{"id": mid, "num": num} for mid, num in raw.items()])
+        if not isinstance(raw, list):
+            return []
+        out = []
         for item in raw:
-            add(item)
-    elif isinstance(raw, dict):
-        if any(k in raw for k in ("id", "mall_id", "mallId")):
-            add(raw)
-        else:
-            for mid, num in raw.items():
-                add({"id": mid, "num": num})
-    if not out and isinstance(req, dict):
-        mid = req.get("id") or req.get("mall_id") or req.get("mallId")
-        if mid is not None:
-            add({"id": mid, "num": req.get("num") or 1})
-    return out
+            if isinstance(item, dict):
+                mid = item.get("id", item.get("mall_id", item.get("mallId")))
+                num = item.get("num", item.get("count", 1))
+            else:
+                mid, num = item, 1
+            out.append((str(_positive_count(mid)), _positive_count(num)))
+        return out
+    except (TypeError, ValueError, RecursionError):
+        return []
 
 
 def _sangvis_mall_got_package(got):
@@ -2081,7 +2071,12 @@ def _sangvis_mall_got_package(got):
     for e in got or []:
         if not isinstance(e, dict):
             continue
-        if "skin" in e:
+        if "package" in e:
+            _merge_package(pkg, e["package"])
+            for key in ("fairys", "sangvis_list", "vehicle_component_list"):
+                if e["package"].get(key):
+                    pkg.setdefault(key, []).extend(e["package"][key])
+        elif "skin" in e:
             s = str(e.get("skin") or "").strip()
             if s.isdigit():
                 pkg["skin"] = (str(pkg.get("skin") or "") + "," + s).strip(",")
@@ -2146,6 +2141,8 @@ def sangvis_get_mall_list(uid, req):
     只作为 L1 user_info 镜像同步，不放进响应。
     """
     d = l1()
+    if mall_store.extension() and "sangvis" not in _mall_access(d)[0]:
+        return []
     u = state.ui(d)
     if (str(u.get("sangvisCoreA") or "") != str(_item_num(d, SANGVIS_CORE_A))
             or str(u.get("sangvisCoreB") or "") != str(_item_num(d, SANGVIS_CORE_B))):
@@ -2177,9 +2174,11 @@ def sangvis_exchange_mall(uid, req):
     now = state.now()
 
     def apply(d):
+        if mall_store.extension() and "sangvis" not in _mall_access(d)[0]:
+            return {"why": "locked"}
         rows = {str(r["id"]): r for r in _sangvis_mall_rows(now)}
         plan = []
-        planned = {}
+        planned, costs = {}, {}
         for mid, num in wants:
             r = rows.get(mid)
             if r is None:
@@ -2191,7 +2190,8 @@ def sangvis_exchange_mall(uid, req):
                                % (mid, bought, num, r["quota"])}
             planned[mid] = bought + num
             need = r["cost_num"] * num
-            if _item_num(d, r["cost_item"]) < need:
+            costs[r["cost_item"]] = costs.get(r["cost_item"], 0) + need
+            if _item_num(d, r["cost_item"]) < costs[r["cost_item"]]:
                 return {"why": "cost:%d<%d" % (_item_num(d, r["cost_item"]),
                                                 need)}
             plan.append((r, num, need))
@@ -2200,6 +2200,8 @@ def sangvis_exchange_mall(uid, req):
         for r, num, need in plan:
             state.add_item(d, r["cost_item"], -need)
             got += _grant_sangvis_mall_prize(d, r["prize_id"], num)
+            if any("mall_prize_missing" in entry for entry in got):
+                raise _NoAction({"why": "missing-prize"})
             st = _sangvis_mall_state(d)
             st[str(r["id"])] = {
                 "count": _sangvis_mall_bought(d, r["id"], r["end_text"]) + num,
@@ -2215,7 +2217,13 @@ def sangvis_exchange_mall(uid, req):
         return {"why": "", "got": got,
                 "prize": [_sangvis_mall_got_package(got)]}
 
-    res = state.mutate(apply, "Sangvis/exchangeMall %s" % wants)
+    def commit(d):
+        result = apply(d)
+        if result["why"]:
+            raise _NoAction(result)
+        return result
+
+    res = _commit_action(commit, "Sangvis/exchangeMall %s" % wants)
     if not isinstance(res, dict):
         res = {"why": "err"}
     if res.get("why"):
@@ -2225,7 +2233,7 @@ def sangvis_exchange_mall(uid, req):
     if res.get("got"):
         state.log_note("Sangvis/exchangeMall -> %s"
                        % json.dumps(res["got"], ensure_ascii=False))
-    return {"status": 1, "prize": res.get("prize") or _package()}
+    return {"status": 1, "prize": res["prize"]}
 
 
 @handler("Sangvis/teamSangvis")
@@ -2360,105 +2368,147 @@ def _chip_payload(d):
             "mre": u.get("mre"), "part": u.get("part")}
 
 
+def _sangvis_chip_bindings(d):
+    """合并单位侧与持有侧的声明。只要某一端有歧义，就不能据另一端清除它。"""
+    chips, slots, owners = {}, {}, {}
+
+    def bind(cid, pos):
+        slots.setdefault(pos, set()).add(cid)
+        owners.setdefault(cid, set()).add(pos)
+
+    for unit in d.get("sangvis_with_user_info") or []:
+        if not isinstance(unit, dict):
+            continue
+        for i in (1, 2):
+            cid = str(unit.get("chip%d" % i) or 0)
+            if cid != "0":
+                bind(cid, (str(unit.get("id")), i))
+    user = str((d.get("user_info") or {}).get("id"))
+    pending = {str(r.get("chip_id")) for r in d.get("sangvis_chip_research_act_info") or []
+               if isinstance(r, dict)}
+    held = d.get("sangvis_chip_with_user_info")
+    now = state.now()
+    for row in held if isinstance(held, list) else ():
+        if not isinstance(row, dict):
+            continue
+        cid = _instance_key(row.get("chip_id"))
+        if not cid:
+            continue
+        if (cid in chips or cid in pending or str(row.get("user_id", user)) != user
+                or not 0 <= _fi_int(row.get("dev_time", 0), -1) <= now):
+            chips[cid] = None
+        else:
+            chips[cid] = row
+        owner = str(row.get("sangvis_with_user_id") or 0)
+        slot = _develop_number(row, "chip_slot", default=0, maximum=2)
+        if owner != "0" or slot != 0:
+            bind(cid, (owner, slot))
+            if not _instance_key(owner) or not slot:
+                chips[cid] = None
+    return chips, slots, owners
+
+
+def _project_sangvis_chips(d):
+    """只修登录副本中的唯一单边绑定。冲突档由装卸入口拒单，保留原账。"""
+    chips, slots, owners = _sangvis_chip_bindings(d)
+    for pos, ids in slots.items():
+        if len(ids) != 1:
+            continue
+        cid = next(iter(ids))
+        key, slot = pos
+        chip = chips.get(cid)
+        if not chip or len(owners[cid]) != 1:
+            continue
+        unit = _sangvis_row(d, key)
+        if unit:
+            unit["chip%d" % slot] = cid
+            chip.update(sangvis_with_user_id=key, chip_slot=str(slot))
+
+
 @handler("Sangvis/equipChip")
 def sangvis_equip_chip(uid, req):
-    """芯片装备/卸下（RequestSangvisEquipChip 字段 chipIndex / onOff）。
+    """506 按持有的 5093 配置号装卸。转移主人先由旧主人卸下，再由新主人装入。"""
+    from .sangvis import _sangvis_busy, _sangvis_config
+    error = _develop_reject("请选择有效的铁血单位、芯片及槽位。")
+    if not isinstance(req, dict):
+        return error
+    key = _instance_key(req.get("sangvis_with_user_id", req.get("sangvis_with_user_id_from")))
+    on = _develop_number(req, "if_outfit", "onOff", maximum=1)
+    slot = _develop_number(req, "chip_slot", "chipIndex", minimum=1)
+    native = "chip_slot" in req or "if_outfit" in req
+    raw = req.get("chip_id", req.get("chip_with_user_id", req.get("chipCfgId")))
+    if not native and on and slot and slot > 2 and raw is None:
+        raw, slot = slot, None
+    cid = _instance_key(raw)
+    if (not key or on is None or (not cid and (native or on or raw not in (0, "0", None)))
+            or ("chipIndex" in req and slot is None and (native or "chip_id" in req))
+            or any(alias in req and _instance_key(req[alias]) != cid
+                   for alias in ("chip_with_user_id", "chipCfgId"))
+            or (slot not in (1, 2) and (native or not on or slot is not None))
+            or (native and not all(k in req for k in (
+                "sangvis_with_user_id", "chip_slot", "chip_id", "if_outfit")))):
+        return error
 
-    请求字段只有 chipIndex / onOff，没有明确的 chip id；兼容传入
-    chip_with_user_id / chip_id。chipIndex 为 1/2 且 onOff=0 时视为卸下该槽；
-    其余情况把 chipIndex 当 chip id。响应回单位表 + 芯片表超集。
-    """
-    key = str(req.get("sangvis_with_user_id")
-              or req.get("sangvis_with_user_id_from") or "")
-    raw_index = req.get("chipIndex")
-    chip_id = (req.get("chip_with_user_id") or req.get("chip_id")
-               or req.get("chipCfgId"))
-    try:
-        on = bool(int(req.get("onOff") or 0))
-    except (TypeError, ValueError):
-        on = False
-    slot = None
-    if raw_index is not None:
-        try:
-            iv = int(raw_index)
-        except (TypeError, ValueError):
-            iv = 0
-        if iv in (1, 2):
-            slot = iv
-        elif chip_id is None:
-            chip_id = iv
-
-    def apply(d):
+    def apply(d, slot=slot, cid=cid):
         unit = _sangvis_row(d, key)
-        if unit is None:
-            return {"why": "no-sangvis"}
-        chips = _chip_rows(d)
-        if not on:
-            # 卸下：优先按槽清，其次按 chip id 找该单位名下的芯片
-            done = False
-            for i in (1, 2):
-                field = "chip%d" % i
-                cid = str(unit.get(field) or "0")
-                if cid in ("", "0"):
-                    continue
-                if slot is not None and slot != i:
-                    continue
-                row = chips.get(cid)
-                if row is not None:
-                    row["sangvis_with_user_id"] = "0"
-                    row["chip_slot"] = "0"
-                unit[field] = "0"
-                done = True
-            if not done and chip_id is not None:
-                row = chips.get(str(chip_id))
-                if row is not None:
-                    row["sangvis_with_user_id"] = "0"
-                    row["chip_slot"] = "0"
-            return {"why": ""}
-        if chip_id is None:
-            return {"why": "no-chip-id"}
-        cid = str(chip_id)
-        row = chips.get(cid)
-        if row is None:
-            return {"why": "chip-not-owned"}
-        # 目标槽：请求 chip_slot / 空闲槽
+        if not unit or _sangvis_busy(d, unit):
+            raise _NoAction(_develop_reject("队长不存在或正在使用中。"))
+        chips, slots, owners = _sangvis_chip_bindings(d)
         if slot is None:
-            slot = 1 if str(unit.get("chip1") or "0") in ("", "0") else 2
+            slot = next((i for i in (1, 2) if cid in slots.get((key, i), ())),
+                        1 if (key, 1) not in slots else 2)
+        pos = (key, slot)
+        here = slots.get(pos, set())
+        conflict = _develop_reject("芯片归属或槽位冲突，请重新同步。")
+        if len(here) > 1:
+            raise _NoAction(conflict)
+        old = next(iter(here), None)
+        cid = cid or old
+        if not cid and not on:
+            raise _NoAction([])
+        for ident in {old, cid} - {None}:
+            if not chips.get(ident):
+                raise _NoAction(_develop_reject("未持有该战术芯片或研发尚未完成。"))
+            if len(owners.get(ident, ())) > 1:
+                raise _NoAction(conflict)
+        chip = chips[cid]
+        previous = next(iter(owners.get(cid, ())), None)
+        if previous and (previous[0] != key or slots[previous] != {cid}):
+            raise _NoAction(conflict)
+        cfg = _sangvis_config("5094", unit.get("sangvis_id"), 48)
+        tech = _sangvis_config("5093", cid, 3)
+        if not cfg or cfg[9] != 1 or not tech:
+            raise _NoAction(error)
         field = "chip%d" % slot
-        old = str(unit.get(field) or "0")
-        if old not in ("", "0") and old != cid:
-            oldrow = chips.get(old)
-            if oldrow is not None:
-                oldrow["sangvis_with_user_id"] = "0"
-                oldrow["chip_slot"] = "0"
-        # 同一个芯片还在别的槽/别的单位上：先解绑
-        for i in (1, 2):
-            if str(unit.get("chip%d" % i) or "0") == cid:
-                unit["chip%d" % i] = "0"
-        for other in d.get("sangvis_with_user_info") or []:
-            if other is unit:
-                continue
-            for i in (1, 2):
-                if str(other.get("chip%d" % i) or "0") == cid:
-                    other["chip%d" % i] = "0"
+        if not on:
+            if old is None and previous is None:
+                raise _NoAction([])
+            if old != cid or previous != pos:
+                raise _NoAction(conflict)
+            unit[field] = "0"
+            chip.update(sangvis_with_user_id="0", chip_slot="0")
+            return []
+        # 271c8ac 的队长槽解锁列表，5094.c47/48 分别限定两个槽的类别。
+        levels = _game_config_str("sangvis_strategy_unlocklv").split(",")
+        star = _develop_number(unit, "sangvis_advance", default=0, maximum=5)
+        if (star is None or len(levels) != 2 or _fi_int(levels[slot - 1]) <= 0
+                or max(_sangvis_star(cfg[0]), star) < _fi_int(levels[slot - 1])
+                or str(tech[3]) not in str(cfg[46 + slot]).split(",")):
+            raise _NoAction(_develop_reject("队长槽位未解锁或芯片类别不符。"))
+        if (str(unit.get(field)) == cid and str(chip.get("sangvis_with_user_id")) == key
+                and str(chip.get("chip_slot")) == str(slot)):
+            raise _NoAction([])
+        if previous and previous != pos:
+            unit["chip%d" % previous[1]] = "0"
+        if old and old != cid:
+            chips[old].update(sangvis_with_user_id="0", chip_slot="0")
         unit[field] = cid
-        row["sangvis_with_user_id"] = key
-        row["chip_slot"] = str(slot)
-        return {"why": ""}
+        chip.update(sangvis_with_user_id=key, chip_slot=str(slot))
+        if old != cid:
+            _rb_tick(d, "sangvis_wear_chip")
+        return []
 
-    res = state.mutate(apply, "Sangvis/equipChip sv=%s chip=%s on=%s slot=%s"
-                             % (key, chip_id, on, slot))
-    if not isinstance(res, dict):
-        res = {"why": "err"}
-    if res.get("why"):
-        state.log_note("Sangvis/equipChip 未生效 sv=%s chip=%s on=%s 原因=%s"
-                       % (key, chip_id, on, res["why"]))
-    d = state.load()
-    out = _chip_payload(d)
-    out["sangvis_with_user"] = _sangvis_row(d, key) or {}
-    out["sangvis_with_user_info"] = d.get("sangvis_with_user_info", [])
-    out["sangvis_chip_with_user_info"] = d.get("sangvis_chip_with_user_info", [])
-    return out
+    return _commit_action(apply, "Sangvis/equipChip slot=%s on=%s" % (slot, on))
 
 
 @handler("Chip/addChip")
@@ -2507,43 +2557,29 @@ def chip_add_chip(uid, req):
 
 @handler("Chip/strengthen")
 def chip_strengthen(uid, req):
-    """芯片强化（实抓 {"chip_id":11010,"item_14_num":540,"item_15_num":0}）。
-
-    item 14/15 → 经验换算未抓到官方公式，暂按 14=10 exp / 15=100 exp
-    （**推断值**，实机对照后再改常量）。升级上限 squad_chip_max_lv。
-    """
-    cid = str(req.get("chip_id") or req.get("chip_with_user_id") or "")
-    try:
-        n14 = int(req.get("item_14_num") or 0)
-        n15 = int(req.get("item_15_num") or 0)
-    except (TypeError, ValueError):
-        n14 = n15 = 0
+    """仅扣请求中实际投入的道具。沿用推断换算 14=10、15=100 经验。"""
+    error = _develop_reject("芯片或强化材料无效。")
+    cid = _develop_number(req, "chip_id", "chip_with_user_id", minimum=1)
+    if cid is None:
+        return error
+    costs = {i: req[key] for i, key in ((14, "item_14_num"), (15, "item_15_num")) if key in req}
+    if (any(type(n) is not int or not 0 <= n <= 2147483647 for n in costs.values())
+            or sum(costs.values()) <= 0):
+        return error
 
     def apply(d):
         row = _chip_row(d, cid)
-        if row is None:
-            return {"why": "no-chip"}
-        if n14 and _item_num(d, 14) < n14:
-            return {"why": "item14:%d<%d" % (_item_num(d, 14), n14)}
-        if n15 and _item_num(d, 15) < n15:
-            return {"why": "item15:%d<%d" % (_item_num(d, 15), n15)}
-        if n14:
-            state.add_item(d, 14, -n14)
-        if n15:
-            state.add_item(d, 15, -n15)
-        add = _chip_add_exp(row, n14 * 10 + n15 * 100)
-        return {"why": "", "add": add}
+        if row is None or any(_item_num(d, i) < n for i, n in costs.items() if n > 0):
+            raise _NoAction(error)
+        for i, n in costs.items():
+            if n > 0:
+                state.add_item(d, i, -n)
+        add = _chip_add_exp(row, costs.get(14, 0) * 10 + costs.get(15, 0) * 100)
+        out = _chip_payload(d)
+        out["chip_add_exp"] = add
+        return out
 
-    res = state.mutate(apply, "Chip/strengthen chip=%s item14=%d item15=%d"
-                             % (cid, n14, n15))
-    if not isinstance(res, dict):
-        res = {"why": "err"}
-    if res.get("why"):
-        state.log_note("Chip/strengthen 未落账 chip=%s 原因=%s"
-                       % (cid, res["why"]))
-    out = _chip_payload(state.load())
-    out["chip_add_exp"] = int(res.get("add") or 0)
-    return out
+    return _commit_action(apply, "Chip/strengthen chip=%s costs=%s" % (cid, costs))
 
 
 @handler("Chip/strengthenMax")
@@ -2673,21 +2709,8 @@ def chip_retire(uid, req):
 
 @handler("Chip/changeLock")
 def chip_change_lock(uid, req):
-    """芯片锁定切换（RequestFairyChangeLock 同族；字段 chip_id/chip_with_user_id）。"""
-    cid = str(req.get("chip_id") or req.get("chip_with_user_id") or "")
-
-    def apply(d):
-        row = _chip_row(d, cid)
-        if row is None:
-            return {"why": "no-chip"}
-        row["is_locked"] = "0" if str(row.get("is_locked") or "0") == "1" else "1"
-        return {"why": ""}
-
-    res = state.mutate(apply, "Chip/changeLock chip=%s" % cid)
-    if isinstance(res, dict) and res.get("why"):
-        state.log_note("Chip/changeLock 未生效 chip=%s 原因=%s"
-                       % (cid, res["why"]))
-    return _chip_payload(state.load())
+    return _change_locks(req, "chip_with_user_info", fields=("lock_chips", "unlock_chips"),
+                         legacy=("chip_id", "chip_with_user_id"))
 
 
 # 客户端把 UnlockChip / UpgradeChip / UpgradeChipList 当推送类接口
