@@ -1,0 +1,2 @@
+server/data/events_catalog.json whitespace=cr-at-eol
+server/daily_data.py whitespace=cr-at-eol
