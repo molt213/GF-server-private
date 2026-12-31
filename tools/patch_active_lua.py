@@ -7,11 +7,17 @@
     是 legacy，patch_cdn_lua.py 仍指向它——不要拿它当活跃包。
   * 包里 TextAsset 的 m_Script 明文用 32 字节循环密钥 XOR 加密；UnityPy 读出
     的 str 必须 encode('utf-8','surrogateescape') 再 XOR 才能无损还原中文/高字节。
-  * 620 个 TextAsset 全部保留，只替换容器路径精确匹配的目标脚本（TARGETS 三项：
-    3010 PassBuyPassBoxController、3020 CommonCombatSettlementController、
-    3060 CommonAudioController 追加欢迎语音对话框段；另自动生成 PatchList.lua
-    挂载目标共 4 个）；不改容器条目，只在 PatchList.lua 的 table.insert 区
-    （沿用原文件行尾）补挂 patch3060 的 CommonCombatSettlement。
+  * 620 个 TextAsset 全部保留，只替换容器路径精确匹配的目标脚本。TARGETS 固定
+    三项（3010 PassBuyPassBoxController、3020 CommonCombatSettlementController、
+    3060 CommonAudioController 追加欢迎语音对话框段）；main() 另外注入 PR #3
+    两项 Lua 热修目标（3060 ConnectionController 整文件替换
+    docs/patches/connection_3060.lua；3010 GunData 用 docs/patches/damage24_wip.lua，
+    其唯一 __AVAILABLE__ 占位符在读取源文件时替换为活跃包 3010/gundata.lua.txt
+    第二行 local available= 的右侧表达式），另自动生成 PatchList.lua 挂载目标
+    共 6 个；不改容器条目，只在 PatchList.lua 的 table.insert 区（沿用原文件
+    行尾）补挂 patch3060 的 CommonCombatSettlement。TARGETS、patch_bundle、
+    PR #3 辅助函数与 main() 等发布路径均由
+    tools/verify_test_isolation.py 的 PUBLICATION_REVIEW 固定 AST 摘要覆盖。
 
 用法：
   python -X utf8 tools/patch_active_lua.py --dry
@@ -426,10 +432,111 @@ def load_source(rel_or_abs):
     return p, data
 
 
+def pr3_lua_targets():
+    """PR #3 客户端 Lua 热修的两槽：3060 ConnectionController 与 3010 GunData。
+
+    GunData 源 docs/patches/damage24_wip.lua 第 2 行以 __AVAILABLE__ 占位；读取
+    源文件时由 substitute_available() 用活跃包 3010/gundata.lua.txt 第二行
+    local available= 的右侧表达式替换（见 install_pr3_lua_targets 对
+    load_source 的包装）。
+    """
+    return [
+        {
+            "container": "assets/resources/dabao/luapatch/3060/"
+                         "connectioncontroller.lua.txt",
+            "name": "ConnectionController.lua",
+            "source": "docs/patches/connection_3060.lua",
+            "markers": ("gf_enemy_surround", "[gf-surround]",
+                        "RequestStartTurnHandle", "InitAdjutant",
+                        "StartPlayPV", "RequestStartAutoMission",
+                        "gf_gift_after", "gf_gun_add_list",
+                        "gf_guide_roster", "[BUG-14]", "[returnback]",
+                        "InvokeShowSkipLeft", "ChangeGuideStatus",
+                        "SetGuideFinish",
+                        "UpdateCurrentGashaPoolExchangCoin"),
+            "forbidden": (),
+        },
+        {
+            "container": "assets/resources/dabao/luapatch/3010/"
+                         "gundata.lua.txt",
+            "name": "GunData.lua",
+            "source": "docs/patches/damage24_wip.lua",
+            "placeholder": "__AVAILABLE__",
+            "markers": ("SwichPicLive2D", "OnClickPic", "LoadPic",
+                        "OnClickReturn", "CheckSkinIdCanShowDamage",
+                        "CheckHexieOpen", "InitUIElements"),
+            "forbidden": (),
+        },
+    ]
+
+
+def substitute_available(data, placeholder):
+    """把 __AVAILABLE__ 换成活跃包 3010/gundata.lua.txt 第二行 local available= 的右侧表达式。"""
+    env = UnityPy.load(ACTIVE_BUNDLE.read_bytes())
+    cont = find_container_map(env)
+    pid = cont.get("assets/resources/dabao/luapatch/3010/gundata.lua.txt")
+    if pid is None:
+        raise SystemExit("活跃包缺少 3010/gundata.lua.txt 容器")
+    asset = None
+    for o in env.objects:
+        if o.type.name == "TextAsset" and o.path_id == pid:
+            asset = o
+            break
+    if asset is None:
+        raise SystemExit("3010/gundata.lua.txt 不是 TextAsset")
+    old_text = plain_from_raw(bytes(read_text_raw(asset.read()))).decode("utf-8")
+    expr = None
+    for ln in old_text.splitlines():
+        if ln.startswith("local available="):
+            expr = ln[len("local available="):]
+            break
+    if not expr or expr.startswith("local available="):
+        raise SystemExit("活跃包 3010/gundata.lua.txt 缺少 local available= 表达式行")
+    mark = placeholder.encode("utf-8")
+    count = data.count(mark)
+    if count != 1:
+        raise SystemExit("源文件 3010 GunData 的占位符 %s 出现 %d 次（应为 1）"
+                         % (placeholder, count))
+    resolved = data.replace(mark, expr.encode("utf-8"))
+    if mark in resolved:
+        raise SystemExit("3010 GunData 新明文仍残留占位符 %s" % placeholder)
+    return resolved
+
+
+def install_pr3_lua_targets():
+    """把 PR #3 两槽注入 TARGETS，并包装 load_source 做 __AVAILABLE__ 占位替换。
+
+    PR #3 两槽与占位符替换逻辑（本函数、pr3_lua_targets、substitute_available
+    及 main）均由 tools/verify_test_isolation.py 的 PUBLICATION_REVIEW 固定
+    摘要覆盖。重复调用幂等。
+    """
+    pr3 = pr3_lua_targets()
+    present = {t["container"] for t in TARGETS}
+    for target in pr3:
+        if target["container"] not in present:
+            TARGETS.append(target)
+    placeholders = {t["source"]: t["placeholder"] for t in pr3
+                    if t.get("placeholder")}
+    global load_source
+    base_loader = load_source
+    if getattr(base_loader, "pr3_available_substitution", False):
+        return
+
+    def _pr3_load_source(rel_or_abs):
+        path, data = base_loader(rel_or_abs)
+        placeholder = placeholders.get(str(rel_or_abs))
+        if placeholder:
+            data = substitute_available(data, placeholder)
+        return path, data
+
+    _pr3_load_source.pr3_available_substitution = True
+    load_source = _pr3_load_source
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", action="append",
-                    help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置三项 TARGETS+自动生成 PatchList 目标")
+                    help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置三项 TARGETS+PR #3 两项+自动生成 PatchList 目标")
     action = ap.add_mutually_exclusive_group()
     action.add_argument("--recover-pair", action="store_true", help="恢复中断事务的上一完整代")
     action.add_argument("--dry", action="store_true", help="预览而不写入")
@@ -440,11 +547,14 @@ def main():
         with pair_writer(BACKUP_DIR):
             log('已恢复上一完整代' if recover_pair(ACTIVE_BUNDLE, SHELL, BACKUP_DIR)
                 else '没有未完成的 Lua 包/清单事务')
-    elif a.dry:
-        patch_bundle(a)
     else:
-        with pair_writer(BACKUP_DIR):
+        if not a.target:
+            install_pr3_lua_targets()
+        if a.dry:
             patch_bundle(a)
+        else:
+            with pair_writer(BACKUP_DIR):
+                patch_bundle(a)
 
 
 def patch_bundle(a):

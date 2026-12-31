@@ -98,9 +98,9 @@ SCAN_ALLOW = {
         '只读匹配已校验的历史 Git 对象文本；不是路径访问，不指向生产数据',
     ('server/gfserver.py', 53, 'CERT_DIR = os.environ.' + 'get("GF_CERT_DIR") or os.path.join(BASE, "certs")'):
         '副本入口清除覆盖；仅读 TLS 证书目录配置，不指向生产状态',
-    ('server/gfserver.py', 4195, 'crt = os.environ.' + 'get("GF_CERT") or os.path.join(CERT_DIR, "server.crt")'):
+    ('server/gfserver.py', 4310, 'crt = os.environ.' + 'get("GF_CERT") or os.path.join(CERT_DIR, "server.crt")'):
         'TLS 启动函数仅取证书输入；副本烟测不调用，不指向生产状态',
-    ('server/gfserver.py', 4196, 'key = os.environ.' + 'get("GF_KEY") or os.path.join(CERT_DIR, "server.key")'):
+    ('server/gfserver.py', 4311, 'key = os.environ.' + 'get("GF_KEY") or os.path.join(CERT_DIR, "server.key")'):
         'TLS 启动函数仅取密钥输入；副本烟测不调用，不指向生产状态',
     ('server/handlers_impl/social.py', 1776, 'FRIEND_STATE_FILE = (os.environ.' + 'get("GF_FRIEND_STATE_FILE")'):
         '该行只读环境；每个接入入口在导入前清除此覆盖，实际状态路径只能使用副本默认值',
@@ -610,7 +610,7 @@ HOST_REVIEW = {
     '_open_asset_zip': 'b3fee79ddf00d57e52c227941d59bc7ac4811a95fb4a491e629f4138c82c5575',
     # The initial CDN read is read-only and validates the current pair. Publisher
     # paths, synthetic seed inputs and all packer outputs stay in one .tmp fixture.
-    'check_active_lua_pair_publication': 'c376f13dad30e84d07e17d77f1e37e5dc70ae91d03773e33ec7f7314862d1adb',
+    'check_active_lua_pair_publication': 'edde1b5881e096b590aed1df4b002790154a06aec4366a495b82ed4a642d75ff',
     # Path normalization uses str.replace, not a filesystem replacement.
     '_release_path_parts': '692315b06adc1721ff1ef399f13031b7cebd78db0c4ffb75c565998efb2867f2',
     # Audio model only writes fixtures under TemporaryDirectory(dir=ROOT / '.tmp').
@@ -653,6 +653,9 @@ PUBLICATION_REVIEW = {
         'load_source parse_targets find_container_map snapshot_text_assets ensure_patchlist_mount '
         'read_text_raw plain_from_raw raw_from_plain xor_stream log':
             'f345896ae803e60c1e89c5dd6bbb28b71bd41122b8daaa384be61af22d071006',
+        'pr3_lua_targets substitute_available install_pr3_lua_targets':
+            '5a04abc93b8f4f1991475ce8905a7bfc0fb0c73e00df728bdfcff202e1282838',
+        'main': '02ac4c8bda37a85fcdbbdb9e5469379020d8c1b8705ac9885048e811c958c02a',
     },
     MAKE_ASSETS_SOURCE: {
         'module initialization': 'f8eb2e2289003a28c3a9d73e4745c4c340554d9b23be06c22bd4cf79878a94b4',
@@ -914,6 +917,13 @@ def resource_registry_controls(sources, trees):
         (MAKE_ASSETS_SOURCE, 'def main():\n    captured = capture_active_lua_pair()\n',
          'def main():\n    captured = None\n',
          f'publication review required: {MAKE_ASSETS_SOURCE} main'),
+        (PATCH_ACTIVE_LUA_SOURCE, 'def pr3_lua_targets():\n',
+         'def pr3_lua_targets():\n    raise SystemExit("negative control")\n',
+         f'publication review required: {PATCH_ACTIVE_LUA_SOURCE} '
+         'pr3_lua_targets substitute_available install_pr3_lua_targets'),
+        (PATCH_ACTIVE_LUA_SOURCE, 'def main():\n    ap = argparse.ArgumentParser()\n',
+         'def main():\n    raise SystemExit("negative control")\n    ap = argparse.ArgumentParser()\n',
+         f'publication review required: {PATCH_ACTIVE_LUA_SOURCE} main'),
     )
     originals = {rel: (sources[rel], ast.dump(trees[rel], include_attributes=True)) for rel, *_ in cases}
     rejected = 0

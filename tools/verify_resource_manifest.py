@@ -5,7 +5,7 @@
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190330：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
+  * 清单 190331：回环 resUrl / 空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
   * 986 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
   * 8 个受审 bundle 的 15 个 exact/resname AB 文件 + 2 个证书（本地与 APK 内 sha256/size）；
@@ -89,7 +89,7 @@ from test_copy_runtime import enter_copy, require_copy_module  # noqa: E402
 from test_isolation import linked, plain_path, require_isolated_root  # noqa: E402
 from make_test_isolation import snapshot  # noqa: E402
 
-EXPECTED_VISON = "190330"
+EXPECTED_VISON = "190331"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
@@ -123,8 +123,8 @@ EXPECTED_ENTRIES = {
     },
     "asset_textlpatch": {
         "hashString": "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
-        "fileHash": "0E-E3-8F-51-38-41-EC-1B-9A-4D-24-08-AE-C4-5D-66-2F-8C-3C-F3",
-        "sizeCompress": 1294708,
+        "fileHash": "CD-CD-2E-B6-44-C6-A5-64-5C-39-34-4F-AD-8A-4A-70-BF-C6-BA-A3",
+        "sizeCompress": 1317611,
         "resname": "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
     },
     "asset_texttable": {
@@ -355,6 +355,21 @@ def check_active_lua_pair_publication():
 
     assets = load_make_assets()
     old = pack.read_candidate_pair(pack.ACTIVE_BUNDLE, pack.SHELL, pack.BACKUP_DIR)
+    pack.install_pr3_lua_targets()
+    expected_targets = {
+        'assets/resources/dabao/luapatch/3010/passbuypassboxcontroller.lua.txt',
+        'assets/resources/dabao/luapatch/3020/commoncombatsettlementcontroller.lua.txt',
+        'assets/resources/dabao/luapatch/3060/commonaudiocontroller.lua.txt',
+        'assets/resources/dabao/luapatch/3060/connectioncontroller.lua.txt',
+        'assets/resources/dabao/luapatch/3010/gundata.lua.txt',
+    }
+    if ({t['container'].lower() for t in pack.TARGETS} != expected_targets
+            or len(pack.TARGETS) != len(expected_targets)):
+        raise AssertionError('PR #3 安装路径未覆盖全部显式 TARGETS')
+    installed_loader = pack.load_source
+    _, gd_sample = installed_loader('docs/patches/damage24_wip.lua')
+    if b'__AVAILABLE__' in gd_sample or b'local available=' not in gd_sample:
+        raise AssertionError('PR #3 GunData 安装路径未完成 __AVAILABLE__ 替换')
     with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as td:
         src = Path(td) / 'server'
         seed_root = Path(td) / 'seeds'
@@ -378,16 +393,19 @@ def check_active_lua_pair_publication():
         bundle.parent.mkdir(parents=True)
         bundle.write_bytes(old[0])
         manifest.write_bytes(old[1])
-        real_write, real_source = pack.atomic_publish, pack.load_source
+        real_write = pack.atomic_publish
         old_version = pack.verify_pair(bundle.name, *old)
 
         class Interrupted(BaseException):
             pass
 
         def changed_source(rel):
-            path, data = real_source(rel)
+            path, data = installed_loader(rel)
             if rel == pack.TARGETS[0]['source']:
                 data += b'\n-- isolated publication fixture\n'
+            if rel in ('docs/patches/connection_3060.lua',
+                       'docs/patches/damage24_wip.lua'):
+                data += b'\n-- pr3 publication fixture\n'
             return path, data
 
         interrupted = False
@@ -472,6 +490,31 @@ def check_active_lua_pair_publication():
             new = tuple(captured.values())
             if new[0] == old[0] or int(pack.verify_pair(bundle.name, *new)) != int(old_version) + 1:
                 raise AssertionError('同名新代没有成功生成或未递增版本')
+            new_env = pack.UnityPy.load(new[0])
+            new_cont = pack.find_container_map(new_env)
+            new_assets = {o.path_id: o for o in new_env.objects
+                          if o.type.name == 'TextAsset'}
+            if not (expected_targets | {'assets/resources/dabao/luapatch/patchlist.lua.txt'}
+                    <= set(new_cont)):
+                raise AssertionError('6 个发布目标容器未全部存在')
+
+            def new_text(container):
+                obj = new_assets.get(new_cont[container])
+                if obj is None:
+                    raise AssertionError('发布目标不是 TextAsset: %s' % container)
+                plain = pack.plain_from_raw(bytes(pack.read_text_raw(obj.read())))
+                return plain.decode('utf-8')
+
+            if '-- pr3 publication fixture' not in new_text(
+                    'assets/resources/dabao/luapatch/3060/connectioncontroller.lua.txt'):
+                raise AssertionError('6 目标发布路径未替换 ConnectionController')
+            gd_new = new_text('assets/resources/dabao/luapatch/3010/gundata.lua.txt')
+            if ('__AVAILABLE__' in gd_new
+                    or '-- pr3 publication fixture' not in gd_new):
+                raise AssertionError('6 目标发布路径未替换 GunData 或占位符残留')
+            if '-- isolated publication fixture' not in new_text(
+                    'assets/resources/dabao/luapatch/3010/passbuypassboxcontroller.lua.txt'):
+                raise AssertionError('既有 TARGETS 发布路径被破坏')
             # A subsequent update cannot change either ZIP's captured resources.
             bundle.write_bytes(old[0])
             manifest.write_bytes(old[1])
@@ -484,7 +527,8 @@ def check_active_lua_pair_publication():
                     for key in z.namelist():
                         if z.read(key) != captured[key]:
                             raise AssertionError('候选 ZIP 没有使用同一代捕获字节')
-    return '替换失败自动回滚；回滚再中断时阻断生成并可恢复；旧对、新对均能读回；两个 ZIP 使用同一代'
+    return ('替换失败自动回滚；回滚再中断时阻断生成并可恢复；'
+            '6 目标（含 PR #3 安装路径）旧对、新对均能读回；两个 ZIP 使用同一代')
 
 
 def check_audio_cleanup_bundle(*, section_output=None):
@@ -3191,12 +3235,29 @@ HANDLER_CHECKS = frozenset({
 })
 
 
+# Host gate protects production data (snapshot), the android3060 CDN and the .tmp
+# entries this verifier depends on: candidate/legacy APK copies, the isolated copy,
+# the signing kit and the Lua baseline snapshot.  Concurrent external device/APK
+# workflows also write other top-level .tmp entries (e.g. .tmp/client_patch,
+# .tmp/final_*.png) while the checks run; those are unrelated to this verifier and
+# must not turn the host artifact gate red.
+SCRATCH_GUARDED = frozenset({
+    APK_COPY.parent.name,
+    V022_APK_COPY.parent.name,
+    'isolated',
+    'signing_kit',
+    'pr3lua_base',
+})
+
+
 def _scratch_inventory(root):
     scratch = root / '.tmp'
     if not stat.S_ISDIR(plain_path(scratch).st_mode):
         raise AssertionError('宿主 .tmp 必须为普通目录')
     result = {}
     for entry in scratch.iterdir():
+        if entry.name not in SCRATCH_GUARDED:
+            continue
         info = entry.lstat()  # Only describe the top-level entry; never enter existing scratch trees.
         result[entry.name] = (info.st_mode, info.st_dev, info.st_ino, info.st_nlink,
                               info.st_size, info.st_mtime_ns, info.st_ctime_ns,

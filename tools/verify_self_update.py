@@ -178,8 +178,10 @@ def check_selfupdate_contract():
 
 def check_admin_contract():
     text = _read(ADMIN_JAVA)
-    if 'makeNavTab("更新", "UPDATE", 5)' not in text:
-        raise AssertionError("缺少第 6 个页签「更新 / UPDATE」")
+    if not re.search(
+            r'String\[\]\s+labels\s*=\s*\{\s*"商城"\s*,\s*"资源"\s*,\s*"存档"\s*,'
+            r'\s*"日志"\s*,\s*"玩家"\s*\}', text):
+        raise AssertionError("底部导航 5 个页签（商城/资源/存档/日志/玩家）缺失或顺序改变")
     for label in ("商城", "资源", "存档", "日志", "玩家"):
         if '"%s"' % label not in text:
             raise AssertionError("原页签 %s 丢失" % label)
@@ -189,12 +191,30 @@ def check_admin_contract():
             raise AssertionError("原页面构建 %s 丢失" % page)
     if "buildUpdatePage()" not in text:
         raise AssertionError("缺少 buildUpdatePage()")
+    if not re.search(
+            r'ImageView\s+updateBtn\s*=\s*Ui\.iconButton\(\s*this\s*,'
+            r'\s*R\.drawable\.ic_system_update_filled\s*,\s*"软件更新"\s*,'
+            r'\s*Ui\.ON_SURFACE\s*,\s*(?:[A-Za-z_]\w*)\s*->\s*selectModule\(\s*5\s*\)\s*\)',
+            text):
+        raise AssertionError("顶栏缺少「软件更新」入口或未绑定 selectModule(5)")
+    if not re.search(r'\bappBar\s*\.\s*addView\(\s*updateBtn\b', text):
+        raise AssertionError("「软件更新」顶栏入口未加入 appBar")
     if "pages.addView(updatePage" not in text:
         raise AssertionError("updatePage 未加入 pages")
     if "updatePage.setVisibility(index == 5" not in text:
         raise AssertionError("selectModule 未切换 updatePage")
-    if "tintTab(updateTab" not in text:
-        raise AssertionError("updateTabs 未处理第 6 个页签")
+    if "updatePage.setVisibility(View.GONE)" not in text:
+        raise AssertionError("updatePage 初始未隐藏")
+    if not re.search(
+            r'bottomNav\s*\.\s*setVisibility\(\s*index == 5\s*\?\s*View\.GONE\s*:\s*View\.VISIBLE\s*\)',
+            text):
+        raise AssertionError("selectModule 未在软件更新页隐藏底部导航")
+    if not re.search(
+            r'appBarTitle\s*\.\s*setText\(\s*index == 5\s*\?\s*"软件更新"\s*:\s*"管理台"\s*\)',
+            text):
+        raise AssertionError("selectModule 未把软件更新页标题切为「软件更新」")
+    if "updateTabs();" not in text:
+        raise AssertionError("selectModule 未刷新底部页签样式")
     for text_wanted in ("检查更新", "下载并安装", "重新下载并安装", "安装"):
         if text_wanted not in text:
             raise AssertionError("缺少按钮文案「%s」" % text_wanted)
@@ -233,7 +253,8 @@ def check_admin_contract():
         raise AssertionError("reason=older 时仍提示「重新下载并安装」")
     if "updateLatest = null" not in body:
         raise AssertionError("reason=older 时未清空 latest（下载入口仍可被触发）")
-    return "第 6 页签、按钮文案、Python 调用、1s 轮询、长按配置、onDestroy 清理、older 禁下载"
+    return ("软件更新顶栏入口(selectModule 5)、5 个底部页签、updatePage 可见性、"
+            "按钮文案、Python 调用、1s 轮询、长按配置、onDestroy 清理、older 禁下载")
 
 
 FIRST_LAUNCH_NOTICE_TEXT = "本软件完全免费，如果你是付费购买获取的，说明你被骗了！"
@@ -325,7 +346,7 @@ def _run_first_launch_behavior(source):
     try:
         harness = r'''
 import java.util.*;
-class Bundle { }
+class Bundle { int getInt(String key, int def) { return def; } }
 class Build { static class VERSION { static int SDK_INT = 33; } }
 class WindowInsets {
     static class Type { static int statusBars() { return 1; } }
@@ -337,23 +358,56 @@ class android {
     static class view { static class Window { static final int FEATURE_NO_TITLE = 1; } }
     static class graphics { static class Typeface { static final Object MONOSPACE = new Object(); } }
 }
+class R {
+    static class drawable {
+        static final int ic_open_in_new_filled = 1;
+        static final int ic_home_outlined = 2;
+        static final int ic_home_filled = 3;
+        static final int ic_tune_outlined = 4;
+        static final int ic_tune_filled = 5;
+        static final int ic_dashboard_outlined = 6;
+        static final int ic_dashboard_filled = 7;
+    }
+}
 class Ui {
     static final int BG=0, ACCENT=1, TEXT=2, DIM=3, CARD=4, STROKE=5, ERR=6;
+    static final int SURFACE_CONTAINER=7, ON_SURFACE=8, ON_SURFACE_VARIANT=9, BTN_TEXT=10;
+    static final float R_M=12f;
+    static void init(Object a) { }
+    static void applyWindow(Object a) { }
+    static void theme(Object a) { }
     static int dp(Object a, int n) { return n; }
     static Object cutPanel(Object a, int... n) { return new Object(); }
     static Object round(Object a, int... n) { return new Object(); }
     static Object dot(Object a, int n) { return new Object(); }
     static Object titleTypeface() { return new Object(); }
+    static Object rippleInk(Object a, float r) { return new Object(); }
+    static TextView titleLarge(Object a, String s) { return new TextView(a); }
+    static TextView bodySmall(Object a, String s) { return new TextView(a); }
+    static TextView text(Object a, String s, float size, int color, boolean bold) {
+        return new TextView(a);
+    }
+    static Button button(Object a, String text, int style, int iconRes, View.OnClickListener l) {
+        return new Button(a, text, l);
+    }
 }
-class Gravity { static final int CENTER_VERTICAL = 1; }
+class Gravity { static final int CENTER = 17; static final int CENTER_VERTICAL = 1; }
 class View {
+    static final int VISIBLE = 0, GONE = 8;
     interface OnClickListener { void onClick(View v); }
     interface WindowInsetsListener { WindowInsets apply(View v, WindowInsets i); }
+    OnClickListener clickListener;
     View(Object a) { }
     void setBackground(Object o) { }
     void setBackgroundColor(int n) { }
     void setPadding(int a, int b, int c, int d) { }
     void setOnApplyWindowInsetsListener(WindowInsetsListener l) { }
+    void setOnClickListener(OnClickListener l) { clickListener = l; }
+    void setClickable(boolean b) { }
+    void setFocusable(boolean b) { }
+    void setContentDescription(CharSequence s) { }
+    void setMinimumHeight(int h) { }
+    void setVisibility(int v) { }
     Button findButton(String title) { return null; }
 }
 class ViewGroup extends View {
@@ -378,6 +432,21 @@ class LinearLayout extends ViewGroup {
     }
     void setOrientation(int i) { }
     void setGravity(int i) { }
+    void setMinimumHeight(int h) { }
+}
+class FrameLayout extends ViewGroup {
+    FrameLayout(Object a) { super(a); }
+    static class LayoutParams extends ViewGroup.LayoutParams {
+        LayoutParams(int w, int h) { }
+        LayoutParams(int w, int h, int gravity) { }
+    }
+}
+class ImageView extends View {
+    static class ScaleType { static final ScaleType CENTER_INSIDE = new ScaleType(); }
+    ImageView(Object a) { super(a); }
+    void setImageResource(int id) { }
+    void setScaleType(ScaleType s) { }
+    void setColorFilter(int c) { }
 }
 class TextView extends View {
     TextView(Object a) { super(a); }
@@ -388,6 +457,7 @@ class TextView extends View {
     void setLetterSpacing(float f) { }
     void setLineSpacing(int n, float f) { }
     void setMovementMethod(Object o) { }
+    void setGravity(int g) { }
 }
 class Button extends TextView {
     final String title;
@@ -491,18 +561,30 @@ class AppLog {
 }
 class MainActivity extends Activity {
     static final int REQ_NOTIFICATIONS = 1;
+    static final String STATE_TAB = "gf_tab";
     View statusDot;
-    TextView status, logView;
+    TextView status, logView, appBarTitle, appBarSubtitle;
+    View homePage, quickPage;
+    NavItem[] bottomTabs;
+    int activeTab;
     final SharedPreferences store;
     MainActivity(SharedPreferences s) { store = s; }
+    static final class NavItem {
+        LinearLayout root;
+        FrameLayout indicator;
+        ImageView icon;
+        TextView label;
+        int index, outlinedIcon, filledIcon;
+    }
     void requestIgnoreBatteryOptimizations() { }
     void maybeHintExtraPack() { }
     void startServerService() { }
     void enterGame() { }
     void pickSave() { }
-    Button makeButton(String title, boolean primary, View.OnClickListener listener) {
-        return new Button(this, title, listener);
-    }
+    View buildHomePage() { return new View(this); }
+    View buildQuickPage() { return new View(this); }
+    void updateNav() { }
+    void selectTab(int index) { }
     SharedPreferences getSharedPreferences(String name, int mode) {
         if (!"gf_res".equals(name) || mode != MODE_PRIVATE)
             throw new RuntimeException("bad prefs name/mode");
@@ -736,12 +818,15 @@ def _check_notice_source(source):
     if "项目主页" not in text:
         raise AssertionError("MainActivity.java 缺少「项目主页」按钮文字")
     if not re.search(
-            r'Button\s+projectBtn\s*=\s*makeButton\(\s*"项目主页"\s*,\s*false\s*,'
+            r'Button\s+projectBtn\s*=\s*Ui\.button\(\s*this\s*,\s*"项目主页"\s*,'
+            r'\s*Ui\.BTN_TEXT\s*,\s*R\.drawable\.ic_open_in_new_filled\s*,'
             r'\s*(?:[A-Za-z_]\w*)\s*->\s*openProjectHome\(\s*\)\s*\)', obody):
         raise AssertionError(
             "「项目主页」按钮未绑定到 openProjectHome() 点击回调")
-    if not re.search(r"\btitleRow\s*\.\s*addView\s*\(\s*projectBtn\b", obody):
-        raise AssertionError("「项目主页」按钮 projectBtn 未 addView 进 titleRow")
+    if not re.search(r"\bappBar\s*\.\s*addView\s*\(\s*projectBtn\b", obody):
+        raise AssertionError("「项目主页」按钮 projectBtn 未 addView 进 appBar")
+    if not re.search(r"\broot\s*\.\s*addView\s*\(\s*appBar\b", obody):
+        raise AssertionError("appBar 未加入根视图树")
     if PROJECT_HOME_URL not in text:
         raise AssertionError("MainActivity.java 缺少项目主页 URL：%s"
                              % PROJECT_HOME_URL)
@@ -781,7 +866,7 @@ def _check_notice_source(source):
         raise AssertionError("openProjectHome() 无浏览器时未 Toast 提示")
     return ("免费声明精确文案 + android.app.AlertDialog 链上 .show() + "
             "gf_res/first_launch_notice_shown 只弹一次 + try/catch/AppLog；"
-            "「项目主页」projectBtn 挂 titleRow 并 ACTION_VIEW → %s"
+            "「项目主页」projectBtn 挂 appBar 并 ACTION_VIEW → %s"
             % PROJECT_HOME_URL)
 
 

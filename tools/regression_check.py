@@ -13711,7 +13711,8 @@ def t_v023_lua_bundle_patch():
     含欢迎语音对话框（GetCharacterDialog/UpdateDialogText）；PatchList 仍
     挂载 3010/PassBuyPassBoxController 与 3020/CommonCombatSettlementController，
     且 patch3060 表已挂载 CommonCombatSettlement；清单 asset_textlpatch 的
-    fileHash/size 与包体实际字节一致且 resVison=190330。"""
+    fileHash/size 与包体实际字节一致且 resVison=190331（PR #3 客户端 Lua
+    热修已合入 3060/ConnectionController 与 3010/GunData 两个槽）。"""
     import hashlib
     import importlib.util
     try:
@@ -14018,7 +14019,7 @@ def t_v023_lua_bundle_patch():
     eq(hashlib.sha256(_tail).hexdigest(),
        '9cec71c0d36fc04eb9306e76acfb9d907a6901f1ce60a11bacd5b2e5c98aa38e',
        'ResData 尾部不得随 Lua 条目更新而变化')
-    eq(str(sc.get("resVison")), "190330", "清单 resVison")
+    eq(str(sc.get("resVison")), "190331", "清单 resVison")
     hits = [(lst, it) for lst in ("Base", "Add") for it in lists[lst]
             if str(it.get("assetBundleName") or "") == "asset_textlpatch"]
     eq(len(hits), 1, "清单 asset_textlpatch 条目数")
@@ -14037,7 +14038,7 @@ def t_v023_lua_bundle_patch():
     with open(bundle, "rb") as fh:
         got_sha256 = hashlib.sha256(fh.read()).hexdigest()
     eq(got_sha256,
-       "10f3fb10623d92945fb166fe09ea9b5cf7920a1c4b2d0ea46891691ee2a347aa",
+       "6e2f0cd2d15c7e0a98a52ba848b59f2f5938c6c453e186ab359e6184694544a2",
        "活跃 Lua 热修包 sha256（被意外改动？）")
     # 2026-12-24 复核：PatchList.lua 插入行行尾必须与相邻 table.insert 区
     # 一致（LF），不得混用 CRLF 行尾。
@@ -23865,6 +23866,149 @@ CHECKS.extend([
     ('v022-uniform-order-mall-ids', t_v022_uniform_order_mall_ids),
     ('v022-uniform-order-atomic', t_v022_uniform_order_atomic),
     ('v022-uniform-order-concurrent', t_v022_uniform_order_concurrent),
+])
+
+
+def t_pr3_lua_hotfix_active_bundle():
+    """PR #3 客户端 Lua 热修已真正合入活跃 asset_textlpatch（resVison=190331）：
+    3060/ConnectionController 槽换为 docs/patches/connection_3060.lua（24,171 B，
+    含白天敌方合围补色 gf_enemy_surround / RequestStartTurnHandle / [gf-surround]、
+    送礼 gf_gift_after、人形同步 gf_gun_add_list / gf_guide_roster、教学、
+    回归 PV、副官问候与战斗返回教学 BGM 等 hook）；3010/GunData 槽含仓库大破
+    预览 hooks（SwichPicLive2D / OnClickPic / LoadPic / OnClickReturn 等）且
+    __AVAILABLE__ 已替换为活跃 available 表；其余 618 个 TextAsset、PatchList
+    挂载与 620 容器映射保持。只读、不写盘、不依赖 .tmp 临时文件。"""
+    import importlib.util
+    try:
+        import UnityPy
+    except Exception as exc:
+        raise AssertionError("缺少 UnityPy，无法校验 PR #3 Lua 热修: %s" % exc)
+    bundle = os.path.join(ROOT, "server", "data", "cdn", "android3060",
+                          "b8cda06cd1530368cc826d447442e1f7cd67f4f6"
+                          "asset_textlpatch.ab")
+    if not os.path.isfile(bundle):
+        raise AssertionError("活跃 Lua 热修包不存在: %s" % bundle)
+    key = b"lvbb3zfc3faa8mq1rx0r0gl61b4338fa"
+
+    def unxor(b):
+        return bytes(v ^ key[i % 32] for i, v in enumerate(b))
+
+    env = UnityPy.load(bundle)
+    abs_ = [o for o in env.objects if o.type.name == "AssetBundle"]
+    eq(len(abs_), 1, "活跃 Lua 包 AssetBundle 数")
+    cont = {str(cp): ci.asset.m_PathID
+            for cp, ci in abs_[0].read().m_Container}
+    tassets = [o for o in env.objects if o.type.name == "TextAsset"]
+    eq(len(tassets), 620, "活跃 Lua 包 TextAsset 数")
+    eq(len(cont), 620, "活跃 Lua 包容器数")
+    by_pid = {o.path_id: o for o in tassets}
+
+    def text_of(container):
+        pid = cont.get(container)
+        if pid is None:
+            raise AssertionError("容器不存在: %s" % container)
+        o = by_pid.get(pid)
+        if o is None:
+            raise AssertionError("容器 pathID 不是 TextAsset: %s" % pid)
+        d = o.read()
+        raw = d.m_Script
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8", "surrogateescape")
+        return unxor(bytes(raw)).decode("utf-8")
+
+    conn = text_of("assets/resources/dabao/luapatch/3060/"
+                   "connectioncontroller.lua.txt")
+    with open(os.path.join(ROOT, "docs", "patches",
+                           "connection_3060.lua"), "rb") as fh:
+        conn_src = fh.read()
+    if conn_src.startswith(b"\xef\xbb\xbf"):
+        conn_src = conn_src[3:]
+    conn_src = conn_src.replace(b"\r\n", b"\n").decode("utf-8")
+    eq(conn.replace("\r\n", "\n"), conn_src,
+       "3060/ConnectionController 与 docs/patches/connection_3060.lua 一致")
+    for needle in ("gf_enemy_surround", "[gf-surround]",
+                   "RequestStartTurnHandle", "InitAdjutant",
+                   "StartPlayPV", "RequestStartAutoMission",
+                   "gf_gift_after", "gf_gun_add_list",
+                   "gf_guide_roster", "[BUG-14]", "[returnback]",
+                   "InvokeShowSkipLeft", "ChangeGuideStatus",
+                   "SetGuideFinish", "UpdateCurrentGashaPoolExchangCoin",
+                   "ReLogin", "EnqueueAndRequest", "AnalysisMissionResult"):
+        if needle not in conn:
+            raise AssertionError("3060/ConnectionController 缺少热修标记 %r"
+                                 % needle)
+
+    gd = text_of("assets/resources/dabao/luapatch/3010/"
+                 "gundata.lua.txt")
+    if "__AVAILABLE__" in gd:
+        raise AssertionError("3010/GunData 仍含未替换占位符 __AVAILABLE__")
+    gd_lines = gd.splitlines()
+    if (len(gd_lines) < 2
+            or not gd_lines[1].startswith("local available={")
+            or gd_lines[1].count("local available=") != 1):
+        raise AssertionError("3010/GunData 第二行 available 表异常: %r"
+                             % (gd_lines[:2],))
+    for needle in ("SwichPic", "SwichPicLive2D", "OnClickPic",
+                   "OnClickReturn", "LoadPic", "CheckSkinIdCanShowDamage",
+                   "CheckHexieOpen", "InitUIElements"):
+        if needle not in gd:
+            raise AssertionError("3010/GunData 缺少仓库预览标记 %r" % needle)
+
+    pl = text_of("assets/resources/dabao/luapatch/patchlist.lua.txt")
+    for needle in ('"3060/ConnectionController"', '"3010/GunData"',
+                   '"3010/PassBuyPassBoxController"',
+                   '"3020/CommonCombatSettlementController"'):
+        if needle not in pl:
+            raise AssertionError("PatchList.lua 缺少挂载条目 %s" % needle)
+
+    # 清单 resVison=190331 与活跃包字节一致；hashString/resname 未变。
+    spec = importlib.util.spec_from_file_location(
+        "_gf_trim_manifest_pr3",
+        os.path.join(ROOT, "tools", "trim_manifest.py"))
+    tm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tm)
+    menv = UnityPy.load(os.path.join(ROOT, "server", "data", "cdn",
+                                     "ResConfigLocal"))
+    res_raw = None
+    for o in menv.objects:
+        if o.type.name != "MonoBehaviour":
+            continue
+        try:
+            nm = o.read().m_Name
+        except Exception:
+            nm = None
+        if nm == "ResData":
+            res_raw = o.get_raw_data()
+            break
+    if res_raw is None:
+        raise AssertionError("ResConfigLocal 里没有 ResData")
+    _head, sc, lists, _enc, tail_offset = tm.parse(res_raw)
+    eq(len(res_raw) - tail_offset, 17624, "ResData 尾部长度")
+    eq(str(sc.get("resVison")), "190331", "清单 resVison")
+    hits = [(lst, it) for lst in ("Base", "Add") for it in lists[lst]
+            if str(it.get("assetBundleName") or "") == "asset_textlpatch"]
+    eq(len(hits), 1, "清单 asset_textlpatch 条目数")
+    it = hits[0][1]
+    eq(it.get("hashString"), "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
+       "asset_textlpatch.hashString")
+    eq(it.get("resname"),
+       "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
+       "asset_textlpatch.resname")
+    with open(bundle, "rb") as fh:
+        blob = fh.read()
+    eq(len(blob), 1317611, "活跃 Lua 热修包大小")
+    fh1 = tm.sha1_dashed(bundle)
+    eq(it.get("fileHash"), fh1, "asset_textlpatch.fileHash 与包体 SHA-1")
+    eq(it.get("fileHashs"), [fh1], "asset_textlpatch.fileHashs")
+    eq(int(it.get("sizeOriginal") or -1), len(blob),
+       "asset_textlpatch.sizeOriginal 与包体大小")
+    eq(int(it.get("sizeCompress") or -1), len(blob),
+       "asset_textlpatch.sizeCompress 与包体大小")
+    eq(int(it.get("crc") or 0), 0, "asset_textlpatch.crc")
+
+
+CHECKS.extend([
+    ("pr3-lua-hotfix-active-bundle", t_pr3_lua_hotfix_active_bundle),
 ])
 
 
