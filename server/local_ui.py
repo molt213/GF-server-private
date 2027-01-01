@@ -289,6 +289,45 @@ def _build_ui():
             return '登录背景', '已切换：%s' % (item.get('name') or cur)
         return '登录背景', '当前：官方默认 · 点击自选'
 
+    # 已生成的快捷设置行：tag -> (row, title, sub)。刷新文案时直接用引用，
+    # 不再依赖 Java findViewWithTag 找回子控件（部分设备上该查找对 Python 侧
+    # setTag 的字符串不命中，会把 LinearLayout 当成旧版 TextView 去 setText）。
+    row_views = {}
+
+    def child_by_tag(parent, want):
+        """纯 Python 侧按 tag 遍历直接子 view，用 str 比较而不走 Java equals。"""
+        if parent is None:
+            return None
+        try:
+            count = parent.getChildCount()
+        except Exception:
+            return None
+        for i in range(count):
+            v = parent.getChildAt(i)
+            try:
+                if str(v.getTag() or '') == want:
+                    return v
+            except Exception:
+                continue
+        return None
+
+    def deep_by_tag(parent, want):
+        """递归版：findViewWithTag 返回 None 时的兜底。"""
+        found = child_by_tag(parent, want)
+        if found is not None or parent is None:
+            return found
+        try:
+            count = parent.getChildCount()
+        except Exception:
+            return None
+        for i in range(count):
+            v = parent.getChildAt(i)
+            if hasattr(v, 'getChildCount'):
+                found = deep_by_tag(v, want)
+                if found is not None:
+                    return found
+        return None
+
     def update_row(row):
         """保存后刷新快捷设置行（同时兼容旧版悬浮按钮 TextView）。"""
         if row is None:
@@ -297,20 +336,39 @@ def _build_ui():
             tag = str(row.getTag() or '')
         except Exception:
             return
-        title = row.findViewWithTag(tag + '.title')
+        title = None
+        sub = None
+        cached = row_views.get(tag)
+        if cached is not None:
+            title, sub = cached[1], cached[2]
+        if title is None:
+            title = child_by_tag(row, tag + '.title')
+            if title is None:
+                try:
+                    title = row.findViewWithTag(tag + '.title')
+                except Exception:
+                    title = None
+            if title is not None:
+                sub = child_by_tag(row, tag + '.sub')
+                if sub is None:
+                    try:
+                        sub = row.findViewWithTag(tag + '.sub')
+                    except Exception:
+                        sub = None
         if title is not None:
             t, s = row_texts(tag)
             title.setText(t)
-            sub = row.findViewWithTag(tag + '.sub')
             if sub is not None:
                 sub.setText(s)
             row.setContentDescription(t + '，' + s)
-        elif tag == tag_proc:
-            row.setText(proc_label())
-        elif tag == tag_evt:
-            row.setText(evt_label())
-        elif tag == tag_bg:
-            row.setText(bg_label())
+        elif isinstance(row, TextView):
+            # 旧版首页悬浮按钮才是 TextView；新布局的行是 LinearLayout，不能 setText
+            if tag == tag_proc:
+                row.setText(proc_label())
+            elif tag == tag_evt:
+                row.setText(evt_label())
+            elif tag == tag_bg:
+                row.setText(bg_label())
 
     class Run(dynamic_proxy(Runnable)):
         def __init__(self, fn):
@@ -1031,6 +1089,7 @@ def _build_ui():
         row.addView(chev, LinearLayout.LayoutParams(px(20), px(20)))
 
         row.setOnClickListener(Click(click_fn))
+        row_views[tag] = (row, title, sub)
         update_row(row)
         return row
 
@@ -1040,6 +1099,8 @@ def _build_ui():
             if content is None:
                 return
             placeholder = content.findViewWithTag('gf-local-placeholder')
+            if placeholder is None:
+                placeholder = deep_by_tag(content, 'gf-local-placeholder')
             if placeholder is not None:
                 placeholder.setText('快捷设置加载失败：' + reason)
                 placeholder.setVisibility(0)
@@ -1049,8 +1110,10 @@ def _build_ui():
     def show_row_error(panel, ctx, tag, label, reason):
         try:
             err_tag = tag + '.error'
-            old = panel.findViewWithTag(err_tag)
             text = '%s加载失败：%s' % (label, reason)
+            old = panel.findViewWithTag(err_tag)
+            if old is None:
+                old = child_by_tag(panel, err_tag)
             if old is not None:
                 old.setText(text)
                 return
@@ -1067,7 +1130,10 @@ def _build_ui():
 
     def clear_row_error(panel, tag):
         try:
-            old = panel.findViewWithTag(tag + '.error')
+            err_tag = tag + '.error'
+            old = panel.findViewWithTag(err_tag)
+            if old is None:
+                old = child_by_tag(panel, err_tag)
             if old is not None:
                 panel.removeView(old)
         except Exception:
@@ -1107,8 +1173,12 @@ def _build_ui():
 
             # 新主界面「快捷设置」页留了容器（tag=gf-local-panel）：生成三行 MD3 设置项
             panel = content.findViewWithTag('gf-local-panel')
+            if panel is None:
+                panel = deep_by_tag(content, 'gf-local-panel')
             if panel is not None:
                 placeholder = content.findViewWithTag('gf-local-placeholder')
+                if placeholder is None:
+                    placeholder = deep_by_tag(panel, 'gf-local-placeholder')
                 specs = (
                     (tag_proc, 'ic_storefront_filled', open_procurement_dialog, '采购设置'),
                     (tag_evt, 'ic_event_filled', open_event_dialog, '活动控制'),
@@ -1117,7 +1187,12 @@ def _build_ui():
                 failed = []
                 for tag, icon_name, click_fn, label in specs:
                     try:
-                        existing = content.findViewWithTag(tag)
+                        existing = child_by_tag(panel, tag)
+                        if existing is None:
+                            try:
+                                existing = content.findViewWithTag(tag)
+                            except Exception:
+                                existing = None
                         if existing is not None:
                             existing.setOnClickListener(Click(click_fn))
                             update_row(existing)

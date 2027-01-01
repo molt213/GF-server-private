@@ -93,7 +93,7 @@
 
 - 版本：`0.2.4` / `versionCode 6`
 - 产物：`app-debug.apk`
-- 大小 / SHA-256：376,423,264 B；SHA-256 `f2d6d3382a3a3038c766847d05522245bf2439aa21d8782554390aadb1719d45`（`.tmp/relfix/app-debug.apk`）
+- 大小 / SHA-256：376,423,264 B；SHA-256 `f2d6d3382a3a3038c766847d05522245bf2439aa21d8782554390aadb1719d45`（`.tmp/relfix/app-debug.apk`；此为首发包摘要——2027-01-01 热更后 Release v0.2.4 现行包为 376,424,680 B / SHA-256 `2807689550a3a59c06927d928fd1b86dda799ccc77edf579b436ff4a385cb807`，见文末「2027-01-01 热更」）
 - 签名证书 SHA-256：`fe353c5114c660e109791bb7bac4a8091cdc65e59a0a03ec298875e9e8a86dcb`
 - `latest.json` / `SHA256SUMS.txt`：由发布角色在发布阶段生成并回读，应与本版版本 `0.2.4` / `versionCode 6` 及 APK 实际大小、SHA-256 对齐；本说明不预填其内容。
 
@@ -150,3 +150,37 @@
 - `ls -la .tmp/relfix/app-debug.apk` → 376,423,264 B；`sha256sum .tmp/relfix/app-debug.apk` → `f2d6d3382a3a3038c766847d05522245bf2439aa21d8782554390aadb1719d45`（与发布阶段提供的最终事实一致）。
 - 本地活跃资源只读核对：`server/data/cdn/ResConfigLocal` 3,712,551 B / SHA-256 `fe27ca01991ec8cadeff46f8a0ef3eb0a3298035ee5ca3d1f1e71a6c922d4a30`；`server/data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab` 1,567,674 B / SHA-256 `fce353414b5a79266b2ceab61be207d62772e1115864816e1abe7cd527b6d3c7`；`resVison=190333`、音频清单 987 行、活跃 Lua 脚本 52 项；`server/data/cdn/recharge_20180330.png` 为 502×220，`server/data/cdn/934d99ca5ea269c0_draw_210630001.png` 为 1423×928（尺寸为 2026-12-31 初稿只读核对记录）。
 - 2026-12-31 初稿编写时 `python -X utf8 -I tools/verify_self_update.py` → 22 PASS / 3 FAIL，3 项 FAIL 均为 APK 尚未按本版重建（实际 APK 仍为 5/0.2.3、早于最新源码 `verify_self_update.py`）；重建候选 APK 后，本版发布机器门 `self_update=0`、`resource_manifest=0`、`apk_inspect=ok` 通过。`python -X utf8 -I` 导入 `tools/gen_latest_json.py` 读取 `android-server/app/build.gradle` → `(6, '0.2.4')`。
+
+## 2027-01-01 热更（版本号不变，替换 Release v0.2.4 的 `app-debug.apk` / `latest.json` / `SHA256SUMS.txt`）
+
+上文「产物摘要」「本文档编写时的只读核对」记录的是首发包；Release v0.2.4 现行服务端 APK 以本节为准。
+
+### 触发
+
+- v0.2.4 发布后用户反馈：某真机打开「GF服务端」快捷设置页显示 `快捷设置加载失败：采购设置：'LinearLayout' object has no attribute 'setText'`，采购设置 / 活动控制 / 登录背景三行入口都没挂上，未启动服务端时改不了采购设置。
+- 用户要求同版本号热更先上线、完整验证后补。本次**不走**完整发布机器门与回归门，属用户明确要求的例外。
+
+### 根因与修法（只改 `server/local_ui.py`，+86 / -11）
+
+- 根因：`update_row` 刷新入口行文案时先用 `row.findViewWithTag(tag + '.title')` 找标题控件，部分设备上该查找对 Python 侧 `setTag` 的字符串不命中，返回 `None` 后落入旧版悬浮按钮分支 `row.setText(...)`，而此时的 row 是 `LinearLayout` 容器。MuMu（Android 15 / x86_64）不复现，具体设备差异未定。
+- 修法：`build_row` 生成入口行时把 `(row, title, sub)` 存入 `row_views` 缓存，`update_row` 优先用缓存引用；新增纯 Python 侧 `child_by_tag`（按 tag 遍历直接子 view、用 `str` 比较）与递归兜底 `deep_by_tag`，`attach` / `set_page_error` / `show_row_error` / `clear_row_error` 的 panel / placeholder / 行查找都加同款兜底；旧版文案分支改为仅当 `isinstance(row, TextView)` 才 `setText`。
+- 顺带修正 `show_row_error` 里文案变量 `text` 在 `old.setText(text)` 之后才赋值的定义顺序问题（二次进入页面时旧错误行不更新，`UnboundLocalError` 被 `except` 吞掉）。
+
+### 产物与资产
+
+- `tools/build_clean_apk.py` 重建（资源清单门禁 76 项通过）→ `app-debug.apk` 376,424,680 B，SHA-256 `2807689550a3a59c06927d928fd1b86dda799ccc77edf579b436ff4a385cb807`；版本仍为 `0.2.4` / `versionCode 6`，签名证书不变（`fe353c51…`）。
+- `latest.json` 1,194 B / SHA-256 `63237798642bd15c89ce47a06ac5f85c248ba9d84921b94d2eb3cac666149c12`（notes 末尾加热更说明）；`SHA256SUMS.txt` 327 B / SHA-256 `cc4d007843182cb0706828a8f11f05f7ce646f50fd98fdd35489ede8b19c61c9`。
+- `gh release upload v0.2.4 --clobber` 走本机代理替换三资产；`gf_cn_506_local.apk` / `GFSaveExport.exe` 未动；Release 正文与公共库 README / CHANGELOG 的 APK 摘要同步更新（公共库 README 提交 `1501aca4`、CHANGELOG 提交 `d81b5f44`）。
+- 升级口径：自更新按安装包 SHA-256 识别，已装旧 v0.2.4 包在 管理台→更新 点「检查更新」即可收到；Android 同 versionCode 同签名可覆盖安装，保留存档与已下载资源，装后点一次「启动」。资源清单仍为 190333，不需要重新拉取资源。
+
+### 验证（如实）
+
+- `tools/test_quick_settings_ui.py` → 10 PASS / 0 FAIL。
+- `verify_release_assets.py --tag v0.2.4`（`GF_RELEASE_PROXY` 走本机代理）→ 6 PASS / 0 FAIL。
+- 线上回读 `self_update.check(DEFAULT_BASE, 'f2d6d338…', 6, proxy)` → `ok=true, updateAvailable=true, latest.sha256=28076895…`；已装热更包 → `updateAvailable=false (reason=same)`；versionCode 7 → `reason=older`；`releases/latest` 仍为 v0.2.4（5 资产）。
+- MuMu（Android 15 / x86_64）覆盖安装后「先进快捷设置页再启动服务端」与「先启动服务端再进快捷设置页」两种顺序三行均正常显示；采购 2%→10%→2% 行文案即时刷新；无 `local_ui.log`；设备侧 `local_ui.py` 已同步为新版（md5 `257bdbdf…`）。
+
+### 未做 / 待办
+
+- 触发原问题的用户机型未复现验证（MuMu 两种顺序均不复现原问题，本修复为防御性写法）；仍需反馈者提供设备型号、Android 版本、APK 来源与 `files/gfserver/logs/local_ui.log`。
+- 未重跑完整发布机器门（compile / release_source / build_output / review_contract / pr3_compat / state / savepack / gasha_draw / self_update / apk_inspect 等）、回归门 507 与固定历史门；PR #5 功能逐项实机点验仍未做。按用户要求「先上线、验证后补」，后续补验结果另记。
