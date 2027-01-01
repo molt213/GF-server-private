@@ -5,12 +5,21 @@ import math
 import os
 import random
 import re
+import struct
+import zipfile
+import zlib
 import time
+from copy import deepcopy
+from functools import wraps
 from pathlib import Path
+from uuid import uuid4
 
 import state
 
-from .common import l1, stc, handler, _cache, _lock, _stc_objs, _fi_int, _mi_int, _game_config_int, _item_chunks, _prize_package, _quest_tick, BASE
+from . import battle_field as field
+from . import minigame_t2, zlsr_event
+from .minigame_t2 import mission_handler as handler
+from .common import l1, stc, _cache, _lock, _stc_objs, _fi_int, _mi_int, _game_config_int, _item_chunks, _prize_package, _quest_tick, BASE
 
 
 # ---------------------------------------------------------------- 战斗（M5.5g）
@@ -48,6 +57,7 @@ _BATTLE = {"mission_id": 0, "spot_id": 0, "spot_act_info": [], "belong": None,
            # 支援限流账本：-1 = 本局还没算过（_apply_ally_set 会按 5016
            # 重新查）；mission_start 会写成本局的 support_available。
            "support_limit": -1, "support_team_ids": [], "support_result": {}}
+_EMPTY_BATTLE = deepcopy(_BATTLE)
 # 战斗态落盘：服务端重启（改代码/换清单）不该丢进行中的战斗——重启后按
 # 同一份账本接着算 AP/回合。文件在 server/data/，纯运行时状态，可随时删。
 _BATTLE_STATE_PATH = state._runtime_path(Path(__file__).resolve().parent.parent / "data" / "battle_state.json")
@@ -162,6 +172,8 @@ def _mission_buildings(mid):
     """该任务的建筑实例映射；未开启/无数据回 {}（旧图不受影响）。"""
     if not _building_info_enabled(mid):
         return {}
+    if _battle_runtime_active(mid):
+        return deepcopy(field.current(mid)["buildings"])
     rows = _map_buildings_all().get(str(mid)) or {}
     return {str(sid): dict(v) for sid, v in rows.items()}
 
@@ -435,6 +447,9 @@ def _map_spot_routes(mid):
     routes = {}
     for sid, _bel, _typ, route, _enemy, _pkg in _map_spots(mid):
         routes[int(sid)] = set(_route_ids(route))
+    if not routes:
+        # 缺预生成地图时仍以同版 5002 原始出边为准。
+        routes = {s: set(_route_ids(row[4])) for s, row in field._table(5002).get(mid, {}).items()}
     return routes
 
 
@@ -463,7 +478,7 @@ def _route_reachable(routes, start, target):
     return False
 
 
-def _route_next_hop(routes, start, targets, blocked=(), *, max_steps=None):
+def _route_next_hop(routes, start, targets, blocked=(), *, max_steps=None, rng=None):
     """沿 route 邻接 BFS 到最近 target，返回从 start 出发的**第一跳**；无路回 0。
 
     blocked 里的点不作为中转/终点（例如当前敌占点）。targets 为空或
@@ -488,6 +503,7 @@ def _route_next_hop(routes, start, targets, blocked=(), *, max_steps=None):
         return 0
     parent = {start: 0}
     queue = [(start, 0)]
+    nearest = []
     while queue:
         cur, depth = queue.pop(0)
         if max_steps is not None and depth >= max_steps:
@@ -497,11 +513,21 @@ def _route_next_hop(routes, start, targets, blocked=(), *, max_steps=None):
                 continue
             parent[nxt] = cur
             if nxt in goals:
+                if rng is not None:
+                    # 扩张在最近一层的可达目标间等概率抽取，不按路径数加权。
+                    nearest.append(nxt)
+                    max_steps = depth + 1
+                    continue
                 hop = nxt
                 while parent[hop] not in (0, start):
                     hop = parent[hop]
                 return hop if parent[hop] == start else 0
             queue.append((nxt, depth + 1))
+    if nearest:
+        hop = rng.choice(nearest)
+        while parent[hop] != start:
+            hop = parent[hop]
+        return hop
     return 0
 
 
@@ -804,9 +830,15 @@ def _merge_spot_row_into(dst, src):
             if x not in cur:
                 cur.append(x)
         dst[key] = cur
-    # 敌队字段只补空，不覆盖已有敌队。
-    for key in ("enemy_team_id", "enemy_instance_id", "boss_hp", "hostage_id",
-                "hostage_hp", "hostage_max_hp", "enemy_ai", "enemy_ai_para"):
+    # 目标点无敌时整体搬入同一个实例，不能用另一行的行动比例抬高残血。
+    owner = dst if dst.get("enemy_team_id") else src
+    if owner is src and src.get("enemy_team_id"):
+        for key in _ENEMY_ROW_FIELDS:
+            if key in src:
+                dst[key] = src[key]
+    if dst.get("enemy_team_id"):
+        dst["hp_percent"] = dst["enemy_hp_percent"] = _enemy_row_hp_percent(owner)
+    for key in ("hostage_id", "hostage_hp", "hostage_max_hp"):
         if not dst.get(key) and src.get(key):
             dst[key] = src[key]
     for key, v in src.items():
@@ -844,7 +876,9 @@ def _merge_spot_rows(rows):
             first[sid] = row
             out.append(row)
             continue
-        conflict = False
+        conflict = (cur.get("enemy_team_id") and row.get("enemy_team_id")
+                    and (cur.get("enemy_instance_id"), cur["enemy_team_id"])
+                    != (row.get("enemy_instance_id"), row["enemy_team_id"]))
         for key in _BATTLE_PERSON_FIELDS:
             a = int(cur.get(key) or 0)
             b = int(row.get(key) or 0)
@@ -860,7 +894,11 @@ def _merge_spot_rows(rows):
 
 
 def _move_person_spot(rows, person_key, pid, frm, to):
-    """只移动 `person_key=pid`，尽量复用目标点位行，不移动原点的其它字段。"""
+    """只移动选中的主战队。重装、友军、地块属性与其他守军留在原位。
+
+    尽量复用目标点位行并保留独立血量投影；实际战场行同步 PR5 的实例/点位
+    跟踪表（team_spots / sangvis_spots / vehicle_spots / ally_instances）。
+    """
     pid = int(pid or 0)
     frm = int(frm or 0)
     to = int(to or 0)
@@ -886,9 +924,11 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         dst = next((r for r in rows if int(r.get("spot_id") or 0) == to
                     and not int(r.get(person_key) or 0)), None)
     if dst is None:
-        # 同类型的其他队已占一行，或夜战目标尚无点位行：用目标点自己的数据。
+        # 同类型的其他队已占一行，或夜战目标尚无点位行：新建独立行，
+        # 不能复用/覆盖同点其它梯队或守军行。
         dst = _ensure_spot_row(rows, {}, to)
-        dst["belong"] = _spot_row_belong((_battle_belong() or {}).get(to, 0))
+        dst["belong"] = _spot_row_belong(
+            (_battle_belong() or {}).get(to, dst.get("belong")))
     source_health = _unit_spot_health(src)
     dest_health = _unit_spot_health(dst)
     tracked = person_key in source_health
@@ -900,11 +940,23 @@ def _move_person_spot(rows, person_key, pid, frm, to):
         dest_health.pop(person_key, None)
     dst[person_key] = pid
     src[person_key] = 0
-    _project_unit_spot_health(dst, dest_health, shared=dst.get("hp_percent") if occupied else 0.0)
+    _project_unit_spot_health(dst, dest_health,
+                              shared=dst.get("hp_percent") if occupied else 0.0)
     src_shared = None if tracked else src.get("hp_percent")
     if not _spot_has_friendly_residents(src) and (tracked or "hp_percent" in src):
         src_shared = 0.0
     _project_unit_spot_health(src, source_health, shared=src_shared)
+    if rows is _battle_spot_act():
+        if person_key == "team_id":
+            _BATTLE.setdefault("team_spots", {})[str(pid)] = to
+        for name in {"ally_instance_id": ("ally_instances", "mission_ally_spots"),
+                     "squad_instance_id": ("squad_spots",),
+                     "sangvis_team_id": ("sangvis_spots",),
+                     "vehicle_with_user_id": ("vehicle_spots",)}.get(person_key, ()):
+            for row in _BATTLE.get(name) or []:
+                if _fi_int(row.get(person_key) or row.get("team_id")
+                           or row.get("id")) == pid:
+                    row["spot_id"] = to
     return True
 
 
@@ -970,15 +1022,23 @@ def _capture_candidates(mid=None, rows=None):
                     or _spot_row_belong(bel.get(sid)) in (99, 100)):
             guarded.add(sid)
     _merge_spot_rows(rows)
+    hostile = _hostile_npc_ids(mid)
     friendly = {}
     for row in rows:
         try:
             sid = int(row.get("spot_id") or 0)
         except (TypeError, ValueError):
             continue
-        if sid and _spot_has_friendly_units(row):
-            old = _spot_row_belong(bel.get(sid, row.get("belong")))
-            friendly.setdefault(sid, (sid, old, row))
+        if not sid or not _spot_has_friendly_units(row):
+            continue
+        if hostile.intersection(row.get("ally_instance_ids") or ()):
+            continue
+        if int(row.get("enemy_team_id") or 0):
+            continue
+        old = _spot_row_belong(bel.get(sid, row.get("belong")))
+        if old in (99, 100):
+            continue
+        friendly.setdefault(sid, (sid, old, row))
     return [candidate for sid, candidate in friendly.items() if sid not in guarded]
 
 
@@ -1185,6 +1245,9 @@ def _surround_hits(mid, bel=None):
             enemy_hit.append(sid)
     for sid in sorted(routes):          # 再我方合围（可夺取敌方据点 2→1）
         sid = int(sid)
+        if mid == 10087 and sid == 6345:
+            # 3-6 的唯一邻点 6328 初始是预设友军。不能让友军在第 2 回合自动包围终点。
+            continue
         if norm.get(sid) == 1:
             continue
         nb = routes.get(sid) or ()
@@ -1303,6 +1366,24 @@ def _settle_surround(mid, endpoint=""):
 _ENEMY_AI_CACHE = {}
 _ENEMY_IF_STAY_CACHE = {}
 
+# 506 的 5035 个别巡逻串在 5002 中跨图、断边或缺点。只修原串完全吻合的模板。
+# 2648 / 6513502 / 61230x 对照同布局 10233 / 11036 / 11445 的逐点坐标。
+# 其余按唯一不重复闭环或不折返的最短连线推断，360802 只保留可证实的连续段。
+_PATROL_ROUTES = {
+    (2648, "11965,11696,11708,11707,11695"): "11695,11696,11708,11707,11695",
+    (6513502, "66597,66572,66578,66586,66588"): "66597,66572,66578,66588,66597",
+    **{(tid, "79328,79321,79322,79323,79336,79311,79309,79310,79332,79319,79316,79317,79328"):
+       "79328,79321,79322,79323,79336,79311,79309,79310,79332,79319,79318,79317,79328"
+       for tid in (612301, 612302)},
+    (6010503, "63633,63652,63654,63655,63649,63631,63633"): "63633,63652,63654,63656,63649,63631,63633",
+    (6480802, "64844,64842,64840,64845,64844"): "64844,64842,64843,64845,64844",
+    (6520301, "66839,66844,66829,66824,66839"): "66839,66844,66829,66842,66839",
+    (690903, "601764,601765,601778,601777,601764"): "601764,601766,601778,601777,601764",
+    (6441203, "62605,62600,62607,62605"): "62605,62600,62607,62626,62605",
+    (6440203, "62653,62649,62650,62651,62652,62653"): "62653,62649,62650,62646,62648,62659,62651,62652,62653",
+    (360802, "83847,83864,83858,83859,83860,83849,83848"): "83847,83864,83858,83859,83860,83849",
+}
+
 
 def _enemy_team_ai(team_id):
     """enemy_team_id → (ai, ai_content)。
@@ -1320,6 +1401,8 @@ def _enemy_team_ai(team_id):
             if str(r[0]) == tid:
                 ai = int(r[10] or 0)
                 para = str(r[11] or "")
+                if ai == 101:
+                    para = _PATROL_ROUTES.get((int(tid), para), para)
                 break
         except (IndexError, KeyError, TypeError, ValueError):
             continue
@@ -1413,7 +1496,7 @@ def _spot_row_belong(value):
 # 运行时唯一真源 = _BATTLE["spot_act_info"]；敌方实例身份 = enemy_instance_id
 # （初值 = 初始点位 id，移动后保持不变），enemy_team_id 只是模板/组 id。
 _ENEMY_ROW_FIELDS = ("enemy_team_id", "enemy_instance_id", "boss_hp",
-                     "enemy_hp_percent", "enemy_ai", "enemy_ai_para")
+                     "enemy_hp_percent", "hp_percent", "enemy_ai", "enemy_ai_para")
 
 
 def _battle_runtime_active(mid):
@@ -1495,15 +1578,114 @@ def _valid_enemy_hp(value):
         return False
 
 
-def _enemy_row_hp_percent(row):
-    """行上敌人血量系数；缺失时按 GF_WEAK_ENEMY 口径回 1.0 / 0.02。"""
+class _HealthError(ValueError):
+    """只向客户端返回静态表号和模板号。"""
+
+
+def _health_rows(blob, table, columns, keys):
+    from .common import _parse_stc_blob
+
+    tid, size, count, width = struct.unpack_from("<HIIB", blob)
+    start = 11 + width
+    first = struct.unpack_from("<I", blob, start + 4)[0]
+    if (tid != table or size != len(blob) - 6 or not count or width != columns
+            or any(blob[11 + i] not in (5, 8) for i in keys)
+            or not start < first < len(blob) or (first - start) % 8):
+        raise _HealthError("STC %d 表头无效" % table)
+    previous = start
+    for p in range(start, first, 8):
+        rid, offset = struct.unpack_from("<II", blob, p)
+        if not previous < offset < len(blob) or struct.unpack_from("<I", blob, offset)[0] != rid:
+            raise _HealthError("STC %d 行块无效" % table)
+        previous = offset
+    rows = _parse_stc_blob(blob)
+    if (len(rows) != count or len({r[0] for r in rows}) != count
+            or any(len(r) != width or any(type(r[i]) is not int for i in keys) for r in rows)):
+        raise _HealthError("STC %d 行数或列无效" % table)
+    return rows
+
+
+def _boss_index():
+    """同一打开的资源包、两个 CRC、一个有序索引。失败不发布部分表或沿用旧版。"""
+    from .common import STC_PACKAGE_FILE
+
+    table = "5003/5025"
     try:
-        val = float((row or {}).get("enemy_hp_percent"))
-        if val > 0:
-            return val
-    except (TypeError, ValueError, AttributeError):
-        pass
-    return 0.02 if os.environ.get("GF_WEAK_ENEMY", "0") == "1" else 1.0
+        with _lock, open(STC_PACKAGE_FILE, "rb") as stream, zipfile.ZipFile(stream) as package:
+            stat = os.fstat(stream.fileno())
+            version = [stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size]
+            blobs = {}
+            for table in (5003, 5025):
+                entries = [i for i in package.infolist() if i.filename.rsplit("/", 1)[-1] == "%d.stc" % table]
+                if len(entries) != 1:
+                    raise _HealthError("STC %d 缺失或重复" % table)
+                entry = entries[0]
+                version.extend((entry.file_size, entry.CRC))
+                blobs[table] = package.read(entry)  # 即使保留 mtime 原地损坏，也必须通过 CRC。
+            cached = _cache.get("boss_hp_by_team")
+            if cached and cached[0] == version:
+                return cached[1]
+            table = 5025
+            units = {r[0]: r for r in _health_rows(blobs[table], table, 42, (0, 1, 5))}
+            table = 5003
+            hp = {}
+            for _, team, role, *_ in _health_rows(blobs[table], table, 10, (0, 1, 2)):
+                if team <= 0 or not role:
+                    continue
+                unit = units.get(role)
+                # 少量未引用的占位编组单独标成不可用，不影响其它地图。
+                if unit is None or (unit[1] == 1 and unit[5] <= 0):
+                    hp[team] = None
+                elif hp.setdefault(team, 0) == 0 and unit[1] == 1:
+                    hp[team] = unit[5]
+            _cache["boss_hp_by_team"] = (version, hp)
+            return hp
+    except (OSError, zipfile.BadZipFile, EOFError, RuntimeError, struct.error, zlib.error, IndexError):
+        raise _HealthError("STC %s 读取失败" % table) from None
+
+
+def _initial_boss_hp(team, percent=1.0, index=None):
+    """506 地图分母取编组首个 type 1 成员；0 是无敌队的占位号。"""
+    if not team:
+        return 0
+    full = (index if index is not None else _boss_index()).get(team)
+    if full is None:
+        raise _HealthError("STC 5003/5025 编组 %d 不可用" % team)
+    return max(1, int(full * percent)) if full and percent > 0 else 0
+
+
+def _initial_health(team, index=None):
+    p = (0.02 if os.environ.get("GF_WEAK_ENEMY") == "1" else 1.0) if team else 0.0
+    return dict(boss_hp=_initial_boss_hp(team, p, index), enemy_hp_percent=p, hp_percent=p)
+
+
+def _initial_ally_health(atid, index=None):
+    cfg = _ally_team_cfg(atid) or {}
+    if cfg.get("initial_type") in (0, 2) and cfg.get("enemy_team_id"):
+        health = _initial_health(cfg["enemy_team_id"], index)
+        return dict(ally_boss_hp=health["boss_hp"], ally_enemy_hp_percent=health["enemy_hp_percent"])
+    return dict(ally_boss_hp=0, ally_enemy_hp_percent=1.0)
+
+
+def _ally_side(unit, cfg):
+    if (_BATTLE.get("mini") or {}).get("friendly") == unit.get("ally_team_id", 0):
+        return 1
+    if "current_type" not in unit and "ally_type" in unit:
+        return _fi_int(unit["ally_type"])
+    return field.npc_side(unit, cfg)
+
+
+def _percent(row, key, default=1.0):
+    value = row.get(key)
+    return default if value is None else float(value)
+
+
+def _enemy_row_hp_percent(row):
+    """旧行缺主键时兼容别名，0.0 表示非首领部分耗尽。"""
+    row = row or {}
+    if row.get("enemy_hp_percent") is not None:
+        return float(row["enemy_hp_percent"])
+    return _percent(row, "hp_percent", 0.02 if os.environ.get("GF_WEAK_ENEMY") == "1" else 1.0)
 
 
 def _enemy_ai_route_points(ai_content):
@@ -1523,7 +1705,7 @@ def _enemy_ai_route_points(ai_content):
     return out
 
 
-def _enemy_route_successor(ai_content, current, previous=None):
+def _enemy_route_successor(ai_content, current, previous=None, *, patrol=False):
     """101/201：按进入当前点的边区分路线中的重复点；无合法下一项回 0。
 
       · 无来路时按首次出现取下一跳，走完闭环后从首项继续；
@@ -1534,6 +1716,11 @@ def _enemy_route_successor(ai_content, current, previous=None):
     except (TypeError, ValueError):
         return 0
     pts = _enemy_ai_route_points(ai_content)
+    if patrol and len(pts) > 1 and pts[0] != pts[-1]:
+        # 开放路线按入边往返。10395 三条路线已带折返后的第一个点。
+        if len(pts) >= 3 and pts[-1] == pts[-3]:
+            pts.pop()
+        pts.extend(pts[-2::-1])
     try:
         idx = pts.index(cur)
     except ValueError:
@@ -2053,6 +2240,55 @@ def _guard_home(mid, inst, instances):
     return iid
 
 
+def _guard_routes(mid, routes, valid, person=4):
+    """原始有向路只作输入。按本局耐久、标记和目标准入实时过滤入边。"""
+    denied = field.closed_spots(mid, person)
+    return {s: {n for n in routes.get(s, ()) if n in valid and n not in denied} for s in valid}
+
+
+def _special_203_hop(inst, routes):
+    """203 独立于警戒、巡逻及普通扩张。尚无可验证的分叉选择规则。"""
+    return 0
+
+
+def _guard_wire_rows(rows, *, homes=None):
+    """506 ShowGuardInfo 解析中心,半径。只投影回包，不写回 5035 参数或战局。"""
+    out = []
+    legacy = None
+    for source in rows:
+        r = dict(source)
+        if (r.get("enemy_team_id") and "hp_percent" in r
+                and not _spot_has_friendly_residents(r)):
+            # 混编行保留己方共享血量与敌方投影两个字段；纯敌方行才同步投影。
+            r["hp_percent"] = r["enemy_hp_percent"] = _enemy_row_hp_percent(r)
+        ai = _mi_int(r, "enemy_ai")
+        raw = str(r.get("enemy_ai_para") or "")
+        param, _, buff = raw.partition("|")
+        prefix = buff + "@" if buff and ai in (201, 202) else ""
+        if ai == 201:
+            r["enemy_ai_para"] = prefix + param
+        elif ai in (102, 202):
+            if "," in param:
+                r["enemy_ai_para"] = prefix + param
+                out.append(r)
+                continue
+            radius = _fi_int(param)
+            sid = _mi_int(r, "spot_id") or _mi_int(r, "to_spot_id")
+            iid = _fi_int(r.get("enemy_instance_id")) or sid
+            mid = _BATTLE.get("mission_id")
+            if homes is None and "guard_home" not in _BATTLE and legacy is None:
+                legacy = _runtime_enemy_instances(mid) or []
+            if homes is None:
+                home = _guard_home(mid, {"iid": iid, "spot": sid, "row": r,
+                                         "team": _mi_int(r, "enemy_team_id")}, legacy)
+            else:
+                home = _fi_int(homes.get(str(iid))) or sid
+            if home > 0 and (radius > 0 or param == "0"):
+                r["enemy_ai_para"] = prefix + "%d,%d" % (home, radius)
+        out.append(r)
+    return out
+
+
 def _guard_next_hop(adj, spot, home, radius, friendly_spots, other_enemy):
     """以出生点圈定警戒区，按当前位置和可通行路径选择一步。"""
     if radius <= 0 or spot in friendly_spots or home not in adj:
@@ -2073,58 +2309,337 @@ def _guard_next_hop(adj, spot, home, radius, friendly_spots, other_enemy):
     return _route_next_hop(adj, spot, {nearest}, blocked=other_enemy)
 
 
-def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
-    """Mission/startEnemyTurn：每个存活敌方实例至多走一格（返回 enemy_move）。
+def _enemy_phase():
+    return [_mi_int(_BATTLE, "mission_id"), _BATTLE.get("battle_started_ns") or _battle_seed(),
+            _mi_int(_BATTLE, "turn") or 1]
 
-    口径（2026-12-19/21 用户定案，最高优先级）：
-      · 有效 AI = `_effective_enemy_ai(mid, team)`：① 敌队 ai!=0 → 5035
-        ai/ai_content；② ai==0 且 if_stay==1 → 999 驻守；③ 否则 5016
-        enemy_ai_type 关卡默认；-1 归一为 2（随机）。行上的 enemy_ai /
-        enemy_ai_para 只是客户端显示用的静态 5035 原值，不参与移动决策；
-        写目标行时仍写 5035 原始值（`_enemy_ai_for_instance`）。
-      · 每实例每回合只走一格（5016.enemy_quickmove 全表 0，本轮不做快速
-        移动）；5002 route 用 `_enemy_undirected_routes` 建无向邻接。
-      · 碰撞（定案③）：任何 AI 的候选/目标/路径都不再避开我方梯队所在点——
-        允许 to_spot_id 落在我方梯队点（客户端同点敌我并存 → CheckBattle
-        自动切战斗）；只禁止走进/穿过其它敌实例当前占点（other_enemy，按
-        iid 升序实时更新）；不得一步两格。
-      · 2/4（-1 已归一为 2）随机：adj[当前] ∩ valid_ids − other_enemy 里
-        `random.choice` 一个（候选排序后选择，确定性可复现）；无候选原地。
-      · 3 进攻：goal = 当前 belong==1 且 type==1 的我方指挥部点位（
-        `_map_spots` + 运行时归属）；沿最短路走第一跳（`_route_next_hop`，
-        blocked=other_enemy）；无路原地。
-      · 101/201 巡逻：adj[当前] 里有我方梯队点 → 优先走向它（多个取最小
-        spot_id，确定性）；否则取 ai_content 路线下一项（闭环循环 / 开放
-        路线沿持久化方向 dir 往返并在首末项折返）；下一项必须 in valid_ids、
-        != 当前、不在 other_enemy，不可跳过；下一项与当前不邻接时沿 5002
-        无向邻接 `_route_next_hop` 向它走第一跳（仍不跳过、不穿
-        other_enemy；无路原地），每回合只走一格。待追的路线 waypoint 按
-        enemy_instance_id 记在 `_BATTLE["enemy_patrol_goals"]`（随落盘
-        持久化）：当前点被走到 off-route 中间点时，后续回合继续沿 5002
-        邻接向该 waypoint 走一格，到达后清目标。路线进度按 enemy_instance_id
-        持久化在 `_BATTLE["enemy_patrol_progress"]`（当前路线出现序号 +
-        行进方向 dir=±1 + 待追 goal_index，重复途经点按下一次出现前进，
-        不再用当前点首次出现反查）。选相邻我方点时若其不是当前待追
-        waypoint，同时把由当前路线进度推导的下一路线 waypoint（不可用时
-        最近路线点）写入待追账本，碰撞判负（清己方字段、保留敌行）后能走回
-        路线继续巡逻（2026-12-21 复核修复）。
-      · 102/202 警戒：ai_content 第一个数字段 = 出生点警戒半径（仅 99 为
-        全图）；从当前位置向区内最近可达我方梯队走第一跳（并列取最小
-        spot_id，相邻须接战）；区内无我方则向出生点走一步，堵路或解析
-        失败原地等待。
-      · 103 扩张：向最近的非敌占（belong 归一 != 2）点位走第一跳（含我方
-        梯队点；不含 other_enemy）；多个等距目标由 `_route_next_hop` 的
-        邻接升序 BFS 确定性取一跳（不随机）；无路原地。
-      · 106 锁定：ai_content 形如 '<目标>:<范围>'；真实 5035 为
-        '<ally_team_id>:15'（如 '541400:15' / '6580118:15'）：首段若是
-        valid_ids 里的 spot_id 直接作目标，否则按 5002.ally_team_id 映射到
-        本图 ally 点（map_spots_extra）；第二段正整数为可选最大 BFS 距离
-        （0/缺省不限）；负 token/解析失败/目标不在图/被其它敌占/超范围/
-        无路 → 原地，否则走第一跳（一格）。
-      · 其它（0/1/99/999/104/203/未知）不动。
-      · 只改行上敌方字段（`_clear_enemy_fields` 清源行；目标行写入 team/
-        iid/hp/ai 原值，保留目标行 team_id 等己方字段与 belong）；保留
-        enemy_move 响应键集、from/to 账本和日志；由回合入口统一落盘快照。
+
+_CONTACT_ERROR = {"__raw_text__": "error:202|接战未结束或战局不匹配。"}
+
+
+def _contact_matches(uid, req, contact):
+    if not isinstance(req, dict) or str(uid) != str(_BATTLE.get("uid") or uid):
+        return False
+    mid, started, turn = contact["phase"]
+    expected = {"mission_id": mid, "battle_started_ns": started, "turn": turn,
+                "seed": contact.get("seed", _BATTLE.get("seed")),
+                "enemy_instance_id": contact["enemy_instance_id"],
+                "enemy_team_id": contact["enemy_team_id"]}
+    for field in _BATTLE_PERSON_FIELDS:
+        expected[field] = contact.get(field, 0)
+    return all(k not in req or str(req[k]) == str(v) for k, v in expected.items())
+
+
+def _contact_key(spot, iid):
+    return "%d:%d" % (spot, iid)
+
+
+def _defense_members(player, field, tid):
+    """按实例取本场成员。铁血编成存于槽位，载具外层键不一定等于实例号。"""
+    if field == "team_id":
+        members = [g for g in player.get("gun_with_user_info") or []
+                   if _fi_int(g.get("team_id")) == tid]
+    elif field == "sangvis_team_id":
+        slots = [t.get("info") for t in player.get("sangvis_team_with_user_info") or []
+                 if _fi_int(t.get("team_id")) == tid]
+        if len(slots) != 1 or not isinstance(slots[0], dict):
+            return {}
+        ids = [_fi_int(slot.get("sangvis_with_user_id")) for slot in slots[0].values()
+               if isinstance(slot, dict) and _fi_int(slot.get("sangvis_with_user_id"))]
+        members = [s for s in player.get("sangvis_with_user_info") or [] if _fi_int(s.get("id")) in ids]
+        if len(members) != len(ids):
+            return {}
+    else:
+        members = [v for v in (player.get("vehicle_with_user_info") or {}).values()
+                   if _fi_int(v.get("id")) == tid]
+    snapshot = {str(_fi_int(m.get("id"))): _fi_int(m.get("max_life")) for m in members
+                if 0 < _fi_int(m.get("id")) < 2**63}
+    return snapshot if len(snapshot) == len(members) else {}
+
+
+def _pending_contacts():
+    # 兼容升级前保存的单场。只在恢复旧局时补取一次名单。
+    previous = _BATTLE.pop("enemy_contact", None)
+    if previous:
+        previous.update(field="team_id", seed=_BATTLE.get("seed"),
+                        members=_defense_members(state.load(), "team_id", previous["team_id"]))
+        key = _contact_key(previous["spot_id"], previous["enemy_instance_id"])
+        _BATTLE.setdefault("enemy_contacts", {})[key] = previous
+    return _BATTLE.get("enemy_contacts") or {}
+
+
+def _active_contacts():
+    """有可验证防守成员名单的待结接战。
+
+    player=None 的直接移动只生成测试/诊断用接触记录，不能解析成员，也不应
+    阻塞真实回合阶段；真实 startEnemyTurn 总会传入玩家档并写入成员名单。
+    返回原账本引用，调用方的 pop 必须真正移除待结项。
+    """
+    contacts = _pending_contacts()
+    if isinstance(contacts, dict):
+        for key, item in list(contacts.items()):
+            if not isinstance(item, dict) or not item.get("members"):
+                contacts.pop(key, None)
+    return contacts if isinstance(contacts, dict) else {}
+
+
+def _contact_stage(step):
+    """只有未结战局和冲突的换阶段操作互斥。读盘、重送和整关撤退另有入口。"""
+    def decorate(fn):
+        @wraps(fn)
+        def checked(uid, req):
+            with state._lock:
+                if _BATTLE_STATE_PATH.with_suffix(".reinforce").exists():
+                    try:
+                        _recover_contact(reinforce=True)
+                    except OSError:
+                        return {"__raw_text__": "error:202|部署保存失败，请重试。"}
+                _recover_contact()
+                pending = _active_contacts()
+                if _BATTLE.get("range_pending") and step != "abort":
+                    return _CONTACT_ERROR
+                if step == "abort":
+                    return fn(uid, req)
+                if pending:
+                    # 已结束的我方回合原样重送只读当前盘面，不能重跑占点、补给。
+                    if (step == "finish_player" and not req and _BATTLE.get("turn_ended")
+                            and str(uid) == str(_BATTLE.get("uid"))):
+                        return {"spot_act_info": _guard_wire_rows(_battle_spot_act())}
+                    return _CONTACT_ERROR
+                if step == "start":
+                    return fn(uid, req)
+                last = _BATTLE.get("enemy_receipt")
+                if (last and not _BATTLE.get("mission_id") and step == "next"
+                        and ("mission_lose_result" in last.get(step, {})
+                             or "mission_win_result" in last.get(step, {}))
+                        and _contact_matches(uid, req, last)):
+                    return deepcopy(last[step])
+                if not last or last["phase"][:2] != _enemy_phase()[:2]:
+                    return fn(uid, req)
+                if "next" in last and (step not in ("end", "next") or _BATTLE.get("turn_ended")
+                                       or _mi_int(_BATTLE, "turn") != last["phase"][2] + 1):
+                    return fn(uid, req)
+                if not _contact_matches(uid, req, last):
+                    return _CONTACT_ERROR
+                if step in last:
+                    return deepcopy(last[step])
+                if step not in ("end", "next") or (step == "next" and "end" not in last):
+                    return _CONTACT_ERROR
+                before = deepcopy(_BATTLE)
+                try:
+                    reply = fn(uid, req)
+                    last[step] = deepcopy(reply)
+                    _commit_contact()
+                    return reply
+                except Exception:
+                    if _BATTLE.get("mission_id"):
+                        _BATTLE.clear()
+                        _BATTLE.update(before)
+                    raise
+        return checked
+    return decorate
+
+
+def _contact_teams(mid, rows):
+    """仅近战主队可接战。同行的友军和重装保留，专属玩法仍走原结算。"""
+    from . import battle_settle as bs, rogue_card, roast_event
+    simulation = mid in range(1101, 1107) or mid in range(1201, 1204) or mid in range(1501, 1504)
+    if (_BATTLE.get("daily_spot_id") or mid in minigame_t2.GROUP
+            or mid in zlsr_event.MISSIONS or mid in rogue_card.MISSIONS or mid in roast_event.MISSIONS
+            or (bs.SIMULATION_MISSION_MIN <= mid <= bs.SIMULATION_MISSION_MAX and not simulation)):
+        return {}
+    teams = {}
+    for row in rows:
+        if not isinstance(row, dict) or _mi_int(row, "belong") in (99, 100):
+            continue
+        sid = _mi_int(row, "spot_id")
+        main = [(k, _fi_int(row.get(k))) for k in _BATTLE_PERSON_FIELDS if _fi_int(row.get(k)) > 0]
+        if main:
+            teams[sid] = main[0] if len(main) == 1 and sid not in teams else None
+    return {sid: team for sid, team in teams.items() if team}
+
+def _mission_enemy_defaults(mid, instances):
+    """506 EnemyTeamInfo.get_teamAi：专属 AI 优先；否则驻守 999 或采用本关默认。"""
+    try:
+        mission = _mission_row(mid)
+    except OSError:
+        return 0, set()
+    if not mission:
+        return 0, set()
+    mode = mission.get("enemy_ai_type")
+    # 5089 夜战 -1 的图标为 ai_random，描述隐藏轨迹。仅在真实夜战采用。
+    if mode not in (2, 3, 4) and not (mode == -1 and mission.get("special_type") == 1):
+        return 0, set()
+    # 5035 缺行也会从 _enemy_team_ai 得到 0，必须实查第 5 列驻守位和第 10 列。
+    teams = {inst["team"] for inst in instances}
+    eligible = {r[0] for r in _stc_objs("5035") if isinstance(r, list) and len(r) > 11
+                and r[0] in teams and r[5] == 0 and r[10] == 0}
+    return mode, eligible
+
+
+def _patrol_hop(inst, para, last, adj, forward, blocked, defenders):
+    """警戒只偏离路线一格。记住离开时的点及入边，回到该点后继续原方向。"""
+    spot = inst["spot"]
+    if last.get("to") != spot:
+        last = {}
+    previous = last.get("patrol_from", last.get("from"))
+    home = last.get("patrol_home")
+    if home:
+        if previous:
+            inst["patrol_from"] = previous
+        if home in forward.get(spot, ()) and home not in blocked:
+            return home
+        inst["patrol_home"] = home
+        return 0
+    nxt = _enemy_route_successor(para, spot, previous, patrol=True)
+    if not nxt:
+        return 0
+    alerts = forward.get(spot, set()) & defenders - blocked
+    if alerts and nxt not in alerts:
+        # 被吸引后不能沿单行线越过巡逻边界、无法返回。
+        nearby = [n for n in alerts if spot in forward.get(n, ())]
+        if nearby:
+            inst["patrol_home"] = spot
+            if previous:
+                inst["patrol_from"] = previous
+            return min(nearby)
+    if nxt in adj.get(spot, ()) and nxt not in blocked:
+        return nxt
+    if previous and previous != spot:
+        inst["patrol_from"] = previous
+    return 0
+
+
+def _locked_npc_hop(para, adj, spot, blocked):
+    """5089 锁定只认 5035 指定的在场友军模板，跟随其实时点位。"""
+    npc = _fi_int(para.partition(":")[0])
+    if npc <= 0:
+        return 0
+    targets = {_mi_int(a, "spot_id") for a in _BATTLE.get("ally_instances") or []
+               if _mi_int(a, "ally_team_id") == npc and _percent(a, "hp_percent") > 0
+               and field.npc_side(a) == 1 and _mi_int(a, "spot_id") in adj}
+    return _route_next_hop(adj, spot, targets, blocked=blocked - targets)
+
+
+def _hostile_npcs(mid):
+    """5061 initial_type=2 的敌对实例。专用小游戏有独立的换边与碰撞处理。"""
+    if not mid or mid in minigame_t2.GROUP:
+        return []
+    result = []
+    for unit in _BATTLE.get("ally_instances") or []:
+        iid = _fi_int(unit.get("ally_instance_id"))
+        team = _mi_int(unit, "ally_team_id")
+        if not iid or not team or _percent(unit, "hp_percent") <= 0:
+            continue
+        cfg = _ally_team_cfg(team)
+        if cfg and _ally_side(unit, cfg) == 2:
+            result.append((unit, cfg))
+    return result
+
+
+def _hostile_npc_ids(mid):
+    """敌对 NPC 与友军共用 ally_instance_ids，阵营须按原始实例识别。"""
+    return {_fi_int(a.get("ally_instance_id")) for a, _ in _hostile_npcs(mid)}
+
+
+def _hostile_npc_turn(mid):
+    """沿用 ally_instance_id 和 ally_move，不将 NPC 写成人形敌队或提前改色。"""
+    from .battle_settle import _move_ally_spot_row
+
+    actors = _hostile_npcs(mid)
+    if not actors:
+        return []
+    rows = {_mi_int(r, "spot_id"): r for r in _battle_spot_act()}
+    raw = _map_spot_routes(mid)
+    valid = set(raw)
+    direct = _guard_routes(mid, raw, valid, 5)
+    red = {_mi_int(r, "spot_id") for r, _ in actors}
+    red.update(s for s, r in rows.items() if r.get("enemy_team_id"))
+    targets = {s for s, r in rows.items()
+               if _spot_has_friendly_units(r) or r.get("squad_instance_ids")} - red
+    allies = {_fi_int(a.get("ally_instance_id")): a for a in _BATTLE.get("mission_ally_spots") or []}
+    previous = _BATTLE.get("npc_patrol") or {}
+    history = {}
+    moves = []
+    rng = random.Random("npc:%d:%d:%d" % (mid, _battle_seed(), _mi_int(_BATTLE, "turn")))
+    for unit, cfg in sorted(actors, key=lambda pair: pair[0]["spot_id"]):
+        iid = _fi_int(unit.get("ally_instance_id"))
+        src = _mi_int(unit, "spot_id")
+        ids = rows.get(src, {}).get("ally_instance_ids") or []
+        if (src not in valid or ids != [iid] or iid not in allies
+                or _mi_int(rows[src], "enemy_team_id")
+                or any(_mi_int(rows[src], k) for k in _BATTLE_PERSON_FIELDS)
+                or _mi_int(allies[iid], "spot_id") != src):
+            continue
+        ai = _fi_int(cfg["ai"].split(";")[-1])
+        para = cfg["ai_content"].split(";")[-1]
+        occupied = red - {src}
+        dst = 0
+        if ai in (101, 104):
+            inst = {"spot": src}
+            if ai == 104 or not direct[src].intersection(targets):
+                path = field.patrol_routes(mid, src, para, previous.get(str(iid), {}), direct, 5)
+                dst = _patrol_hop(inst, para, previous.get(str(iid), {}), path, direct,
+                                  occupied | targets, set())
+                history[str(iid)] = {"from": inst.get("patrol_from", src), "to": dst or src}
+            elif str(iid) in previous:
+                history[str(iid)] = previous[str(iid)]
+        elif ai == 102:
+            dst = _guard_next_hop(direct, src, iid, _fi_int(para), targets, occupied)
+        elif ai == 103:
+            owners = _battle_belong()
+            goals = {s for s in valid if owners.get(s) != 2}
+            dst = _route_next_hop(direct, src, goals, blocked=occupied | targets, rng=rng)
+        elif ai == 106:
+            dst = _locked_npc_hop(para, direct, src, occupied | targets)
+        elif ai == 203:
+            dst = _special_203_hop(unit, direct)
+        if not dst or dst in red or dst in targets:
+            continue
+        _move_ally_spot_row(iid, src, dst, capture=False)
+        allies[iid]["spot_id"] = unit["spot_id"] = dst
+        red.remove(src)
+        red.add(dst)
+        if dst not in direct[src]:
+            field.record_transfer(src, dst, iid, 5)
+            continue
+        hf = _spot_hostage_fields(mid, dst)
+        moves.append(dict(ally_instance_id=iid, from_spot_id=src, to_spot_id=dst,
+                          hp_percent=_percent(unit, "hp_percent"),
+                          hostage_id=hf["hostage_id"], hostage_hp=hf["hostage_hp"]))
+    _BATTLE["npc_patrol"] = history
+    return moves
+
+
+def _enemy_hq_steps(mid, routes):
+    """从我方初始指挥部沿反向边求最短距离。占位只影响本步能否走，不改变进攻方向。"""
+    incoming = {s: [] for s in routes}
+    for sid, targets in routes.items():
+        for target in targets:
+            incoming[target].append(sid)
+    queue = [s for s, owner, kind, *_ in _map_spots(mid)
+             if owner == 1 and kind == 1 and s in routes]
+    distance = dict.fromkeys(queue, 0)
+    for sid in queue:
+        for source in incoming[sid]:
+            if source not in distance:
+                distance[source] = distance[sid] + 1
+                queue.append(source)
+    return distance
+
+
+def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True, player=None, retry_spots=None):
+    """Mission/startEnemyTurn：每个存活敌方实例至多走一步（返回 enemy_move）。
+
+    口径（规格 A2.2）：
+      · 101/201 闭环或往返，按相邻路线移动，可响应一格内的普通梯队并归位；
+      · 103 沿开放的有向 route BFS 到最近的非敌占（belong != 2）、
+        无其它敌方点位，走第一跳；驻守梯队只可作目标，不能作为中转，
+        同距随机，按轮初点位处理并实时更新占位，找不到则原地不动；
+      · 102/202 按守点和配置半径筛选目标，追近一步、相邻接战；
+        区内没有我方单位时逐步归位。
+      · 106 锁定指定 NPC。无专属且非驻守则按本关策略，含夜战与活动。
+      · 只改行上敌方字段（旧行清空、目标行写入，保留 iid），不动 belong。
     """
     try:
         mid = int(mid or 0)
@@ -2132,6 +2647,19 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
         return []
     if not mid:
         return []
+    pending_contacts = _pending_contacts()
+    if pending_contacts:
+        # 守军行已被结算/败场清理时，遗留接战记录不能永久卡死敌军移动。
+        rows_pending = _BATTLE.get("spot_act_info") or []
+        for contact in pending_contacts.values():
+            if not isinstance(contact, dict):
+                continue
+            sid_c = _mi_int(contact, "spot_id")
+            field_c = contact.get("field") or "team_id"
+            row_c = next((r for r in rows_pending if isinstance(r, dict)
+                          and _mi_int(r, "spot_id") == sid_c), None)
+            if isinstance(row_c, dict) and _fi_int(row_c.get(field_c)) > 0:
+                return []
     runtime = _runtime_enemy_instances(mid)
     if runtime is None:
         return []
@@ -2155,7 +2683,7 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
             continue
         if sid not in spot_rows:
             spot_rows[sid] = row
-        if _spot_has_friendly_units(row):
+        if _spot_has_friendly_units(row) or row.get("squad_instance_ids"):
             friendly_spots.add(sid)
     raw_routes = _map_spot_routes(mid) or {}
     map_ids = set()
@@ -2171,7 +2699,10 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
             except (TypeError, ValueError, IndexError):
                 continue
     valid_ids = set(map_ids) | set(spot_rows.keys())
-    adj = _enemy_undirected_routes(raw_routes, valid_ids)
+    hostile = {_mi_int(unit, "spot_id") for unit, _ in _hostile_npcs(mid)}
+    friendly_spots -= hostile
+    defenders = _contact_teams(mid, rows)
+    guard_adj = _guard_routes(mid, raw_routes, valid_ids)
     bel = _battle_belong() or {}
     # 5002 点位 meta（类型/静态归属）：3 进攻找 type==1 我方指挥部，103 兜底
     # 归属；缺表/坏行忽略。
@@ -2229,37 +2760,115 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
     for raw_iid in list(patrol_progress.keys()):
         if raw_iid not in alive_iids:
             patrol_progress.pop(raw_iid, None)
+    denied = field.closed_spots(mid, 4)
+    raw_adj = _enemy_undirected_routes(raw_routes, valid_ids)
+    adj = {sid_m: (set(targets) - denied)
+           for sid_m, targets in raw_adj.items()}
+    steps = _enemy_hq_steps(mid, guard_adj)
+    mode, defaults = _mission_enemy_defaults(mid, instances)
+    last_moves = _BATTLE.get("enemy_turn_moves") or {}
+    rng = (random.Random("%d:%d:%d" % (mid, _battle_seed(), _mi_int(_BATTLE, "turn")))
+           if hasattr(random, "Random") else None)
+
+    def _choose(seq):
+        if rng is None:
+            return random.choice(seq)
+        return rng.choice(seq)
+
     initial_spots = {}
     for inst in instances:
         initial_spots[str(inst["iid"])] = int(inst["spot"])
     # 只沿用仍在战场的守卫，不把移动清源、夜战投影或出兵提示当成生死事件。
     guard_home = {}
     moves = []
-    for inst in instances:
-        iid = int(inst["iid"])
-        spot = int(inst["spot"])
-        row = inst["row"]
-        team = int(inst["team"])
-        # 移动决策用有效 AI（三级优先）；目标行显示值仍用 5035 原始 ai。
+    waiting = {}
+    # 与 main/PR5 基线一致，按实例 ID 升序结算；同回合先后占用由 blocked 判定。
+    ready = list(reversed(instances))
+    if retry_spots is not None:
+        # 只有 506 明确请求续步才重看争点。首批已走过的实例不再行动。
+        counts = _BATTLE.get("move_steps", {}).get(str(_enemy_phase()[2]), {}).get("4", {})
+        ready = [r for r in ready if str(r["iid"]) not in counts
+                 and guard_adj[r["spot"]] & retry_spots]
+        guard_home.update(_BATTLE.get("guard_home") or {})
+    moved = set()
+    while ready:
+        inst = ready.pop()
+        iid, spot, row, team = inst["iid"], inst["spot"], inst["row"], inst["team"]
+        # 同行混编时敌方实例仍可离点（只携带自身敌方投影离开），不能因
+        # 行上残留己方字段被整体跳过。
+        if iid in moved:
+            continue
+        # 有效 AI 三级优先；目标行显示值仍写 5035 原始 ai。
         eai, epara = _effective_enemy_ai(mid, team, row)
+        if not _enemy_team_ai(team)[0]:
+            # 敌队未配置 AI 时，兼容旧档/合成行显式携带的实例 AI。
+            row_ai, row_para = _enemy_row_ai_values(row, team)
+            if row_ai:
+                eai, epara = _normalize_enemy_ai_code(row_ai), str(row_para or "")
         raw_ai, raw_para = _enemy_ai_for_instance(row, team)
-        other_enemy = {int(x["spot"]) for x in instances if x is not inst}
+        if not _stc_objs("5035"):
+            eai, epara = 0, ""
+        elif (eai and _enemy_team_ai(team)[0] == 0
+              and _enemy_team_if_stay(team) == 0
+              and _mission_enemy_ai_type(mid) == -1 and not mode):
+            # 夜战 -1 只在真实夜战关卡生效；非夜战未知值不退化成随机。
+            eai, epara = 0, ""
+        other_enemy = hostile | {x["spot"] for x in instances if x is not inst}
+        hidden = set()
+        if eai in (201, 202):
+            hidden = field.hidden_spots(spot_rows, epara.partition("|")[2])
+        contact_targets = set(defenders) - hidden
+        blocked_friendly = friendly_spots - contact_targets
+        blocked = other_enemy | blocked_friendly
         target = 0
-        if eai in (2, 4):
+        transfer = False
+        home_target = 0
+        last_patrol = last_moves.get(str(iid)) if isinstance(last_moves.get(str(iid)), dict) else {}
+        if (eai in (101, 201) and last_patrol.get("to") == spot
+                and last_patrol.get("patrol_home")):
+            try:
+                patrol_home = int(last_patrol.get("patrol_home") or 0)
+            except (TypeError, ValueError):
+                patrol_home = 0
+            if patrol_home:
+                if (patrol_home in (adj.get(spot) or set())
+                        and patrol_home not in blocked):
+                    home_target = patrol_home
+                    previous = last_patrol.get("patrol_from", last_patrol.get("from"))
+                    if previous:
+                        inst["patrol_from"] = previous
+                else:
+                    inst["patrol_home"] = patrol_home
+                    home_target = -1
+        if home_target > 0:
+            target = home_target
+        elif home_target < 0:
+            target = 0
+        elif eai in (2, 4):
             cands = sorted(
                 n for n in (adj.get(spot) or set())
-                if n in valid_ids and n != spot and n not in other_enemy)
+                if n in valid_ids and n != spot and n not in blocked)
             if cands:
-                target = int(random.choice(cands))
+                target = int(_choose(cands))
         elif eai == 3:
             goals = {sid_m for sid_m in hq_goals
                      if sid_m in valid_ids and sid_m != spot
-                     and sid_m not in other_enemy}
+                     and sid_m not in blocked}
             if goals:
-                hop = _route_next_hop(adj, spot, goals, blocked=other_enemy)
+                hop = _route_next_hop(adj, spot, goals, blocked=blocked)
                 if (hop and hop != spot and hop in valid_ids
-                        and hop not in other_enemy):
+                        and hop not in blocked):
                     target = int(hop)
+            if not target:
+                cur_step = steps.get(spot)
+                if cur_step is not None:
+                    choices = sorted(
+                        int(sid_m) for sid_m in guard_adj.get(spot, set())
+                        if sid_m in valid_ids and sid_m != spot
+                        and sid_m not in blocked
+                        and steps.get(sid_m) == cur_step - 1)
+                    if choices:
+                        target = int(_choose(choices))
         elif eai in (101, 201):
             gkey = str(iid)
             pts, ring, closed = _enemy_patrol_route_layout(epara)
@@ -2302,12 +2911,11 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
                     entry = {"route": route_sig, "index": int(gi),
                              "dir": 1, "goal_index": int(gi)}
                     patrol_progress[gkey] = entry
-            # 周边 1 格警戒：相邻点有我方梯队 → 优先走向它（最小 spot_id）。
+            # 周边 1 格警戒：相邻的可见我方接战目标 → 优先走向它（最小 spot_id）。
             adj_friendly = sorted(
                 n for n in (adj.get(spot) or set())
-                if n in valid_ids and n != spot and n not in other_enemy
-                and (n in friendly_spots
-                     or _spot_has_friendly_units(spot_rows.get(n) or {})))
+                if n in valid_ids and n != spot and n not in blocked
+                and n in contact_targets)
             if adj_friendly:
                 target = int(adj_friendly[0])
                 if not goal:
@@ -2326,7 +2934,7 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
                         entry["goal_index"] = int(nxt_idx)
                     else:
                         dist = _enemy_bfs_dist(adj, spot,
-                                               blocked=other_enemy)
+                                               blocked=blocked)
                         best = None
                         for ridx, rsid in enumerate(ring):
                             rsid = int(rsid)
@@ -2347,6 +2955,8 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
                                          "index": int(best[1]), "dir": 1}
                                 patrol_progress[gkey] = entry
                             entry["goal_index"] = int(best[1])
+                if not goal or int(target) != int(goal):
+                    inst["patrol_home"] = spot
             else:
                 if not goal:
                     nxt_idx = _enemy_patrol_take_next_step(
@@ -2372,9 +2982,9 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
                         # 非邻接：沿 5002 无向邻接向它走第一跳（不穿
                         # other_enemy；无路/被挡原地等待，保留待追目标）。
                         hop = _route_next_hop(adj, spot, {goal},
-                                              blocked=other_enemy)
+                                              blocked=blocked)
                         if (hop and hop != spot and hop in valid_ids
-                                and hop not in other_enemy):
+                                and hop not in blocked):
                             target = int(hop)
                 # goal 被其它敌实例占有：原地等待（不跳过，保留待追目标）。
             # 走到待追 waypoint = 到达 → 清目标并按出现序号推进进度；
@@ -2394,37 +3004,60 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
             home = _guard_home(mid, inst, instances)
             guard_home[str(iid)] = home
             target = _guard_next_hop(adj, spot, home, _enemy_ai_range(epara),
-                                     friendly_spots, other_enemy)
+                                     friendly_spots - hidden, other_enemy | hidden)
         elif eai == 103:
             goals = set()
             for sid_m in valid_ids:
-                if sid_m == spot or sid_m in other_enemy:
+                if sid_m == spot or sid_m in blocked:
                     continue
                 if _bel_of(int(sid_m)) == 2:
                     continue
                 goals.add(int(sid_m))
             if goals:
-                hop = _route_next_hop(adj, spot, goals, blocked=other_enemy)
+                hop = _route_next_hop(adj, spot, goals, blocked=blocked)
                 if (hop and hop != spot and hop in valid_ids
-                        and hop not in other_enemy):
+                        and hop not in blocked):
                     target = int(hop)
         elif eai == 106:
             goals = _enemy_ai_lock_goals(mid, epara, valid_ids)
+            ref_npc = _enemy_ai_target_spot(epara)
+            if ref_npc > 0:
+                for unit in _BATTLE.get("ally_instances") or []:
+                    if (_mi_int(unit, "ally_team_id") == ref_npc
+                            and _percent(unit, "hp_percent") > 0
+                            and field.npc_side(unit) == 1):
+                        gsid = _mi_int(unit, "spot_id")
+                        if gsid in valid_ids:
+                            goals.add(gsid)
             goals = {g for g in goals if g != spot and g not in other_enemy}
             max_dist = _enemy_ai_target_range(epara)
             if goals and max_dist > 0:
-                dist = _enemy_bfs_dist(adj, spot, blocked=other_enemy)
+                dist = _enemy_bfs_dist(adj, spot,
+                                       blocked=other_enemy | (blocked_friendly - goals))
                 goals = {g for g in goals
                          if dist.get(g) is not None and dist[g] <= max_dist}
             if goals:
-                hop = _route_next_hop(adj, spot, goals,
-                                      blocked=other_enemy)
+                hop = _route_next_hop(
+                    adj, spot, goals,
+                    blocked=other_enemy | (blocked_friendly - goals))
                 if (hop and hop != spot and hop in valid_ids
-                        and hop not in other_enemy):
+                        and hop not in other_enemy
+                        and hop not in (blocked_friendly - goals)):
                     target = int(hop)
+        elif eai == 203:
+            target = _special_203_hop(inst, guard_adj)
         # 其它（0/1/99/999/104/203/未知）：不动（target=0）。
         if (not target or target == spot or target not in valid_ids
                 or target in other_enemy):
+            if eai in (101, 201):
+                for occupied in guard_adj.get(spot, set()) & other_enemy:
+                    waiting.setdefault(occupied, []).append(inst)
+            continue
+        if retry_spots is not None and (target not in retry_spots
+                                        or target not in defenders):
+            continue
+        if (target in friendly_spots
+                and (target not in defenders or target in hidden or transfer)):
             continue
         target_row = spot_rows.get(target)
         if target_row is None:
@@ -2432,6 +3065,18 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
             if target_row is None:
                 continue
             spot_rows[target] = target_row
+        if target in defenders:
+            kind, tid = defenders[target]
+            members = _defense_members(player, kind, tid) if player is not None else {}
+            if player is None or members:
+                contact = dict(phase=_enemy_phase(), seed=_BATTLE.get("seed"), enemy_instance_id=iid,
+                               enemy_team_id=team, from_spot_id=spot, spot_id=target,
+                               field=kind, members=members)
+                contact[kind] = tid
+                _BATTLE.setdefault("enemy_contacts", {})[_contact_key(target, iid)] = contact
+            # player 有值时若目标仅是投影行（无实兵成员）则直接落位，不生成接战。
+        moved.add(iid)
+        ready.extend(reversed(waiting.pop(spot, [])))
         src_copy = dict(row) if isinstance(row, dict) else {}
         _clear_enemy_fields(row)
         ehp = _enemy_row_hp_percent(src_copy)
@@ -2456,7 +3101,9 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
         target_row["enemy_ai"] = int(raw_ai)
         target_row["enemy_ai_para"] = str(raw_para)
         inst["spot"] = target
-        # 人质字段随点位（静态表 hostage_info 在目标行上），不复制源点/不改写。
+        if transfer:
+            field.record_transfer(spot, target, iid, 4)
+            continue
         tf = _spot_hostage_fields(mid, target)
         try:
             hid = int(target_row.get("hostage_id")
@@ -2478,16 +3125,25 @@ def _enemy_move_turn(mid, endpoint="Mission/startEnemyTurn", *, persist=True):
             "hostage_hp": hhp,
             "squad_instance_id": 0,
         })
+    if retry_spots is not None and not moved:
+        return []
     move_map = {}
     for inst in instances:
         iid = str(inst["iid"])
+        if retry_spots is not None and inst["iid"] not in moved and iid in last_moves:
+            move_map[iid] = last_moves[iid]
+            continue
         move_map[iid] = {
             "from": int(initial_spots.get(iid, inst["spot"])),
             "to": int(inst["spot"]),
         }
+        if "patrol_from" in inst:
+            move_map[iid]["patrol_from"] = inst["patrol_from"]
+        if "patrol_home" in inst:
+            move_map[iid]["patrol_home"] = inst["patrol_home"]
     _BATTLE["enemy_turn_moves"] = move_map
     _BATTLE["guard_home"] = guard_home
-    if moves:
+    if moved:
         print("[battle] enemy move mid=%s moves=%s"
               % (mid, [(m["enemy_instance_id"], m["from_spot_id"],
                         m["to_spot_id"]) for m in moves]), flush=True)
@@ -2532,22 +3188,30 @@ def _enemy_capture_settle(mid, endpoint="Mission/endEnemyTurn"):
         return []
     if not mid:
         return []
+    if _active_contacts():
+        return []
     rows = _BATTLE.get("spot_act_info") or []
     _merge_spot_rows(rows)
     bel = _battle_belong() or {}
+    hostile_ids = _hostile_npc_ids(mid)
     candidates = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         try:
             sid = int(row.get("spot_id") or 0)
+            eteam = int(row.get("enemy_team_id") or 0)
+            einst = int(row.get("enemy_instance_id") or 0)
         except (TypeError, ValueError):
             continue
         if not sid:
             continue
-        if not _spot_has_enemy_units(row):
+        npc_ids = row.get("ally_instance_ids") or []
+        hostile_npc = (npc_ids and set(npc_ids) <= hostile_ids
+                       and not any(_mi_int(row, k) for k in _BATTLE_PERSON_FIELDS))
+        if not (eteam or einst or hostile_npc):
             continue
-        if _spot_has_friendly_units(row):
+        if (eteam or einst) and _spot_has_friendly_units(row):
             continue
         old = _spot_row_belong(bel.get(sid, row.get("belong")))
         if old in (99, 100):
@@ -2564,11 +3228,12 @@ def _enemy_capture_settle(mid, endpoint="Mission/endEnemyTurn"):
         print("[battle] enemy capture settle mid=%s spots=%s"
               % (mid, changed), flush=True)
     _battle_settle_log("enemy_capture", mid, endpoint, changed, "capture")
-    _persist_battle()
+    if not _BATTLE.get("enemy_receipt") or "end" in _BATTLE["enemy_receipt"]:
+        _persist_battle()
     return changed
 
 
-def _enemy_spot_rows(mid):
+def _enemy_spot_rows(mid, *, index=None):
     """敌方单位 → spot_act_info 行（STC 5002 里带 enemy_team_id 的点位）。
 
     客户端**不从独立键读敌队**（白天路径）：`RequestStartMissionHandle` 末尾
@@ -2608,6 +3273,7 @@ def _enemy_spot_rows(mid):
                 "enemy_instance_id": iid,
                 "boss_hp": int(row.get("boss_hp") or 0),
                 "enemy_hp_percent": _enemy_row_hp_percent(inst["row"]),
+                "hp_percent": _enemy_row_hp_percent(inst["row"]),
                 "enemy_ai": eai,
                 "enemy_ai_para": epara,
                 "belong": _spot_row_belong(
@@ -2628,13 +3294,15 @@ def _enemy_spot_rows(mid):
         eteam = int(eteam or 0)
         if not eteam:
             continue
+        if index is None:
+            index = _boss_index()
         eai, epara = _enemy_team_ai(eteam)
         rows.append({
             "spot_id": int(sid), "team_id": 0, "sangvis_team_id": 0,
             "vehicle_with_user_id": 0,
             "enemy_team_id": eteam,
             "enemy_instance_id": int(sid),
-            "boss_hp": 0, "enemy_hp_percent": 1.0, "enemy_ai": eai,
+            **_initial_health(eteam, index), "enemy_ai": eai,
             "enemy_ai_para": epara,
             **_spot_hostage_fields(mid, sid),
             # 夜战/敌队行也走同一套归一（5002 有 belong=0/33，客户端
@@ -2651,7 +3319,7 @@ def _enemy_spot_rows(mid):
     return rows
 
 
-def _spot_act_rows(mid, teams=None, vehicles=None):
+def _spot_act_rows(mid, teams=None, vehicles=None, *, index=None):
     """白天图（specialType==0）的**全点位** spot_act_info。
 
     客户端白天路径只用 spot_act_info 建 SpotAction（夜战才用 night_spots）：
@@ -2665,24 +3333,21 @@ def _spot_act_rows(mid, teams=None, vehicles=None):
     同一点位已有一行时直接复用它（team_id/vehicle_with_user_id 互斥时合并）；
     同点位多队（极端情况）再追加一行，避免丢队伍。
 
-    敌队字段只在 STC 5002 的 enemy_team_id 非 0 时填；GF_WEAK_ENEMY=1 把
-    **白天路径**的敌方 HP 也压到 2%（测试打赢路径用，正常 1.0）。
-    夜战路径仍走 _night_enemy_rows，本函数不改夜战行为。
+    敌方首发与夜战共用同一血量规则。
     """
     rows = []
     by_spot = {}
-    weak = os.environ.get("GF_WEAK_ENEMY", "0") == "1"
-    hp = 0.02 if weak else 1.0
     for sid, bel, _typ, _route, eteam, _pkg in _map_spots(mid):
         eteam = int(eteam or 0)
+        if eteam and index is None:
+            index = _boss_index()
         eai, epara = _enemy_team_ai(eteam) if eteam else (0, "")
         row = {
             "spot_id": int(sid), "team_id": 0, "sangvis_team_id": 0,
             "vehicle_with_user_id": 0,
             "enemy_team_id": eteam,
             "enemy_instance_id": int(sid) if eteam else 0,
-            "boss_hp": 0,
-            "enemy_hp_percent": hp if eteam else 0.0,
+            **_initial_health(eteam, index),
             "enemy_ai": eai, "enemy_ai_para": epara,
             **_spot_hostage_fields(mid, sid),
             "belong": _spot_row_belong(bel),
@@ -2854,11 +3519,7 @@ def _night_enemy_rows(mid):
     2026-10-04 运行时实证：statics+0x3b8 计数 0 ⇒ 白天路径建不出敌队）。
     """
     rows = []
-    # GF_WEAK_ENEMY=1：夜战敌队 HP 压到 2%（B4 打赢路径实机测试开关）。
-    # 正常口径 1.0；战斗是客户端本地模拟，服务端唯一能左右胜负的杠杆
-    # 就是这条下发给客户端的 hp 系数（敌队构成在客户端 STC 5003/5035）。
-    weak = os.environ.get("GF_WEAK_ENEMY", "0") == "1"
-    hp = 0.02 if weak else 1.0
+    index = None
     # A2.2：本场战斗激活时从运行时账本枚举存活实例；from=本回合移动前位置、
     # to=移动后位置（不动者 to=from；未移动回合/新局都 from=to=当前位置）。
     # 已击破/旧点 enemy_team_id=0 不进入运行时实例列表，不会复活。
@@ -2912,7 +3573,7 @@ def _night_enemy_rows(mid):
                 "hostage_id": hid,
                 "hostage_hp": hhp,
             })
-        return out
+        return _guard_wire_rows(out)
     # 运行时账本未激活（静态初始化/无战斗态）：保持旧静态 5002 枚举口径。
     # 运行时账本里已击破的点位不再下发：每个敌回合的全量重发是客户端重建
     # 敌队的唯一入口，漏过滤 = 已歼灭的敌队复活（见 _cleared_enemy_spots）。
@@ -2926,6 +3587,8 @@ def _night_enemy_rows(mid):
             continue
         if int(sid) in cleared:
             continue
+        if index is None:
+            index = _boss_index()
         eai, epara = _enemy_team_ai(eteam)
         rows.append({
             "enemy_team_id": eteam,
@@ -2938,16 +3601,14 @@ def _night_enemy_rows(mid):
             # logcat 实证，每个敌队每条一次）。服务端目前没有夜战敌人巡逻
             # 账本，敌人位置不变，正确编码就是 from==to（通用：任何夜战图）。
             "to_spot_id": int(sid),
-            "boss_hp": 0,
-            "enemy_hp_percent": hp,
+            **_initial_health(eteam, index),
             "enemy_instance_id": int(sid),
             "enemy_ai": eai,
             "enemy_ai_para": epara,
-            "hp_percent": hp,
             "hostage_id": _spot_hostage_fields(mid, sid)["hostage_id"],
             "hostage_hp": _spot_hostage_fields(mid, sid)["hostage_hp"],
         })
-    return rows
+    return _guard_wire_rows(rows)
 
 
 def _enemy_instance_rows(mid):
@@ -2993,8 +3654,9 @@ def _enemy_instance_rows(mid):
                 "enemy_ai": int(eai),
                 "enemy_ai_para": str(epara),
             })
-        return out
+        return _guard_wire_rows(out)
     rows = []
+    index = None
     cleared = _cleared_enemy_spots(mid)
     for sid, bel, _typ, _route, eteam, _pkg in _map_spots(mid):
         eteam = int(eteam or 0)
@@ -3002,6 +3664,8 @@ def _enemy_instance_rows(mid):
             continue
         if int(sid) in cleared:
             continue
+        if index is None:
+            index = _boss_index()
         eai, epara = _enemy_team_ai(eteam)
         rows.append({
             "id": int(sid),
@@ -3010,9 +3674,7 @@ def _enemy_instance_rows(mid):
             "team_id": 0,
             "enemy_team_id": eteam,
             "belong": _spot_row_belong(bel),
-            "boss_hp": 0,
-            "enemy_hp_percent": 1.0,
-            "hp_percent": 1.0,
+            **_initial_health(eteam, index),
             "enemy_ai": eai,
             "enemy_ai_para": epara,
         })
@@ -3037,12 +3699,12 @@ def _enemy_instance_rows(mid):
             "enemy_team_id": int(nr.get("enemy_team_id") or 0),
             "belong": _spot_row_belong(bel_map.get(sid, 2)),
             "boss_hp": int(nr.get("boss_hp") or 0),
-            "enemy_hp_percent": float(nr.get("enemy_hp_percent") or 1.0),
-            "hp_percent": float(nr.get("hp_percent") or 1.0),
+            "enemy_hp_percent": _enemy_row_hp_percent(nr),
+            "hp_percent": _enemy_row_hp_percent(nr),
             "enemy_ai": int(nr.get("enemy_ai") or 0),
             "enemy_ai_para": str(nr.get("enemy_ai_para") or ""),
         })
-    return rows
+    return _guard_wire_rows(rows)
 
 
 def _enemy_instance_map(mid):
@@ -3237,7 +3899,7 @@ def _split_support_spots(mid, spots, limit):
     return kept, dropped, support_ids
 
 
-def _build_ally_state(raw_spots):
+def _build_ally_state(raw_spots, *, index=None):
     """请求里的 mission_ally_spots / ally_spots → (持久化行, ally_instance_info 行)。
 
     ally_instance_id 取 spot_id（本图唯一、非 0，与 enemy_instance_id 同口径）。
@@ -3254,18 +3916,19 @@ def _build_ally_state(raw_spots):
             continue
         seen.add((sid, atid))
         iid = sid
+        health = _initial_ally_health(atid, index)
         allies.append({
             "ally_instance_id": iid,
             "ally_team_id": atid,
             "spot_id": sid,
-            "hp_percent": 1.0,
+            "hp_percent": 1.0, **health,
             "mission_myside_data": a.get("mission_myside_data") or {},
         })
         instances.append({
             "ally_instance_id": iid,
             "ally_team_id": atid,
             "spot_id": sid,
-            "hp_percent": 1.0,
+            "hp_percent": 1.0, **health,
         })
     return allies, instances
 
@@ -3303,18 +3966,18 @@ def _ally_instance_rows():
             "ally_instance_id": iid,
             "ally_team_id": atid,
             "spot_id": int(x.get("spot_id") or 0),
-            "hp_percent": float(x.get("hp_percent") or 1.0),
+            "hp_percent": _percent(x, "hp_percent"),
             "target_type": 0,
-            "ally_type": int(cfg.get("initial_type") or 0),
+            "ally_type": _ally_side(x, cfg),
             "duration_end_turn": int(cfg.get("duration") or 0),
             "ai": str(cfg.get("ai") or ""),
             "ai_para": str(cfg.get("ai_content") or ""),
-            "ally_enemy": int(cfg.get("enemy_team_id") or 0),
-            "ally_boss_hp": 0,
-            "ally_enemy_hp_percent": 1.0,
+            "ally_enemy": _fi_int(x.get("ally_enemy")) or _fi_int(cfg.get("enemy_team_id")),
+            "ally_boss_hp": _fi_int(x.get("ally_boss_hp")),
+            "ally_enemy_hp_percent": _percent(x, "ally_enemy_hp_percent"),
             "battleskill_switch": False,
         }
-    return out
+    return minigame_t2.ally_info(out)
 
 
 def _attach_ally_spot_rows(rows, mid=None):
@@ -3330,6 +3993,7 @@ def _attach_ally_spot_rows(rows, mid=None):
         return rows
     if mid is None:
         mid = _BATTLE.get("mission_id")
+    hostile = _hostile_npc_ids(mid)
     by_spot = {int(r.get("spot_id") or 0): r for r in rows}
     for a in _BATTLE.get("mission_ally_spots") or []:
         sid = int(a.get("spot_id") or 0)
@@ -3338,13 +4002,17 @@ def _attach_ally_spot_rows(rows, mid=None):
             continue
         row = by_spot.get(sid)
         if row is None:
+            owner = 1
+            if iid in hostile:
+                owner = next((_spot_row_belong(b) for s, b, *_ in _map_spots(mid)
+                              if int(s) == sid), 3)
             row = {"spot_id": sid, "team_id": 0, "sangvis_team_id": 0,
                    "vehicle_with_user_id": 0, "enemy_team_id": 0,
                    "enemy_instance_id": 0, "boss_hp": 0,
                    "enemy_hp_percent": 0.0, "enemy_ai": 0,
                    "enemy_ai_para": "",
                    **_spot_hostage_fields(mid, sid),
-                   "belong": 1, "supply_count": 0,
+                   "belong": owner, "supply_count": 0,
                    "fix_count": 0,
                    "if_random": _spot_if_random(mid, sid),
                    "ally_instance_ids": [],
@@ -3355,7 +4023,9 @@ def _attach_ally_spot_rows(rows, mid=None):
         if iid not in ids:
             ids.append(iid)
         row["ally_instance_ids"] = ids
-        row["belong"] = 1
+        # 敌方只在敌回合末占点，部署与后续补位均保留当前归属。
+        if iid not in hostile:
+            row["belong"] = 1
     return rows
 
 
@@ -3510,13 +4180,12 @@ def _summon_enemy_rows(mid):
         rows.append({
             "spot_id": sid,
             "enemy_team_id": eteam,
-            "boss_hp": 0,
-            "enemy_hp_percent": 1.0,
+            **_initial_health(eteam),
             "enemy_ai": eai,
             "enemy_ai_para": epara,
             "enemy_instance_id": sid,
         })
-    return rows
+    return _guard_wire_rows(rows)
 
 
 def _night_spots(mid, spot_id=0):
@@ -3652,9 +4321,233 @@ def _restore_legacy_belong(mid, rows, saved):
     return belong
 
 
-def _load_battle_state(*, defer_l1=True):
-    """恢复战斗；L1 暂缺时，保留两盘并推迟核对败退与终局凭据。"""
+def _reset_account_battle():
+    # handlers 和结算模块共享这个字典的引用，不能重新绑定。
+    _BATTLE.clear()
+    _BATTLE.update(deepcopy(_EMPTY_BATTLE))
+    _load_battle_state(strict=True)
+
+
+def _same_account_stage(path, data, saved):
+    """老准备文件仅在尚未换过档的旧代次有效。异号、异代的回执保留供复核。"""
+    player = saved.get("user_info", {}).get("id")
+    origin = (data.get("contact_tx") or {}).get("origin") or {}
+    if (player is not None and str(player).strip() and str(data.get("uid")) == str(player)
+            and str(origin.get("uid", player)) == str(player)
+            and data.get("_account_generation", "") == state.account_generation()):
+        return True
+    path.replace(path.with_name(path.name + ".isolated-" + uuid4().hex))
+    return False
+
+
+def _write_contact_state(path):
+    """接战需要完整可回放的战局，禁止把半写文件当作已提交。"""
+    temp = path.with_suffix(".contact.tmp")
+    data = _BATTLE
+    if path.suffix in (".contact", ".reinforce"):
+        data = dict(data, _account_generation=state.account_generation())
+    temp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    encoding="utf-8")
+    temp.replace(path)
+
+
+def _commit_contact(draft=None, *, result_key=None, kind="stage", origin=None):
+    """标明跨文件事务种类，结算按本场的 L1 入账键恢复。"""
+    _BATTLE["contact_tx"] = ({"kind": "result", "key": result_key}
+                             if result_key else {"kind": kind})
+    if draft is None and RESUME_ENABLED and _BATTLE.get("mission_id"):
+        draft = state.load()
+        _persist_battle(draft=draft)
+    if draft is None:
+        return _write_contact_state(_BATTLE_STATE_PATH)
+    if kind in ("field", "combat"):
+        _BATTLE["contact_tx"]["digest"] = field.digest(draft)
+    if origin is not None:
+        # 最后一队败退会清空局号和种子，恢复时仍须核对提交前的战局身份。
+        _BATTLE["contact_tx"]["origin"] = {k: origin.get(k) for k in ("uid", "mission_id", "battle_started_ns", "seed")}
+    staged = _BATTLE_STATE_PATH.with_suffix(".contact")
+    _write_contact_state(staged)
+    state.save(draft, "battle: enemy contact")
+    staged.replace(_BATTLE_STATE_PATH)
+
+
+def _recover_contact(*, reinforce=False):
+    # 弹粮、经验与本场经验流水同次写 L1。只在这笔已提交时补完战局替换。
+    staged = _BATTLE_STATE_PATH.with_suffix(".reinforce" if reinforce else ".contact")
+    if not staged.exists():
+        return
+    data = json.loads(staged.read_text(encoding="utf-8"))
+    saved = state.load()
+    if not _same_account_stage(staged, data, saved):
+        return
+    # 管理器切档、重开同图后禁止旧准备文件覆盖新局。
+    if _BATTLE_STATE_PATH.exists():
+        old = json.loads(_BATTLE_STATE_PATH.read_text(encoding="utf-8"))
+        identity = data.get("contact_tx", {}).get("origin", data)
+        if (any(old.get(k) != identity.get(k) for k in ("uid", "mission_id", "battle_started_ns", "seed"))
+                or (reinforce and old.get("turn") != data.get("turn"))):
+            staged.unlink()
+            return
+    receipt = data.get("enemy_receipt") or {}
+    if reinforce:
+        # 增援只在续战投影或首次两队生涯进度需要联写时才留准备文件。
+        rec = saved.get("mission_act_info") or {}
+        if rec or RESUME_ENABLED:
+            done = (all(str(data[k]) == rec.get(k) for k in ("mission_id", "seed", "turn", "ap"))
+                    and rec.get("spot_act_info") == _guard_wire_rows(
+                        data["spot_act_info"], homes=data.get("guard_home", {})))
+        else:
+            done = bool(saved.get("_career_quests", {}).get("events", {}).get("reinforce_team2"))
+        done = done and str(state.ui(saved).get("id")) == data.get("uid")
+    elif data.get("contact_tx", {}).get("kind") == "result":
+        # 同批的另一处接战仍可待结。用这笔经验账的键判断 L1 是否已提交。
+        done = data["contact_tx"]["key"] in (saved.get("battle_exp_log") or {})
+    elif data.get("contact_tx", {}).get("kind") in ("field", "combat"):
+        done = field.digest(saved) == data["contact_tx"]["digest"]
+    elif data.get("contact_tx") or data.get("enemy_contact") or "end" in receipt:
+        rec = saved.get("mission_act_info") or {}
+        rows = _guard_wire_rows(data["spot_act_info"], homes=data.get("guard_home", {}))
+        done = (str(data.get("seed")) == rec.get("seed") and str(data.get("turn")) == rec.get("turn")
+                and rec.get("spot_act_info") == rows)
+    else:
+        done = receipt["key"] in (saved.get("battle_exp_log") or {})
+    if done:
+        staged.replace(_BATTLE_STATE_PATH)
+        _BATTLE.clear()
+        _BATTLE.update(data)
+    else:
+        staged.unlink()
+
+
+def _commit_reinforcement(draft, career_changed):
+    """仅战局变化就直接原子替换。需要联写时以玩家档提交为准。"""
+    if not RESUME_ENABLED and not career_changed:
+        return _write_contact_state(_BATTLE_STATE_PATH)
+    if RESUME_ENABLED:
+        _persist_battle(draft=draft)
+    staged = _BATTLE_STATE_PATH.with_suffix(".reinforce")
+    _write_contact_state(staged)
+    state.save(draft, "Mission/reinforceTeam")
+    staged.replace(_BATTLE_STATE_PATH)
+
+
+def _reset_epoch(d, mid, active=False):
+    """关卡最近一次受回溯影响的轮次。弱回溯上游的局、部署和回执仍有效。"""
+    if mid in zlsr_event.MISSIONS:
+        return (d.get("gf_zlsr") or {}).get("epoch", 0)
+    for cycle in (d.get("gf_ct") or {}).values():
+        if isinstance(cycle, dict) and str(mid) in (cycle.get("resets") or {}):
+            # 旧版只有开局写入过章轮次，未标记的上游部署与结果仍需兼容。
+            return cycle["resets"][str(mid)] or (cycle.get("base_epoch", 0) if active else 0)
+    return 0
+
+
+def _prune_reset(data, stale):
+    """分别判断归属。combinationInfo 能在旧局未清时独立开启另一张图的部署。"""
+    active = _mi_int(data, "mission_id")
+    deploy = _mi_int(data, "deploy_mission_id")
+    last = data.get("last_result") or {}
+    run = data.get("zlsr" if active in zlsr_event.MISSIONS else "gf_route") or {}
+    if stale(active, run.get("epoch", 0), True):
+        # 活动局已撤销，不保留旧防守、友军、回合缓存。支援跟随最后一次部署。
+        keep = ("uid", "last_result", "enemy_seen", "enemy_receipt", "deploy_mission_id", "deploy_epoch",
+                "support_limit", "support_team_ids", "support_result")
+        data = {key: data[key] for key in keep if key in data}
+        data.update(mission_id=0, spot_id=0, spot_act_info=[], belong=None, turn=1,
+                    ap=BATTLE_AP_PER_TURN, seed=0, battle_started_ns=0, started=False,
+                    pending_spot_change=[], turn_ended=0, reset_empty=True)
+        if not deploy:
+            data.update(support_limit=-1, support_team_ids=[], support_result={})
+    if stale(deploy, data.get("deploy_epoch", 0)):
+        data.pop("deploy_epoch", None)
+        data.update(deploy_mission_id=0, support_limit=-1, support_team_ids=[], support_result={})
+        if not active:
+            data["reset_empty"] = True
+    if stale(_mi_int(last, "mission_id"), last.get("reset_epoch", 0)):
+        data["last_result"] = None
+        if not active:
+            data["reset_empty"] = True
+    receipt = data.get("enemy_receipt") or {}
+    if receipt.get("phase") and stale(receipt["phase"][0], 0):
+        data.pop("enemy_receipt")
+        data.pop("enemy_receipts", None)
+        if not active:
+            data["reset_empty"] = True
+    return data
+
+
+def _recover_reset():
+    """L1 原子替换为提交点。准备文件只允许撤回本次替换的战场。"""
+    path = _BATTLE_STATE_PATH
+    undo = path.with_suffix(".reset")
+    if not undo.exists():
+        return
+    record = json.loads(undo.read_bytes())
+    saved = state.load()
+    if not _same_account_stage(undo, record, saved):
+        return
+    if (str(state.ui(saved).get("id")) == record["uid"]
+            and _reset_epoch(saved, record["mid"]) < record["epoch"]
+            and path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == record["board"]):
+        if record["old"] is None:
+            path.unlink()
+        else:
+            temp = path.with_suffix(".reset.tmp")
+            temp.write_bytes(record["old"].encode())
+            temp.replace(path)
+    undo.unlink()
+
+
+def _commit_reset(d, ids, root, cache, note, *, expired_prefix=False):
+    """调用方持有玩家锁与活动锁。合并清理 L1 投影，只提交一次玩家档。"""
+    _recover_reset()
+    info = d.get("mission_act_info")
+    if isinstance(info, dict) and _mi_int(info, "mission_id") in ids:
+        d["mission_act_info"] = None
+    # 已经失效的前缀局独立撤销，不能扩大本次回溯的关卡、部署或回执范围。
+    after = _prune_reset(dict(_BATTLE), lambda mid, epoch, active=False: mid in ids or (active and expired_prefix))
+    # 506 的 battleFinish 可不带关卡号。即使在活动面板空场重置，也不能按 0 号局扣弹。
+    if not after.get("mission_id"):
+        after.setdefault("reset_empty", True)
+    path = _BATTLE_STATE_PATH
+    epoch = _reset_epoch(d, root)
+    prepared = after != _BATTLE
+    temp = path.with_suffix(".reset.tmp")
+    if prepared:
+        old = path.read_bytes().decode() if path.exists() else None
+        raw = json.dumps(after, ensure_ascii=False, separators=(",", ":")).encode()
+        record = dict(uid=str(state.ui(d)["id"]), mid=root, epoch=epoch, old=old,
+                      _account_generation=state.account_generation(),
+                      board=hashlib.sha256(raw).hexdigest())
+    try:
+        if prepared:
+            temp.write_bytes(json.dumps(record, ensure_ascii=False).encode())
+            temp.replace(path.with_suffix(".reset"))
+            temp.write_bytes(raw)
+            temp.replace(path)
+        state.save(d, note)
+    finally:
+        # save 写日志时 L1 已替换。即使这时抛错，也必须发布新局并允许重取回执。
+        committed = _reset_epoch(state.load(), root) == epoch
+        if committed:
+            if prepared:
+                _BATTLE.clear()
+                _BATTLE.update(after)
+            if _mi_int(cache, "mission_id") in ids:
+                cache.clear()
+        if prepared:
+            _recover_reset()
+            temp.unlink(missing_ok=True)
+    if not committed:
+        raise OSError("活动重置未写入玩家档")
+
+
+def _load_battle_state(*, strict=False, defer_l1=True):
+    """恢复战斗；L1 暂缺时保留两盘并推迟核对败退/终局；strict=True 由换档复位调用。"""
     was_deferred = getattr(_load_battle_state, 'l1_deferred', None)
+    _recover_reset()
+    _recover_contact()
+    _recover_contact(reinforce=True)
     try:
         data = json.loads(_BATTLE_STATE_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -3663,7 +4556,7 @@ def _load_battle_state(*, defer_l1=True):
         _load_battle_state.move_log_source = None
         return
     except Exception as exc:  # noqa: BLE001
-        if was_deferred:
+        if was_deferred or strict:
             raise
         _load_battle_state.move_log_source = None
         print("[battle] load state failed: %s" % exc, flush=True)
@@ -3676,6 +4569,22 @@ def _load_battle_state(*, defer_l1=True):
     battle_identity = tuple(data.get(k) for k in ('uid', 'mission_id', 'seed', 'battle_started_ns'))
     if was_deferred and battle_identity != was_deferred:
         raise ValueError('deferred battle identity changed')
+    if state.L1_FILE.is_file():
+        try:
+            saved = state.load()
+        except OSError as exc:
+            # L1 暂不可读时不能带着未核对的战斗盘继续启动清理/补给或挂载原局。
+            _load_battle_state.l1_deferred = battle_identity
+            if strict or not defer_l1:
+                raise
+            print("[battle] restore deferred until L1 is readable: %s" % exc, flush=True)
+            return
+        previous = data
+        data = _prune_reset(data, lambda mid, epoch, active=False: mid and epoch < _reset_epoch(saved, mid, active))
+        if previous.get("gf_route") and previous.get("mission_id") and not data.get("mission_id"):
+            # 重启不写 L1。只留辨别同一份旧续战记录所需的信息，不恢复战场。
+            data["reset_empty"] = dict(uid=previous.get("uid"), mission_id=previous["mission_id"],
+                                       seed=previous.get("seed"), gf_route={"epoch": previous["gf_route"].get("epoch")})
     if data.get("mission_id"):
         try:
             d = state.load()
@@ -3725,7 +4634,14 @@ def _load_battle_state(*, defer_l1=True):
     _load_battle_state.l1_deferred = None
     # 没有进行中的战斗：不恢复 deploy_mission_id（评审修复）。否则
     # Friend/teamGuns 会拿上一局的部署图取预设友军。
+    # 常规清场不恢复上一局的部署图。回溯独立保留的异章部署仍属当前操作。
     _BATTLE.pop("deploy_mission_id", None)
+    if data.get("reset_empty"):
+        _BATTLE["reset_empty"] = data["reset_empty"]
+        if data.get("deploy_mission_id"):
+            for k in ("deploy_mission_id", "deploy_epoch", "support_limit", "support_team_ids", "support_result"):
+                if k in data:
+                    _BATTLE[k] = data[k]
     # 没有进行中的战斗，但可能留着刚结算的 last_result（实机序列
     # battleFinish → abortMission 之间服务端重启）。必须恢复它，否则
     # abortMission 的空请求体会落到 mid=0 的 lose 分支（胜利判负 /
@@ -3734,6 +4650,13 @@ def _load_battle_state(*, defer_l1=True):
     last = data.get("last_result")
     if isinstance(last, dict) and last.get("mission_id"):
         _BATTLE["mission_id"] = 0
+        if data.get("combat_receipts"):
+            _BATTLE["combat_receipts"] = data["combat_receipts"]
+        if data.get("enemy_receipt"):
+            _BATTLE["enemy_receipt"] = data["enemy_receipt"]
+            _BATTLE["enemy_receipts"] = data.get("enemy_receipts", {})
+        if data.get("enemy_seen"):
+            _BATTLE["enemy_seen"] = data["enemy_seen"]
         _BATTLE["last_result"] = last
         _BATTLE["uid"] = data.get("uid") or ""
         print("[battle] restored last_result: mission=%s kind=%s"
@@ -3836,7 +4759,7 @@ def _battle_l1_record(*, spot_rows=None, move_rows=None, diagnose=True):
         "seed": str(_BATTLE.get("seed") or 0),
         "turn": str(_BATTLE.get("turn") or 1),
         "ap": str(_BATTLE.get("ap") or 0),
-        "spot_act_info": rows,
+        "spot_act_info": _guard_wire_rows(rows),
     }
     # team_instance_info：**装 JSON 的字符串**（与 mission_combination_info 同款）。
     # `ReadTeamGunHp`(0x295f8d0) 对它走 ToString() → Replace("\\","") →
@@ -3902,17 +4825,29 @@ def _battle_l1_record(*, spot_rows=None, move_rows=None, diagnose=True):
 
     return rec
 
-
-def _persist_battle(l1_mirror=True):
-    if not _BATTLE.get("mission_id"):
+def _persist_battle(*, draft=None, l1_mirror=True):
+    mid = _BATTLE.get("mission_id")
+    if not mid:
         return
     if not l1_mirror:
         _save_battle_state(strict=True)
         return
+    phase = (_BATTLE.get("enemy_turn_cache") or {}).get("phase")
+    if draft is None and (_pending_contacts() or (phase and phase == _enemy_phase())):
+        return _commit_contact()
+    if draft is not None and not RESUME_ENABLED:
+        return
     rec = _battle_l1_record()
-    state.mutate(lambda l1: l1.__setitem__("mission_act_info", rec),
-                 "battle: mission %s turn %s ap %s -> %s"
-                 % (_BATTLE["mission_id"], _BATTLE.get("turn"), _BATTLE.get("ap"),
+    if rec is not None:
+        field.save_record(mid, rec)
+
+    def apply(target):
+        target["mission_act_info"] = rec
+
+    if draft is not None:
+        return apply(draft)
+    state.mutate(apply, "battle: mission %s turn %s ap %s -> %s"
+                 % (mid, _BATTLE.get("turn"), _BATTLE.get("ap"),
                     "record" if rec else "null (GF_RESUME=0)"))
     _save_battle_state()
 
@@ -4079,9 +5014,9 @@ def _fairy_skill_response(perform=None):
         # ReadBuildingAction(..., bool=1) 的 JsonMapper.ToObject(value.ToString())，
         # 必须是 JSON 字符串；传对象会得到 "JsonData" → Invalid character 'J'。
         "spot_trans_buiding": json.dumps(buildings, ensure_ascii=False),
-        "spot_act_info": _battle_spot_act(),
+        "spot_act_info": _guard_wire_rows(_battle_spot_act()),
         "fairy_skill_perform": list(perform or []),
-        "fairy_skill_on_spot": [],
+        "fairy_skill_on_spot": field.wire(mid).get("fairy_skill_on_spot", {}),
         "fairy_skill_on_team": [],
         "fairy_skill_on_enemy": [],
         "fairy_skill_on_squad": [],
@@ -4152,6 +5087,8 @@ def _fairy_airborne(fairy_spot, target_spots, ftid=0):
             continue
         if valid and sid not in valid:
             print("[fairy] airborne target %s not in map" % sid, flush=True)
+            continue
+        if sid in field.closed_spots(mid, 1, transfer=True):
             continue
         if routes and not _route_reachable(routes, fairy_spot, sid):
             print("[fairy] airborne target %s unreachable from %s"
@@ -4236,10 +5173,10 @@ def _fairy_hit_enemy(target_spots, ratio):
                 continue
             if not int(row.get("enemy_team_id") or 0):
                 continue
-            hp = float(row.get("enemy_hp_percent") or 1.0)
-            row["enemy_hp_percent"] = round(max(0.0, hp * ratio), 4)
+            hp = round(_enemy_row_hp_percent(row) * ratio, 4)
+            row["enemy_hp_percent"] = hp
             if "hp_percent" in row and "resident_hp_projection" not in row:
-                row["hp_percent"] = row["enemy_hp_percent"]
+                row["hp_percent"] = hp
             hit = True
     return hit
 
@@ -4256,23 +5193,20 @@ def _fairy_reinforce():
     spot = _mi_int(row, "reinforce_ally_spot")
     if not atid or not spot:
         return False
-    allies = _BATTLE.setdefault("mission_ally_spots", [])
+    allies = _BATTLE.get("mission_ally_spots") or []
     if any(int(a.get("ally_team_id") or 0) == atid
            and int(a.get("spot_id") or 0) == spot for a in allies):
         return False
-    new_row = {"ally_instance_id": spot, "ally_team_id": atid,
-               "spot_id": spot, "hp_percent": 1.0,
-               "mission_myside_data": {}}
-    allies.append(new_row)
-    _BATTLE.setdefault("ally_instances", []).append({
-        "ally_instance_id": spot, "ally_team_id": atid,
-        "spot_id": spot, "hp_percent": 1.0})
+    new_rows, instances = _build_ally_state([dict(spot_id=spot, ally_team_id=atid)])
+    _BATTLE.setdefault("mission_ally_spots", []).extend(new_rows)
+    _BATTLE.setdefault("ally_instances", []).extend(instances)
     _attach_ally_spot_rows(_BATTLE.get("spot_act_info") or [])
     print("[fairy] reinforce ally_team=%s spot=%s" % (atid, spot), flush=True)
     return True
 
 
 @handler("Mission/fairySkillPerform")
+@zlsr_event.action
 def mission_fairy_skill_perform(uid, req):
     """战场妖精技能（照明/空降/炮击/增援/治疗…）。
 
@@ -4345,7 +5279,6 @@ def mission_fairy_skill_perform(uid, req):
 @handler("Mission/vehicleSkillPerform")
 @handler("Mission/myforceSkillPerform")
 @handler("Mission/arbitrarySkillPerform")
-@handler("Mission/buildingSkillPerform")
 def mission_other_skill_perform(uid, req):
     """同族战场技能最小合法响应（客户端常量表里存在这些路由）。
 
@@ -4353,11 +5286,13 @@ def mission_other_skill_perform(uid, req):
     spot_act_info，客户端通用 loader 按 Contains 读取，不会 NRE。
     """
     return {"ap": _BATTLE.get("ap") or 0,
-            "spot_act_info": _battle_spot_act(),
+            "spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "fairy_effect": []}
 
 
 @handler("Mission/endEnemyTurn")
+@zlsr_event.action
+@_contact_stage("end")
 def mission_end_enemy_turn(uid, req):
     """敌方回合结束（实抓）。RequestEndEnemyTurnHandle(0x20d2e64) 是
     CheckEndlessScore 的消费端之一，积分关在此刷分。
@@ -4370,7 +5305,7 @@ def mission_end_enemy_turn(uid, req):
     """
     mid = int(_BATTLE.get("mission_id") or 0)
     changed = _enemy_capture_settle(mid, "Mission/endEnemyTurn")
-    resp = {"spot_act_info": _battle_spot_act(),
+    resp = {"spot_act_info": _guard_wire_rows(_battle_spot_act()),
             "type5_score": _refresh_type5_score(mid)}
     if _mission_special_type(mid) == 1:
         resp["night_spots"] = _night_spots_state(mid)

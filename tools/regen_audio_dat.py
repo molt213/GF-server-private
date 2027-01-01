@@ -7,19 +7,20 @@ fileInABC=2 —— 客户端只把 fileInABC==0 的行放进下载队列，曾�
 后为 987 条。
 
 本工具做的事：
-  1. 以 tools/audio_seed_rows.json（987 行的 fileName/resname/fileHash/
-     sizeOriginal/官方 fileHashs 尾部）为准，恢复逐行结构；
+  1. 以 tools/audio_seed_rows.json（当前 987 行；版本表按版本核对 986/989/987）的
+     fileName/resname/fileHash/sizeOriginal/官方 fileHashs 尾部为准，恢复逐行结构；
   2. 用 server/audio_dat.py 的确定性配方，从 server/data/cdn/android3060
      的裸音频文件重新生成 <resname>.dat（190307 起两个 ZIP_STORED 条目
      都是真实音频，旧零占位配方会被覆盖）；
-  3. 回写清单：bytes 列表 = 987 行，fileInABC=0，fileHash 保持裸内容摘要，
-     fileHashs = [新 .dat 自身摘要] + 官方值，sizeCompress = 新 .dat 字节数，
-     resVison 升到 190332；
+  3. 回写清单（仅旧于目标的未知版本）：bytes 列表 = 987 行，fileInABC=0，
+     fileHash 保持裸内容摘要，fileHashs = [新 .dat 自身摘要] + 官方值，
+     sizeCompress = 新 .dat 字节数，resVison 升到 190332。版本表内的
+     190307/190324/190325/190326/190332 只读逐项核对，不改写外置清单；
   4. 生成 server/audio_index.py（987 条 resname -> 元数据），供设备服务端
      判断 .dat 是否过期/校验。
 
 幂等性：重复运行不改变 .dat 字节、不改变清单（resVison 已达标时不再升）；
-每次都用「当前清单里的 987 行 + 种子」比对，任何一行的 fileName/resname/
+版本表核对时用「当前清单 + 同版本种子」比对，任何一行的 fileName/resname/
 fileHash/sizeOriginal 漂移都会报错而不是静默覆盖。
 
 用法：
@@ -53,7 +54,13 @@ AUDIO_INDEX = SERVER / "audio_index.py"
 PRE_BACKUP = CDN / "ResConfigLocal.pre_audio302.bak"
 
 TARGET_VISON = "190332"
-EXPECTED_ROWS = 987
+EXPECTED_ROWS = {
+    "190307": 986,
+    "190324": 986,
+    "190325": 989,
+    "190326": 989,
+    TARGET_VISON: 987,
+}
 
 
 def log(msg):
@@ -85,7 +92,7 @@ def bootstrap_seed(manifest_path):
     """一次性从旧清单导出种子（fileName/resname/fileHash/sizeOriginal/
     官方 fileHashs 尾部）。导出后仓库就只依赖 tools/audio_seed_rows.json。"""
     raw = dm.load_resdata(str(manifest_path))
-    _h, _sc, lists, _e, _t = TM.parse(raw)
+    _h, sc, lists, _e, _t = TM.parse(raw)
     rows = lists["bytes"]
     if not rows:
         raise SystemExit("源清单没有 bytes 行")
@@ -101,7 +108,14 @@ def bootstrap_seed(manifest_path):
             "sizeOriginal": r["sizeOriginal"],
             "fileHashsOfficial": list(r["fileHashs"][1:]),
         })
-    out.sort(key=lambda r: r["fileName"])
+    # 版本表内按清单顺序逐项核对（190325 在原 986 行之后追加三行）；
+    # 190307 及未知旧版本维持原排序导出。
+    version = sc["resVison"]
+    if version in EXPECTED_ROWS and version != "190307":
+        if len(out) != EXPECTED_ROWS[version]:
+            raise SystemExit("版本 %s 的种子行数异常：%d" % (version, len(out)))
+    else:
+        out.sort(key=lambda r: r["fileName"])
     text = json.dumps(out, ensure_ascii=True, indent=1, sort_keys=True) + "\n"
     SEED_ROWS.write_text(text, encoding="utf-8", newline="\n")
     log("bootstrap: %d 行 -> %s (%d B)" % (len(out), SEED_ROWS, len(text)))
@@ -146,7 +160,7 @@ def live_manifest_rows():
     return {r["resname"]: r for r in lists["bytes"]}
 
 
-def build_dat_rows(seed_rows, dry_run):
+def build_dat_rows(seed_rows, dry_run, expected=None):
     """对每个种子行，确保 android3060 下有确定性的 .dat。
 
     已存在且通过种子/清单/裸文件/自身 size+sha1 全量比对的 .dat 复用，
@@ -189,7 +203,8 @@ def build_dat_rows(seed_rows, dry_run):
         elif not dry_run:
             # 裸文件校验交给 audio_dat.generate（尺寸）与下方摘要校验。
             dat_size, dat_sha = AD.generate(
-                str(SEED_DIR), resname, fn, size_orig, str(SEED_DIR), dat_name)
+                str(SEED_DIR), resname, fn, size_orig, str(SEED_DIR), dat_name,
+                expected=expected[resname] if expected is not None else None)
             regenerated += 1
         else:
             if not dat_path.is_file():
@@ -331,6 +346,41 @@ def emit_manifest(rows, dry_run):
         % (len(l3["bytes"]), _sc3["resVison"]))
 
 
+def check_baseline(seed_rows):
+    """版本表内版本只读逐项核对；未知旧版本仍走 190332 重建流程。
+
+    在生成任何文件前锁定清单与种子，任何行漂移都退出而不覆盖。
+    """
+    _, sc, lists, _, _ = TM.parse(dm.load_resdata(str(LIVE)))
+    version = sc["resVison"]
+    if version not in EXPECTED_ROWS:
+        if int(version) > int(TARGET_VISON):
+            raise SystemExit("在服 resVison=%s 已高于目标 %s，需人工确认"
+                             % (version, TARGET_VISON))
+        count = EXPECTED_ROWS[TARGET_VISON]
+        if len(seed_rows) != count:
+            raise SystemExit("版本 %s 与种子行数 %d 不匹配（重建需 %d 行）"
+                             % (version, len(seed_rows), count))
+        return None
+    count = EXPECTED_ROWS[version]
+    if len(seed_rows) != count:
+        raise SystemExit("版本 %s 与种子行数 %d 不匹配（期望 %d）"
+                         % (version, len(seed_rows), count))
+    rows = lists["bytes"]
+    if len(rows) != count:
+        raise SystemExit("版本 %s 的清单行数 %d != %d" % (version, len(rows), count))
+    expected = {}
+    for seed, row in zip(seed_rows, rows):
+        if (row["fileInABC"] != 0 or not row["fileHashs"]
+                or any(row[k] != seed[k] for k in ("fileName", "resname", "sizeOriginal", "fileHash"))):
+            raise SystemExit("清单音频行与种子不一致：%s" % seed["fileName"])
+        digest = row["fileHashs"][0]
+        if row["fileHashs"][1:] != [h for h in seed["fileHashsOfficial"] if h != digest]:
+            raise SystemExit("清单音频摘要尾部与种子不一致：%s" % seed["fileName"])
+        expected[row["resname"]] = (row["sizeCompress"], digest)
+    return expected
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--all", action="store_true",
@@ -349,13 +399,11 @@ def main():
 
     seed_rows = load_seed()
     log("种子: %d 行（%s）" % (len(seed_rows), SEED_ROWS.name))
-    if len(seed_rows) != EXPECTED_ROWS:
-        raise SystemExit("种子行数 %d != 期望 %d"
-                         % (len(seed_rows), EXPECTED_ROWS))
+    expected = check_baseline(seed_rows)
     if not SEED_DIR.is_dir():
         raise SystemExit("缺少音频目录：%s" % SEED_DIR)
 
-    meta = build_dat_rows(seed_rows, a.dry_run)
+    meta = build_dat_rows(seed_rows, a.dry_run, expected)
     if len(meta) != len(seed_rows):
         raise SystemExit("可生成元数据的行数 %d != %d"
                          % (len(meta), len(seed_rows)))
@@ -372,7 +420,13 @@ def main():
             raise SystemExit("生成后校验失败：%s" % bad[:5])
 
     rows = build_rows(seed_rows, meta)
-    emit_manifest(rows, a.dry_run)
+    if expected is None:
+        emit_manifest(rows, a.dry_run)
+    else:
+        for row in rows:
+            if (row["sizeCompress"], row["fileHashs"][0]) != expected[row["resname"]]:
+                raise SystemExit(".dat 与外置清单不一致：%s" % row["fileName"])
+        log("外置清单逐项一致，保留原版本和字节")
     if not a.dry_run:
         write_audio_index(meta)
     log("完成：%d 行音频清单 + .dat + 索引" % len(rows))

@@ -1150,17 +1150,52 @@ def item28():
 
 
 def item29():
-    check(H.ITEM_EXCHANGE_COIN == 42, "ITEM_EXCHANGE_COIN=%r"
-          % (H.ITEM_EXCHANGE_COIN,))
-    src = inspect.getsource(H.dorm_gasha_draw)
-    check("tickets = draw + (1 if draw == 10 else 0)" in src,
-          "未找到固定赠送券公式")
-    check("skin_with_user_info" in inspect.getsource(H.dorm_gasha_exchange),
-          "dorm_gasha_exchange 未写 skin_with_user_info")
-    return (PASS,
-            "ITEM_EXCHANGE_COIN=42；单抽 tickets=draw+1 / 十连 +11 公式在 "
-            "dorm_gasha_draw；dorm_gasha_exchange 写 skin_with_user_info。"
-            "verify-only，实机到账未验证。")
+    from unittest.mock import patch
+    from handlers_impl import factory, social
+
+    check(H.ITEM_EXCHANGE_COIN == 42, "ITEM_EXCHANGE_COIN=%r" % (H.ITEM_EXCHANGE_COIN,))
+    # 固定单一装扮候选，实际走抽奖、兑换、扣礼与海报发放。账本只在本例内存中提交。
+    prize = dict(id=1483, item_type=2, item_id=8502, pool="2020", exchange_cost=100, is_exchange=1)
+    pool = ([dict(id=2020, price_1=10, price_10=100)], [prize], {2020: {8502}})
+    player = dict(user_info={"id": "42"}, skin_with_user_info={},
+                  gun_with_user_info=[dict(id="9", gun_id="390", favor="500000")],
+                  item_with_user_info=[dict(item_id="41", number="110"), dict(item_id="42", number="100")])
+
+    def mutate(fn, note=""):
+        nonlocal player
+        draft = copy.deepcopy(player)
+        result = fn(draft)
+        player = draft
+        return result
+
+    def gifts():
+        return [g["number"] for g in player["gift_with_user_info"] if str(g["item_id"]) == "8502"]
+
+    with (patch.multiple(STATE, load=lambda: copy.deepcopy(player), mutate=mutate),
+          patch.object(factory, "_skin_gift_furniture_seq", 0),
+          patch.object(social, "_gasha_pools", return_value=pool)):
+        exchange = H.dispatch("Dorm/gasha_exchange", "42", dict(id=1483, gasha_id=2020))
+        check(exchange["exchange_tickets"] == H._item_num(player, 42) == 0, "兑换应扣 100 券")
+        check(gifts() == ["1"] and not player["skin_with_user_info"], "兑换应先入一件未送装扮")
+        req = dict(item_id=8502, gun_with_user_id=9, num=1)
+        first = H.dispatch("Dorm/skinToGun", "42", req)
+        check(gifts() == ["0"] and player["skin_with_user_info"]["8502"]["skin_id"] == "8502",
+              "首次有效赠送应扣礼并解锁")
+        check(first["furniture_id"] == 38502 and H._item_num(player, 43) == 0, "首赠海报或黑卡错误")
+        ids = {first["dorm_with_user_id"]}
+        for draw, count, balance, coins in ((1, 1, 1, 100), (10, 11, 12, 0)):
+            result = H.dispatch("Dorm/gasha_draw", "42", dict(gasha_id=2020, draw_type=draw))
+            check(result["exchange_tickets"] == H._item_num(player, 42) == balance, "单抽 +1 券，十连 +11 券")
+            check(H._item_num(player, 41) == coins and result["num"] == len(result["furniture"]) == count,
+                  "采购币或抽取份数错误")
+            check(gifts() == [str(balance)] and H._item_num(player, 43) == 0, "重复抽到装扮必须逐件入礼")
+            ids.update(r["dorm_with_user_id"] for r in result["furniture"])
+            check(len(ids) == 1 + balance, "奖品实例号与海报或其他奖品冲突")
+        repeat = H.dispatch("Dorm/skinToGun", "42", req)
+        check(gifts() == ["11"] and H._item_num(player, 43) == 1, "重复赠送扣一件并加一张黑卡")
+        check(repeat["dorm_with_user_id"] not in ids and repeat["furniture_id"] == 38502,
+              "重复赠送必须发放独立海报")
+    return (PASS, "单抽 +1 券，十连 +11 券。装扮先入礼物，首次赠送解锁，重复赠送获得黑卡。")
 
 
 # ---------------------------------------------------------------- 探索/电池批次（计划5）
@@ -3932,7 +3967,7 @@ def item59():
     cur = str(H._bp_current_id())
     check(cur and cur != "43",
           "当期期号=%r（应取自配置且已滚过 43 期手工补档）" % (cur,))
-    price = H.bp_price()
+    check(H.bp_price() == 30, "增量补给售价须与 506 购买按钮的 30 钻一致")
 
     # ---- _bp_current_id 三口径（真实配置 + 固定时刻，日期无关的构造法：
     # 直接从配置行推边界，不假设具体期号） ----
@@ -4020,9 +4055,14 @@ def item59():
           % (gifts,))
     # type=99 购买：按行解锁（老期道具在手也要扣钻）+ 道具照发 + 幂等
     fake = _r13_fake_l1()
-    with l1_stub(fake):
-        r99 = H.battlepass_get_bonus(9900001, {"type": 99, "param": 0})
-        r99b = H.battlepass_get_bonus(9900001, {"type": 99, "param": 0})
+    # 选期可兜底到末期，购买要落在真实有效期内。旧的缺期请求不能跨期扣款。
+    with l1_stub(fake), patch.dict(os.environ, GF_BP_NOW=str(rid_start[cur] + 1)):
+        before = copy.deepcopy(fake)
+        no_id = H.battlepass_get_bonus(9900001, {"type": 99, "param": 0})
+        check(no_id == {"status": 0} and fake == before, "type=99 缺期号应拒绝且不建行")
+        request = {"battlepass_id": int(cur), "type": 99, "param": 0}
+        r99 = H.battlepass_get_bonus(9900001, request)
+        r99b = H.battlepass_get_bonus(9900001, request)
         resp2 = H.battlepass_all_bonus(9900001, {})
     cur_row = next(r for r in fake["battlepass_with_user"]
                    if str(r["battlepass_id"]) == cur)
@@ -4033,7 +4073,7 @@ def item59():
           "type=99 响应形状（保留 bonus {} + unlock_items 当期 boxes）: %r / %r"
           % (r99, r99b))
     check(cur_row["extra_bonus"] == "1", "type=99 应写当期行 extra_bonus=1")
-    check(int(fake["user_info"]["gem"]) == 100 - price,
+    check(int(fake["user_info"]["gem"]) == 70,
           "type=99 应按行扣钻一次（老期道具在手不解锁）: %r"
           % (fake["user_info"]["gem"],))
     # 解锁道具取当期 5187.boxes（45 期=140089/140090），不再写死 140085。
@@ -4092,7 +4132,7 @@ def item59():
             "换期滚动全通：缺当期行自动建（模板字段/幂等/老期与未知期号不"
             "建）；建行时旧期标 is_expired=1 且 free_bonus 历史不动；pt 基数"
             "快照 810 → 当期 pt=0/等级 1、+90 → 等级 4；index/getAllBonus/"
-            "getBonus 三端点接线（缺省期号兜底当期）；付费解锁按行（140085 "
+            "getBonus 三端点接线（领奖可缺期，购买须明确当期）；付费解锁按行（140085 "
             "在手也不解锁、type=99 扣钻一次写行、道具照发、二次购买幂等、"
             "解锁后一键领发付费轨）；type=1 首次领取 %r，幂等与超等级无等级键。"
             "滚动函数体无期号字面量（仅 30/45/10606 口径常量）。"

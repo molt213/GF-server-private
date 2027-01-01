@@ -12,7 +12,7 @@ _m33verify/s13_defer_survey.py _m33verify/s13_l1_squad_view.py _round3/verify_17
 _verify_borrow_counter.py _verify_factory_fix.py _verify_gasha.py _verify_rescue.py _verify_sixfix.py
 _g6b_probe.py _probe_daily_r14.py _hit_gemtoitem.py test_live_probe.py
 career_audit.py check_uid_follows_save.py friend_audit.py friend_teamguns_check.py
-make_test_isolation.py regression_check.py repo_test_temp.py simulate_pools.py
+make_test_isolation.py mall_admin/expand.py regression_check.py repo_test_temp.py simulate_pools.py
 split_check.py test_battle_ledger.py test_copy_fs.py test_copy_inputs.py test_copy_inventory.py
  test_copy_runtime.py test_fixwiring.py test_isolation.py test_isolation_lua.py test_isolation_probes.py
  test_passbuy_response.py test_peer_lua.py test_v022_seed_mail_business.py test_v022_switch_business.py

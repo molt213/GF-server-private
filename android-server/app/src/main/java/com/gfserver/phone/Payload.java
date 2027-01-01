@@ -147,9 +147,18 @@ final class Payload {
         return PAIR_MANIFEST.equals(rel) || PAIR_BUNDLE.equals(rel);
     }
 
+    // 仅保护外置清单、Lua、活动目录和两份语言包。证书、Python 和其他项仍随 APK 更新。
+    private static final java.util.Set<String> KEEP_LOCAL_PATHS =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    PAIR_MANIFEST,
+                    PAIR_BUNDLE,
+                    "data/events_catalog.json",
+                    "data/cdn/android3060/c0040daac9716d977ae787990ca5eec7resource_avglanguage.ab",
+                    "data/cdn/android3060/vgbqBEDeRefsdsP5lS85QcobUPQLJ4Qt8qtrMEKHT4xJoK93fuAUFLKuNtSyTP4resourceavglanguage.ab"));
+
     // 手工本地热补丁规则独立于 APK 授权；证书和其他 CODE_EXTRA 始终按 APK 校验。
     private static boolean keepLocal(File dir, String rel) {
-        if (!isPairPath(rel)) return false;
+        if (!KEEP_LOCAL_PATHS.contains(rel)) return false;
         File file = new File(dir, rel);
         return new File(dir, KEEP_LOCAL_MARK).isFile() && file.isFile() && file.length() > 0;
     }

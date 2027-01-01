@@ -4,7 +4,8 @@ import os
 
 import state
 
-from .common import l1, handler, _req_int, _stc_objs, _game_config_int, _game_config_str, _item_num, _bj_day_start, _quest_tick, _item_chunks, _prize_package, _merge_package, _package, _grant_package, BASE
+from .common import _rb_tick, _NoAction, _commit_action, _develop_number, _develop_reject, _prize_for_grant
+from .common import l1, handler, _req_int, _stc_objs, _game_config_int, _game_config_str, _item_num, _bj_day_start, _quest_tick, _item_chunks, _merge_package, _package, _grant_package, BASE
 
 
 # ---------------------------------------------------------------- 妖精指令 / 机动装甲能源
@@ -264,22 +265,17 @@ def vehicle_exchange_energy(uid, req):
 # 客户端 logcat 多次出现 `stcSimulation_battle_rewardList解析完成，条目数量15`
 # ⇒ 5235 = StcSimulation_battle_reward。注意 _table_meta.json 把 5235 误标成
 # StcExplore_area，不要按那个类名取列。
-# 票：535 = gun_material1_coin1、603 = sangvis_material1_coin1；不足时回退
-# 510 = BPrevivalpill / 10603 = sangvis_material1_coin2（回退语义未证实，见
-# unresolved）。每日北京 00:00 把 535 补到 sim_energy_recover_max=12。
+# 506 普通扫荡读 user_info.bp/bp_pay。535 保留原每日补给，不替代动能。
+# 资料采样 m_type=2 同样扣动能。融合演习不使用普通 5235 奖励表。
 # **603 例外**：它同时是融合演习的免费势能，客户端 UserInfo::.cctor 的
 # free 上限是 6（FUSION_BATTERY_CONTRACT §3.4 的 cap 冲突），所以 603 每日
 # 只补到 SANGVIS_BP_CAP=6，与融合顶栏同口径。
 SIMULATION_REWARD_TABLE = "5235"
 SIMULATION_TICKET_GUN = 535
 SIMULATION_TICKET_SANGVIS = 603
-SIMULATION_TICKET_FALLBACK_GUN = 510
-SIMULATION_TICKET_FALLBACK_SANGVIS = 10603
 SIMULATION_DAILY_TICKETS = 12
 SIMULATION_MISSION_MIN = 1101
 SIMULATION_MISSION_MAX = 1503
-# 旧口径兜底（m_type 直接代表难度时用；当前按 m_id 末位 1/2/3 判初级/中级/高级）
-SIMULATION_COST = {1: 1, 2: 2, 3: 3, 4: 3, 5: 3}
 # 强化练习（1201-1203）item9 胶囊数量 —— 两个口径：
 #   · 用户口径（当前启用）：1201/1202/1203 = 1/2/6；
 #   · 官方表 game_config duplicate2_win_item9 = "1-2-3"。
@@ -289,23 +285,14 @@ SIMULATION_COST = {1: 1, 2: 2, 3: 3, 4: 3, 5: 3}
 SIMULATION_ITEM9_NUMS = {1201: 1, 1202: 2, 1203: 6}
 
 
-def _simulation_reward_row(mid):
-    """5235 行 → {id, item_ids, prize_id}；不存在回 None。"""
-    for r in _stc_objs(SIMULATION_REWARD_TABLE):
-        if isinstance(r, dict):
-            if str(r.get("id")) == str(mid):
-                return {"id": r.get("id"),
-                        "item_ids": str(r.get("item_ids") or ""),
-                        "prize_id": str(r.get("prize_id") or "")}
-            continue
-        try:
-            if str(r[0]) == str(mid):
-                return {"id": r[0],
-                        "item_ids": str(r[1] if len(r) > 1 else ""),
-                        "prize_id": str(r[2] if len(r) > 2 else "")}
-        except (IndexError, TypeError):
-            continue
-    return None
+# ---- 旧票券口径兼容（main 费用与券修复保留，506 主流程已改按 costbp 扣动能）----
+# PR5 的 Mission/simulation 与 battle_settle._simulation_step 走
+# _simulation_order/_trial_pay_bp（user_info.bp/bp_pay，5016.costbp）。以下
+# 票券计费函数保留 main 的修复与外部调用面：主票 535/603、回退票 510/10603，
+# 不再被 PR5 的动能流程调用，避免对同一请求重复扣票。
+SIMULATION_TICKET_FALLBACK_GUN = 510
+SIMULATION_TICKET_FALLBACK_SANGVIS = 10603
+SIMULATION_COST = {1: 1, 2: 2, 3: 3, 4: 3, 5: 3}
 
 
 def _simulation_item_pairs(text):
@@ -327,66 +314,8 @@ def _simulation_item_pairs(text):
     return out
 
 
-def _simulation_gc_count(name, mid):
-    """game_config '1101:8;1102:32;…' 映射里 mid 的数量（无该键回 0）。"""
-    for chunk in _game_config_str(name).split(";"):
-        k, _, v = chunk.partition(":")
-        if k.strip() == str(mid) and v.strip().isdigit():
-            return int(v)
-    return 0
-
-
-def _simulation_package(row, count):
-    """5235 行 × 批次 → Package。数量口径按 mission 分流（全部 ×count）：
-
-    · 1101-1103 经验特训：item_ids 照发（511 ×1/次）；prize 列的 200001
-      **不是 5079 prize**，是 5087 StcGift_item（battle_report，exp=3000，
-      5087 行 200001 实证）——按 game_config duplicate1_giftitem200001
-      （"1101:8;1102:32;1103:96"）走 pkg["gift"]="200001-<n>"，由
-      _simulation_response 回 gift_item 键（0x2383C08 有该键解析）。
-    · 1104-1106 经验特训：item 46 数量 = duplicate1_item46
-      （"1104:8;1105:32;1106:96"），511 照发。
-    · 1201-1203 强化练习：item 9 数量 = SIMULATION_ITEM9_NUMS（用户口径
-      1/2/6，官方 duplicate2_win_item9="1-2-3"，切换见常量处注释）。
-    · 其余行（1301-1303/1501-1503）item_ids 原样；非 gift 行的 prize_id
-      仍走 _prize_package ×count（当前 5235 只有 1101-1103 填了 prize 列）。
-    """
-    pkg = _package()
-    mid = str((row or {}).get("id") or "")
-    try:
-        mid_n = int(mid)
-    except ValueError:
-        mid_n = 0
-    pairs = _simulation_item_pairs((row or {}).get("item_ids"))
-    overrides = {}
-    n46 = _simulation_gc_count("duplicate1_item46", mid)
-    if n46:
-        overrides[46] = n46
-    n9 = SIMULATION_ITEM9_NUMS.get(mid_n)
-    if n9:
-        overrides[9] = n9
-    chunks = []
-    for iid, n in pairs:
-        n = overrides.get(iid, n)
-        if n * count:
-            chunks.append("%d-%d" % (iid, n * count))
-    pkg["item_ids"] = ",".join(chunks)
-    gift_n = _simulation_gc_count("duplicate1_giftitem200001", mid)
-    if gift_n:
-        pkg["gift"] = "200001-%d" % (gift_n * count)
-        return pkg
-    prize_id = str((row or {}).get("prize_id") or "").strip()
-    if prize_id and prize_id != "0":
-        _merge_package(pkg, _scale_package(_prize_package(prize_id), count))
-    return pkg
-
-
 def _simulation_cost(m_type, m_id):
-    """单次消耗票数：防御/融合（m_type 4/5）=3；否则 m_id 末位 1/2/3。
-
-    实抓 m_type=1,m_id=1103 ⇒ 3（高级）。若产品口径其实是 m_type 直接代表
-    难度（1/2/3 → 1/2/3 张），改成 SIMULATION_COST.get(m_type, 1)（unresolved）。
-    """
+    """单次消耗票数：防御/融合（m_type 4/5）=3；否则 m_id 末位 1/2/3。"""
     if int(m_type) in (4, 5):
         return 3
     tail = int(m_id) % 10
@@ -421,17 +350,116 @@ def _simulation_pay(d, m_type, cost):
     return take, left
 
 
-def _simulation_grant(d, mid, count):
-    """按 5235 发一次奖并落账；无该行回 None。"""
+def _simulation_reward_row(mid):
+    """5235 必须有且仅有一条完整的三列奖励行。"""
+    matches = []
+    for r in _stc_objs(SIMULATION_REWARD_TABLE):
+        if isinstance(r, dict):
+            if str(r.get("id")) == str(mid):
+                matches.append(r)
+        elif isinstance(r, (list, tuple)) and r and str(r[0]) == str(mid):
+            matches.append(dict(zip(("id", "item_ids", "prize_id"), r)))
+    if len(matches) != 1 or "prize_id" not in matches[0]:
+        return None
+    return matches[0]
+
+
+def _simulation_gc_count(name, mid):
+    """只认本关唯一的正整数数量，不能退回裸 ID 默认值或同号奖包。"""
+    values = []
+    for chunk in _game_config_str(name).split(";"):
+        key, _, value = chunk.partition(":")
+        if key.strip() == str(mid):
+            values.append(_develop_number({"n": value.strip()}, "n", minimum=1))
+    return values[0] if len(values) == 1 else None
+
+
+def _simulation_package(row, count):
+    """5235 行 × 批次 → Package。数量口径按 mission 分流（全部 ×count）：
+
+    · 1101-1103 经验特训：item_ids 照发（511 ×1/次）；prize 列的 200001
+      **不是 5079 prize**，是 5087 StcGift_item（battle_report，exp=3000，
+      5087 行 200001 实证）——按 game_config duplicate1_giftitem200001
+      （"1101:8;1102:32;1103:96"）走 pkg["gift"]="200001-<n>"，由
+      _simulation_response 回 gift_item 键（0x2383C08 有该键解析）。
+    · 1104-1106 经验特训：item 46 数量 = duplicate1_item46
+      （"1104:8;1105:32;1106:96"），511 照发。
+    · 1201-1203 强化练习：item 9 数量 = SIMULATION_ITEM9_NUMS（用户口径
+      1/2/6，官方 duplicate2_win_item9="1-2-3"，切换见常量处注释）。
+    · 其余行（1301-1303/1501-1503）按 5235 道具发放，无关联奖包。
+    """
+    mid = _develop_number(row, "id", minimum=SIMULATION_MISSION_MIN, maximum=SIMULATION_MISSION_MAX)
+    if mid is None:
+        return None
+    items = {}
+    for chunk in str(row.get("item_ids") or "").replace("|", ",").split(","):
+        iid, sep, num = chunk.strip().partition("-")
+        key = _develop_number({"i": iid}, "i", minimum=1)
+        n = _develop_number({"n": num if sep else 1}, "n", minimum=1)
+        if not key or not n or key in items:
+            return None
+        items[key] = n
+    prize = str(row.get("prize_id") or "0").strip()
+    pkg = _package()
+    if 1101 <= mid <= 1106:
+        normal = mid <= 1103
+        if (items != ({511: 1} if normal else {46: 1, 511: 1})
+                or prize != ("200001" if normal else "0")):
+            return None
+        name = "duplicate1_giftitem200001" if normal else "duplicate1_item46"
+        n = _simulation_gc_count(name, mid)
+        if not n or n * count > 2147483647:
+            return None
+        if normal:
+            pkg["gift"] = "200001-%d" % (n * count)
+        else:
+            items[46] = n
+    elif prize != "0" or 46 in items or 511 in items:
+        return None
+    if mid in SIMULATION_ITEM9_NUMS:
+        if 9 not in items:
+            return None
+        items[9] = SIMULATION_ITEM9_NUMS[mid]
+    pkg["item_ids"] = ",".join("%d-%d" % (iid, n * count) for iid, n in items.items())
+    return pkg
+
+
+def _simulation_order(mid, count=1, *, mode=None):
+    """手打和扫荡共用 5016 单价与 5235 预检。506 只将资料采样映射为类型 2。"""
+    from .battle_settle import _mission_row
+    mission = _mission_row(mid)
+    kind = _develop_number(mission, "duplicate_type")
+    cost = _develop_number(mission, "costbp", minimum=1)
+    if (not cost or _develop_number(mission, "if_emergency") != 2
+            or kind not in (1, 2, 3, 5) or mid // 100 != 10 + kind
+            or (mode is not None and mode != (2 if kind == 3 else 1))):
+        return None
     row = _simulation_reward_row(mid)
-    if row is None:
+    if _develop_number(row, "id") != mid:
         return None
     pkg = _simulation_package(row, count)
+    return (cost * count, pkg) if pkg else None
+
+
+def _simulation_grant(d, mid, count, *, pkg=None):
+    """在调用方草稿中核对实增，主奖励与任务进度一起提交。"""
+    if pkg is None:
+        order = _simulation_order(mid, count)
+        if not order:
+            return None
+        _, pkg = order
+
+    def balance(field, iid):
+        rows = state.rows_list(d, field)
+        return sum(int(r.get("number") or 0) for r in rows if str(r.get("item_id")) == str(iid))
+
+    expected = {(field, iid): balance(field, iid) + num
+                for key, field in (("item_ids", "item_with_user_info"), ("gift", "gift_with_user_info"))
+                for iid, num in _item_chunks(pkg.get(key))}
     _grant_package(d, pkg)
-    # 任务进度：模拟作战（5189 combat_simulation「模拟作战 12 次」/bingo
-    # simulated_warfare）。两处调用点（Mission/simulation 扫荡与
-    # battleFinish 的 1101-1503 模拟关卡结算）都只在 5235 有行、真发奖时
-    # 走到这里，失败路径（票不足/无行）不会误记；count 是批次，按次记。
+    if not expected or any(balance(*key) != n for key, n in expected.items()):
+        return None
+    # 手打只在整关判胜时调用。扫荡按批次计入 5189 和 5188。
     _quest_tick(d, "combat_simulation", n=max(1, int(count or 1)))
     # 5188 identity=13「完成3次模拟作战（不包括融合演习）」（type=coin_mission,
     # count=3，官方文案）；同上只在真发奖后落账，融合演习不走本函数。
@@ -544,10 +572,19 @@ def settle_simulation_missions(d):
     成本档 uid。返回改动计数。
     """
     from .battle_settle import _mission_rows_writable
+    raw = d.get("mission_with_user_info")
+    added = 0
+    if isinstance(raw, dict):
+        # 部分旧档只在字典键里存 mission_id，行内 id 是玩家关卡实例号。
+        for key, row in raw.items():
+            if isinstance(row, dict) and not row.get("mission_id") \
+                    and str(key).isdigit():
+                row["mission_id"] = str(key)
+        added += 1
     rows = _mission_rows_writable(d)
     have = {str(r.get("mission_id")) for r in rows if isinstance(r, dict)}
-    added = 0
-    for mid in _simulation_table_ids():
+    # 先补普通 1-1，再播种模拟关。后续主线仍由胜场解锁，不插入锁定占位。
+    for mid in ["5", *_simulation_table_ids()]:
         if mid not in have:
             _mission_user_row(d, mid)
             added += 1
@@ -559,20 +596,24 @@ def settle_simulation_missions_now():
     from .battle_settle import _mission_rows_read
     d = l1()
     have = {str(r.get('mission_id')) for r in _mission_rows_read(d)}
-    missing = [m for m in _simulation_table_ids() if m not in have]
+    missing = [m for m in ["5", *_simulation_table_ids()] if m not in have]
     user = d.get('user_info')
     uid = str(user.get('id') or '') if isinstance(user, dict) else ''
     trial_ok = all(not isinstance(r, dict) or str(r.get('user_id') or '') == uid
                    for r in (d.get('trial_with_user_info'), d.get('trial_exercise_info')))
     if not missing and trial_ok and isinstance(d.get('mission_with_user_info'), list):
         return 0
-    return state.mutate(
-        settle_simulation_missions,
-        "settleSimulationMissions: 补 mission 行 [%s] + trial user_id 归一"
-        % ",".join(missing))
+
+    def apply(draft):
+        changed = settle_simulation_missions(draft)
+        if not changed:
+            raise _NoAction(0)
+        return changed
+
+    return _commit_action(apply, "settleSimulationMissions: 归一关卡、补 1-1 和模拟关")
 
 
-def _simulation_random_gain(d, mid):
+def _simulation_random_gain(d, mid, count):
     """扫荡路径的随机地格资源（强化练习 1201-1203 等）。
 
     扫荡没有 teamMove，随机事件从不触发 → 这里枚举 5002 该 mission 的
@@ -602,7 +643,7 @@ def _simulation_random_gain(d, mid):
             except (TypeError, ValueError):
                 continue
             if val > 0:
-                total[key] = total.get(key, 0) + val
+                total[key] = total.get(key, 0) + val * count
     if total:
         _apply_random_event_wallet(mid, 0, 0, total, d=d)
     return total
@@ -612,69 +653,43 @@ def _simulation_random_gain(d, mid):
 def mission_simulation(uid, req):
     """模拟作战（实抓 {"m_type":1,"m_id":1103,"count":1}）。
 
-    服务端职责：校验 5235 行、扣票（535/603，不足回退 510/10603）、按
-    5235 发奖（item_ids 裸 id 默认 ×1，prize_id 走 _prize_package）。
-    count 夹到 1..simulate_sweeping_maxnum（本档 30）。
+    普通扫荡按 5016.costbp × count 收费，5235 发奖，与演习各自结算。
 
     响应（RequsetSimulationRaid::SuccessJsonHandleData 0x2383c08）：
     mp / ammo / mre / part / user_exp / coin1 / coin2 / coin3 /
     item / gift_item，全部是增量；item/gift_item 是 {"<id>": count} 对象。
     这里直接从 _simulation_grant 实际发放的 pkg 回显，不另造数值。
     """
-    try:
-        mtype = int(req.get("m_type") or 0)
-    except (TypeError, ValueError):
-        mtype = 0
-    try:
-        mid = int(req.get("m_id") or req.get("mission_id") or 0)
-    except (TypeError, ValueError):
-        mid = 0
-    try:
-        count = int(req.get("count") or 1)
-    except (TypeError, ValueError):
-        count = 1
-    count = max(1, min(_game_config_int("simulate_sweeping_maxnum", 30), count))
-    # 防御演习扫荡（实抓 {"m_type":3,"m_id":0}）：GetRequestID(0x3144C34) 的
-    # else 分支 → m_id=0（不带关卡 id，服务器按自家 trial 进度定奖）。
-    # 客户端 m_type==3 分支不读任何响应键、仅本地扣 bp
-    # （RequestSimulationRaidHandle 0x3144E98），响应键全 Contains 守卫可选。
-    if mtype == 3 and not mid:
-        pkg = state.mutate(lambda d: _trial_sweep(d, count),
-                           "Mission/simulation defenseTrial count=%s" % count)
-        if pkg is None:
-            state.log_note("Mission/simulation 防御演习 bp 不足 count=%s" % count)
-            return {}
-        state.log_note("Mission/simulation 防御演习 count=%s -> %s"
-                       % (count, json.dumps(pkg, ensure_ascii=False)))
-        return _simulation_response(pkg)
-    if _simulation_reward_row(mid) is None:
-        state.log_note("Mission/simulation 未知 m_id=%s（5235 无行），不扣票" % mid)
-        return {}
-    cost = _simulation_cost(mtype, mid) * count
+    mtype = _develop_number(req, "m_type", default=1, minimum=1, maximum=5)
+    mid = _develop_number(req, "m_id", "mission_id", default=0)
+    count = _develop_number(req, "count", default=1, minimum=1,
+                            maximum=_game_config_int("simulate_sweeping_maxnum", 30))
+    if None in (mtype, mid, count):
+        return _develop_reject("模拟作战参数无效。")
+    trial = mtype == 3 and mid == 0
+    if not trial:
+        order = _simulation_order(mid, count, mode=mtype)
+        if not order:
+            return _develop_reject("模拟作战参数无效。")
 
     def apply(d):
-        pay = _simulation_pay(d, mtype, cost)
-        if pay is None:
-            return None
-        pkg = _simulation_grant(d, mid, count)
-        if pkg is None:
-            return None
-        # 强化练习等随机点四项资源：扫荡没有 teamMove，事件由这里补发落账
-        #（battle 路径 teamMove 已实时结算，不经这里）；只并入正向值。
-        gain = _simulation_random_gain(d, mid)
-        for k, v in gain.items():
+        if trial:
+            pkg = _trial_sweep(d, count)
+            if pkg is None:
+                raise _NoAction(_develop_reject("模拟作战动能不足。"))
+            return _simulation_response(pkg)
+        cost, pkg = order
+        if _trial_pay_bp(d, cost) is None:
+            raise _NoAction(_develop_reject("模拟作战动能不足。"))
+        pkg = _simulation_grant(d, mid, count, pkg=pkg)
+        if not pkg or not (pkg.get("item_ids") or pkg.get("gift")):
+            raise _NoAction(_develop_reject("模拟作战奖励无效。"))
+        # 扫荡没有 teamMove，强化练习等随机点收入在同一次提交内补发。
+        for k, v in _simulation_random_gain(d, mid, count).items():
             pkg[k] = int(pkg.get(k) or 0) + v
-        return pkg
+        return _simulation_response(pkg)
 
-    pkg = state.mutate(apply, "Mission/simulation mid=%s type=%s count=%s cost=%s"
-                             % (mid, mtype, count, cost))
-    if pkg is None:
-        state.log_note("Mission/simulation 票不足 mid=%s type=%s 需 %s"
-                       % (mid, mtype, cost))
-        return {}
-    state.log_note("Mission/simulation mid=%s type=%s count=%s -> %s"
-                   % (mid, mtype, count, json.dumps(pkg, ensure_ascii=False)))
-    return _simulation_response(pkg)
+    return _commit_action(apply, "Mission/simulation mid=%s type=%s count=%s" % (mid, mtype, count))
 
 
 # ------------------------------------------------------- 防御演习（DefenseTrial）
@@ -720,12 +735,9 @@ def _trial_pay_bp(d, cost):
     if cost <= 0:
         return 0
     u = state.ui(d)
-    try:
-        bp = int(u.get("bp") or 0)
-        bp_pay = int(u.get("bp_pay") or 0)
-    except (TypeError, ValueError):
-        return None
-    if bp + bp_pay < cost:
+    bp = _develop_number(u, "bp", default=0)
+    bp_pay = _develop_number(u, "bp_pay", default=0)
+    if bp is None or bp_pay is None or bp + bp_pay < cost:
         return None
     take = min(bp, cost)
     if take:
@@ -771,19 +783,29 @@ def _trial_current_id(d):
 
 def _trial_reward_pkg(tid, count=1):
     """trial 行 → Package：道具44 × reward_voucher；检查点行（prize_id 非 0）
-    加发 _prize_package（Package::GetPackage 读 'DefenseTrial' 表 'prize' 列，
+    加发完整奖包（Package::GetPackage 读 'DefenseTrial' 表 'prize' 列，
     VA 0x27EF7AC 一带）。"""
     pkg = _package()
-    row = _trial_row(tid) or {}
-    try:
-        voucher = int(row.get("reward_voucher") or 0)
-    except (TypeError, ValueError):
-        voucher = 0
+    row = _trial_row(tid)
+    voucher = _develop_number(row, "reward_voucher")
+    prize_id = _develop_number(row, "prize_id")
+    if voucher is None or prize_id is None:
+        raise _NoAction(_develop_reject("防御演习层配置无效。"))
     if voucher > 0:
         pkg["item_ids"] = "%d-%d" % (TRIAL_ITEM_VOUCHER, voucher * count)
-    prize_id = str(row.get("prize_id") or "0").strip()
-    if prize_id.isdigit() and int(prize_id) > 0:
-        _merge_package(pkg, _scale_package(_prize_package(prize_id), count))
+    if prize_id:
+        extra = _prize_for_grant(prize_id, count)
+        if not extra:
+            raise _NoAction(_develop_reject("防御演习奖包无效。"))
+        _merge_package(pkg, extra)
+    return pkg
+
+
+def _trial_preflight(start, count, *, sweep=False):
+    # 连续场次可能跨过检查点。扫荡仍按起始层 × 次数发放。
+    pkg = _trial_reward_pkg(start, count if sweep else 1)
+    for tid in range(start + 1, min(TRIAL_MAX_ID + 1, start + count)):
+        _trial_reward_pkg(tid)
     return pkg
 
 
@@ -817,6 +839,12 @@ def _trial_advance(d, steps=1, row=None, count_win=True):
         except (TypeError, ValueError):
             counter = 0
         tw["counter"] = str(counter + max(0, int(steps)))
+        if steps > 0:
+            # 失败也会推进 max_trial 游标，故只保留实际胜利的最高波。
+            cleared = min(TRIAL_MAX_ID, int(row) if row is not None else cur + steps - 1)
+            book = d.setdefault("_career_quests", {})
+            book["trial_layer"] = max(int(book.get("trial_layer") or 0), cleared)
+            _rb_tick(d, "trial_mission", n=steps)
     if new_max != cur or count_win:
         tw["max_time"] = str(state.now())
     _trial_user_id_fix(d)
@@ -841,15 +869,10 @@ def _trial_guns_snapshot(d, team_ids):
 
 
 def _trial_sweep(d, count):
-    """防御演习扫荡落账：扣 bp → 按当前 trial 行发奖 → 推进进度 → 回 pkg。
-
-    扫荡=一次即时演习胜利（×count），奖励按 max_trial 当前行定量；bp 不足
-    回 None（handler 侧回 {} 并留痕，客户端本地已扣的 bp 由 bp 恢复对齐）。
-    """
+    """先核对本批层和检查点，再扣动能、发奖并推进。"""
+    pkg = _trial_preflight(_trial_current_id(d), count, sweep=True)
     if _trial_pay_bp(d, _trial_cost() * count) is None:
         return None
-    cur = _trial_current_id(d)
-    pkg = _trial_reward_pkg(cur, count)
     _grant_package(d, pkg)
     _trial_advance(d, count)
     # 任务进度：模拟作战（5189 combat_simulation「模拟作战 12 次」）。扫荡
@@ -952,6 +975,7 @@ def _trial_session_arm(d):
     st = _trial_session_read(d)
     if st is None:
         return False
+    _trial_reward_pkg(min(TRIAL_MAX_ID, st["row"] + st["done"]))
     if not st["legacy"]:
         st["rec"][TRIAL_SESSION_ARMED_KEY] = "1"
         st["rec"][TRIAL_SESSION_DONE_KEY] = str(st["done"])
@@ -1008,8 +1032,7 @@ def mission_start_trial(uid, req):
     首场直接 armed=1，后续每场由 startTrialExercise 重新置 1；每次
     endTrialExercise/abortTrial 消费当前已开战的一场。单队伍（客户端
     现行为 1:1）只写行号键，与旧行为完全一致。客户端本地
-    RecoveryToMaxLife (0x2278338) + 扣 bp，不读响应体 → 恒回 []
-    （PLAIN_ACK）。
+    RecoveryToMaxLife (0x2278338) + 扣 bp，成功回 []（PLAIN_ACK）。
     """
     team_ids = str(req.get("team_ids") or "")
     battle_team = _req_int(req, "battle_team", 0)
@@ -1018,10 +1041,6 @@ def mission_start_trial(uid, req):
     team_count = len(set(_route_ids(team_ids))) or 1
 
     def apply(d):
-        if _trial_pay_bp(d, _trial_cost()) is None:
-            return None
-        te = _trial_exercise(d)
-        _trial_user_id_fix(d)
         # 开局行必须夹到**当前进度**（max_trial）以内：评审 2026-10-27 指出
         # 只夹 1..149 时，客户端可以传一个高行号直接领后面的阶梯奖励/检查点。
         # 0（客户端未指定）也按当前进度开局。
@@ -1030,6 +1049,11 @@ def mission_start_trial(uid, req):
             start_id_fix = limit
         else:
             start_id_fix = max(1, min(limit, start_id))
+        _trial_preflight(start_id_fix, team_count)
+        if _trial_pay_bp(d, _trial_cost()) is None:
+            raise _NoAction(_develop_reject("防御演习动能不足。"))
+        te = _trial_exercise(d)
+        _trial_user_id_fix(d)
         te["trial_id"] = str(start_id_fix)
         _trial_session_set(d, start_id_fix, team_count)
         te["start_trial_id"] = str(start_id_fix)
@@ -1043,15 +1067,10 @@ def mission_start_trial(uid, req):
              for t, guns in _trial_guns_snapshot(d, _route_ids(team_ids)).items()},
             ensure_ascii=False, sort_keys=True)
         te["cheat"] = "0"
-        return True
+        return []
 
-    ok = state.mutate(apply, "Mission/startTrial trial=%s teams=%r bp-%d "
-                      "sessions=%d"
-                      % (start_id or "auto", team_ids, _trial_cost(),
-                         team_count))
-    if ok is None:
-        state.log_note("Mission/startTrial bp 不足（客户端本地已扣，服务端未建档）")
-    return []
+    return _commit_action(apply, "Mission/startTrial trial=%s teams=%r bp-%d sessions=%d"
+                          % (start_id or "auto", team_ids, _trial_cost(), team_count))
 
 
 @handler("Mission/startTrialExercise")
@@ -1068,10 +1087,9 @@ def mission_start_trial_exercise(uid, req):
         _trial_user_id_fix(d)
         te["battle_team"] = str(battle_team)
         _trial_session_arm(d)
-        return True
+        return []
 
-    state.mutate(apply, "Mission/startTrialExercise battle_team=%s" % battle_team)
-    return []
+    return _commit_action(apply, "Mission/startTrialExercise battle_team=%s" % battle_team)
 
 
 @handler("Mission/endTrialExercise")
@@ -1127,8 +1145,8 @@ def mission_end_trial_exercise(uid, req):
         if sess is not None:
             paid_row, done_before, _left_before, total = sess
             row = max(1, min(TRIAL_MAX_ID, paid_row + done_before))
+            pkg = _trial_reward_pkg(row, 1)
             if if_win and (total > 1 or cur in (0, paid_row)):
-                pkg = _trial_reward_pkg(row, 1)
                 _grant_package(d, pkg)
                 voucher = _trial_voucher_of(row)
                 # trial_id 是**会话游标**（本场行 +1），不是进度指针：
@@ -1188,8 +1206,10 @@ def mission_end_trial_exercise(uid, req):
         denied = bool(if_win) and not settled
         return voucher, guns_life, guns_dps, denied, cleared_note
 
-    voucher, guns_life, guns_dps, denied, cleared_note = state.mutate(
-        apply, "Mission/endTrialExercise win=%s" % if_win)
+    result = _commit_action(apply, "Mission/endTrialExercise win=%s" % if_win)
+    if isinstance(result, dict):
+        return result
+    voucher, guns_life, guns_dps, denied, cleared_note = result
     if denied:
         state.log_note("Mission/endTrialExercise win=1 无已开战付费场次"
                        "（未开局/本场未开战/已结算重放/已中止/场次耗尽/"

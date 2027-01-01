@@ -1,14 +1,17 @@
 """handlers.py 工厂/装备/制造域原文搬运：建造/开发(写)、制造公式池(G10)、格纳库写操作 10 条补齐、B1 装备/誓约/扩编/送礼、装备强化(Equip/eatEquip)、装备校准(Equip/adjust)、工厂·人形七节（源：server/handlers.py 11622-12234 / 12619-12634 / 30175-30801 / 31775-32061 / 32064-32445 / 32448-32760 / 32763-34168；_arg_int/_gun_row_by_id/_game_config_str 三处定义已上提 .common 未搬，段内混入的 Friend/teamGuns 四函数留在原文件）。"""
 import json
+import logging
 import math
 import os
 import random
 
 import state
-from .common import _rb_tick
+from .common import (_rb_tick, _achievement_reply, _achievement_tick, _NoAction, _commit_action,
+                     _develop_number, _develop_reject, _worn_equip_ids, _equip_protected,
+                     _repair_targets, _instance_key, _instance_keys)
 
 from .common import _advance_gun_exp, _gun_max_hp, _adjust_gun_hp, _gun_growth_cap
-from .common import l1, stc, handler, _cache, _lock, _arg_int, _game_config_str, _gun_row_by_id, _stc_rows, _stc_zip_rows, _item_num, _ensure_plain_ack, _package, _prize_package, _grant_package, _game_config_int, _quest_tick, _env_int, _fi_int, _stc_objs, _gun_collect_add, _new_gun_row
+from .common import l1, stc, handler, _cache, _lock, _arg_int, _game_config_str, _gun_row_by_id, _stc_rows, _stc_zip_rows, _item_num, _package, _prize_package, _grant_package, _game_config_int, _quest_tick, _env_int, _fi_int, _stc_objs, _gun_collect_add, _new_gun_row
 
 # ---------------------------------------------------------------- 建造/开发（写）
 
@@ -165,11 +168,76 @@ def _pay_quick_item(d, need):
         return 0, True
     have = _item_num(d, QUICK_DEVELOP_ITEM)
     if have < need:
-        state.log_note("快速制造契约(3) 不足：需 %d 有 %d，本次不扣不发放"
-                       % (need, have))
         return 0, False
     state.add_item(d, QUICK_DEVELOP_ITEM, -need)
+    # 旧档若带客户端镜像，按背包实扣后的余额同步，各入口不再另减一次。
+    if state.ui(d).get("quickDevelop") is not None:
+        state.ui(d)["quickDevelop"] = str(have - need)
     return need, True
+
+
+def _slot_quick_cost(kind, row):
+    """只认开工记录。人形重建面板类型为 2，重型装备为 3。"""
+    special = 2 if kind == "gun" else 3
+    if not (any(str(row.get(key)) == str(special) for key in ("type", "develop_type"))
+            or str(row.get("build_heavy")) == "1"):
+        return 1
+    key = "special_develop_quickInput" if kind == "gun" else "special_equip_quickinput"
+    return _game_config_int(key, 10)
+
+
+def _quick_develop_slot(kind, req):
+    """加速只改本次开工的计时和收据，领取清收据后同槽可再次开工。"""
+    from .shop import _act_rows_of, _pending_key
+    number = _develop_number(req, "build_slot", minimum=1)
+    if not number:
+        return _develop_reject()
+    slot = str(number)
+    receipt = kind + ":" + slot
+
+    def apply(d):
+        from .shop import _develop_uint, _gun_pending_keys
+        if kind == "gun" and not _single_build_valid(d):
+            raise _NoAction(_develop_reject("当前栏位没有可加速的制造。"))
+        acts = [(s, r) for s, r in _act_rows_of(d, kind) if str(s) == slot]
+        if len(acts) > 1:
+            raise _NoAction(_develop_reject("当前栏位没有可加速的制造。"))
+        row = acts[0][1] if acts else {}
+        pending = d.get(_pending_key(kind))
+        if not isinstance(pending, dict):
+            pending = {}
+        if kind == "gun":
+            keys = _gun_pending_keys(d, slot)
+            if len(keys) > 1:
+                raise _NoAction(_develop_reject("当前栏位没有可加速的制造。"))
+            product = (_develop_number(pending, keys[0], minimum=1) if keys
+                       else _develop_number(row, kind + "_id", minimum=1))
+        else:
+            product = (_develop_number(pending, slot, minimum=1) if slot in pending
+                       else _develop_number(row, kind + "_id", minimum=1))
+        if row and "start_time" in row:
+            if _develop_uint(row.get("start_time")) is None:
+                raise _NoAction(_develop_reject("当前栏位没有可加速的制造。"))
+        paid = d.get("_quick_develop_paid")
+        if not isinstance(paid, dict):
+            paid = {}
+        if (not product or receipt in paid
+                or not (_gun_5005(product) if kind == "gun" else _equip_5038_row(product))):
+            raise _NoAction(_develop_reject("当前栏位没有可加速的制造。"))
+        if row:
+            from .shop import _develop_finished
+            if _develop_finished(kind, product, row.get("start_time")):
+                raise _NoAction([])
+        fee = _slot_quick_cost(kind, row)
+        if fee <= 0 or not _pay_quick_item(d, fee)[1]:
+            raise _NoAction(_develop_reject("快速制造契约不足。"))
+        # 旧档可能只有 pending，没有 act。两类槽仍可分别领一次。
+        d.setdefault("_quick_develop_paid", {})[receipt] = fee
+        if row:
+            row["start_time"] = "0" if kind == "gun" else 0
+        return []
+
+    return _commit_action(apply, "%s/quickDevelop slot=%s" % (kind.capitalize(), slot))
 
 
 def _contract_payable(d, item_id, need):
@@ -195,11 +263,13 @@ def _collect_build(d, slot, quick):
     直接领；未完成时只有 quick 为真且快速契约够才领（quick 为真 = 调用方
     已确认本次是「付费跳倒计时」）。不满足 → 返回 (None, None, 0)，不发放
     产物、不清 act/pending，槽位原样留着等倒计时结束。
-    quick=True **只在真正领到产物后**扣一张快速制造契约（item 3）；契约
-    不足（_pay_quick_item 回 ok=False）同样不发放、不清 act/pending。
+    quick=True 只在真正领到产物后按实际槽类型扣快速制造契约。契约
+    不足同样不发放、不清 act/pending。
     G9：pending 丢了时回退 develop_act_info 的 gun_id（老 act 行也能领）。
     返回 (gun_row, room_row, paid_item3)。"""
-    allowed, pay_quick = _collect_gate(d, "gun", slot, quick, 1)
+    from .shop import _act_rows_of
+    fee = _slot_quick_cost("gun", dict(_act_rows_of(d, "gun")).get(str(slot), {}))
+    allowed, pay_quick = _collect_gate(d, "gun", slot, quick, fee)
     if not allowed:
         return None, None, 0
     pending = _build_pending_writable(d)
@@ -218,12 +288,13 @@ def _collect_build(d, slot, quick):
         return None, None, 0
     paid = 0
     if pay_quick:
-        paid, ok = _pay_quick_item(d, 1)
+        paid, ok = _pay_quick_item(d, fee)
         if not ok:
             # 契约不足：不发放、不动 pending/act（只补不清）
             return None, None, 0
-    if keys:
-        del pending[keys[0]]
+    for key in keys:
+        pending.pop(key, None)
+    d.get("_quick_develop_paid", {}).pop("gun:" + str(slot), None)
     d["develop_act_info"] = kept
     gun_row = _new_gun_row(d, gun_id)
     _gun_rows_writable(d).append(gun_row)
@@ -278,16 +349,14 @@ def _gun_develop_resp(d, add_list=None, cost_item3=0, single=None):
     return resp
 
 
-def _multi_costs(req):
-    """批量制造请求 → 每单位 {mp,ammo,mre,part}（缺键回 0）。
-
-    `costs` 形状未实抓（ask unresolved）：字典按单件处理；列表取第一条作
-    单件；costs 里**明确缺的键**才从顶层 mp/ammo/mre/part 回填——明确给了
-    0 的键是合法单件成本，不能被顶层值覆盖（否则 `costs={"part":0}` 会被
-    顶层 part 回填放大）。请求没有 costs 键时整体回退到顶层四键。
+def _multi_costs(req, *, gun=False):
+    """四资源均为单件成本。沿用 costs 字典或首个字典的优先级，缺项才取顶层。
+    兼容装备配方中的零单项；人形批造要求四项都为正。非法值在 int() 转换前拒绝。
     """
     keys = ("mp", "ammo", "mre", "part")
     from .common import _request_uint
+    if not isinstance(req, dict):
+        return None
     raw = req.get('costs', {})
     rows = raw if isinstance(raw, list) else [raw]
     if not rows:
@@ -303,6 +372,10 @@ def _multi_costs(req):
                 return None
             if i == 0 or (i == 1 and key in row):
                 out[key] = value
+    if gun and min(out.values()) <= 0:
+        return None
+    if not any(out.values()):
+        return None
     return out
 
 
@@ -329,19 +402,9 @@ def _wallet_payable(d, cost):
     return True, ""
 
 
-def _multi_slots(d, start, num, max_slot, occupied, partial=False,
+def _multi_slots(d, start, num, max_slot, occupied,
                  hard_cap=_MULTI_SLOTS_HARD_CAP, card_slots=False):
-    """挑空槽：优先从 start 起连续；不满足则在整个区间挑任意空槽。
-
-    partial（2026-11-20 复核补）：
-      · False（默认）必须凑满 num 个，凑不满返回 None，调用方整单拒绝
-        —— 人形 `Gun/developMulti` 与妖精 `Fairy/develop` 走这个口径：
-        两条链的响应按实际数组长度处理（94913 循环 `gun_ids`），拒绝只是
-        「这次没造」，不存在「白扣」。
-      · True 凑不满就返回实有空槽（有几个给几个），一个都没有才 None
-        —— 只有装备批量 `Equip/developMulti` 用：客户端在 94922 里
-        **无条件**按 build_multi 本地扣四资源，整单拒绝 = 玩家白扣。
-
+    """优先从 start 起连续取槽，再在整个区间找足 num 个。缺槽整单拒绝。
     为什么不能只认「从 start 连续」（2026-11-20 反汇编 + 实机定案）：
       · 客户端批量制造请求 `RequestBatchDevelopEquipment`（meta 94921）
         **没有 build_slot 字段**，所以本函数收到的 start 恒为兜底值 1；
@@ -349,15 +412,7 @@ def _multi_slots(d, start, num, max_slot, occupied, partial=False,
         BatchDevelop` meta 79019 只查床位/核心/装备表容量）；
       · 客户端在 `SuccessJsonHandleData`（meta 94922）里**无条件**按
         build_multi 扣四资源（0x27dc8e8 起 `msub` → `set_mp`，同款四处）。
-    所以「槽 1 被占就整单拒绝」= 玩家只扣资源不出货。设备
-    l1.changes.log:1551 实证：
-        15:11:17 Equip/developMulti n=1 quick=True -> 未落账 原因=slot-range
-
-    槽号最终由服务端决定 —— 客户端只读响应里的 slot（94922 equip_ids[i].slot）。
-    max_slot<=0（存档没读到栏位数）时用 hard_cap 当搜索上界继续找：整单拒绝
-    口径（partial=False）仍返回 None；partial=True（装备批量）降级为实有空
-    槽——官方 baseline（`max_equip_build_slot=''`）下客户端已无条件扣款，
-    提前拒绝 = 白扣。
+    同一批次不得有局部成功。凑不齐时通过网关拒单，不触发成功回调。
     hard_cap：max_slot 缺失时的兜底上界，**按调用方传**——装备/妖精共用
     max_equip_build_slot（默认 8），人形链必须传 6（max_build_slot 正常值），
     否则字段缺失时人形会接受槽 7/8。
@@ -401,20 +456,14 @@ def _multi_slots(d, start, num, max_slot, occupied, partial=False,
         want.append(s)
     if want:
         return want
-    # hi<=0：partial=False（人形/妖精整单拒绝口径）维持拒绝；partial=True
-    # （装备批量，客户端已无条件扣款）继续用 cap 搜 free 槽并降级。
-    if hi <= 0 and not partial:
+    if hi <= 0 and not card_slots:
         return None
     if card_slots:
         free = [s for s in range(1, cap_cards + 1, 2)
                 if str(s) not in occupied]
     else:
         free = [s for s in range(1, cap_cards + 1) if str(s) not in occupied]
-    if len(free) >= n:
-        return free[:n]
-    if not partial:
-        return None
-    return free or None
+    return free[:n] if len(free) >= n else None
 
 
 class _NoGunCollected(Exception):
@@ -426,7 +475,7 @@ class _NoGunCollected(Exception):
 @handler("Gun/finishAllDevelopGun")
 def get_all_develop_gun(uid, req):
     """领取全部完成建造（工厂「领取全部」）。G9：接受
-    isUseQuickBuild/if_quick；只对有产物的槽扣 item 3 并回实扣后的 item 表。
+    is_cost_item3 / isUseQuickBuild / if_quick；只对有产物的槽扣 item 3 并回实扣后的 item 表。
 
     只领「已完成」的槽（start_time + _develop_duration("gun", gun_id) <= now，
     见 _develop_collectible）。未完成的槽：请求 quick 为真且快速契约足够时
@@ -457,20 +506,19 @@ def get_all_develop_gun(uid, req):
             else:
                 skipped += 1
         if not rows:
-            raise _NoGunCollected(_gun_develop_resp(d))
+            raise _NoAction(([], 0))
         if skipped:
             state.log_note("Gun/getAllDevelopGun 跳过未完成/无产物槽 %d 个"
                            % skipped)
-        add = [dict(row, build_slot=int(slot)) for slot, row in rows]
-        return _gun_develop_resp(d, add, paid)
+        return rows, paid
 
-    try:
-        response = state.mutate(apply, "Gun/getAllDevelopGun quick=%s" % quick)
-    except _NoGunCollected as exc:
-        return exc.args[0]
-    state.log_note("Gun/getAllDevelopGun quick=%s -> n=%s paid_item3=%s"
-                   % (quick, len(response['gun_with_user_add_list']), response['cost_item3_num']))
-    return response
+    rows, paid = _commit_action(apply, "Gun/getAllDevelopGun quick=%s" % quick)
+    if rows:
+        state.log_note("Gun/getAllDevelopGun quick=%s -> n=%s paid_item3=%s"
+                       % (quick, len(rows or []), paid))
+    d = state.load()
+    add = [dict(r, build_slot=int(slot)) for slot, r in rows or []]
+    return _achievement_reply(_gun_develop_resp(d, add, paid), bool(rows))
 
 
 def _single_build_error():
@@ -483,29 +531,9 @@ class _SingleBuildNoWrite(Exception):
     """退出当前事务不保存，携带拒单（False）或已完成 ACK（True）。"""
 
 
-def _finish_develop_gun(uid, req, slot, quick):
-    def apply(d):
-        if not _single_build_valid(d):
-            raise _SingleBuildNoWrite(False)
-        gun_row, _room, paid = _collect_build(d, slot, quick)
-        if not gun_row:
-            raise _SingleBuildNoWrite(False)
-        r = dict(gun_row, build_slot=int(slot))
-        return _gun_develop_resp(d, [r], paid, single=r)
-
-    try:
-        response = state.mutate(apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
-    except _SingleBuildNoWrite:
-        return _single_build_error()
-    state.log_note("Gun/finishDevelop slot=%s quick=%s -> gun=%s paid_item3=%s"
-                   % (slot, quick, response.get("gun_with_user_add", {}).get("gun_id"),
-                      response["cost_item3_num"]))
-    return response
-
-
 def _build_quick_flag(req):
     flags = set()
-    for key in ('if_quick', 'isUseQuickBuild'):
+    for key in ('is_cost_item3', 'if_quick', 'isUseQuickBuild'):
         if key in req:
             raw = req[key]
             if type(raw) not in (bool, int, str) or raw not in (0, 1, '0', '1'):
@@ -528,6 +556,34 @@ def _single_build_valid(d):
             and isinstance(d.get('develop_act_info', []), (list, dict)))
 
 
+def _finish_develop_gun(uid, req, slot, quick):
+    """单槽领取：PR5 的 _collect_build + _achievement_reply；非法/无产物按
+    main 的 _SingleBuildNoWrite 拒单（不进成功回调、不保存试算改动）。"""
+    def apply(d):
+        if not _single_build_valid(d):
+            raise _SingleBuildNoWrite(False)
+        gun_row, _room, paid = _collect_build(d, slot, quick)
+        if not gun_row:
+            raise _SingleBuildNoWrite(False)
+        return gun_row, paid
+
+    try:
+        gun_row, paid = state.mutate(
+            apply, "Gun/finishDevelop slot=%s quick=%s" % (slot, quick))
+    except _SingleBuildNoWrite:
+        return _single_build_error()
+    state.log_note("Gun/finishDevelop slot=%s quick=%s -> gun=%s paid_item3=%s"
+                   % (slot, quick, (gun_row or {}).get("gun_id"), paid))
+    d = state.load()
+    add = []
+    if gun_row:
+        r = dict(gun_row)
+        r["build_slot"] = int(slot)
+        add.append(r)
+    reply = _gun_develop_resp(d, add, paid, single=(add[0] if add else None))
+    return _achievement_reply(reply, bool(gun_row))
+
+
 @handler("Gun/quickDevelop")
 def gun_quick_develop(uid, req):
     """立即完成建造（只把计时器推到已完成，**不领产物**）。
@@ -541,40 +597,12 @@ def gun_quick_develop(uid, req):
     DevelopController::RequestFinishDevelopGunHandle 会抛
     「Instance of JsonData is not a dictionary」（实机 crashlog 证）。
     """
-    slot = _single_build_slot(req)
-    if slot is None:
-        return _single_build_error()
-
-    def apply(d):
-        if not _single_build_valid(d):
-            raise _SingleBuildNoWrite(False)
-        from .shop import _develop_collectible
-        ready, reason = _develop_collectible(d, 'gun', slot)
-        if ready:
-            raise _SingleBuildNoWrite(True)
-        if reason != 'unfinished':
-            raise _SingleBuildNoWrite(False)
-        paid, ok = _pay_quick_item(d, 1)
-        if not ok:
-            raise _SingleBuildNoWrite(False)
-        from .shop import _act_rows_of
-        _develop_rows_writable(d)
-        long_ago = state.now() - 86400 * 30
-        for key, a in _act_rows_of(d, 'gun'):
-            if key == slot:
-                a["start_time"] = str(long_ago)
-        return paid
-
-    try:
-        paid = state.mutate(apply, "Gun/quickDevelop slot=%s" % slot)
-    except _SingleBuildNoWrite as skip:
-        if not skip.args[0]:
-            return _single_build_error()
-    else:
-        state.log_note("Gun/quickDevelop slot=%s paid_item3=%s（产物留给 finishDevelop）"
-                       % (slot, paid))
-    _ensure_plain_ack("Gun/quickDevelop")
-    return []
+    out = _quick_develop_slot("gun", req)
+    if isinstance(out, dict) and "__raw_text__" in out:
+        out = dict(out)
+        out.setdefault("cost_item3_num", 0)
+        out.setdefault("gun_with_user_add_list", [])
+    return out
 
 
 @handler("Gun/finishDevelop")
@@ -599,15 +627,14 @@ def gun_develop_multi(uid, req):
     四资源按 costs×N 扣，人形制造契约 item 1 扣 N；逐槽写 develop_act_info
     与 _build_pending。响应回 gun_ids + act/item/user 全表。
     """
-    fields = _gun_batch_fields(req)
-    num, start, lv, heavy, quick, per = fields
-    if None in fields or min(per.values()) <= 0:
-        return dict(_gun_develop_resp(state.load()), gun_ids=[], gun_id=0)
+    num = _develop_number(req, "developNum", "develop_num", "num", "build_multi", minimum=1, maximum=10)
+    start = _develop_number(req, "build_slot", minimum=1, default=1)
+    per = _multi_costs(req, gun=True)
+    lv = _develop_number(req, "input_level", "inputLevel", "devLevel", default=0, maximum=3)
+    heavy = _develop_number(req, "build_heavy", default=0, maximum=1)
+    if None in (num, start, per, lv, heavy) or min(per.values()) <= 0:
+        return dict(_develop_reject(), gun_ids=[])
     total = {k: v * num for k, v in per.items()}
-    tier_notes = []
-
-    class _EmptyPool(Exception):
-        pass
 
     def apply(d):
         max_slot = 0
@@ -621,31 +648,34 @@ def gun_develop_multi(uid, req):
         occupied = _gun_busy_slots(d)
         # 人形硬上界独立传 6（max_build_slot 正常值）：max_build_slot 缺失
         # 时不能借装备/妖精的默认 8 接受槽 7/8。
+        if "build_slot" in req and any(s > (max_slot or 6) or str(s) in occupied
+                                       for s in range(start, start + num)):
+            raise _NoAction({"why": "slot-range", "ids": []})
         slots = _multi_slots(d, start, num, max_slot, occupied, hard_cap=6)
         if slots is None:
-            return {"why": "slot-range", "ids": []}
+            raise _NoAction({"why": "slot-range", "ids": []})
         # 四资源按 costs×N 扣：余额不足/负数同样整单拒绝（与 developMultiGun
         # 同口径，旧实现只查契约、资源会扣成负数）
         ok, why = _wallet_payable(d, total)
         if not ok:
-            return {"why": why, "ids": []}
+            raise _NoAction({"why": why, "ids": []})
         # 人形制造契约 item 1 × num：不足整单拒绝（旧实现直接扣成负数）
         cok, cwhy = _contract_payable(d, 1, num)
         if not cok:
-            return {"why": cwhy, "ids": []}
+            raise _NoAction({"why": cwhy, "ids": []})
         ids = []
         acts = _rows_writable(d, 'develop_act_info')
         pending = _start_gun_pending(d)
         now = state.now()
         for s in slots:
             gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
-                           input_level=lv, build_heavy=heavy, costs=dict(per), tier_notes=tier_notes)
-            if not gid:
-                raise _EmptyPool
+                           input_level=lv, build_heavy=heavy, costs=dict(per))
+            if type(gid) is not int or gid <= 0:
+                raise _NoAction({"why": "pool", "ids": []})
             ids.append(gid)
             pending[str(s)] = str(gid)
             acts.append({"id": state.next_id(d, "develop_act_info"),
-                         "develop_type": "0", "item_type": "0",
+                         "develop_type": "2" if heavy else "0", "item_type": "0",
                          "build_slot": str(s), "start_time": str(now),
                          "gun_id": str(gid), "wish_gun": "0",
                          "is_produce": False})
@@ -657,28 +687,22 @@ def gun_develop_multi(uid, req):
         _quest_tick(d, "develop_gun", "develop_all", n=num)
         if heavy:
             _quest_tick(d, "special_develop_gun", n=num)
+        _achievement_tick(d, "develop_gun", len(ids), uid=uid)
         return {"why": "", "ids": ids}
 
-    try:
-        res = state.mutate(apply, "Gun/developMulti start=%s n=%s costs=%s"
-                           % (start, num, total))
-    except _EmptyPool:
-        res = {"why": "pool", "ids": []}
-    else:
-        for note in tier_notes:
-            state.log_note(note)
+    res = _commit_action(apply, "Gun/developMulti start=%s n=%s costs=%s"
+                       % (start, num, total))
     if not isinstance(res, dict):
         res = {"why": "err", "ids": []}
     if res.get("why"):
-        state.log_note("Gun/developMulti 未落账 start=%s n=%s 原因=%s"
-                       % (start, num, res["why"]))
+        return dict(_develop_reject("无法制造，请检查栏位、资源与契约。"), gun_ids=[])
     print("[develop] Gun/developMulti start=%s n=%s costs=%s ids=%s %s"
           % (start, num, total, res.get("ids"), res.get("why")), flush=True)
     d = state.load()
     resp = _gun_develop_resp(d)
     resp["gun_ids"] = res.get("ids") or []
     resp["gun_id"] = (res.get("ids") or [0])[-1]
-    return resp
+    return _achievement_reply(resp)
 
 
 GUN_TYPE_WEIGHTS = {1: 0.28, 2: 0.18, 4: 0.18, 3: 0.16, 5: 0.10, 6: 0.10}
@@ -1042,10 +1066,16 @@ def vehicle_unlock_tech_tree(uid, req):
         if node_ids:
             have = [x for x in str(row.get("unlocked_nodes") or "").split(",")
                     if x.strip()]
+            previous = set(have)
             for n in node_ids:
                 if str(n) not in have:
                     have.append(str(n))
             row["unlocked_nodes"] = ",".join(have)
+            if v == vid and previous != set(have):
+                tree = set(_vehicle_unlocked_nodes(v).split(",")) - {""}
+                if tree and not tree <= previous and tree <= set(have):
+                    book = d.setdefault("_career_quests", {})
+                    book.setdefault("vehicle_tree_completed", {})[str(v)] = 1
         else:
             row["unlocked_nodes"] = _vehicle_unlocked_nodes(v)
         row["skill_id"] = _vehicle_skill_id(v)
@@ -1059,53 +1089,53 @@ def vehicle_unlock_tech_tree(uid, req):
 
 @handler("Vehicle/fix")
 def vehicle_fix(uid, req):
-    """载具修复开始（RequestVehicleStartFix::Request midx=110474）。
-
-    请求 {"if_quick": N, "fix_vehicle_list": [实例id,...]}（槽位
-    0x7a3de38='if_quick' / 0x7a7d850='fix_vehicle_list'）。if_quick=1
-    即快速修复（参照 Gun/fixGuns：立即修满，不额外扣券——客户端弹窗
-    本地已扣，服务端再扣会双扣）。
-    响应（'#'+gzip 信封，**JSON 数组**）：每行 SquadFixAction::.ctor 的
-    无守卫键 id/squad_fix_slot/end_time 必须齐（见本节头注释）；空单回
-    []（get_Count==0 → 客户端循环跳过，合法）。
-    落账：写 vehicle_fix_act_info 槽位行 + 载具行 fix_end_time；快速
-    修复直接 life 补满。成本不扣（fix_cost_vehicle/vehicle_repair_cost
-    语义未证实，扣错重登回滚才弹错；客户端弹窗已按本地扣）。
-    """
-    if_quick = _fi_int(req.get("if_quick"), 0)
-    ids = _vehicle_req_ids(req, "fix_vehicle_list", "vehicle_list",
-                           "vehicle_with_user_ids", "vehicle_with_user_id")
-    now = state.now()
+    """506 发车型号到槽号的映射，兼容按实例号的旧数组。普通返回逐车数组。"""
+    quick = _develop_number(req, "if_quick", default=0, maximum=1)
+    if quick is None:
+        return _develop_reject("维修参数无效。")
+    raw = next((req[k] for k in ("fix_vehicle_list", "vehicle_list", "vehicle_with_user_ids",
+                                 "vehicle_with_user_id") if k in req), None)
+    targets = _repair_targets(raw, "vehicle_with_user_id", quick)
+    if not targets:
+        return _develop_reject("请选择需要维修的载具。")
 
     def apply(d):
+        acts = _vehicle_fix_rows(d)
+        busy = {str(a.get("vehicle_with_user_id")) for a in acts}
+        used = {_fi_int(a.get("fix_slot")) for a in acts}
+        cap = _fi_int(state.ui(d).get("max_fix_slot"), 5)
         out = []
-        for iid in ids:
-            row = _vehicle_row_by_instance(d, iid)
-            if row is None:
-                continue
-            full = _vehicle_full_life(row)
-            slot = _vehicle_fix_slot_free(d)
-            end = now if if_quick else now + _vehicle_fix_duration(
-                row.get("life"), full)
-            if if_quick:
-                row["life"] = str(full)
-            row["fix_end_time"] = str(end)
-            if slot is not None:
-                _vehicle_fix_rows(d).append({
-                    "fix_slot": str(slot),
-                    "vehicle_with_user_id": str(row.get("id")),
-                    "end_time": str(end),
-                })
+        for iid, slot in targets.items():
+            if isinstance(raw, dict):
+                row = next((r for r in _vehicle_vmap(d).values()
+                            if str(r.get("vehicle_id")) == iid), None)
             else:
-                print("[vehicle] warn: no free fix slot for %s"
-                      % row.get("id"), flush=True)
-            out.append(_vehicle_fix_row_payload(row, slot or 1, end))
+                row = _vehicle_row_by_instance(d, iid)
+            if not row or not row.get("id") or str(row["id"]) in busy:
+                raise _NoAction(_develop_reject("载具无效或正在维修。"))
+            busy.add(str(row["id"]))
+            full = _vehicle_full_life(row)
+            if quick:
+                price = _game_config_int("vehicle_repair_cost", 10)
+                if price <= 0 or _item_num(d, 4) < price or _fi_int(row.get("life")) >= full:
+                    raise _NoAction(_develop_reject("请确认载具状态及快速修复契约。"))
+                state.add_item(d, 4, -price)
+                row["life"] = str(full)
+                row["fix_end_time"] = "0"
+                continue
+            if slot is None:
+                slot = _vehicle_fix_slot_free(d)
+            if not slot or slot > cap or slot in used:
+                raise _NoAction(_develop_reject("维修槽位不可用。"))
+            used.add(slot)
+            end = state.now() + _vehicle_fix_duration(row.get("life"), full)
+            row["fix_end_time"] = str(end)
+            acts.append({"fix_slot": str(slot), "vehicle_with_user_id": str(row["id"]),
+                         "end_time": str(end)})
+            out.append(_vehicle_fix_row_payload(row, slot, end))
         return out
 
-    out = state.mutate(apply, "Vehicle/fix quick=%s ids=%s"
-                       % (if_quick, ids))
-    print("[vehicle] fix quick=%s n=%d" % (if_quick, len(out)), flush=True)
-    return out
+    return _commit_action(apply, "Vehicle/fix quick=%s" % quick)
 
 
 @handler("Vehicle/fixFinish")
@@ -1469,14 +1499,14 @@ def _gift_skin(item_id):
 
 def _gift_poster_furniture(item_id):
     """5087 poster 列（第 8 列，下标 7）= 该礼物绑定的海报**家具 id**，
-    且必须是 5015 家具表里存在的 id；不满足回 0。
+    且必须是 5071 家具表里存在的 id；不满足回 0。
 
-    数据实证：5087 全部 890 个 skin>0 行里 876 行的 poster 落在 5015
+    数据实证：5087 全部 890 个 skin>0 行里 876 行的 poster 落在 5071
     （如 id 1 → 30001 'poster_pm_halloween'，classes=300 海报类）；
     仅礼物 201-214（皮肤 201-214）这 14 行 poster=0。
     客户端 RequestSendGift.SuccessJsonHandleData 用响应里的 furniture_id
     建 Furniture 并 Furniture::get_info（0x26297cc），0 会 NRE（见
-    Dorm/skinToGun 注释），所以 poster 无效时调用方要退回玩家已有家具。
+    Dorm/skinToGun 注释），人形装扮的无效映射必须在成功回调前拒绝。
     """
     try:
         table = stc("5087")
@@ -1501,10 +1531,13 @@ def _gift_poster_furniture(item_id):
     return 0
 
 
-def _gift_consume(d, item_id, num):
+def _gift_consume(d, item_id, num, *, skin=False):
     """礼物库存扣减；库存不足/无该行/无 gift_with_user_info 键 → False 且**不改动**
     （不 setdefault、不写负数）。gift_with_user_info 行 {item_id, number}，实测
     2026-10-11：蛋奶草莓芝士 100003 在这里，不在 item_with_user_info。"""
+    # 人形、妖精、铁血共用扣礼。装扮只能由校验过收件人和奖品的专用入口消费。
+    if not skin and (_gift_row_type(item_id) not in (1, 3, 4) or _gift_skin(item_id)):
+        return False
     gifts = d.get("gift_with_user_info")
     if not isinstance(gifts, list):
         return False
@@ -1915,22 +1948,20 @@ def equip_eat_equip(uid, req):
     （0x3994f74，5038 powerup_* × base）在 apply 内原子扣除，资源不足同样
     整单拒绝。响应仍是 int 的 cost_item50_num / equip_add_exp。
     """
-    target_key = str(req.get("equip_with_user_id") or "")
-    try:
-        capsules = max(0, int(req.get("cost_item50_num") or 0))
-    except (TypeError, ValueError):
-        capsules = 0
-    raw = req.get("food")
+    rejected = {"result": False, "cost_item50_num": 0, "equip_add_exp": 0}
+    if not isinstance(req, dict):
+        return rejected
+    target_key = _instance_key(req.get("equip_with_user_id"))
+    capsules = _develop_number(req, "cost_item50_num", default=0)
+    raw = req.get("food", [])
     if isinstance(raw, dict):
-        raw = list(raw.keys())
+        raw = list(raw)
     elif not isinstance(raw, list):
-        raw = [raw] if raw else []
-    keys = []
-    for x in raw:
-        k = str(x.get("equip_with_user_id") if isinstance(x, dict) else x)
-        if k and k not in ("", "0") and k not in keys:
-            keys.append(k)
-    keys = keys[:EQUIP_STRENGTHEN_FOOD_MAX]
+        raw = [raw]
+    keys = _instance_keys(raw, "equip_with_user_id")
+    if (not target_key or capsules is None or keys is None
+            or len(keys) > EQUIP_STRENGTHEN_FOOD_MAX):
+        return rejected
 
     def apply(d):
         equips = d.get("equip_with_user_info") or {}
@@ -1941,6 +1972,11 @@ def equip_eat_equip(uid, req):
             return {"add": 0, "cost": 0, "why": "no-target"}
         if not keys and capsules <= 0:
             return {"add": 0, "cost": 0, "why": "no-material"}
+        limit = _game_config_int("equip_lv_limit", EQUIP_LV_LIMIT_DEFAULT)
+        old_level = _fi_int(target.get("equip_level"))
+        if old_level >= limit:
+            return {"add": 0, "cost": 0, "why": "full"}
+        worn = _worn_equip_ids(d)
         foods = []
         for k in keys:
             row = equips.get(k)
@@ -1948,10 +1984,8 @@ def equip_eat_equip(uid, req):
                 return {"add": 0, "cost": 0, "why": "self-food"}
             if not isinstance(row, dict):
                 return {"add": 0, "cost": 0, "why": "missing-food:%s" % k}
-            if str(row.get("is_locked") or "0") == "1":
-                return {"add": 0, "cost": 0, "why": "locked-food:%s" % k}
-            if str(row.get("team_id") or "0") not in ("", "0"):
-                return {"add": 0, "cost": 0, "why": "team-food:%s" % k}
+            if str(row.get("id", k)) != k or _equip_protected(k, row, worn):
+                return {"add": 0, "cost": 0, "why": "protected-food:%s" % k}
             foods.append(row)
         # 胶囊按**实扣数**折经验，不是请求数：不足时点到为止（见下），若按请求
         # 数折算就成了「扣 1 个胶囊发 N 个的经验」——拿 cost_item50_num=1000 配
@@ -1978,11 +2012,6 @@ def equip_eat_equip(uid, req):
         paid_powerup = _pay_wallet(d, powerup)
         total = int(target.get("equip_exp") or 0) + gain
         old_exp = int(target.get("equip_exp") or 0)
-        try:
-            old_level = int(target.get("equip_level") or 0)
-        except (TypeError, ValueError):
-            old_level = 0
-        limit = _game_config_int("equip_lv_limit", EQUIP_LV_LIMIT_DEFAULT)
         # 按曲线**加**等级，不重算绝对等级：客户端是
         # `level + GetLevelToBeAdded(v)`（0x399796c 起）的增量语义，而 L1 实测
         # 有 22/559 行的 equip_level 低于曲线值（多为 is_locked=1 且带校准历史的
@@ -2001,13 +2030,17 @@ def equip_eat_equip(uid, req):
         return {"add": gain, "cost": paid, "why": "",
                 "powerup": paid_powerup, "level": target["equip_level"]}
 
-    res = state.mutate(apply, "Equip/eatEquip target=%s food=%s capsule=%d"
-                             % (target_key, keys, capsules))
-    if not isinstance(res, dict):
-        res = {"add": 0, "cost": 0, "why": "err"}
-    if res.get("why"):
-        state.log_note("Equip/eatEquip 未落账 target=%s food=%s capsule=%d 原因=%s"
-                       % (target_key, keys, capsules, res["why"]))
+    def commit(d):
+        result = apply(d)
+        if result["why"]:
+            raise _NoAction(result)
+        return result
+
+    res = _commit_action(commit, "Equip/eatEquip target=%s food=%s capsule=%d"
+                         % (target_key, keys, capsules))
+    if res["why"]:
+        # 保留旧回调的零增量，并让网关跳过拒单后的成就写回。
+        return rejected
     print("[equip] eatEquip target=%s food=%s capsule=%d -> add_exp=%s cost=%s "
           "powerup=%s level=%s %s"
           % (target_key, keys, capsules, res.get("add"), res.get("cost"),
@@ -2212,6 +2245,16 @@ def equip_adjust(uid, req):
                                         separators=(",", ":"))
         row["adjust_count"] = str(count + 1)
         _quest_tick(d, "adjust_equip")
+        complete = paid == voucher and all(paid_cost.get(k, 0) >= v for k, v in cost.items())
+        if complete and rolled:
+            _rb_tick(d, "paid_adjust_equip")
+        if (complete and rolled and not all(before[a] == EQUIP_ADJUST_RAW_MAX for a in attrs)
+                and all(int(row.get(a) or 0) == EQUIP_ADJUST_RAW_MAX for a in attrs)):
+            # 同一实例恢复后再校准仍只算一件。
+            done = d.setdefault("_career_quests", {}).setdefault("calibrated", {})
+            if key not in done:
+                done[key] = 1
+                _rb_tick(d, "adjust_equip_attr_100")
         return {"rolled": rolled, "paid": paid, "why": "",
                 "cost": cost, "paid_cost": paid_cost, "voucher": voucher}
 
@@ -2990,33 +3033,47 @@ def _apply_fairy_skill_act(d, act):
     return True
 
 
+def _sangvis_skill_field(skill):
+    return "skill_advance" if skill == 4 else "skill%d" % skill
+
+
 def _apply_sangvis_skill_act(d, act):
-    """把一条融合势力技能训练 act 结算落账（skillN = to_level）。"""
-    key = str(act.get("sangvis_with_user_id") or "")
-    row = None
-    for r in d.get("sangvis_with_user_info") or []:
-        if str(r.get("id")) == key:
-            row = r
-            break
-    if row is None:
+    """显式完成与自动结算共用。无 type 的旧行可省略目标等级。"""
+    from .sangvis import _sangvis_row, _sangvis_star, _sangvis_type_row
+    row = _sangvis_row(d, _instance_key(act.get("sangvis_with_user_id")))
+    skill = _develop_number(act, "skill", minimum=1, maximum=4)
+    owner = (d.get("user_info") or {}).get("id")
+    if (not row or not skill or str(act.get("user_id", owner)) != str(owner)
+            or not _develop_number(act, "upgrade_slot", minimum=1)
+            or _develop_number(act, "timed", default=0) is None
+            or not _develop_number(act, "end_time", minimum=1)
+            or any(str(act.get(k, 0)) != "0" for k in ("gun_with_user_id", "fairy_with_user_id"))):
         return False
-    try:
-        skill = int(act.get("skill") or 1)
-        to_level = int(act.get("to_level") or 0)
-    except (TypeError, ValueError):
+    sid = row.get("sangvis_id")
+    if skill == 4:
+        kind = _sangvis_type_row(sid)
+        star = _develop_number(row, "sangvis_advance", default=0, maximum=5)
+        if not kind or star is None or max(_sangvis_star(sid), star) < kind[12]:
+            return False
+    field = _sangvis_skill_field(skill)
+    cur = _develop_number(row, field, default=0)
+    if cur is None:
         return False
-    field = "skill%d" % skill
-    try:
-        cur = int(row.get(field) or 0)
-    except (TypeError, ValueError):
-        cur = 0
-    if to_level <= 0:
-        to_level = cur + 1
-    cap = _sangvis_skill_max(row.get("sangvis_id"), skill)
-    row[field] = str(max(cur, min(to_level, cap)))
-    # 任务进度：融合势力技能升级同记 upgrade / upgrade_skill。
+    cur = max(1, cur)
+    default = cur + 1 if act.get("type") in (None, "") else None
+    target = _develop_number(act, "to_level", default=default, minimum=cur + 1)
+    if not target or target > _sangvis_skill_max(sid, skill):
+        return False
+    row[field] = str(target)
     _quest_tick(d, "upgrade", "upgrade_skill")
     return True
+
+
+def _guard_sangvis_slot(d, slot):
+    """人形、妖精开训也不能清掉已付费的融合队列。"""
+    for a in d.get(UPGRADE_ACT_KEY) or []:
+        if _upgrade_act_type(a) == "3" and _fi_int(a.get("upgrade_slot")) == slot:
+            raise _NoAction(_develop_reject("该训练槽已有融合势力任务。"))
 
 
 def _upgrade_act_type(a):
@@ -3051,11 +3108,11 @@ def _upgrade_act_type(a):
     return None
 
 
-def settle_gun_upgrade(d):
+def settle_gun_upgrade(d, *, sangvis_only=False):
     """把**到点**的技能训练结算掉（人形 type=1 / 妖精 type=2 / 融合势力
     type=3 共用 upgrade_act_info），返回结算条数。幂等。
 
-    G5/G8：type=2 写 fairy.skill_lv，type=3 写 sangvis.skillN；到点才结算，
+    G5/G8：type=2 写 fairy.skill_lv，type=3 写 skill1..3 或 skill_advance；到点才结算，
     未到点的行原样保留。2026-12-15：缺 type 的旧格式残留行经
     `_upgrade_act_type` 按非零 id 推断类型后同样结算并移除。
     """
@@ -3068,7 +3125,7 @@ def settle_gun_upgrade(d):
         if not isinstance(a, dict):
             continue
         typ = _upgrade_act_type(a)
-        if typ not in ("1", "2", "3"):
+        if typ not in ("1", "2", "3") or (sangvis_only and typ != "3"):
             continue
         try:
             due = int(a.get("end_time") or 0)
@@ -3081,13 +3138,17 @@ def settle_gun_upgrade(d):
         elif typ == "2":
             _apply_fairy_skill_act(d, a)
         else:
-            _apply_sangvis_skill_act(d, a)
+            slot = _develop_number(a, "upgrade_slot", minimum=1)
+            if not slot or sum(_develop_number(other, "upgrade_slot") == slot for other in acts) != 1:
+                continue
+            if not _apply_sangvis_skill_act(d, a):
+                continue
         acts.remove(a)
         n += 1
     return n
 
 
-def settle_gun_upgrade_now():
+def settle_gun_upgrade_now(*, sangvis_only=False):
     """登录/进主界面路径的到点结算（没到点不写盘）。
 
     G5/G8 扩展：type 1/2/3（人形/妖精/融合势力）都在这里结算，避免到点训练
@@ -3101,7 +3162,8 @@ def settle_gun_upgrade_now():
     for a in acts:
         if not isinstance(a, dict):
             continue
-        if _upgrade_act_type(a) not in ("1", "2", "3"):
+        typ = _upgrade_act_type(a)
+        if typ not in ("1", "2", "3") or (sangvis_only and typ != "3"):
             continue
         try:
             if int(a.get("end_time") or 0) <= now:
@@ -3111,8 +3173,17 @@ def settle_gun_upgrade_now():
             continue
     if not due:
         return 0
-    return state.mutate(settle_gun_upgrade,
-                        "settleGunUpgrade: 到点技能训练结算(人形/妖精/融合势力)")
+
+    def apply(d):
+        count = settle_gun_upgrade(d, sangvis_only=sangvis_only)
+        if not count:
+            raise _NoAction(0)
+        return count
+
+    try:
+        return state.mutate(apply, "settleGunUpgrade: 到点技能训练结算(人形/妖精/融合势力)")
+    except _NoAction:
+        return 0
 
 
 @handler("Gun/combineGun")
@@ -3134,10 +3205,15 @@ def gun_combine(uid, req):
       · 副本带的装备先解绑回仓库；
       · 目标 number 非数字（脏数据）**拒绝整单**；缺字段/空串按 1 处理。"""
     if not isinstance(req, dict) or not isinstance(req.get("combine"), list):
-        state.log_note('Gun/combineGun -> reject invalid combine type')
+        logging.debug('Gun/combineGun -> reject invalid combine type')
         return {"_combine_error": "bad-number"}
-    gun_key = str(req.get("gun_with_user_id") or "")
-    combine = req["combine"]
+    gun_key = _instance_key(req.get("gun_with_user_id"))
+    if not gun_key:
+        return {"_combine_error": "no-gun"}
+    raw = req["combine"]
+    combine = _instance_keys(raw)
+    if combine is None or len(combine) != len(raw):
+        return {"_combine_error": "materials"}
 
     def _combine_eval(d, log_skips):
         """只读评估扩编请求（不写 d）。
@@ -3162,32 +3238,13 @@ def gun_combine(uid, req):
                 cur = 0
         if cur < 1 or isinstance(raw_num, bool):
             if log_skips:
-                state.log_note("Gun/combineGun number 非法，拒绝 gun=%s number=%r"
-                               % (gun_key, raw_num))
+                logging.debug("Gun/combineGun number 非法，拒绝 gun=%s number=%r",
+                              gun_key, raw_num)
             return "bad-number", gun, 0, [], 0, 0, 0
         if cur >= GUN_LINK_MAX:
             if log_skips:
-                state.log_note("Gun/combineGun 已满编 gun=%s number=%d"
-                               % (gun_key, cur))
+                logging.debug("Gun/combineGun 已满编 gun=%s number=%d", gun_key, cur)
             return "full", gun, cur, [], 0, 0, 0
-        # 先收集有效副本（同名/未锁/不在队，与客户端材料列表过滤对称）
-        valid = []
-        for cid in combine:
-            row = _gun_row_by_id(d, str(cid))
-            if row is None or row is gun:
-                continue
-            if str(row.get("gun_id")) != str(gun.get("gun_id")):
-                continue
-            if str(row.get("is_locked") or "0") not in ("", "0"):
-                if log_skips:
-                    state.log_note("Gun/combineGun 跳过锁定副本 %s" % cid)
-                continue
-            if str(row.get("team_id") or "0") not in ("", "0"):
-                if log_skips:
-                    state.log_note("Gun/combineGun 跳过在队副本 %s" % cid)
-                continue
-            if row not in valid:
-                valid.append(row)
         star = _gun_rank_of(gun.get("gun_id"))
         req_level = GUN_COMBINE_LEVEL_REQ.get(cur, 0)
         try:
@@ -3196,10 +3253,25 @@ def gun_combine(uid, req):
             gun_level = 0
         if req_level and gun_level < req_level:
             if log_skips:
-                state.log_note("Gun/combineGun 等级不足（客户端应已拦）gun=%s lv=%s<%s"
-                               % (gun_key, gun_level, req_level))
-            return "level", gun, cur, valid, star, 0, 0
-        if len(valid) > GUN_COMBINE_MULT[cur]:
+                logging.debug("Gun/combineGun 等级不足（客户端应已拦）gun=%s lv=%s<%s",
+                              gun_key, gun_level, req_level)
+            return "level", gun, cur, [], star, 0, 0
+        if len(combine) > GUN_COMBINE_MULT.get(cur, 0):
+            return "materials", gun, cur, [], star, 0, 0
+        # PR5 严格口径：列出的副本必须全部同名、未锁、不在队；任一不符整单拒绝
+        # （不能再像旧实现那样静默跳过改按核心抵扣）。
+        valid = []
+        for cid in combine:
+            row = _gun_row_by_id(d, cid)
+            if (row is None or row is gun
+                    or str(row.get("gun_id")) != str(gun.get("gun_id"))
+                    or str(row.get("is_locked") or "0") != "0"
+                    or str(row.get("team_id") or "0") != "0"):
+                if log_skips:
+                    logging.debug("Gun/combineGun 材料无效/锁定/在队 %s", cid)
+                return "materials", gun, cur, [], star, 0, 0
+            valid.append(row)
+        if len(valid) > GUN_COMBINE_MULT.get(cur, 0):
             return "materials", gun, cur, valid, star, 0, 0
         need = _combine_core_cost(star, cur, len(valid))
         if len(valid) < GUN_COMBINE_MULT[cur] and need <= 0:
@@ -3222,8 +3294,8 @@ def gun_combine(uid, req):
 
     def reply_for(reject, need, have):
         if reject == "no-core":
-            state.log_note("Gun/combineGun 核心不足 gun=%s need=%d have=%d"
-                           % (gun_key, need, have))
+            logging.debug("Gun/combineGun 核心不足 gun=%s need=%d have=%d",
+                          gun_key, need, have)
         return {"_combine_error": reject}
 
     def apply(d):
@@ -3232,7 +3304,7 @@ def gun_combine(uid, req):
             raise _CombineReject(reject, need, have)
         if need:
             _mindupdate_take(d, MINDUPDATE_CORE_ITEM, need)
-        rows = d.setdefault("gun_with_user_info", [])
+        rows = _gun_rows_writable(d)
         for row in valid:
             for i in range(1, 5):
                 eq = str(row.get("equip%d" % i) or "0")
@@ -3416,6 +3488,7 @@ def gun_retire(uid, req):
             state.add_wallet(d, **total)
         if total_core:
             state.add_res(d, core=total_core)
+            _rb_tick(d, "retire_gun_core", n=total_core)
         if removed:
             # retire_gun 是 41 键里的历史键，5188/5189 两张表都没有任何行引用
             # 它（对比 _quest_type_keys(5188/5189) 全集）；每日任务 identity=8
@@ -3626,7 +3699,7 @@ def dorm_gift_to_gun(uid, req):
       · 因此：本次礼物 exp>0 且确实入账时，响应顶层补
         "gun_with_user_id"=人形实例 id 与 "gun_exp"=入账后总经验，两值都取
         state.mutate 成功之后 reload 存档里同一把枪的最新行；exp==0 的普通
-        /皮肤礼物响应保持原样（不加这两键）。
+        好感礼物响应保持原样（不加这两键）。
 
     G-S5 加固（2026-10-12 复核）：
       · 参数解析包 try/except，脏参数（item_id='abc'、num='1.5'）回 {"status": 0}
@@ -3635,8 +3708,7 @@ def dorm_gift_to_gun(uid, req):
       · **先扣库存再加好感**，库存不足/无 gift 行 → 回 {"status": 0} 且零改动
         （旧代码把库存写成负数、或行缺失时白送好感）；
       · 无有效收益时拒单。网关将 status=0 转成 error:202，跳过本地扣减。
-      · 皮肤礼物（5087.skin>0）：客户端本地加 GunSkin；服务端同事务持久化
-        （未拥有 → add_skin；已拥有 → 黑卡本体 +1），否则重登回退。"""
+      · 装扮由 Dorm/skinToGun 结算，普通赠礼回调不处理海报或装扮。"""
     if not isinstance(req, dict) or ("fairy_with_user_id" in req) == ("gun_with_user_id" in req):
         return {"status": 0}
     if "fairy_with_user_id" in req:
@@ -3663,36 +3735,24 @@ def dorm_gift_to_gun(uid, req):
         return {"status": 0}
     add = favor * num
     gift_xp = gift_exp * num
-    skin = _gift_skin(item_id)
 
     def apply(d):
         gun = _gun_row_by_id(d, gun_key)
         if gun is None:
             raise _GiftReject
         gain = _gift_favor_gain(gun, add)
-        # 有好感或皮肤收益时不要求经验也能入账。
-        if not (gain or skin or _advance_gun_exp(dict(gun), gift_xp)):
+        if not (gain or _advance_gun_exp(dict(gun), gift_xp)):
             raise _GiftReject
         if not _gift_consume(d, item_id, num):
             raise _GiftReject
         credited = _advance_gun_exp(gun, gift_xp, d) if gift_xp > 0 else 0
         if gain:
             gun["favor"] = str(_fi_int(gun.get("favor")) + gain)
-        if skin:
-            # 5087.skin 的解锁/补偿由客户端本地完成（0x2629b24 的列表谓词：
-            # 已拥有 → blackCardExchange+1；未拥有 → 加 GunSkin）。服务端必须
-            # 落同一结果，否则重登皮肤消失/黑卡数回退（INDEX_SKIN_CONTRACT
-            # §7.3 第 4 条）。已拥有时补的是黑卡本体（道具 43），镜像
-            # user_info.blackCardExchange 随之 +1。
-            skins = d.get("skin_with_user_info")
-            if isinstance(skins, dict) and str(skin) in skins:
-                state.add_item(d, ITEM_SKIN_EXCHANGE, 1)
-                _sync_blackcard_mirror(d)
-            else:
-                state.add_skin(d, skin)
         # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
         # num 是个数，任务按次记。
         _quest_tick(d, "gift")
+        if credited and str(item_id) == "200001":
+            _rb_tick(d, "gun_getexp", n=num)
         return gun, credited, gain
 
     try:
@@ -3732,125 +3792,186 @@ def dorm_gift_to_gun(uid, req):
     return _GiftCommitReply(resp)
 
 
-# 同一进程内，拒单的临时家具也已占用客户端实例 ID。只在 state._lock 内更新。
+def _skin_gift_info(item_id):
+    """5087 礼物 → 5048 装扮 → 5071 海报。返回 (装扮, 适配人形, 海报, 好感)。"""
+    try:
+        table = stc("5087")
+        rows = table["rows"] if isinstance(table, dict) else table
+        matches = [r for r in rows if r and r[0] == item_id]
+        if len(matches) != 1 or matches[0][2] != 2:
+            return None
+        favor, fit, skin, poster = matches[0][4:8]
+        if (any(type(v) is not int for v in (favor, fit, skin, poster))
+                or not 0 < favor <= 2147483647 or not 0 < skin <= 2147483647 or skin != item_id):
+            return None
+        fits = [r["fit_gun"] for r in stc("skin") if r["id"] == skin]
+        if fits != [fit] or type(fits[0]) is not int:
+            return None
+        if fit < 0 and poster == 0:  # 非人形装扮走 skinToNpc
+            return skin, fit, poster, favor
+        if fit <= 0 or not _stc_5005_row(fit) or not 0 < poster <= 2147483647:
+            return None
+        # 海报有不同套装分类，以实际家具类型和映射为准，不拼接装扮号。
+        if [f["type"] for f in _furniture_rows() if f["id"] == poster] != [303]:
+            return None
+        if any(r and r[7] == poster and r[0] != item_id for r in rows):
+            return None
+        return skin, fit, poster, favor
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def _mutate_skin_transaction(apply, note):
+    """装扮获取、赠送共用。L1 替换后追加日志失败时，锁内回读确认本次提交。"""
+    submitted = None
+
+    def mutate(d):
+        nonlocal submitted
+        result = apply(d)
+        submitted = d, result
+        return result
+
+    with state._lock:
+        try:
+            return state.mutate(mutate, note)
+        except OSError:
+            if submitted is None:
+                raise
+            # 和 state.save 使用同一种 JSON 表示，含整数字典键、布尔值和列表。
+            if json.dumps(state.load(), ensure_ascii=False) != json.dumps(submitted[0], ensure_ascii=False):
+                state.L1_TMP.unlink(missing_ok=True)
+                raise
+            logging.getLogger(__name__).warning("装扮事务已落盘，变更日志写入失败")
+            return submitted[1]
+
+
+def _skin_number(value, maximum=2147483647):
+    """506 的整数或等值十进制串。实例 ID 用 Int64，其余数值用 Int32。"""
+    if type(value) not in (int, str):
+        return None
+    text = str(value)
+    if not text.isascii() or not text.isdecimal() or len(text) > 19:
+        return None
+    number = int(text)
+    return number if number <= maximum else None
+
+
+def _skin_gift_target(d, uid, gun_key, fit):
+    user = d.get("user_info")
+    if not uid or not isinstance(user, dict) or str(user.get("id")) != str(uid):
+        return None
+    guns = d.get("gun_with_user_info")
+    if not isinstance(guns, list):
+        return None
+    targets = [g for g in guns if isinstance(g, dict) and str(g.get("id")) == str(gun_key)]
+    if len(targets) != 1:
+        return None
+    gun = targets[0]
+    gid = _skin_number(gun.get("gun_id"))
+    if (str(gun.get("user_id", uid)) != str(uid)
+            or _skin_number(gun.get("favor", 0)) is None
+            or _skin_number(gun.get("soul_bond", 0), 1) is None
+            or _skin_number(gun.get("if_modification", 0), 3) is None):
+        return None
+    # 只有 5005 中真实存在的改造型号才能回查本体。不能只减偏移认领任意编号。
+    if gid == fit or (gid and _mindupdate_base_id(gid) == fit and _stc_5005_row(gid)):
+        return gun
+    return None
+
+
+# 保留旧处理器内部的拒单占号，网关不向客户端发出拒单家具。
 _skin_gift_furniture_seq = 0
 
 
 @handler("Dorm/skinToGun")
 def dorm_skin_to_gun(uid, req):
-    """皮肤礼物赠送（2026-10-28 实抓 {"item_id":11602,
-    "gun_with_user_id":203399536,"num":1}；请求体三键 item_id/
-    gun_with_user_id/num 由 RequestSendGift.Request 0x2629224-0x262934c
-    逐键写出，端点字面量 0x2629384 `ldr [x9,#0x8b0]`='Dorm/skinToGun'）。
-
-    `Dorm/skinToGun` 是客户端字符串表里的真实端点：送礼面板对“装扮礼物”
-    走这条，普通礼物才走 Dorm/giftToGun。
-
-    U04 白屏机理（二进制复核 2026-10-31，替代旧“取不到 gun_with_user_info
-    抛 NRE”的错口径 —— SuccessJsonHandleData 根本不读 gun_with_user_info）：
-    RequestSendGift.SuccessJsonHandleData(0x2629434) 读响应四键 ——
-      · adjutant_skin_item（可选，0x26294d4 Contains 缺省跳过）；
-      · skin_add_favor（0x26296b4，仅当按 gun_with_user_id 查到枪时累加）；
-      · dorm_with_user_id（0x7b283e0 槽，0x262974c）→ 新 Furniture 实例 id；
-      · furniture_id（0x7ab2278 槽，0x26297a0）→ 静态家具 id；
-    然后 Furniture::get_info(furniture_id)（0x26297cc）。两个 id 键缺了都按
-    0 解析（本包 LitJson 缺键 get_Item 非空、get_Int 得 0，不 NRE）；
-    get_info(0) 失败打两遍「家具静态信息不存在!!」后，错误分支里二次
-    get_info 判空在 0x2629858 抛 NRE（crashlog.txt:13657-13670，
-    2026-10-28 15:18:01 与 2026-10-30 18:26:43 两块，正是 U04 白屏点；
-    响应补 0 也不行，furniture_id 必须是 5015 家具表里存在的 id）。
-    所以本端点**所有**返回（含 {"status":0} 失败档）都带一对合法的
-    (dorm_with_user_id, furniture_id)。失败只借用静态家具 ID，
-    实例 ID 必须新分配（0x262998c 的 Add 早于图鉴 Contains）。
-
-    语义与 giftToGun 的 skin 分支相同（INDEX_SKIN_CONTRACT §7.3）：
-      · 5087 必须存在该行（否则不知道要解锁什么皮肤，拒绝）；
-      · 先扣 gift_with_user_info 库存（不足/缺行 → {"status":0}，零改动）；
-      · favor += 5087.favor × num（装扮礼物 favor 列通常为 0，照常累加）；
-      · 5087.skin 未拥有 → add_skin；已拥有 → 黑卡本体 +1。
-    另按 5087.poster（列 8）发海报家具（876/890 个皮肤礼物行都绑定一个
-    5015 内的有效家具 id）：每次赠送都**新分配实例 id** 入
-    furniture_with_user_info（收纳库，dorm=0/-1,-1）并刷新图鉴；
-    poster=0 的 14 行（礼物 201-214）退回玩家第一件已有家具的静态 id，
-    实例仍新发。dorm_with_user_id 的官方语义无离线实抓佐证，这里按客户端
-    本地建 Furniture(+0x10=实例 id,+0x18=静态 id) 再 Add 进 tBaseDatas 的
-    用法对齐（Add 按实例 id 去重，旧实例 id 会抛「数据中存在重复id！」
-    白屏，见上）；皮肤到账是本事务 add_skin 落的，家具只是海报赠品。
+    """506 RequestSendGift 固定扣一件。失败须由网关在成功回调前拦截。
+    成功先按 skin_add_favor 累加，随后 SettleDormFavor 写入绝对好感；
+    家具先 Add 实例再查图鉴，必须提供新的 Int32 实例号及实际海报。
     """
-    global _skin_gift_furniture_seq
+    req = req if isinstance(req, dict) else {}
+    item_id = _skin_number(req.get("item_id"))
+    gun_key = _skin_number(req.get("gun_with_user_id"), 9223372036854775807)
+    num = _skin_number(req.get("num"))
+    info = _skin_gift_info(item_id) if item_id and gun_key and num == 1 else None
 
-    if not isinstance(req, dict):
-        req = {}
-    raw_item = req.get("item_id")
-    raw_num = req.get("num")
-    if raw_num in (None, ""):
-        raw_num = 1
-    # 兼容整数字符串，避免 int(1.5) 或 int(True) 误扣一个礼物。
-    item_id = _fi_int(raw_item) if type(raw_item) in (int, str) else 0
-    num = _fi_int(raw_num) if type(raw_num) in (int, str) else 0
-    gun_key = str(req.get("gun_with_user_id") or "")
-    favor = _gift_favor(item_id) if item_id > 0 and num > 0 else None
-    skin = _gift_skin(item_id) if favor is not None else 0
-    poster = _gift_poster_furniture(item_id) if skin else 0
-
-    # mutate 在回调返回 None 时仍保存。用同一把可重入锁，仅成功写一次，
-    # 响应也取这次事务的快照，避免解锁后重读到下一笔赠礼。
-    with state._lock:
-        try:
-            d = state.load()
-        except (OSError, ValueError):
-            if skin:
-                raise
-            d = {}
-        gun = _gun_row_by_id(d, gun_key) if skin else None
-        accepted = gun is not None and _gift_consume(d, item_id, num)
-        rows = d.get("furniture_with_user_info")
-        if not isinstance(rows, list):
-            rows = []
-        static_fid = poster if accepted else 0
+    def apply(d):
+        global _skin_gift_furniture_seq
+        rows = d.get("furniture_with_user_info", [])
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            raise _GiftReject(0)
         last_id = max(_skin_gift_furniture_seq, _fi_int(d.get("furniture_id_seq")))
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            last_id = max(last_id, _fi_int(r.get("id")))
-            if static_fid <= 0:
-                static_fid = _fi_int(r.get("furniture_id"))
-        if static_fid <= 0:
-            static_fid = 101
-        next_id = last_id + 1
-        _skin_gift_furniture_seq = next_id
-        if not accepted:
-            return {"status": 0, "dorm_with_user_id": next_id, "furniture_id": static_fid}
+        for row in rows:
+            last_id = max(last_id, _fi_int(row.get("id")))
+        if last_id >= 2147483647:
+            raise _GiftReject(0)
+        next_id = _skin_gift_furniture_seq = last_id + 1
 
-        add = favor * num
-        if add:
-            _favor_add(gun, add)
-        skins = d.get("skin_with_user_info")
-        if isinstance(skins, dict) and str(skin) in skins:
+        if not info or info[1] <= 0:
+            raise _GiftReject(next_id)
+        skin, fit, poster, favor = info
+        gun = _skin_gift_target(d, uid, gun_key, fit)
+        skins = d.get("skin_with_user_info", {})
+        if gun is None or (not isinstance(skins, dict) and skins != []):
+            raise _GiftReject(next_id)
+        gifts = d.get("gift_with_user_info")
+        if not isinstance(gifts, list):
+            raise _GiftReject(next_id)
+        stock = [r for r in gifts if isinstance(r, dict) and str(r.get("item_id")) == str(item_id)]
+        if (len(stock) != 1 or not _skin_number(stock[0].get("number"))
+                or str(stock[0].get("user_id", uid)) != str(uid)):
+            raise _GiftReject(next_id)
+
+        duplicate = str(skin) in skins
+        if duplicate:
+            owned = skins[str(skin)]
+            if (not isinstance(owned, dict) or str(owned.get("skin_id", skin)) != str(skin)
+                    or str(owned.get("user_id", uid)) != str(uid)):
+                raise _GiftReject(next_id)
+            from .social import ITEM_BLACKCARD_PIECE
+            items = d.get("item_with_user_info", [])
+            if not isinstance(items, list) or any(not isinstance(r, dict) for r in items):
+                raise _GiftReject(next_id)
+            for code, limit in ((ITEM_SKIN_EXCHANGE, 2147483646), (ITEM_BLACKCARD_PIECE, 2147483647)):
+                cards = [r for r in items if _skin_number(r.get("item_id")) == code]
+                if len(cards) > 1 or (cards and (
+                        str(cards[0]["item_id"]) != str(code) or str(cards[0].get("user_id", uid)) != str(uid)
+                        or _skin_number(cards[0].get("number"), limit) is None)):
+                    raise _GiftReject(next_id)
+        if not _gift_consume(d, item_id, 1, skin=True):
+            raise _GiftReject(next_id)
+        gain = _gift_favor_gain(gun, favor)
+        after = _fi_int(gun.get("favor")) + gain
+        if gain:
+            gun["favor"] = str(after)
+        if duplicate:
             state.add_item(d, ITEM_SKIN_EXCHANGE, 1)
             _sync_blackcard_mirror(d)
         else:
             state.add_skin(d, skin)
         d["furniture_with_user_info"] = rows
         rows.append({"id": str(next_id), "dorm": "0", "x": -1, "y": -1,
-                     "furniture_id": str(static_fid)})
+                     "furniture_id": str(poster)})
         d["furniture_id_seq"] = next_id
         _refresh_dorm_meta(d)
-        state.save(d, "Dorm/skinToGun gun=%s item=%d num=%d skin=%d"
-                   % (gun_key, item_id, num, skin))
-    return {"gun_with_user_info": d.get("gun_with_user_info", []),
-            "gift_with_user_info": d.get("gift_with_user_info", []),
-            "item_with_user_info": d.get("item_with_user_info", []),
-            "skin_with_user_info": d.get("skin_with_user_info", {}),
-            "user_info": state.ui(d),
-            "all_favorup_gun": [{"gun_with_user_id": int(gun_key),
-                                  "favor_afteradd": int(gun.get("favor") or 0)}],
-            "add_favor": int(add),
-            "gf_gift_after": {"gun_with_user_id": int(gun_key),
-                              "gun_level": int(gun.get("gun_level") or 1),
-                              "gun_exp": int(gun.get("gun_exp") or 0),
-                              "favor": int(gun.get("favor") or 0),
-                              "life": int(gun.get("life") or 0),
-                              "max_life": int(gun.get("life") or 0)},
-            "dorm_with_user_id": next_id,
-            "furniture_id": static_fid}
+        return {"gun_with_user_info": d["gun_with_user_info"],
+                "gift_with_user_info": gifts,
+                "item_with_user_info": d.get("item_with_user_info", []),
+                "skin_with_user_info": d["skin_with_user_info"],
+                "user_info": state.ui(d),
+                "all_favorup_gun": [{"gun_with_user_id": gun_key, "favor_afteradd": after}],
+                "skin_add_favor": gain, "add_favor": gain,
+                "gf_gift_after": {"gun_with_user_id": gun_key,
+                                  "gun_level": int(gun.get("gun_level") or 1),
+                                  "gun_exp": int(gun.get("gun_exp") or 0),
+                                  "favor": after,
+                                  "life": int(gun.get("life") or 0),
+                                  "max_life": int(gun.get("life") or 0)},
+                "dorm_with_user_id": next_id, "furniture_id": poster}
+
+    try:
+        note = "Dorm/skinToGun gun=%s item=%s num=1 skin=%s" % (gun_key, item_id, info[0] if info else 0)
+        reply = _mutate_skin_transaction(apply, note)
+        return _GiftCommitReply(reply) if isinstance(reply, dict) else reply
+    except _GiftReject as exc:
+        return {"status": 0, "dorm_with_user_id": exc.args[0]}

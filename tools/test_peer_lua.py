@@ -10,8 +10,9 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from test_isolation import IsolationError, local_regular, require_isolated_root
 from test_copy_runtime import enter_copy
 from test_copy_inputs import PEER_LUA_COPY, PEER_LUA_SOURCE
-# Pin the reviewed source (newline-normalized), including its built-in replay fallback.
-SOURCE_SHA256 = '5cd43bcd6e9ad4063aeddee315c86722745d6f76bfe25ab1ffd528aea56384ff'
+# Pin the reviewed source (newline-normalized), including its built-in replay fallback
+# and PR5 callback groups (loads only script-adjacent fixtures / docs/patches).
+SOURCE_SHA256 = '8b1c28cd54c9487023436f0138ef157bcf08b13c7d1d3bbcdad3544f75b27628'
 FIXTURES = ('docs/patches/connection_3060.lua', 'docs/patches/pass_buy_3010.lua')
 
 
@@ -32,6 +33,11 @@ def run():
         transferred.parent.mkdir(parents=True)
         with transferred.open('xb') as fh:
             fh.write(data)
+        # PR5 callback groups load this script-adjacent fixture through __file__.
+        adjacent = root / 'tools' / 'tests' / 'gf0137_friend.lua'
+        local_regular(root, adjacent)
+        with (transferred.parent / adjacent.name).open('xb') as fh:
+            fh.write(adjacent.read_bytes())
         for rel in FIXTURES:
             original = root / rel
             local_regular(root, original)

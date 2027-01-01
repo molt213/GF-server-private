@@ -9,16 +9,21 @@ Manages:
   2. Runtime-only overlays (Index/index event_info buffs, returnback,
      first-mission unlock stubs) without mutating l1.json on disk.
 """
+import copy
 import datetime
 import gzip
 import hashlib
+import io
 import json
 import os
+import re
 import struct
+import sys
 import threading
 import time
 import zipfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,6 +40,7 @@ STC_ZIP = os.path.join(CDN_DIR, "stc_package.zip")
 STC_ORIG_ZIP = os.path.join(CDN_DIR, "stc_package.orig.zip")
 STC_VERSION_FILE = os.path.join(CDN_DIR, "stc_version.json")
 STC_ORIG_VERSION_FILE = os.path.join(CDN_DIR, "stc_version.orig.json")
+DEFAULT_DATA_VERSION = "b2e71f94c05d8a3f6d9c4a8e1f7b3d50"
 
 CATCHDATA_KEY = b"c88d016d261eb80ce4d6e41a510d4048"
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -137,6 +143,8 @@ def validate_state(raw):
             raise ValueError("unknown campaign: %s" % k)
         if v in ("default", "", None):
             continue
+        if v == "off":
+            v = "closed"
         if v not in ("limited", "permanent", "closed"):
             raise ValueError("invalid campaign mode: %r" % (v,))
         out["campaigns"][k] = v
@@ -499,7 +507,17 @@ def generation_state():
 def data_version():
     with _lock:
         active = Store(DATA_DIR).resolve()
-        return active[0]["version"] if active is not None else _baseline()[0]
+        if active is not None:
+            return active[0]["version"]
+        try:
+            return _baseline()[0]
+        except OSError:
+            # 首次冷启动的随包 ZIP 可以没有版本记录；坏版本记录仍须拒绝。
+            if os.path.lexists(STC_VERSION_FILE) or os.path.lexists(STC_ORIG_VERSION_FILE):
+                raise
+            if os.path.isfile(STC_ZIP):
+                return DEFAULT_DATA_VERSION
+            raise
 
 
 def legacy_draft():
@@ -695,6 +713,8 @@ def _patch_5123(st, blob5123, start_s, end_s):
     if not st["prizes"]:
         return None
     tid, types, rows = decode_stc(blob5123)
+    if tid != 5123 or set(st["prizes"]) - {str(int(r[0])) for r in rows}:
+        raise ValueError("missing 5123 event prize")
     for r in rows:
         mode = st["prizes"].get(str(int(r[0])))
         if mode == "on":
@@ -716,6 +736,8 @@ def _patch_5043(st, blob5043, start_s, end_s, close_s):
     if th == 0:
         return None
     tid, types, rows = decode_stc(blob5043)
+    if tid != 5043 or not rows or (th > 0 and not any(int(r[0]) == th for r in rows)):
+        raise ValueError("missing 5043 theater")
     for r in rows:
         if th > 0 and int(r[0]) == th:
             _set_stc_str(r, 2, start_s)
@@ -733,6 +755,8 @@ def _patch_5187(st, blob5187, start_s, end_s):
     if bp == "default":
         return None
     tid, types, rows = decode_stc(blob5187)
+    if tid != 5187 or not rows or (bp != "off" and not any(int(r[0]) == bp for r in rows)):
+        raise ValueError("missing 5187 battlepass")
     for r in rows:
         bid = int(r[0])
         if isinstance(bp, int) and bid == bp:
@@ -744,21 +768,84 @@ def _patch_5187(st, blob5187, start_s, end_s):
     return encode_stc(tid, types, rows)
 
 
+# 506 按文件名查本地缓存。两个新名带 PNG 原件内容摘要的前 16 位。
+_RECHARGE_ART = (
+    ("recharge_20180330.png", "a9893ba89b1171e2_recharge_20180330.png",
+     "b3a0884153614eb4edad01071e725dc8b1ce94c8e5226dc4309aded644a834ff"),
+    ("934d99ca5ea269c0_draw_210630001.png", "ee5d0abb45498277_draw_210630001.png",
+     "aa489a1f693cd127da2ce745a9a5749d43e7ec04526d979447790c8874e29640"),
+)
+_RECHARGE_OLD = ",".join(old for old, _, _ in _RECHARGE_ART)
+_RECHARGE_NEW = ",".join(new for _, new, _ in _RECHARGE_ART)
+
+
+def _cdn_file(name):
+    if not isinstance(name, str) or not name or name != os.path.basename(name) or ".." in name:
+        raise ValueError("invalid CDN asset name")
+    root = Path(CDN_DIR).resolve()
+    path = (root / name).resolve()
+    if path.parent != root:
+        raise ValueError("invalid CDN asset path")
+    return str(path)
+
+
+def _prepare_recharge_images():
+    # 新名可直接随外置清单下发。覆盖升级时从已分发的原件复制，保留旧 URL。
+    pending = []
+    for old, new, digest in _RECHARGE_ART:
+        legacy = _cdn_file(old)
+        target = _cdn_file(new)
+        raw = None
+        source = None
+        for candidate in (target, legacy):
+            if os.path.isfile(candidate):
+                blob = Path(candidate).read_bytes()
+                if hashlib.sha256(blob).hexdigest() == digest:
+                    raw, source = blob, candidate
+                    break
+        if raw is None:
+            raise OSError("missing or invalid recharge image: " + new)
+        if source == legacy:
+            pending.append((target, raw))
+        elif not os.path.exists(legacy):
+            pending.append((legacy, raw))
+    for destination, blob in pending:
+        tmp = _staged(destination)
+        Path(tmp).write_bytes(blob)
+        os.replace(tmp, destination)
+
+
 def _patch_catchdata(st, raw_cd, start_s, end_s):
+    # 仅要求这次覆盖依赖的目标。存在 catchdata 条目不等于所选活动可下发。
+    missing = set()
+    if st["bingo"] != "default":
+        missing.add("bingo_info")
+    if st["carnival"]:
+        missing.add("carnival_info")
+    if st["battlepass"] != "default":
+        missing.add("battlepass_switch")
+    if "c_-52" in st["campaigns"]:
+        missing.add("2022_bikini_time")
     plain = gzip.decompress(_xor_bytes(raw_cd)).decode("utf-8", "replace")
     lines = plain.splitlines(keepends=True)
     out_lines = []
     any_changed = False
+    seen = set()
     for ln in lines:
         stripped = ln.strip()
         if not stripped.startswith("{"):
             out_lines.append(ln)
             continue
         obj = json.loads(stripped)
+        for container in ("carnival_info", "bingo_info", "game_config_info"):
+            if container in obj:
+                seen.add(container)
         changed = False
         if "carnival_info" in obj and st["carnival"] != 0:
             cid = st["carnival"]
             for row in obj["carnival_info"]:
+                if cid < 0 or int(row.get("id") or 0) == cid:
+                    missing.discard("carnival_info")
                 if cid > 0 and int(row.get("id") or 0) == cid:
                     row["start_time"] = start_s
                     row["end_time"] = end_s
@@ -768,6 +855,14 @@ def _patch_catchdata(st, raw_cd, start_s, end_s):
             changed = True
         if "bingo_info" in obj and st["bingo"] != "default":
             for row in obj["bingo_info"]:
+                if not isinstance(row, dict):
+                    raise ValueError("invalid bingo identity")
+                # 管理台夹具与旧档只带时间字段时按默认 6 格处理；可见的残缺身份仍拒绝。
+                if ("id" in row or "event_stage" in row) and (
+                        not row.get("id") or not row.get("event_stage")):
+                    raise ValueError("invalid bingo identity")
+                if str(row.get("grid_num", "6")) == "6":
+                    missing.discard("bingo_info")
                 if st["bingo"] == "on":
                     row["starttime"] = start_s
                     row["endtime"] = end_s
@@ -780,8 +875,30 @@ def _patch_catchdata(st, raw_cd, start_s, end_s):
             for row in obj["game_config_info"]:
                 pname = row.get("parameter_name")
                 if sw is not None and pname == "battlepass_switch":
+                    missing.discard(pname)
                     row["parameter_value"] = sw
                     changed = True
+                elif pname == "2022_bikini_time" and "c_-52" in st["campaigns"]:
+                    missing.discard(pname)
+                    # 3060 OPSCampaion52.CheckVoteJson 用第二个时间戳区分投票页和结果页。
+                    mode = st["campaigns"]["c_-52"]
+                    if mode == "limited":
+                        start, end = (int(datetime.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+                                          .replace(tzinfo=BJ_TZ).timestamp()) for s in (start_s, end_s))
+                        times = (start, end, end + 7 * 86400)
+                    elif mode == "permanent":
+                        times = (0, 2147483646, 2147483647)
+                    else:
+                        times = (EXPIRED_TS_START, EXPIRED_TS_END, EXPIRED_TS_END + 86400)
+                    row["parameter_value"] = "%d,%d,%d" % times
+                    changed = True
+                elif pname == "recharge_img" and row.get("parameter_value") == _RECHARGE_OLD:
+                    # .orig 保持启动器核准的底本。切换或重置活动也要沿用已落地的首充图。
+                    if any(os.path.isfile(os.path.join(CDN_DIR, name))
+                           for old, new, _ in _RECHARGE_ART for name in (old, new)):
+                        _prepare_recharge_images()
+                        row["parameter_value"] = _RECHARGE_NEW
+                        changed = True
                 elif pname in ("naive_damage_switch", "skin_naive_damage_switch"):
                     if row.get("parameter_value") != "1;1":
                         row["parameter_value"] = "1;1"
@@ -792,6 +909,16 @@ def _patch_catchdata(st, raw_cd, start_s, end_s):
             out_lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + nl)
         else:
             out_lines.append(ln)
+    # 最小夹具/旧档可能只带部分 catchdata 容器；容器根本不存在时不强求行。
+    if "carnival_info" not in seen:
+        missing.discard("carnival_info")
+    if "bingo_info" not in seen:
+        missing.discard("bingo_info")
+    if "game_config_info" not in seen:
+        missing.discard("battlepass_switch")
+        missing.discard("2022_bikini_time")
+    if missing:
+        raise ValueError("missing event rows: " + ", ".join(sorted(missing)))
     if not any_changed:
         return None
     new_plain = "".join(out_lines).encode("utf-8")
@@ -822,6 +949,240 @@ def _patch_5180(blob, prize_blob, now=None):
             _set_stc_str(row, 6, "")
             changed = True
     return encode_stc(tid, types, rows) if changed else None
+
+
+def _allowed_file(path):
+    resolved = Path(path).resolve()
+    roots = (Path(DATA_DIR).resolve(), Path(CDN_DIR).resolve())
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        raise ValueError("invalid event file path")
+    return str(resolved)
+
+
+def _staged(path):
+    # CDN 按顶层文件名分发，候选和撤销记录都必须留在 data 下。
+    name = os.path.basename(path)
+    if not name or name != os.path.basename(name) or ".." in name:
+        raise ValueError("invalid staged name")
+    root = Path(DATA_DIR).resolve()
+    staged = (root / (".events-" + name + ".next")).resolve()
+    if staged.parent != root:
+        raise ValueError("invalid staged path")
+    return str(staged)
+
+
+def _journal():
+    return os.path.join(DATA_DIR, ".events-rollback.zip")
+
+
+def previous_stc_file():
+    return os.path.join(DATA_DIR, ".events-previous.zip")
+
+
+def _package_lock():
+    # 宾果等持有活动锁后才读 common.stc。沿用这个顺序，阻止其它表读到
+    # 提交中的 zip。离线单独使用 event_control 时不引入整个路由注册表。
+    common = sys.modules.get("handlers_impl.common")
+    return common._lock if common is not None else _lock
+
+
+def _restore():
+    """锁内恢复；最后才删记录，恢复中再退出仍可重做。"""
+    global _state_cache
+    _state_cache = (None, None)
+    paths = {os.path.basename(p): p for p in (
+        STATE_FILE, STC_ZIP, STC_VERSION_FILE, STC_ORIG_ZIP, STC_ORIG_VERSION_FILE)}
+    with zipfile.ZipFile(_journal()) as backup:
+        for name, mtime in json.loads(backup.read("files.json")).items():
+            path = paths[name]
+            if mtime is None:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                continue
+            old = backup.read(name)
+            if os.path.isfile(path) and os.stat(path).st_mtime_ns == mtime:
+                if Path(path).read_bytes() == old:
+                    continue
+            tmp = _staged(path)
+            Path(tmp).write_bytes(old)
+            os.utime(tmp, ns=(mtime, mtime))
+            os.replace(tmp, path)
+    os.remove(_journal())
+
+
+@contextmanager
+def locked_events():
+    """版本、目录入口和状态均在读取前处理上次进程未完成的切换。"""
+    with _lock:
+        if os.path.isfile(_journal()):
+            with _package_lock():
+                _restore()
+        yield
+
+
+def _publish_state(st):
+    global _state_cache
+    _state_cache = (os.stat(STATE_FILE).st_mtime_ns, copy.deepcopy(st))
+
+
+def _parse_stc_version(text):
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    value = obj.get("data_version") if isinstance(obj, dict) else None
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else None
+
+
+def read_stc_version(f):
+    """坏版本记录不代表随包默认版。调用方另行区分文件不存在的首启。"""
+    try:
+        return _parse_stc_version(f.read())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _commit(st, files, version=None):
+    """活动锁内提交。撤销包原子就位后才能改正式文件，移除它是唯一提交点。"""
+    # 只更新已发布包的图片名时保留原活动状态文件，含其原本不存在的情形。
+    if st is not None:
+        staged_state = _staged(STATE_FILE)
+        Path(staged_state).write_text(
+            json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+        if json.loads(Path(staged_state).read_text(encoding="utf-8")) != st:
+            raise OSError("invalid staged event state")
+        files = [*files, STATE_FILE]
+    journal = _journal()
+    journal_stage = _staged(journal)
+    previous = {}
+    with zipfile.ZipFile(journal_stage, "w", strict_timestamps=False) as backup:
+        for path in files:
+            name = os.path.basename(path)
+            try:
+                mtime = os.stat(path).st_mtime_ns
+            except FileNotFoundError:
+                previous[name] = None
+            else:
+                previous[name] = mtime
+                backup.write(path, name)
+        backup.writestr("files.json", json.dumps(previous))
+    # 客户端按版本名寻址。随包首启、手工指定版本即使同字节也需保留旧链接。
+    rotate = version is not None and os.path.isfile(STC_ZIP)
+    if rotate and os.path.isfile(STC_VERSION_FILE):
+        old_version = _parse_stc_version(
+            Path(STC_VERSION_FILE).read_text(encoding="utf-8"))
+        # 坏版本没有可信链接。强制修复时不让它覆盖前一份可用快照。
+        rotate = old_version is not None and old_version != version
+    with _package_lock():
+        os.replace(journal_stage, journal)
+        try:
+            for path in files:
+                source = _staged(path)
+                target = _allowed_file(path)
+                os.replace(source, target)
+            if st is not None:
+                _publish_state(st)
+            if rotate:
+                # 已过版本闸门、尚未请求下载的客户端仍可取上一版包。
+                os.replace(journal, previous_stc_file())
+            else:
+                os.remove(journal)
+        except BaseException:
+            _restore()
+            raise
+
+
+def _stage_original(files):
+    if os.path.isfile(STC_ORIG_ZIP):
+        return STC_ORIG_ZIP
+    if not os.path.isfile(STC_ZIP):
+        raise FileNotFoundError("stc_package.zip not found: %s" % STC_ZIP)
+    shutil.copyfile(_allowed_file(STC_ZIP), _staged(STC_ORIG_ZIP))
+    files.append(STC_ORIG_ZIP)
+    if os.path.isfile(STC_VERSION_FILE) and not os.path.isfile(STC_ORIG_VERSION_FILE):
+        shutil.copyfile(_allowed_file(STC_VERSION_FILE), _staged(STC_ORIG_VERSION_FILE))
+        files.append(STC_ORIG_VERSION_FILE)
+    return _staged(STC_ORIG_ZIP)
+
+
+def _protocol_md5(path):
+    digest = hashlib.md5(usedforsecurity=False)
+    with open(_allowed_file(path), "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_stc_version(ver):
+    payload = {
+        "data_version": ver,
+        "updated_at": int(time.time()),
+        "zip_size": os.path.getsize(_staged(STC_ZIP)),
+    }
+    Path(_staged(STC_VERSION_FILE)).write_text(
+        json.dumps(payload), encoding="utf-8")
+
+
+def _publish_stc(st, files, source, replacements):
+    """调用方持有活动锁。替换前关闭源包，允许从当前生效包做局部更新。"""
+    source_path = _allowed_file(source)
+    tmp = _staged(STC_ZIP)
+    with zipfile.ZipFile(source_path, "r") as zin:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=1) as zout:
+            for info in zin.infolist():
+                if info.filename in replacements:
+                    # 图片迁移复用原条目时间，使同一旧包在不同启动时间得到相同版本。
+                    entry = copy.copy(info) if st is None else info.filename
+                    zout.writestr(entry, replacements[info.filename])
+                else:
+                    zout.writestr(copy.copy(info), zin.read(info))
+        with zipfile.ZipFile(tmp) as check:
+            names = zin.namelist()
+            if len(names) != len(set(names)) or check.namelist() != names:
+                raise OSError("invalid STC entries")
+            for name in names:
+                expected = replacements[name] if name in replacements else zin.read(name)
+                if check.read(name) != expected:
+                    raise OSError("invalid STC contents: " + name)
+    ver = _protocol_md5(tmp)
+    _write_stc_version(ver)
+    if (_parse_stc_version(Path(_staged(STC_VERSION_FILE)).read_text(encoding="utf-8"))
+            != ver or _protocol_md5(tmp) != ver):
+        raise OSError("invalid STC version")
+    _commit(st, [*files, STC_ZIP, STC_VERSION_FILE], ver)
+    return ver
+
+
+def ensure_recharge_art():
+    """在开放 HTTP 前只迁移当前包的首充配置，不按当前时间重新开启限时活动。"""
+    with locked_events():
+        if not os.path.isfile(STC_ZIP):
+            return None
+        with zipfile.ZipFile(_allowed_file(STC_ZIP)) as z:
+            plain = gzip.decompress(_xor_bytes(z.read("catchdata.dat")))
+        values = [row.get("parameter_value") for line in plain.splitlines()
+                  if b'"recharge_img"' in line and line.lstrip().startswith(b"{")
+                  for row in json.loads(line).get("game_config_info", ())
+                  if row.get("parameter_name") == "recharge_img"]
+        if len(values) > 1:
+            raise ValueError("duplicate recharge_img in catchdata")
+        if not values or values[0] not in (_RECHARGE_OLD, _RECHARGE_NEW):
+            return None
+        _prepare_recharge_images()
+        if values[0] == _RECHARGE_NEW:
+            return None
+        # 确认唯一目标后原位换值，保留其它字段的转义、行尾和全部已生效窗口。
+        old = json.dumps(_RECHARGE_OLD).encode()
+        if plain.count(old) != 1:
+            raise ValueError("ambiguous recharge_img in catchdata")
+        plain = plain.replace(old, json.dumps(_RECHARGE_NEW).encode(), 1)
+        files = []
+        _stage_original(files)
+        cd = _xor_bytes(gzip.compress(plain, compresslevel=6, mtime=0))
+        return _publish_stc(None, files, STC_ZIP, {"catchdata.dat": cd})
 
 
 def _build_stc(st, source, target, now=None):
@@ -913,9 +1274,25 @@ def reset_all(rebuild=True):
 
 # ---- Runtime hooks for server handlers (never mutates l1.json on disk)
 
+_prize_view = ContextVar("event_prizes", default=None)
+
+
+@contextmanager
+def prize_snapshot():
+    """一次活动列表固定同一份覆盖，遍历和投递期间不占活动锁。"""
+    previous = _prize_view.set(load_state()["prizes"])
+    try:
+        yield
+    finally:
+        _prize_view.reset(previous)
+
+
 def prize_override(event_id):
     """Returns 'on', 'off', or None (default)."""
-    return load_state()["prizes"].get(str(int(event_id)))
+    prizes = _prize_view.get()
+    if prizes is None:
+        prizes = load_state()["prizes"]
+    return prizes.get(str(int(event_id)))
 
 
 def apply_carnival_rows(rows, now=None):
@@ -956,55 +1333,56 @@ _EVENT_SHOP_CLS = frozenset(("1001", "1002", "1003", "1004", "1005", "1006", "10
 
 
 def _mall_full_by_cur():
-    """Load mall_info_full.json indexed by (cur_id -> [rows]) and (mall_id -> row)."""
+    """索引活动商品。缺表或坏表必须报错，不能把不可用的目录当作空货架。"""
     global _mall_full_cache
     with _lock:
-        try:
-            mtime = os.path.getmtime(MALL_FULL_FILE)
-        except OSError:
-            return {}, {}
-        if _mall_full_cache[0] == mtime and _mall_full_cache[1] is not None:
-            return _mall_full_cache[1]
+        with open(MALL_FULL_FILE, encoding="utf-8") as f:
+            stat = os.fstat(f.fileno())
+            key = (MALL_FULL_FILE, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if _mall_full_cache[0] == key and _mall_full_cache[1] is not None:
+                return _mall_full_cache[1]
+            rows = json.load(f)
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("invalid mall_info_full catalog")
         by_cur = {}
         by_id = {}
-        try:
-            with open(MALL_FULL_FILE, encoding="utf-8") as f:
-                rows = json.load(f)
-            for r in rows:
-                if str(r.get("type")) == "9":
-                    continue
-                if str(r.get("classification_id") or "") not in _EVENT_SHOP_CLS:
-                    continue
-                ip = str(r.get("itemprice") or "").strip()
-                if "-" not in ip:
-                    continue
-                head = ip.split("-", 1)[0]
-                if not head.isdigit():
-                    continue
-                cur = int(head)
-                by_cur.setdefault(cur, []).append(r)
-                by_id[str(r.get("id"))] = r
-        except (OSError, ValueError):
-            return {}, {}
-        _mall_full_cache = (mtime, (by_cur, by_id))
+        for r in rows:
+            if not isinstance(r, dict) or not all(str(r.get(k)).isdigit()
+                                                  for k in ("id", "type", "classification_id")):
+                raise ValueError("invalid mall_info_full row")
+            if str(r["type"]) == "9" or str(r["classification_id"]) not in _EVENT_SHOP_CLS:
+                continue
+            ip = str(r.get("itemprice") or "").strip()
+            if str(r.get("pay_type")) != "1" or not re.fullmatch(r"[1-9]\d*-[1-9]\d*", ip):
+                raise ValueError("invalid event shop price")
+            if str(r["id"]) in by_id:
+                raise ValueError("duplicate event shop id")
+            cur = int(ip.split("-", 1)[0])
+            by_cur.setdefault(cur, []).append(r)
+            by_id[str(r["id"])] = r
+        _mall_full_cache = (key, (by_cur, by_id))
         return by_cur, by_id
+
+
+def _open_campaign_shops(st):
+    """沿用入口的默认常驻规则。静默沙盘共用虚粒子对商店，不能重开已关闭的主店。"""
+    opened = open_campaigns(st)
+    for key, item in catalog()["campaigns"].items():
+        if key in opened and (key != "c_-77" or "c_-76" in opened):
+            yield item
 
 
 def active_shop_currencies(st=None):
     """Effective set of active event shop currency IDs (auto-linked from campaigns + manual shops)."""
     st = load_state() if st is None else st
-    cat = catalog()
-    curs = set()
-    if st.get("auto_shop", True):
-        for k, mode in st.get("campaigns", {}).items():
-            if mode in ("limited", "permanent"):
-                item = cat["campaigns"].get(k)
-                if item:
-                    for c in item.get("shop_curs") or ():
-                        curs.add(int(c))
+    linked = {int(c) for item in _open_campaign_shops(st) for c in item.get("shop_curs") or ()}
+    curs = linked.copy() if st.get("auto_shop", True) else set()
+    # 显式关闭的活动优先于遗留的手动开店。仍有开放主店使用的共享币不受影响。
+    blocked = {int(c) for k, mode in st.get("campaigns", {}).items() if mode in ("closed", "off")
+               for c in catalog()["campaigns"].get(k, {}).get("shop_curs") or ()} - linked
     for k, mode in st.get("shops", {}).items():
         cid = int(k)
-        if mode == "on":
+        if mode == "on" and cid not in blocked:
             curs.add(cid)
         elif mode == "off":
             curs.discard(cid)
@@ -1029,7 +1407,7 @@ def active_shop_rows(st=None):
 
 
 def active_shop_row_by_id(mall_id, st=None):
-    """Lookup a single mall_id if it belongs to a currently active event shop."""
+    """仅在没有开放商店或商品未命中时返回 None，目录查询异常交给下单方拒单。"""
     curs = set(active_shop_currencies(st))
     if not curs:
         return None
@@ -1037,9 +1415,7 @@ def active_shop_row_by_id(mall_id, st=None):
     r = by_id.get(str(mall_id))
     if r is None:
         return None
-    ip = str(r.get("itemprice") or "").strip()
-    head = ip.split("-", 1)[0] if "-" in ip else ""
-    if head.isdigit() and int(head) in curs:
+    if int(r["itemprice"].split("-", 1)[0]) in curs:
         return dict(r)
     return None
 
@@ -1047,8 +1423,8 @@ def active_shop_row_by_id(mall_id, st=None):
 def stage_clear_tokens(campaign_id, st=None):
     """Return [(item_id, qty), ...] to drop on clearing a mission in campaign_id.
 
-    Only drops when that campaign is actively opened (limited or permanent)
-    in events_state.json and has linked event shop currencies:
+    Only open campaigns and linked, enabled shops participate.
+    Masks (1005 / 1006) are not repeatable clear drops.
       - Token currencies (cls 1004 / 1007): +20 per clear
       - Medal currencies (cls 1002 / 1003 / 1008): +2 per clear
     """
@@ -1062,15 +1438,13 @@ def stage_clear_tokens(campaign_id, st=None):
     cat = catalog()
     drops = []
     seen = set()
-    for k, mode in st.get("campaigns", {}).items():
-        if mode not in ("limited", "permanent"):
-            continue
-        item = cat["campaigns"].get(k)
-        if not item or cid not in (item.get("campaigns") or ()):
+    enabled = set(active_shop_currencies(st))
+    for item in _open_campaign_shops(st):
+        if cid not in (item.get("campaigns") or ()):
             continue
         for cur in item.get("shop_curs") or ():
             cur = int(cur)
-            if cur in seen:
+            if cur in seen or cur not in enabled:
                 continue
             sh = cat["shops"].get(cur)
             if not sh:

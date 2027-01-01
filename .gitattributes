@@ -6,3 +6,5 @@ tools/_m33verify/s2_equip_dryrun.py whitespace=blank-at-eol,blank-at-eof,space-b
 tools/_m33verify/s5_gift_verify.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 tools/_verify_factory_fix.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 tools/friend_audit.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+server/data/events_catalog.json whitespace=cr-at-eol
+server/daily_data.py whitespace=cr-at-eol

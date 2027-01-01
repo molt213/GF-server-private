@@ -445,6 +445,8 @@ def pb_fields(data):
 
 def fmt_proto(pid, body):
     name = PROTO_NAMES.get(pid, "?")
+    if pid == P_C_VERIFY_SESSION:
+        return "%s(%d) %dB" % (name, pid, len(body))
     if not body:
         return "%s(%d) body=空" % (name, pid)
     fields, err = pb_fields(body)
@@ -1674,9 +1676,10 @@ class ChessRoom:
 # ---------------------------------------------------------------- 网关
 class Gateway:
     def __init__(self, tick=1.0, turn_timeout=8.0, max_rounds=5, seed=None, speed=1.0,
-                 bind_settlement=None):
+                 bind_settlement=None, account_write=None):
         if 'state' not in globals():
             _bind_runtime()
+        self.account_write = account_write
         self.bind_settlement = bind_settlement
         self.sessions = {}          # uid -> Session
         self.rooms = {}             # room_id -> ChessRoom
@@ -1690,10 +1693,10 @@ class Gateway:
     def room_for_session(self, sess):
         """会话当前所在房间：优先用会话上记的 room_id（8010 会换新房）。"""
         rid = getattr(sess, "room_id", None)
-        if rid is not None and rid in self.rooms:
+        if rid is not None and rid in self.rooms and self.rooms[rid].generation == sess.generation:
             return self.rooms[rid]
         for room in self.rooms.values():
-            if sess.uid in room.sessions:
+            if room.generation == sess.generation and sess.uid in room.sessions:
                 sess.room_id = room.room_id
                 return room
         return None
@@ -1722,6 +1725,7 @@ class Gateway:
         room = ChessRoom(rid, mission_id or 1, tick=self.tick,
                          turn_timeout=self.turn_timeout, max_rounds=self.max_rounds,
                          seed=self.seed, speed=self.speed, settle=settle)
+        room.generation = sess.generation
         room.setup(sess.uid, human_name="", human_num=user_num)
         room.sessions[sess.uid] = sess
         self.rooms[rid] = room
@@ -1772,7 +1776,7 @@ class Session:
             self.session_key = key
             self.verified = True
             self.gw.sessions[uid] = self
-            log("   握手: uid=%r sessionKey=%r → 回空 S_VerifySession" % (uid, key))
+            log("   握手 → 回空 S_VerifySession")
             self.send(P_S_VERIFY_SESSION)
         elif pid == P_C_HEARTBEAT:
             self.send(P_S_HEARTBEAT)
@@ -1850,7 +1854,11 @@ class Session:
         try:
             while True:
                 pid, body = await read_frame(reader)
-                await self.handle(pid, body)
+                if self.gw.account_write is None:
+                    await self.handle(pid, body)
+                else:
+                    with self.gw.account_write(self.generation):
+                        await self.handle(pid, body)
                 await self.writer.drain()
         except (asyncio.IncompleteReadError, ConnectionResetError):
             log("连接关闭 peer=%s (收 %d 帧)" % (self.peer, self.n))

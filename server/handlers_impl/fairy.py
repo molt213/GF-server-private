@@ -5,10 +5,12 @@ import random
 
 import state
 
-from .common import (l1, stc, handler, _stc_objs, _stc_rows, _arg_int,
+from .common import (_rb_tick, _change_locks, _commit_action, _NoAction, _develop_reject,
+                     _instance_key, _instance_keys, _develop_number)
+from .common import (l1, stc, handler, _stc_objs, _stc_rows,
                      _game_config_int, _game_config_str,
                      _ensure_plain_ack, _item_num, _quest_tick)
-from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
+from .factory import _guard_sangvis_slot, _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
 
 
 # ------------------------------------------------------------- 妖精门槛/权重
@@ -336,7 +338,7 @@ def _new_fairy_row(d, fairy_id, passive_skill=0, fairy_lv=1, skill_lv=1):
     fairies = d.setdefault("fairy_with_user_info", {})
     if not isinstance(fairies, dict):
         fairies = d["fairy_with_user_info"] = {}
-    best = 6000000
+    best = max(6000000, (d.get("_factory_retired") or {}).get("fairy", 0))
     for k in fairies:
         try:
             best = max(best, int(k))
@@ -420,7 +422,8 @@ def _collect_fairy(d, slot, quick, quick_num=1):
                 act_fid = 0
             break             # 老 act 行（pending 丢了）也能领
     fid = fid or act_fid
-    if not fid:
+    from .shop import _fairy_table_row
+    if not fid or not _fairy_table_row(fid):
         return (slot, None, 0)
     paid = 0
     if pay_quick:
@@ -435,6 +438,8 @@ def _collect_fairy(d, slot, quick, quick_num=1):
                        and str(a.get("build_slot")) == str(slot))]
     # 妖精与装备共用 102 制造室：建造列与 act 条数同步（口径同登录对账）
     _sync_outhouse_build(d, "102")
+    if 0 < fid < 90000:
+        _rb_tick(d, "special_develop_fairy_notexp")
     return (slot, _new_fairy_row(d, fid), paid)
 
 
@@ -498,83 +503,47 @@ def fairy_develop(uid, req):
       Data::GetInt('special_fairy_quickinput') 后按**数组根** int 下标遍历，
       元素含 'fairy_with_user' 时必须是**单只妖精** dict{fairy_with_user_id,
       fairy_id, passive_skill}（Fairy::.ctor 契约）；旧实现塞 _fairy_table
-      整表 dict，口径错位。无产物兜底元素**不带** fairy_with_user 键
-      （Contains 为假 → 循环2 跳过，不触发查表 NRE）。
-    非明文 ack。
+      整表 dict，口径错位。任一槽失败时整单撤回，不能进入成功回调。
     """
-    # 请求键一律按缺省容错：**不能**在解析失败时回空结构——客户端
-    # json[0] / json["info"] 取不到就抛（空数组 → ArgumentOutOfRange、
-    # 缺键 → KeyNotFoundException），照样崩工厂界面。
-    slot = _arg_int(req.get("build_slot"), 1)
-    multi = _arg_int(req.get("build_multi"), 1)
-    mp = _arg_int(req.get("mp"), 0)
-    ammo = _arg_int(req.get("ammo"), 0)
-    mre = _arg_int(req.get("mre"), 0)
-    part = _arg_int(req.get("part"), 0)
-    level = _arg_int(req.get("input_level"), 0)
-    heavy = _arg_int(req.get("build_heavy"), 0)
-    build_quick = bool(_arg_int(req.get("build_quick"), 0))
-    slot = max(1, slot if slot is not None else 1)
-    multi = max(1, multi if multi is not None else 1)
-    bad = (None in (mp, ammo, mre, part, level, heavy)
-           or min(mp, ammo, mre, part) < 0 or level < 0 or heavy < 0)
-    if bad:
-        state.log_note("Fairy/develop 非法请求，整单拒绝 mp=%r ammo=%r mre=%r "
-                       "part=%r level=%r heavy=%r"
-                       % (req.get("mp"), req.get("ammo"), req.get("mre"),
-                          req.get("part"), req.get("input_level"),
-                          req.get("build_heavy")))
-    # 快速制造契约单只扣量 = special_fairy_quickinput（本档 10）。反汇编
-    # 95207：build_quick=1 时客户端**无条件**本地 set_quickDevelop(quick -
-    # multi*qi)（0x263ec88 msub→0x263e894 set_quickDevelop），与服务端对齐；
-    # 95210 立即完成同款扣 qi（0x2b1a86c），95214 领取全部按响应
-    # cost_item3_num 扣（0x2e8b8b0）。
+    slot = _develop_number(req, "build_slot", default=0)
+    multi = _develop_number(req, "build_multi", default=1, minimum=1, maximum=FAIRY_BUILD_MULTI_MAX)
+    costs = {k: _develop_number(req, k) for k in state.WALLET_KEYS}
+    level = _develop_number(req, "input_level", default=0)
+    heavy = _develop_number(req, "build_heavy", default=0)
+    build_quick = _develop_number(req, "build_quick", default=0, maximum=1)
+    if None in (slot, multi, level, heavy, build_quick, *costs.values()) or not any(costs.values()):
+        return _develop_reject()
+    specified = slot > 0
+    slot = max(1, slot)
+    mp, ammo, mre, part = (costs[k] for k in ("mp", "ammo", "mre", "part"))
     qi = _fairy_quickinput()
-    # 妖精池判据（FAIRY_GATES type5/type6）与 _formula_of 的 special 池判定
-    # 都吃 costs：漏传 → _cost_quad(None) 全 0 → type5/6 两个门槛恒 False，
-    # 5115 池里 7 只 type5/6 被确定性排除（2026-11-16 修）。
-    costs = {"mp": mp, "ammo": ammo, "mre": mre, "part": part}
+    reject = _develop_reject("无法制造，请检查栏位、资源与契约。")
 
     def apply(d):
-        if bad:
-            return {"why": "bad-request", "built": [], "quick_rows": []}
-        if multi > FAIRY_BUILD_MULTI_MAX:
-            return {"why": "multi-range:%d>%d"
-                           % (multi, FAIRY_BUILD_MULTI_MAX), "built": [],
-                    "quick_rows": []}
-        total = {"mp": mp * multi, "ammo": ammo * multi,
-                 "mre": mre * multi, "part": part * multi}
-        ok, why = _wallet_payable(d, total)
-        if not ok:
-            return {"why": why, "built": [], "quick_rows": []}
+        total = {k: v * multi for k, v in costs.items()}
+        if not _wallet_payable(d, total)[0]:
+            raise _NoAction(reject)
         # 妖精与装备共用同一批制造栏位（同 max_equip_build_slot 空间）：占用
         # 集合并上装备侧 _equip_build_pending（dict 键=slot）与
         # develop_equip_act_info（dict 键=slot），再加妖精侧 pending + act
         # 行；用 max_equip_build_slot 校验 slot+i 不越界。被占用或越界整单
         # 拒绝（不部分落账）。
-        try:
-            max_slot = int(state.ui(d).get("max_equip_build_slot") or 0)
-        except (TypeError, ValueError):
-            max_slot = 0
+        user = state.ui(d)
+        max_slot = (8 if user.get("max_equip_build_slot") in (None, "") else
+                    _develop_number(user, "max_equip_build_slot", minimum=1))
         occupied = set((d.get("_fairy_build_pending") or {}).keys())
         occupied |= set((d.get("_equip_build_pending") or {}).keys())
         occupied |= set(_equip_acts(d).keys())
         for a in _fairy_act_rows(d):
             if isinstance(a, dict):
                 occupied.add(str(a.get("build_slot") or ""))
+        # 指定卡号不自动改投其他空位。批造面板传 0，仍从可用槽中选满。
+        if not max_slot or (specified and (slot > max_slot or str(slot) in occupied)):
+            raise _NoAction(reject)
         slots = _multi_slots(d, slot, multi, max_slot, occupied)
-        if slots is None:
-            return {"why": "slot-range", "built": [], "quick_rows": []}
-        # 妖精制造契约 item 2 × multi：不足整单拒绝（旧实现直接扣成负数）。
-        cok, cwhy = _contract_payable(d, FAIRY_CONTRACT_ITEM, multi)
-        if not cok:
-            return {"why": cwhy, "built": [], "quick_rows": []}
-        # build_quick 时每只立刻扣 item 3 × qi：整单先预检 qi×multi，
-        # 避免「落了几只、剩下契约不足」的半单状态。
-        if build_quick and not _develop_quick_ok(d, qi * multi):
-            return {"why": "no-quick-contract:%d>%d"
-                           % (qi * multi, _item_num(d, QUICK_DEVELOP_ITEM)),
-                    "built": [], "quick_rows": []}
+        if (not slots or not _contract_payable(d, FAIRY_CONTRACT_ITEM, multi)[0]
+                or (build_quick and (qi <= 0 or not _develop_quick_ok(d, qi * multi)))):
+            raise _NoAction(reject)
         # 四资源按**每件×build_multi** 扣：请求体 mp 是每件成本（95206 直接
         # 写 get_costSpFairyMp()），客户端响应后本地 set_mp(mp - count*per)
         # （95207 尾部 0x263ef94 msub，四资源同款）——服务端扣同口径总量。
@@ -586,8 +555,9 @@ def fairy_develop(uid, req):
             pending = d["_fairy_build_pending"] = {}
         out = []
         for s in slots:
-            fid = roll_fairy_id(d, input_level=level, build_heavy=heavy,
-                                costs=costs)
+            fid = roll_fairy_id(d, input_level=level, build_heavy=heavy, costs=costs)
+            if type(fid) is not int or fid <= 0 or not _develop_duration("fairy", fid):
+                raise _NoAction(reject)
             row = {"fairy_id": str(fid), "build_slot": int(s),
                    "user_id": state.ui(d).get("id"), "start_time": state.now(),
                    "mp": str(mp), "ammo": str(ammo), "mre": str(mre),
@@ -608,68 +578,21 @@ def fairy_develop(uid, req):
         # fairy_eat_fairy 的 5188 identity 10/11 并列）。
         _quest_tick(d, "develop_all", n=multi)
         _quest_tick(d, "upgrade_value", n=multi)
-        qrows = []
         if build_quick:
-            # 批量面板直接快速制造：立即落 fairy 行并按只数扣 item 3（每只
-            # qi=10，对齐客户端本地 msub 扣减）；收集 (slot, 新行) 供快速
-            # 分支响应的单只 fairy_with_user 用。
-            for s, _fid in list(out):
-                _s, row, _paid = _collect_fairy(d, s, True, qi)
-                if row:
-                    qrows.append((s, row))
-        return {"why": "", "built": out, "quick_rows": qrows}
+            items = []
+            for s, fid in out:
+                _, row, paid = _collect_fairy(d, s, True, qi)
+                if not row or paid != qi:
+                    raise _NoAction(reject)
+                instance = {"fairy_with_user_id": int(row["id"]), "fairy_id": int(row["fairy_id"]),
+                            "passive_skill": int(row.get("passive_skill") or 0)}
+                items.append({"info": _fairy_info_row(d, fid, s), "fairy_with_user": instance,
+                              "special_fairy_quickinput": qi})
+            return items
+        return {"equip_ids": [{"slot": s, "info": _fairy_info_row(d, fid, s)} for s, fid in out],
+                "special_fairy_quickinput": qi}
 
-    res = state.mutate(
-        apply, "Fairy/develop slot=%s multi=%s mp=%d ammo=%d mre=%d part=%d"
-               % (slot, multi, mp, ammo, mre, part))
-    if not isinstance(res, dict):
-        res = {"why": "err", "built": [], "quick_rows": []}
-    built = res.get("built") or []
-    qrows = res.get("quick_rows") or []
-    if res.get("why"):
-        state.log_note("Fairy/develop 未落账 slot=%s multi=%s 原因=%s"
-                       % (slot, multi, res["why"]))
-    state.log_note("Fairy/develop -> %s" % (built,))
-    print("[fairy] develop slot=%s multi=%s -> %s" % (slot, multi, built),
-          flush=True)
-    d = state.load()
-    if build_quick:
-        # 快速分支（meta 95207 this+0x44!=0）：**数组根**，int 下标遍历；
-        # 元素 fairy_with_user = 单只妖精 dict（Fairy::.ctor 契约三键）。
-        items = []
-        for idx, (s, fid) in enumerate(built or []):
-            row = None
-            if idx < len(qrows) and qrows[idx][0] == s:
-                row = qrows[idx][1]
-            fwu = {}
-            if row:
-                try:
-                    fwu = {"fairy_with_user_id": int(row.get("id") or 0),
-                           "fairy_id": int(row.get("fairy_id") or 0),
-                           "passive_skill": int(row.get("passive_skill")
-                                                or 0)}
-                except (TypeError, ValueError):
-                    fwu = {}
-            elem = {"info": _fairy_info_row(d, fid, s),
-                    "special_fairy_quickinput": qi}
-            if fwu:
-                elem["fairy_with_user"] = fwu
-            items.append(elem)
-        if not items:      # 兜底：请求坏了也要给一个合法元素
-            items = [{"info": _fairy_info_row(d, 0, slot),
-                      "special_fairy_quickinput": qi}]
-        return items
-    # 正常分支（meta 95207 this+0x44==0）：**dict 根** + equip_ids 数组。
-    # 2026-11-15 反汇编修正：循环1 逐元素读 **元素层 'slot'**（0x263ea98
-    # get_Item(x23=元素,'slot') → DevelopAction+0x1c）——元素层缺 slot 会
-    # 中途抛异常（客户端吞掉但卡片不刷新，实机复现）；info 层五键
-    # equip_id/fairy_id/type/passive_skill/quality_lv = _fairy_info_row。
-    infos = [(s, _fairy_info_row(d, fid, s)) for s, fid in (built or [])]
-    if not infos:      # 兜底：失败也要填满 multi 个合法元素（循环1 上界=请求数）
-        infos = [(slot + i, _fairy_info_row(d, 0, slot + i))
-                 for i in range(multi)]
-    return {"equip_ids": [{"slot": int(s), "info": i} for s, i in infos],
-            "special_fairy_quickinput": qi}
+    return _commit_action(apply, "Fairy/develop slot=%s multi=%s quick=%s" % (slot, multi, build_quick))
 
 
 @handler("Fairy/finishDevelop")
@@ -682,34 +605,23 @@ def fairy_finish_develop(uid, req):
     响应（meta 95210/VA 0x2b1a6c4 反汇编，2026-11-15 修正）：dict 根，
     **'fairy_with_user' 是单个 Long**（新妖精 fairy_with_user_id，
     0x2b1a8a0 get_Item → 0x2b1a8b4 get_Long → Fairy::.ctor）——旧「整表
-    dict」会让 get_Long 抛 InvalidOperationException；客户端随后自行移除
-    本地 DevelopAction（0x2b1a9b8）→ 卡片自动清空。无产物兜底回 0
-    （get_Long(0) 合法；客户端本地有 DevelopAction 才会发本请求，正常流程
-    到不了这个兜底）。'special_fairy_quickinput' 客户端读 Data::GetInt，
-    响应里不需要。非明文 ack。
+    dict」会让 get_Long 抛 InvalidOperationException。
+    本地 DevelopAction 只在实领后移除。快速请求若已自然到期，也不能回免费
+    领取成功让客户端白扣券，保留该槽供普通领取。
     """
-    try:
-        slot = int(req.get("build_slot") or 1)
-    except (TypeError, ValueError):
-        slot = 1
-    try:
-        quick = bool(int(req.get("if_quick") or 0))
-    except (TypeError, ValueError):
-        quick = False
+    slot = _develop_number(req, "build_slot", minimum=1)
+    quick = _develop_number(req, "if_quick", default=0, maximum=1)
+    if slot is None or quick is None:
+        return _develop_reject()
     qi = _fairy_quickinput()
 
-    s, row, paid = state.mutate(
-        lambda d: _collect_fairy(d, slot, quick, qi),
-        "Fairy/finishDevelop slot=%s quick=%s" % (slot, quick))
-    state.log_note("Fairy/finishDevelop slot=%s -> fairy=%s paid_item3=%s"
-                   % (slot, (row or {}).get("id"), paid))
-    print("[fairy] finishDevelop slot=%s quick=%s -> %s"
-          % (slot, quick, (row or {}).get("id")), flush=True)
-    try:
-        fwuid = int((row or {}).get("id") or 0)
-    except (TypeError, ValueError):
-        fwuid = 0
-    return {"fairy_with_user": fwuid}
+    def apply(d):
+        _, row, paid = _collect_fairy(d, slot, quick, qi)
+        if not row or (quick and (qi <= 0 or paid != qi)):
+            raise _NoAction(_develop_reject("妖精未完成、栏位无效或快速制造契约不足。"))
+        return {"fairy_with_user": int(row["id"])}
+
+    return _commit_action(apply, "Fairy/finishDevelop slot=%s quick=%s" % (slot, quick))
 
 
 @handler("Fairy/finishAllDevelop")
@@ -940,12 +852,7 @@ def fairy_adjust_confirm(uid, req):
 
 @handler("Fairy/changeLock")
 def fairy_change_lock(uid, req):
-    """妖精上锁/解锁。**明文 ack**：SuccessHandleData（meta 95231/VA 0x27e7044）
-    含 WWW::get_text + CheckONE，不解析体 → 回 [] 且进 PLAIN_ACK_ROUTES。
-    请求键未定（该次 scan 只读到 'in_data'/'lock'/'unlock' 噪声，契约明确不采信）
-    → 不改状态，见本批 blocked。
-    """
-    return []
+    return _change_locks(req, "fairy_with_user_info")
 
 
 @handler("Fairy/changeSkin")
@@ -989,35 +896,48 @@ def _fairy_ref(x):
     return str(x or "")
 
 
+def _fairy_quality(main, foods, level):
+    """5115 的饲料经验和分星阈值。品质经验累计，星级还受当前等级限制。"""
+    rows = {str(r[0]): r for r in _stc_rows("5115") if len(r) >= 22}
+    cfg = rows.get(str(main.get("fairy_id")))
+    if not cfg:
+        return None
+    try:
+        thresholds = [tuple(map(int, pair.split(":"))) for pair in cfg[15].split(",")]
+        levels = dict(tuple(map(int, pair.split(":"))) for pair in
+                      _game_config_str("fairy_quality_need_level", "").split(","))
+        same, other = map(float, _game_config_str("fairy_quality_exp_M", "").split(","))
+        match, different = map(float, _game_config_str("fairy_quality_exp_N", "").split(","))
+        old = int(main.get("quality_exp") or 0)
+        gain = 0
+        for row in foods:
+            food = rows.get(str(row.get("fairy_id")))
+            if not food:
+                return None
+            talent = str(row.get("passive_skill") or "0")
+            bonus = match if talent != "0" and talent == str(main.get("passive_skill")) else different
+            gain += int(int(food[14]) * (same if cfg[0] == food[0] else other) * bonus)
+        total = min(old + gain, max(exp for _, exp in thresholds))
+        star = max(s for s, exp in thresholds if total >= exp and level >= levels[s])
+        return total - old, total, star
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 @handler("Fairy/eatFairy")
 def fairy_eat_fairy(uid, req):
-    """妖精强化（吃其它妖精换经验）。请求 {fairy_with_user_id, food}
-    （反汇编 RequestFairyStrengthenController::Request meta 95224/VA 0x2b1c448，
-    字段 mainFairy/listFairy）。响应读 'add_fairy_exp'（meta 95225/VA 0x2b1c748，
-    +get_Int）。非明文 ack。
-
-    G3：同时接受 `mainFairy`/`listFairy` 与旧键 `fairy_with_user_id`/`food`
-    （客户端换字段名时不会整单空转）。food 守卫：不存在 / 自身 / is_locked=1 /
-    team_id≠0 → 任一不合法**整单拒绝**（不删行、不加经验），并留痕。
-    经验 = 被吃妖精等级累计经验 × FAIRY_EAT_EXP_RATIO；主妖精按 100 级封顶，
-    到顶后 add_fairy_exp 回实际增量（0），不写负数/溢出。
-    """
-    raw_main = req.get("fairy_with_user_id")
-    if raw_main in (None, "", 0, "0"):
-        raw_main = req.get("mainFairy")
-    main_key = _fairy_ref(raw_main)
-    raw = req.get("food")
-    if raw in (None, "", [], {}):
-        raw = req.get("listFairy") or []
+    """保留原普通经验折算；506 的 add_fairy_exp 加到品质经验，须回实际品质增量。"""
+    if not isinstance(req, dict):
+        return _develop_reject("妖精强化参数无效。")
+    main_key = _instance_key(_fairy_ref(req.get("fairy_with_user_id", req.get("mainFairy"))))
+    raw = req.get("food", req.get("listFairy", []))
     if isinstance(raw, dict):
-        raw = list(raw.keys())
+        raw = list(raw)
     elif not isinstance(raw, list):
-        raw = [raw] if raw else []
-    keys = []
-    for x in raw:
-        k = _fairy_ref(x)
-        if k and k not in ("", "0") and k != main_key and k not in keys:
-            keys.append(k)
+        raw = [raw]
+    keys = _instance_keys([_fairy_ref(x) for x in raw])
+    if not main_key or not keys or main_key in keys:
+        return _develop_reject("请选择有效的妖精强化素材。")
 
     def apply(d):
         fairies = d.get("fairy_with_user_info") or {}
@@ -1026,8 +946,6 @@ def fairy_eat_fairy(uid, req):
         main = fairies.get(main_key)
         if not isinstance(main, dict):
             return {"gain": 0, "why": "no-main"}
-        if not keys:
-            return {"gain": 0, "why": "no-food"}
         rows = []
         for k in keys:
             row = fairies.get(k)
@@ -1038,41 +956,35 @@ def fairy_eat_fairy(uid, req):
             if str(row.get("team_id") or "0") not in ("", "0"):
                 return {"gain": 0, "why": "team-food:%s" % k}
             rows.append((k, row))
+        old = int(main.get("fairy_exp") or 0)
         gain = sum(_fairy_exp_value(r) for _k, r in rows)
-        if gain <= 0:
-            return {"gain": 0, "why": "zero-gain"}
-        try:
-            old = int(main.get("fairy_exp") or 0)
-        except (TypeError, ValueError):
-            old = 0
-        cap = _fairy_exp_cap()
-        new = min(old + gain, cap) if cap > 0 else old + gain
+        new = max(old, min(old + gain, _fairy_exp_cap()))
+        level = max(int(main.get("fairy_lv") or 1), _fairy_lv_by_exp(new))
+        quality = _fairy_quality(main, [r for _, r in rows], level)
+        if not quality or quality[0] <= 0:
+            return {"gain": 0, "why": "quality-limit-or-config"}
         for k, _row in rows:
-            fairies.pop(k, None)
+            del fairies[k]
         main["fairy_exp"] = str(new)
-        main["fairy_lv"] = str(_fairy_lv_by_exp(new))
+        main["fairy_lv"] = str(level)
+        main["quality_exp"] = str(quality[1])
+        main["quality_lv"] = str(quality[2])
         # 任务进度：5188 identity=11「进行3次装备或妖精的强化」
         # （type=upgrade_equip, count=3，官方文案含妖精）；eat_fairy 旧键保留。
         _quest_tick(d, "eat_fairy")
         _quest_tick(d, "upgrade_equip")
-        return {"gain": new - old, "why": "", "old": old, "new": new,
-                "lv": main["fairy_lv"],
-                "ratio": _game_config_float("fairy_eat_exp_ratio",
-                                            FAIRY_EAT_EXP_RATIO)}
+        return {"gain": quality[0], "why": ""}
 
-    res = state.mutate(apply, "Fairy/eatFairy main=%s food=%s"
-                       % (main_key, keys))
-    if not isinstance(res, dict):
-        res = {"gain": 0, "why": "err"}
-    if res.get("why"):
-        state.log_note("Fairy/eatFairy 未落账 main=%s food=%s 原因=%s"
-                       % (main_key, keys, res["why"]))
-    print("[fairy] eatFairy main=%s food=%s add=%s ratio=%s lv=%s %s"
-          % (main_key, keys, res.get("gain"), res.get("ratio"),
-             res.get("lv"), res.get("why")), flush=True)
-    d = state.load()
-    return {"add_fairy_exp": int(res.get("gain") or 0),
-            "fairy_with_user": _fairy_table(d)}
+    def commit(d):
+        result = apply(d)
+        if result["why"]:
+            raise _NoAction(result)
+        return result
+
+    res = _commit_action(commit, "Fairy/eatFairy main=%s food=%s" % (main_key, keys))
+    if res["why"]:
+        return _develop_reject("请确认妖精品质、素材及编队状态。")
+    return {"add_fairy_exp": res["gain"], "fairy_with_user": _fairy_table(state.load())}
 
 
 @handler("Fairy/modExpUpdate")
@@ -1140,22 +1052,7 @@ def fairy_mod_update(uid, req):
 #   · Fairy/skillUpgrade —— 同名兄弟 Gun/skillUpgrade 为明文 ack；
 #   · Fairy/setCollect —— 同族「本地开关类」 adjustConfirm / changeLock /
 #     changeSkin / modUpdate 全为明文 ack。
-# 故按明文 ack 注册（已进 gfserver.PLAIN_ACK_ROUTES）+ 回 []，**不改任何状态**
-# （与同族 modUpdate/adjustConfirm 的既有口径一致：形状未定时不落账，避免用猜的
-# 请求形状去动存档）。
-#
-# 残留风险与回退路径：若其中某条实际是 JSON 路由，客户端会拿到 '[]'（合法 JSON、
-# 空数组）→ 取键失败，与改前的 {'gfserver_unhandled': …} 属**同一类**失败，不会
-# 更坏；而若它是明文 ack（上述 6 个兄弟的形态），改前必然 CheckONE 失败弹
-# 「程序运行错误」，现在正常。一旦有任何一条被真机调用，请求体会落
-# mission_bodies.log + 变更日志，按实抓定形后再回来实现真实语义。
-def _fairy_undetermined(route, req):
-    """把请求体记进变更日志（将来定形用），再回明文 ack []。"""
-    try:
-        state.log_note("%s（形状未定，仅留痕）req=%s" % (route, str(req)[:200]))
-    except Exception:
-        pass
-    return []
+# 506 已核准退役和收藏请求，落账及拒单见各自处理器。
 
 
 def _fairy_upgrade_key(req):
@@ -1229,10 +1126,40 @@ def fairy_finish_upgrade(uid, req):
 
 @handler("Fairy/retireFairy")
 def fairy_retire(uid, req):
-    """妖精退役/资源回收（契约 rules 9）。**明文 ack**（兄弟 Gun/retireGun 同形）；
-    形状未定 → **不改状态**：若按猜的形状删行、而客户端只是本地移除，重登会「复活」，
-    比报错更难查；留待实抓定形（届时按 Gun/retireGun 口径：锁定/在队跳过 + 行移除）。"""
-    return _fairy_undetermined("Fairy/retireFairy", req)
+    """506 按 fairies 数组退役。锁定和在队的实例不参与返还。"""
+    keys = _instance_keys(req.get("fairies"), "fairy_with_user_id") if isinstance(req, dict) else None
+    if not keys:
+        return _develop_reject("请选择要退役的妖精。")
+    templates = {str(r[0]): r for r in _stc_rows("5115") if len(r) >= 22}
+
+    def apply(d):
+        fairies = d.get("fairy_with_user_info") or {}
+        if not isinstance(fairies, dict):
+            raise _NoAction(_develop_reject("妖精库存无效。"))
+        refund = dict.fromkeys(("mp", "ammo", "mre", "part"), 0)
+        removed = []
+        for key in keys:
+            row = fairies.get(key)
+            if (not isinstance(row, dict) or str(row.get("is_locked")) == "1"
+                    or str(row.get("team_id") or "0") != "0"):
+                continue
+            cfg = templates.get(str(row.get("fairy_id")))
+            if not cfg or any(type(v) is not int or v < 0 for v in cfg[18:22]):
+                raise _NoAction(_develop_reject("妖精退役配置无效。"))
+            for name, value in zip(refund, cfg[18:22]):
+                refund[name] += value
+            removed.append(key)
+        if not removed:
+            raise _NoAction([])
+        for key in removed:
+            del fairies[key]
+        retired = d.setdefault("_factory_retired", {})
+        retired["fairy"] = max(retired.get("fairy", 0), max(map(int, removed)))
+        state.add_wallet(d, **refund)
+        _quest_tick(d, "recycle", n=len(removed))
+        return []
+
+    return _commit_action(apply, "Fairy/retireFairy n=%d" % len(keys))
 
 
 @handler("Fairy/skillUpgrade")
@@ -1248,6 +1175,7 @@ def fairy_skill_upgrade(uid, req):
     key, slot, to_level, quick = _fairy_upgrade_key(req)
 
     def apply(d):
+        _guard_sangvis_slot(d, slot)
         fairies = d.get("fairy_with_user_info") or {}
         row = fairies.get(key) if isinstance(fairies, dict) else None
         if not isinstance(row, dict):
@@ -1300,8 +1228,11 @@ def fairy_skill_upgrade(uid, req):
         return "start group=%s %d->%d dur=%d timed=%d coins=%s" % (
             group, cur, to_level, dur, timed, coins)
 
-    res = state.mutate(apply, "Fairy/skillUpgrade fairy=%s slot=%s %s->%s quick=%s"
-                       % (key, slot, "?", to_level, quick))
+    try:
+        res = state.mutate(apply, "Fairy/skillUpgrade fairy=%s slot=%s %s->%s quick=%s"
+                           % (key, slot, "?", to_level, quick))
+    except _NoAction as rejected:
+        return rejected.args[0]
     state.log_note("Fairy/skillUpgrade -> %s" % res)
     print("[fairy] skillUpgrade fairy=%s slot=%s to=%s -> %s"
           % (key, slot, to_level, res), flush=True)
@@ -1310,6 +1241,19 @@ def fairy_skill_upgrade(uid, req):
 
 @handler("Fairy/setCollect")
 def fairy_set_collect(uid, req):
-    """妖精收藏标记（契约 rules 16）。**明文 ack**（同族本地开关类 adjustConfirm /
-    changeLock / changeSkin / modUpdate 同形）；形状未定 → 不改状态，只留痕。"""
-    return _fairy_undetermined("Fairy/setCollect", req)
+    error = _develop_reject("妖精收藏参数无效。")
+    if not isinstance(req, dict):
+        return error
+    key = _instance_key(req.get("fairy_with_user_id"))
+    flag = str(req.get("is_collect")).lower()
+    if not key or flag not in ("true", "false", "1", "0"):
+        return error
+
+    def apply(d):
+        row = (d.get("fairy_with_user_info") or {}).get(key)
+        if not isinstance(row, dict):
+            raise _NoAction(error)
+        row["is_collect"] = "1" if flag in ("true", "1") else "0"
+        return []
+
+    return _commit_action(apply, "Fairy/setCollect")

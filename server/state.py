@@ -8,13 +8,19 @@ The three paths are fixed literals (this is a single-user local research
 server); pathlib is used for the write so no derived path is ever joined.
 """
 import calendar
+import hashlib
 import json
 import math
 import os
+import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
+from uuid import uuid4
 
 _HERE = Path(__file__).resolve().parent
 L1_FILE = _HERE / "content" / "player" / "l1.json"
@@ -28,6 +34,203 @@ def _runtime_path(path):
 
 
 _lock = threading.RLock()
+# 不反向导入 gfserver。嵌入宿主注册可重入准入器，独立工具沿用原锁。
+account_write = nullcontext
+
+
+# Android AccountSlots 和本地管理端共享九项。战斗准备文件只在原代次核销。
+ACCOUNT_FILES = (
+    "content/player/l1.json",
+    "content/player/mail.json",
+    "content/player/mission_reward_ledger.json",
+    "data/battle_state.json",
+    "data/career_claim_ledger.json",
+    "data/daily_quest_state.json",
+    "data/quest_claim_ledger.json",
+    "data/friend_state.json",
+    "data/friends.json",
+)
+GENERATION_FILE = _HERE / ".account-slots" / "generation"
+_SWAP_JOURNAL = GENERATION_FILE.with_name("python-swap.json")
+
+
+class AccountFormatError(ValueError):
+    """拒绝在混装、缺主档或结构损坏的存档上开始业务。"""
+
+
+def _invalid_number(_):
+    raise ValueError("非有限数字")
+
+
+def _save_document(raw, rel):
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_invalid_number)
+    except (ValueError, RecursionError) as exc:
+        raise AccountFormatError("%s 不是有效 JSON" % rel) from exc
+
+
+def validate_account_files(files):
+    """一次读取、校验并提交同一份字节。历史档允许缺伴随文件，不允许缺主档。"""
+    main = ACCOUNT_FILES[0]
+    if main not in files:
+        raise AccountFormatError("缺少 l1.json")
+    doc = _save_document(files[main], main)
+    info = doc.get("user_info") if isinstance(doc, dict) else None
+    player = info.get("id") if isinstance(info, dict) else None
+    if (type(player) not in (str, int) or not str(player).strip()
+            or str(player) != str(player).strip()):
+        raise AccountFormatError("l1.json 缺少有效 user_info.id")
+
+    def empty_id(value):
+        # False 和 0.0 与整数 0 相等，但不能作为身份哨兵。
+        return value is None or (type(value) in (str, int) and value in ("", "0", 0))
+
+    def check_owner(row, *, allow_empty=False):
+        # 好友行的 uid 标识对方。显式 owner 字段在所有文件里都要严格核对。
+        keys = ("owner_uid", "owner_id")
+        if rel != "data/friends.json":
+            keys += ("uid", "user_id")
+        for key in keys:
+            if key not in row:
+                continue
+            value = row[key]
+            if allow_empty and key in ("uid", "user_id") and empty_id(value):
+                continue
+            if type(value) not in (str, int) or str(value) != str(player):
+                raise AccountFormatError("%s 归属与主档不一致" % rel)
+
+    for rel, raw in files.items():
+        if rel == main:
+            continue
+        data = _save_document(raw, rel)
+        if rel in ("content/player/mail.json", "data/friends.json"):
+            if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+                raise AccountFormatError("%s 应为对象数组" % rel)
+            for row in data:
+                check_owner(row, allow_empty=rel == "content/player/mail.json")
+            continue
+        if not isinstance(data, dict):
+            raise AccountFormatError("%s 应为对象" % rel)
+        idle = rel == "data/battle_state.json" and empty_id(data.get("mission_id"))
+        check_owner(data, allow_empty=idle)
+        if rel == "data/battle_state.json":
+            for name in ("last_result", "reset_empty", "contact_tx"):
+                record = data.get(name)
+                if isinstance(record, dict):
+                    check_owner(record, allow_empty=idle)
+                    if name == "contact_tx" and isinstance(record.get("origin"), dict):
+                        check_owner(record["origin"], allow_empty=idle)
+        elif rel in ("content/player/mission_reward_ledger.json", "data/daily_quest_state.json"):
+            if any(key.isdecimal() and key != str(player) for key in data):
+                raise AccountFormatError("%s 账本归属与主档不一致" % rel)
+    return player
+
+
+def account_files(root):
+    root = Path(root).resolve()
+    files = {}
+    for rel in ACCOUNT_FILES:
+        src = root / rel
+        if src.resolve() != src:
+            raise AccountFormatError("存档路径越界")
+        try:
+            files[rel] = src.read_bytes()
+        except FileNotFoundError:
+            continue
+    return files
+
+
+def account_generation():
+    path = GENERATION_FILE
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("存档代次路径不能是链接")
+    try:
+        with path.open("rb") as f:
+            raw = f.read(33)
+    except FileNotFoundError:
+        return ""  # 升级前的账号尚未切过档。
+    if not re.fullmatch(rb"[0-9a-f]{32}", raw):
+        raise ValueError("存档代次无效，拒绝使用旧会话")
+    return raw.decode("ascii")
+
+
+def _atomic_bytes(path, raw):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            out.close()
+            tmp.unlink()
+            raise
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def advance_generation():
+    account_generation()  # 不覆盖损坏或链接的代次记录。
+    generation = uuid4().hex
+    _atomic_bytes(GENERATION_FILE, generation.encode("ascii"))
+    return generation
+
+
+def _file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def start_account_swap(stamp, backup, present):
+    """写入前记录完整旧档及缺项。主进程中断后，先恢复旧档再加载任何处理器。"""
+    if _SWAP_JOURNAL.exists():
+        raise OSError("存在未完成的换档")
+    files = {rel: _file_digest(backup / rel) for rel in present}
+    journal = dict(stamp=stamp, generation=account_generation(), files=files)
+    _atomic_bytes(_SWAP_JOURNAL, json.dumps(journal).encode("ascii"))
+
+
+def finish_account_swap():
+    _SWAP_JOURNAL.unlink()
+
+
+def recover_account_swap():
+    """回退可重入。更换代次后不恢复旧授权，证据不全时保留日志并拒绝启动。"""
+    if _SWAP_JOURNAL.is_symlink() or _SWAP_JOURNAL.parent.is_symlink():
+        raise OSError("换档日志路径不能是链接")
+    try:
+        journal = json.loads(_SWAP_JOURNAL.read_bytes())
+    except FileNotFoundError:
+        return
+    stamp, files = journal["stamp"], journal["files"]
+    if (not re.fullmatch(r"[0-9]{8}-[0-9]{6}", stamp)
+            or not isinstance(files, dict) or not files.keys() <= set(ACCOUNT_FILES)
+            or journal["generation"] != account_generation()):
+        raise OSError("换档日志与当前代次不一致")
+    backup = _HERE / "backup" / stamp
+    if not backup.is_dir() or {rel for rel in ACCOUNT_FILES if (backup / rel).is_file()} != files.keys():
+        raise OSError("换档回退清单与备份不一致")
+    for rel, digest in files.items():
+        src = backup / rel
+        if src.resolve() != src or _file_digest(src) != digest:
+            raise OSError("换档回退备份不完整")
+    for rel in reversed(ACCOUNT_FILES):
+        dst = _HERE / rel
+        dst.with_suffix(".restore.tmp").unlink(missing_ok=True)
+        if rel not in files:
+            dst.unlink(missing_ok=True)
+        elif not dst.is_file() or _file_digest(dst) != files[rel]:
+            tmp = dst.with_suffix(".rollback.tmp")
+            try:
+                shutil.copy2(backup / rel, tmp)
+                os.replace(tmp, dst)
+            finally:
+                tmp.unlink(missing_ok=True)
+    finish_account_swap()
 
 
 # ---------------------------------------------------------------- 测试时钟
@@ -85,24 +288,54 @@ class CommittedAuditError(OSError):
     """L1 已替换成功，只有变更日志的追加失败；不得重放这次事务。"""
 
 
-def save(d, note=""):
-    with _lock:
-        L1_TMP.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        L1_TMP.replace(L1_FILE)
+def _audit_warn(exc):
+    try:
+        print("!! 已提交，日志写入失败：%s" % exc, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # 诊断流也不可用时不推翻已换盘的结果。
+
+
+def _append_audit(note):
+    with L1_LOG.open("a", encoding="utf-8") as f:
+        f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), note))
+
+
+def save(d, note="", *, audit_strict=False):
+    with account_write(), _lock:
         try:
-            with L1_LOG.open("a", encoding="utf-8") as f:
-                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), note))
-        except OSError as exc:
-            raise CommittedAuditError(str(exc)) from exc
+            L1_TMP.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            L1_TMP.replace(L1_FILE)
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
+            try:
+                L1_TMP.unlink(missing_ok=True)
+            except OSError as cleanup:
+                exc.add_note("L1 temporary file cleanup failed: " + type(cleanup).__name__)
+            raise
+        # replace 已提交。默认按 PR5 语义降级审计异常；旧败退事务另行显式要求
+        # 严格审计，用它自己的待完成凭据保证重试只补退场与经验，不重复扣费。
+        try:
+            _append_audit(note)
+        except (OSError, UnicodeError) as exc:
+            if audit_strict:
+                raise CommittedAuditError(str(exc)) from exc
+            _audit_warn(exc)
 
 
-def mutate(fn, note=""):
+def mutate(fn, note="", *, audit_strict=False):
     """Apply fn(l1) -> result, persist, return result."""
-    with _lock:
+    with account_write(), _lock:
         d = load()
         result = fn(d)
-        save(d, note)
+        if audit_strict:
+            save(d, note, audit_strict=True)
+        else:
+            save(d, note)
         return result
+
+
+def mutate_strict_audit(fn, note=""):
+    """旧败退事务：审计失败也须抛 CommittedAuditError 以进入恢复重试。"""
+    return mutate(fn, note, audit_strict=True)
 
 
 def mutate_if(validate, fn, note=""):
@@ -170,8 +403,10 @@ def post_commit_note(note):
 def log_note(note):
     """补充一条变更日志（mutate 之后才拿得到结果的场合）。"""
     with _lock:
-        with L1_LOG.open("a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), note))
+        try:
+            _append_audit(note)
+        except (OSError, UnicodeError) as exc:
+            _audit_warn(exc)
 
 
 # ------------------------------------------------------------------ helpers
@@ -288,6 +523,51 @@ def _next_item_row_id(d, items):
     return str(cand)
 
 
+def rows_list(d, key):
+    """取 list 行容器（state.add_item 式坏档归一）。
+
+    · 缺失/None → 建立 []（与 add_item 一致，不额外留痕）；
+    · dict → 取其中的 dict 行转 list 并留痕；
+    · list → 保留 dict 行、剔除夹杂的非 dict 坏行并留痕；
+    · 其它标量/坏值 → 归一为 [] 并留痕。
+    """
+    if not isinstance(d, dict):
+        return []
+    cur = d.get(key)
+    if cur is None:
+        cur = []
+        d[key] = cur
+        return cur
+    if isinstance(cur, list):
+        bad = sum(1 for r in cur if not isinstance(r, dict))
+        if bad:
+            rows = [r for r in cur if isinstance(r, dict)]
+            d[key] = rows
+            log_note("%s 含 %d 个非 dict 坏行，已剔除以归一为 dict 行 list"
+                     % (key, bad))
+            return rows
+        return cur
+    src = cur
+    if isinstance(cur, dict):
+        rows = [v for v in cur.values() if isinstance(v, dict)]
+    else:
+        rows = []
+    d[key] = rows
+    log_note("%s=%s 坏档已归一为 list（%d 行）"
+             % (key, type(src).__name__, len(rows)))
+    return rows
+
+
+def instance_map(d, key):
+    """装备和妖精以实例 id 作键，恢复旧数组时保留带 id 的有效行。"""
+    rows = d.get(key)
+    if isinstance(rows, dict):
+        return rows
+    items = rows_list(d, key)
+    d[key] = {str(r["id"]): r for r in items if _normalize_item_id(r.get("id"))}
+    return d[key]
+
+
 BP_PT_ITEM = '10606'
 
 
@@ -351,11 +631,13 @@ def add_item(d, item_id, num, *, source="item_ids"):
     delta = _int_or_zero(num)
     if is_bp:
         iid = BP_PT_ITEM
+        battlepass_points(d, merge=True)
+        items = rows_list(d, "item_with_user_info")
         if delta > 0 and source == "item_ids":
             from handlers_impl import shop
             # 同协议视图使用 GF_BP_NOW；快照不能包含即将发放的积分。
             shop._bp_prepare_point_grant(d, delta)
-        battlepass_points(d, merge=True)
+            items = rows_list(d, "item_with_user_info")
     for it in items:
         if not isinstance(it, dict):
             continue
@@ -377,41 +659,6 @@ def add_item(d, item_id, num, *, source="item_ids"):
     if is_bp:
         sync_battlepass_pt_item(d)
     return it
-
-
-def rows_list(d, key):
-    """取 list 行容器（state.add_item 式坏档归一）。
-
-    · 缺失/None → 建立 []（与 add_item 一致，不额外留痕）；
-    · dict → 取其中的 dict 行转 list 并留痕；
-    · list → 保留 dict 行、剔除夹杂的非 dict 坏行并留痕；
-    · 其它标量/坏值 → 归一为 [] 并留痕。
-    """
-    if not isinstance(d, dict):
-        return []
-    cur = d.get(key)
-    if cur is None:
-        cur = []
-        d[key] = cur
-        return cur
-    if isinstance(cur, list):
-        bad = sum(1 for r in cur if not isinstance(r, dict))
-        if bad:
-            rows = [r for r in cur if isinstance(r, dict)]
-            d[key] = rows
-            log_note("%s 含 %d 个非 dict 坏行，已剔除以归一为 dict 行 list"
-                     % (key, bad))
-            return rows
-        return cur
-    src = cur
-    if isinstance(cur, dict):
-        rows = [v for v in cur.values() if isinstance(v, dict)]
-    else:
-        rows = []
-    d[key] = rows
-    log_note("%s=%s 坏档已归一为 list（%d 行）"
-             % (key, type(src).__name__, len(rows)))
-    return rows
 
 
 def add_skin(d, skin_id):

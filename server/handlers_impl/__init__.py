@@ -1,9 +1,10 @@
 """handlers_impl 包 —— server/handlers.py 拆分后的汇聚点：import 全部实现模块
-（@handler 靠 import 副作用注册 518 条路由）、把跨模块私有引用回填到使用方模块
+（@handler 靠 import 副作用注册路由）、把跨模块私有引用回填到使用方模块
 命名空间（循环依赖统一在此收口，函数体零改动），并 re-export 公开符号与
 handlers.py facade / tools/ 需要的私有符号。"""
 
-from . import common, social, fairy, factory, train, sangvis, battle, battle_settle, defense, quest, shop, explore, index, activity
+from . import common, social, fairy, factory, train, sangvis, battle, battle_settle, target_train, defense, quest, shop, explore, index, activity, bingo_vote
+from . import battle_field, breakout, event_routes, minigame_t2, roast_event, rogue_card, zlsr_event
 
 # 公开符号 re-export（各实现模块的非下划线顶层名；同名均为同一对象）。
 from .common import *  # noqa: F401,F403
@@ -14,12 +15,14 @@ from .train import *  # noqa: F401,F403
 from .sangvis import *  # noqa: F401,F403
 from .battle import *  # noqa: F401,F403
 from .battle_settle import *  # noqa: F401,F403
+from .target_train import *  # noqa: F401,F403
 from .defense import *  # noqa: F401,F403
 from .quest import *  # noqa: F401,F403
 from .shop import *  # noqa: F401,F403
 from .explore import *  # noqa: F401,F403
 from .index import *  # noqa: F401,F403
 from .activity import *  # noqa: F401,F403
+from .bingo_vote import *  # noqa: F401,F403
 
 # tools/ 与 facade 直接调用的私有符号（* 不带下划线名，这里显式 re-export）。
 from .battle import _BATTLE, _BATTLE_STATE_PATH, _battle_spot_act, _spot_row_belong, _settle_spot_capture
@@ -77,7 +80,6 @@ _BACKFILL = (
     ("battle_settle", "explore", ("DAILY_MAIL_TTL", "DAILY_MAIL_TYPE",
         "_furniture_ids_of", "_settle_mail_path",)),
     ("battle_settle", "fairy", ("_fairy_lv_by_exp",)),
-    ("battle_settle", "index", ("_preset_uid",)),
     ("battle_settle", "social", ("_friend_by_uid", "_friend_fairy_groups",
         "_friend_team_gun_rows", "_friend_team_sangvis_rows",
         "_friends_load", "_player_gun_pool",)),
@@ -207,6 +209,6 @@ for _dst, _src, _names in _BACKFILL:
 # handlers._multi_slots），单文件时代它们就住在 handlers 模块 dict 里；
 # 拆包后由这里统一承接（同名都是同一对象）。
 for _m in (common, social, fairy, factory, train, sangvis, battle,
-           battle_settle, defense, quest, shop, explore, index, activity):
+           battle_settle, target_train, defense, quest, shop, explore, index, activity, bingo_vote):
     globals().update({k: v for k, v in vars(_m).items()
                       if not k.startswith("__")})

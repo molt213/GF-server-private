@@ -96,13 +96,13 @@ SCAN_ALLOW = {
     ('tools/verify_historical_contracts.py', 59,
      r"old_root = r'(?i:[A-Z]:\\claude\\gf" + r"\\gfserver)(?=\\(?:server|tools)\b)'"):
         '只读匹配已校验的历史 Git 对象文本；不是路径访问，不指向生产数据',
-    ('server/gfserver.py', 53, 'CERT_DIR = os.environ.' + 'get("GF_CERT_DIR") or os.path.join(BASE, "certs")'):
+    ('server/gfserver.py', 62, 'CERT_DIR = os.environ.' + 'get("GF_CERT_DIR") or os.path.join(BASE, "certs")'):
         '副本入口清除覆盖；仅读 TLS 证书目录配置，不指向生产状态',
-    ('server/gfserver.py', 4310, 'crt = os.environ.' + 'get("GF_CERT") or os.path.join(CERT_DIR, "server.crt")'):
+    ('server/gfserver.py', 4479, 'crt = os.environ.' + 'get("GF_CERT") or os.path.join(CERT_DIR, "server.crt")'):
         'TLS 启动函数仅取证书输入；副本烟测不调用，不指向生产状态',
-    ('server/gfserver.py', 4311, 'key = os.environ.' + 'get("GF_KEY") or os.path.join(CERT_DIR, "server.key")'):
+    ('server/gfserver.py', 4480, 'key = os.environ.' + 'get("GF_KEY") or os.path.join(CERT_DIR, "server.key")'):
         'TLS 启动函数仅取密钥输入；副本烟测不调用，不指向生产状态',
-    ('server/handlers_impl/social.py', 1776, 'FRIEND_STATE_FILE = (os.environ.' + 'get("GF_FRIEND_STATE_FILE")'):
+    ('server/handlers_impl/social.py', 1960, 'FRIEND_STATE_FILE = (os.environ.' + 'get("GF_FRIEND_STATE_FILE")'):
         '该行只读环境；每个接入入口在导入前清除此覆盖，实际状态路径只能使用副本默认值',
 }
 
@@ -626,8 +626,8 @@ HOST_REVIEW = {
     'check_fetch_extract_and_cleanup': '405c388fa1c9710017d7361ace29cbb73125d0aede53330a7132c8c67281253c',
     'check_build_clean_apk_contract': '747d5381d6735f22fe4b0722e3adb6d9e738487768bcd7506b3a4fa5f0149e2b',
     # Host dispatch uses repo_test_temp and brackets it with scratch and data inventories.
-    '_run_host_checks': 'e3ea2a28a560fba7d541c48d715aaf1b92a576c448c1d801839c2d37cab0332e',
-    'main': '04415c5955d0fba46e912397908c71d3409aa044a5abbda8990af33c608c5791',
+    '_run_host_checks': 'a5810d70b19632b2f13a64dd1ed303fd9c31398b11ea5367c3399d3358047aeb',
+    'main': '1583281553b11d2f53e53479c95ab122bfed190fa5e1da13ccacb53fd4a828c2',
     '_run_checks': '92ed0c55da2a8c1e8270d5a6389d273816d209b2fcb708e5ec89de8bb9c7b1ba',
 }
 
@@ -666,7 +666,7 @@ PUBLICATION_REVIEW = {
         'capture_builtin_seeds': 'c221667db319f986b4165faf480432653540fb1ea35545c8b7d278e926568891',
         'build_zip build_code_extra_index': 'e0b4187fb0dbe0755417e5dd57f3cbe3033f21fbc327adf90b9ceb626540388c',
         'want code_want _needs_clean clean_bytes clean_l1 clean_text _clean_obj':
-            'ee104f1557651a18513ece361c08073c2fe0a09a16c1a5bde4efbeee66ca3bba',
+            '062e1c47b0e2629c6471eb28811fa4944520b6345bcab1d2c048d999734dd1fa',
     },
     'tools/trim_manifest.py': {
         'module initialization': '6a52de49d9df9771ff15ef935664c9010c1a6251e48802bef8b8760d056b4d7a',
@@ -859,7 +859,7 @@ def host_resource_boundary(sources, trees):
         need([ast.unparse(d) for d in fn.decorator_list] == decorators
              and hashlib.sha256(code.encode()).hexdigest() == digest, f'host review required: {rel}:{fn.lineno} {name}')
     need(resource_ast_digest([functions[name] for name in ('check_manifest_entry', 'check_bundle_file')]) ==
-         '6ac593058924a21ef67992d670b247454191f73b0b8161a9115cbb18bf39cf29',
+         '745945f73e5e63ba095d62d7ae07c851d3932f1c319eed874b0dea9bd3724059',
          'resource registry callback factories changed')
     publication_boundary(tree, functions, trees)
     pending = [('_run_host_checks', functions['_run_host_checks']),

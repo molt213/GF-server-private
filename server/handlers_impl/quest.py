@@ -12,6 +12,9 @@ import time
 
 import state
 
+from .target_train import _target_career
+
+from . import zlsr_event
 from .common import _career_mail_open, _client_mails, _save_mails, mails_content
 from .common import l1, stc, handler, _career_int, _bj_day_start, _fi_int, _prize_package, _merge_package, _stc_zip_rows, BASE, QUEST_PROGRESS_KEY, _quest_period_ends, _quest_ensure_period, _package, _grant_package, _int_csv, _mi_int, _game_config_str, _gun_row_by_id
 
@@ -40,14 +43,28 @@ _CAREER_KEY = "_career_quests"
 _CAREER_EVENTS = {
     "develop_gun", "special_develop_gun", "develop_equip", "retire_gun",
     "eat_equip", "eat_fairy", "adjust_fairy", "operation", "map_capture",
+    "explore_auto_team", "explore_replay", "c_iop_develop_equip_16", "c_iop_develop_equip_18",
     "sangvis_daily_retrieval", "get_vehicle_component", "adopt_pet",
+    "participate_theater", "vehicle_shooting_range",
     "squad_eat_chip_num", "combine_gun", "change_gender",
+    "auto_mission_1", "operation_5", "reinforce_team2", "trial_mission",
+    "dorm_change", "friend_visit", "friend_praise", "from_friend_build_coin",
+    "friend_card_change", "friend_headpic_change", "sun_friend_team_into",
+    "night_friend_team_into", "adjust_equip_attr_100",
+    "explore_first_times", "explore_get_prize", "explore_change_item",
+    "sangvis_exercise_exp", "sangvis_exercise_star", "sangvis_exercise_analysis",
+    "sangvis_advance", "sangvis_wear_chip", "sangvis_getexp", "gun_getexp",
+    "retire_gun_core", "doll_memoris", "write_report", "write_squad_report",
+    "exchange_squad_report", "coffeeshop_comic", "coffeeshop_pv", "costume_memoris",
+    "special_develop_fairy_notexp", "map_refresh", "daily_game_boss_win",
+    "daily_game_reward", "vehicle_daily_game", "vehicle_daily_game_boss",
 }
 _CAREER_ALIASES = {"eat": "eat_gun", "procurement": "gasha_count",
+                   "paid_adjust_equip": "adjust_equip",
                    "auto_battle": "auto_mission", "consume_aid": "sangvis_aided_retrieval"}
 # 其他同名事件仅从成就实值桥接，不用同类物品数量推算次数。
 _CAREER_HISTORY = _CAREER_EVENTS | set(_CAREER_ALIASES.values()) | {
-    "special_develop_fairy", "adjust_equip", "coffeeshop_comic", "explore_has_time", "from_friend_build_coin",
+    "special_develop_fairy", "explore_has_time",
     "get_vehicle_component_rank5", "open_gift", "sangvis_disassemble", "sangvis_resolution",
     "sangvis_skillpractic", "sangvis_transport", "squad_base_data_analyse",
     "squad_get_chip", "squad_get_type1_unit", "squad_level_max", "squad_rank_max",
@@ -68,6 +85,8 @@ def _career_events(d):
 
 
 def _career_tick(d, keys, n):
+    from .bingo_vote import bingo_tick
+    bingo_tick(d, keys, n)
     hits = {_CAREER_ALIASES.get(k, k) for k in keys
             if k in _CAREER_EVENTS or k in _CAREER_ALIASES}
     if hits and n > 0:
@@ -165,6 +184,30 @@ _CAREER_LEVELS = {
 }
 
 
+def _career_fetter(d, values):
+    # 5111 的剧情 ID 必须属于同一组。旧档可能有重复行或别的账号的记录。
+    owner = str((d.get("user_info") or {}).get("id") or "")
+    seen = {_mi_int(r, "fetter_story_id") for r in _rows_of(d, "fetter_story_with_user")
+            if str(r.get("user_id") or owner) == owner}
+    groups = {}
+    for r in _stc_zip_rows(5111):
+        groups.setdefault(r[1], set()).add(r[0])
+    values["fetter_read_story"] = int(any(s & seen for s in groups.values()))
+    values["fetter_clear_fetter"] = sum(s <= seen for s in groups.values())
+    values["fetter_unlock_milestone"] = int(any(
+        _mi_int(r, "fetter_id") in groups and _mi_int(r, "milestone") > 0
+        and str(r.get("user_id") or owner) == owner for r in _rows_of(d, "fetter_with_user")))
+    # 5000 类型 10/11 是永久解锁道具，不从普通人形数量猜测同心技。
+    owned = {_mi_int(r, "item_id") for r in _rows_of(d, "item_with_user_info")
+             if _mi_int(r, "number") > 0}
+    for r in _stc_zip_rows(5000):
+        if r[0] in owned:
+            if r[1] == 10 and r[3] == "bondage_lines_icon":
+                values["fetter_voice"] = 1
+            elif r[1] == 11 and r[3] == "fetter_skill":
+                values["fetter_skill"] = 1
+
+
 def _career_progress_index(d):
     """每次同步只扫一次 L1，各条件共用同一张快照。"""
     values = Counter(_career_events(d))
@@ -174,6 +217,9 @@ def _career_progress_index(d):
                           "vehicle", "vehicle_component", "skin")}
     guns = pools["gun"]
     values.update(_career_teams(d, guns))
+    # 5000 #100 Medal_QuarterEvent 为大型活动精英勋章，排除排行与联动。
+    values["elite_medal"] = int(any(_mi_int(r, "item_id") == 100 and _mi_int(r, "number") > 0
+                                    for r in _rows_of(d, "item_with_user_info")))
     for n in (1, 2, 3):
         values["up_mod%d" % n] = sum(_mi_int(g, "if_modification") >= n for g in guns)
     # 5167 #169 是首次升级二技能。已有二技能 2..10 级也能证明至少升过一次。
@@ -200,6 +246,27 @@ def _career_progress_index(d):
     for r in _rows_of(d, "outhouse_establish_info"):
         kind = _mi_int(r, "establish_type")
         facilities[kind] = max(facilities[kind], _mi_int(r, "establish_lv"))
+    for kind in range(301, 305):
+        values["establish_up_type_%d" % kind] = int(facilities[kind] > 0)
+    values["activation_uniform_skill"] = int(
+        _mi_int(d.get("commander_with_user_info"), "is_init_effect") == 1)
+    values["trial_layer"] = _mi_int(d.get(_CAREER_KEY), "trial_layer")
+    _career_fetter(d, values)
+    values.update(_target_career(d))
+    # Vehicle/unlock 和空参数的 unlockTechTree 会复制整棵模板，不能当成实际激活。
+    nodes, skills = {}, set()
+    for r in _stc_zip_rows(5221):
+        nodes.setdefault(r[1], set()).add(r[0])
+        if r[6] == 2 and r[9]:
+            skills.add((r[1], r[0]))
+    active = set()
+    verified = (d.get(_CAREER_KEY) or {}).get("vehicle_tree_completed", {})
+    for v in pools["vehicle"]:
+        vid = _mi_int(v, "vehicle_id")
+        opened = set(_int_csv(v.get("unlocked_nodes")))
+        if not nodes.get(vid, set()) <= opened or verified.get(str(vid)):
+            active.update((vid, n) for n in opened)
+    values["vehicle_skill_progress"] = len(active & skills)
     for r in _rows_of(d, "dorm_score_info"):
         room = _mi_int(r, "dorm_id")
         if room > 0:
@@ -239,6 +306,8 @@ def _career_progress_index(d):
 def _career_actual(row, ix):
     values, levels, facilities, wins, _, _ = ix
     typ, cond = row["type"], _career_int(row["condition"])
+    if typ == "c_iop_develop_equip":
+        return values["%s_%d" % (typ, cond)]
     if typ in levels:
         return sum(x >= cond for x in levels[typ]) if cond > 0 else 0
     if typ == "c_establish_up":
@@ -263,7 +332,8 @@ def _career_unlocked(d, row, ix, done):
         if values[typ] < _career_int(target):
             return False
     slot = _mi_int(row, "unlock_course")
-    if slot and not (isinstance(course, list) and slot < len(course) and str(course[slot]) == "1"):
+    if slot and not (isinstance(course, list) and 0 < slot < len(course)
+                     and (course[slot] is True or str(course[slot]) == "1")):
         return False
     parent = _mi_int(row, "new_unlock_ids")
     return parent <= 0 or str(parent) in done
@@ -1421,12 +1491,13 @@ def index_list_todo(uid, req):
     这里回最小合法骨架：career_quest_grade 与 Index/Quest 同形（数组），
     其余容器给空数组 / 带 int 子键的空对象（Count<1 时客户端整段跳过）。
     """
+    from .bingo_vote import bingo_pending
     d, _, _ = _career_snapshot()
     return {
         "accomplish_quest_ids": _career_accomplish_csv(d),
         "event_prize_level": [],
         "theater": {"ap": 0},
-        "bingo": {"task_num": 0},
+        "bingo": {"task_num": bingo_pending(d)},
         "carnival": {"task_num": 0},
         "chess": {"ticket_daily_num": 0, "ticket_daily_refresh_time": 0},
         "career_quest_grade": _career_grade_list(d),
@@ -1451,15 +1522,36 @@ def quick_get_quests_resource_in_mails(uid, req):
         if mail_ids:
             state.save(d, "Index/QuickGetQuestsResourceInMails grade=%s" % grade)
             _career_save_mails(d, mails, paid_only=True)
-        return {"Quest": result if mail_ids else _package(), "career_mail_ids": mail_ids}
+        pkg = result if mail_ids else _package()
+        # 506 读顶层奖包字段；旧客户端/主分支兼容同时保留 Quest 包装。
+        out = dict(pkg)
+        out.update(Quest=pkg, career_mail_ids=mail_ids)
+        return out
 
 
 # ---------------------------------------------------------------- 图鉴/任务/活动
 
+_MANUAL_TABLES = {"guide": 5075, "manual": 5076}
+
+
+def _manual_ids(book, kind):
+    valid = {str(row[0]) for row in _stc_zip_rows(_MANUAL_TABLES[kind]) if row}
+    rows = book.get(kind) if isinstance(book, dict) else None
+    seen = valid.intersection(map(str, rows)) if isinstance(rows, list) else set()
+    return valid, seen
+
+
 @handler("Manual/ReadList")
 def manual_read_list(uid, req):
-    """人形手册已读列表（C# handler 读 tutorial_guide_id）。"""
-    return {"tutorial_guide_id": []}
+    """506 TutorialInfoWrapper 分开维护两个 List<string>，登录请求 type=all。"""
+    kind = req.get("type", "all")
+    book = state.load().get("_manual_read", {})
+    result = {}
+    for name in _MANUAL_TABLES:
+        if kind in ("all", name):
+            _, seen = _manual_ids(book, name)
+            result["tutorial_%s_id" % name] = sorted(seen, key=int)
+    return result
 
 
 @handler("Index/achievement")
@@ -1700,6 +1792,17 @@ def _resolve_event_tier(tiers, value):
     return None
 
 
+def _grant_event_tier(d, prize_id):
+    """积分档妖精也要给 506 Package.GetPackage 返回本次新建的实例。"""
+    pkg = _prize_package(prize_id)
+    if pkg.get("fairy_ids"):
+        from .shop import _grant_present
+        _grant_present(d, pkg)
+    else:
+        _grant_package(d, pkg)
+    return pkg
+
+
 @handler("Index/getEventPrize")
 def get_event_prize(uid, req):
     """领单档活动奖励。body = {event_id, prize_index}（键名见
@@ -1736,8 +1839,7 @@ def get_event_prize(uid, req):
             return "dup"
         if _event_cum_score(d, eid) < threshold:
             return "score"
-        pkg = _prize_package(prize_id)
-        _grant_package(d, pkg)
+        pkg = _grant_event_tier(d, prize_id)
         claimed.append(prize_id)
         got[str(eid)] = claimed
         return pkg
@@ -1781,9 +1883,10 @@ def get_event_all_prize(uid, req):
         for threshold, prize_id in tiers:
             if prize_id in claimed or score < threshold:
                 continue
-            pkg = _prize_package(prize_id)
+            pkg = _grant_event_tier(d, prize_id)
             _merge_package(merged, pkg)
-            _grant_package(d, pkg)
+            if pkg.get("fairys"):
+                merged.setdefault("fairys", []).extend(pkg["fairys"])
             claimed.append(prize_id)
             taken.append(prize_id)
         if taken:
@@ -1895,6 +1998,7 @@ def mission_event_draw(uid, req):
         "after_days": 0,
         "item_limit_with_user": [],
         "mission_entrance": {},
+        **zlsr_event.draw(),
     }
 
 
@@ -1920,7 +2024,8 @@ def game_setting(uid, req):
                 # 新号种子/旧档可能是 null 或坏类型；缺失/null/非 dict 统一归一为
                 # dict，合法旧值保持原样。
                 ug = d["user_game_setting"] = {}
-            ug["uid"] = str(state.ui(d).get("user_id") or ug.get("uid") or "")
+            user = state.ui(d)
+            ug["uid"] = str(user.get("user_id") or ug.get("uid") or user.get("id") or uid)
             ug["settings"] = st
         state.mutate(apply, "Index/gameSetting len=%d" % len(st))
     return []
@@ -1977,13 +2082,48 @@ def cosmetic_buy(uid, req):
     return {"user_info": state.ui(d)}
 
 
+def record_medals(d, items):
+    """只登记本次到账的活动勋章物品。累计数量和时间与领信一起提交。"""
+    awards = [(i, n) for i, n in items if 149 <= i <= 154 and n > 0]
+    if not awards:
+        return
+    by_item = {int(r["item_id"]): int(r["id"]) for r in stc("medal_info")}
+    now = str(state.now())
+    rows = d.setdefault("medal_with_user_info", [])
+    for item, count in awards:
+        mid = by_item[item]
+        row = next((r for r in _rows_of(d, "medal_with_user_info") if _mi_int(r, "medal_id") == mid), None)
+        if row is None:
+            row = dict(first_time=now, user_id=str(state.ui(d)["id"]))
+            if isinstance(rows, dict):
+                rows[str(mid)] = row
+            else:
+                rows.append(row)
+        row.update(medal_id=mid, num=_mi_int(row, "num") + count, last_time=now, update_time=now)
+
+
 @handler("Dorm/Medal")
 def dorm_medal(uid, req):
     """勋章展示数据（实抓请求 {"uid":...}，玩家详情/基地管理勋章墙）。
     回 L1 勋章两块（medal_with_user_info + user_friend_info.medal）。"""
     d = l1()
-    return {"medal_with_user_info": d.get("medal_with_user_info", []),
-            "user_friend_info": d.get("user_friend_info", {})}
+    # 506 RequestUpdateMedal 按整数读取编号和数量，时间字段用字符串。
+    rows = [dict(r, medal_id=_mi_int(r, "medal_id"), num=_mi_int(r, "num"))
+            for r in _rows_of(d, "medal_with_user_info")]
+    fi = d.get("user_friend_info")
+    if isinstance(fi, dict):
+        fi = dict(fi)
+        medals = []
+        for m in fi.get("medal") or []:
+            if isinstance(m, dict):
+                m = dict(m)
+                m["id"] = _mi_int(m, "id")
+            medals.append(m)
+        fi["medal"] = medals
+    else:
+        fi = {}
+    return {"medal_with_user_info": rows,
+            "user_friend_info": fi}
 
 
 @handler("Dorm/share")
@@ -1992,9 +2132,56 @@ def dorm_plain_ack(uid, req):
     return []
 
 
+def _kalina_skin_available(d, k, uid, sid):
+    """5048 限定角色，衣柜与好感等级分别是独立的解锁来源。"""
+    if sid == "0":
+        return True
+    rows = stc("skin")
+    if not isinstance(rows, list) or not any(
+            isinstance(r, dict) and str(r.get("id")) == sid
+            and str(r.get("fit_gun")) == "-1" and str(r.get("is_hidden")) == "0"
+            for r in rows):
+        return False
+    skins = d.get("skin_with_user_info")
+    owned = skins.get(sid) if isinstance(skins, dict) else None
+    if (isinstance(owned, dict) and str(owned.get("skin_id", sid)) == sid
+            and str(owned.get("user_id", uid)) == uid):
+        return True
+    from .explore import _kalina_table
+    level = _fi_int(k.get("level"))
+    return any(isinstance(r, dict) and str(r.get("skin_id")) == sid
+               and 0 < _fi_int(r.get("level")) <= level for r in _kalina_table())
+
+
+def _change_kalina_skin(uid, req):
+    """506 RequestChangeSkin 负号分支，重登从 kalina_with_user_info.skin 回读。"""
+    denied = {"__raw_text__": "error:202|请选择已解锁的格琳娜装扮。"}
+    raw = req.get("skin_id")
+    if (str(req.get("gun_with_user_id")) != "-1" or type(raw) not in (str, int)
+            or not re.fullmatch(r"0|[1-9][0-9]{0,8}", str(raw))):
+        return denied
+    sid, owner = str(raw), str(uid)
+    try:
+        with state._lock:
+            d = state.load()
+            k = d.get("kalina_with_user_info", {})
+            if (not owner or str(d.get("user_info", {}).get("id", "")) != owner
+                    or not isinstance(k, dict) or str(k.get("user_id", owner)) != owner
+                    or not _kalina_skin_available(d, k, owner, sid)):
+                return denied
+            if str(k.get("skin")) != sid:
+                k.setdefault("user_id", owner)
+                k["skin"] = sid
+                d["kalina_with_user_info"] = k
+                state.save(d, "Dorm/changeSkin Kalina skin=" + sid)
+    except (OSError, ValueError):
+        return {"__raw_text__": "error:202|装扮保存失败，请重试。"}
+    return []
+
+
 @handler("Dorm/changeSkin")
 def dorm_change_skin(uid, req):
-    """人形换装（RequestChangeSkin → Dorm/changeSkin）。
+    """人形及格琳娜换装（RequestChangeSkin → Dorm/changeSkin）。
 
     请求 {"gun_with_user_id": <string>, "skin_id": <int>}：
       · RequestChangeSkin::Request(0x27e851c-0x27e8648) 写两个键 ——
@@ -2014,6 +2201,8 @@ def dorm_change_skin(uid, req):
     点『幻影尖兵』预览生效但 L1 gun.skin 仍 5701）。未拥有的 skin id 拒绝
     落库（客户端只会列已拥有；默认装扮也在 skin_with_user_info 里）。
     """
+    if str(req.get("gun_with_user_id", "")).strip().startswith("-"):
+        return _change_kalina_skin(uid, req)
     try:
         gun_key = str(req.get("gun_with_user_id") or "")
         skin_id = int(req.get("skin_id") or 0)

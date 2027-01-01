@@ -1803,6 +1803,9 @@ def reset_map(difficulty=None, now=None):
         if rotated and had_cycle:
             _reset_point_item(l1, cyc.get("item_id"))
         l1["daily_event_state"] = {}
+        if had_cycle and diff in (1, 2, 3, 4):
+            from handlers_impl.quest import _career_tick
+            _career_tick(l1, ("map_refresh",), 1)
         return index_payload(l1, ok=True)
 
     return state.mutate(fn, note="daily: resetMap difficulty=%s" % difficulty)
@@ -1917,7 +1920,9 @@ def apply_event_option(spot_id, option_id, now=None):
         status["fight_environment_skill"] = join_fight_environment_skill(
             entries)
         status["skill_incr_id"] = entry[0]
-        _mark_spot_done(status, spot)
+        if _mark_spot_done(status, spot) and int(status.get("difficulty") or 0) == 4:
+            from handlers_impl.quest import _career_tick
+            _career_tick(l1, ("vehicle_daily_game",), 1)
         l1["daily_event_state"] = {
             "spot_id": int(spot_id),
             "option_id": int(option_id),
@@ -2065,6 +2070,15 @@ def apply_battle_result(win, spot_id, mission_id, now=None, grant_prize=None,
         newly = _mark_spot_done(status, spot)
         if newly and int(spot.get("sub_type") or 0) == 2:
             cyc["boss_kills"] = int(cyc.get("boss_kills") or 0) + 1
+        if newly:
+            from handlers_impl.quest import _career_tick
+            boss = int(spot.get("sub_type") or 0) == 2
+            if boss:
+                _career_tick(l1, ("daily_game_boss_win",), 1)
+            if diff == 4:
+                _career_tick(l1, ("vehicle_daily_game",), 1)
+                if boss:
+                    _career_tick(l1, ("vehicle_daily_game_boss",), 1)
         # 昼夜切换：本场战斗打到 daily_state_change_round(3) 回合及以上时，
         # 把当前 state_type 翻转一次（每个 spot 最多触发一次；客户端
         # SwitchDayNight 是本地 UI，服务端以该回合数为准）。
@@ -2101,6 +2115,9 @@ def apply_battle_result(win, spot_id, mission_id, now=None, grant_prize=None,
             claimed["perfect"] = [perfect_amt]
             bonus += perfect_amt
             status["perfect_prize"] = perfect_amt
+            if item_id:
+                from handlers_impl.quest import _career_tick
+                _career_tick(l1, ("daily_game_reward",), 1)
         # daily_progress = "6:8317"：本周期累计击破 6 个 boss 后发 5079 奖包
         # （客户端无消费点，纯服务端策略；按 cycle 幂等）。
         prog_need, prog_prize = progress_config()

@@ -14,6 +14,9 @@ from state import repair_missing_item_ids, battlepass_points, _normalize_item_id
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STC_DIR = os.path.join(BASE, "data", "stc")
+# PR5 的 _boss_index 等只读 STC ZIP 路径；_stc_zip_rows 已改用
+# event_control.open_stc_zip（当前代 STC 包），此常量保留给直接读包的调用方。
+STC_PACKAGE_FILE = os.path.join(BASE, "data", "cdn", "stc_package.zip")
 L1_FILE = state._runtime_path(os.path.join(BASE, "content", "player", "l1.json"))
 PRODUCTS_FILE = os.path.join(BASE, "content", "player", "products.json")
 MAIL_FILE = state._runtime_path(os.path.join(BASE, "content", "player", "mail.json"))
@@ -48,6 +51,9 @@ _cache = {}  # tag -> (mtime, obj)
 
 def handler(name):
     def deco(fn):
+        if name.startswith("Mission/"):
+            from . import rogue_card
+            fn = rogue_card.guard(name, fn)
         HANDLERS[name] = fn
         return fn
     return deco
@@ -55,6 +61,11 @@ def handler(name):
 
 def dispatch(key, uid, req):
     """按 "Ctl/Act" 找 handler；未知端点返回 None。"""
+    with state.account_write():
+        return _dispatch_admitted(key, uid, req)
+
+
+def _dispatch_admitted(key, uid, req):
     fn = HANDLERS.get(key)
     if fn and key.startswith("Mission/"):
         from .battle_settle import _complete_reinforcement, _recover_defeat, _reinforce_save_error
@@ -87,6 +98,12 @@ def dispatch(key, uid, req):
                 _career_snapshot(event)
             return result
     return fn(uid, req) if fn else None
+
+
+def _reset_player_cache():
+    with _lock:
+        _cache.pop("l1", None)
+        _cache.pop("mails", None)
 
 
 def l1():
@@ -179,19 +196,24 @@ def _parse_stc_blob(blob):
 
     头：[u16 表号][u32 payload][u32 行数][u8 列数][列类型×N]
         [行块目录 (u32 首行ID, u32 块偏移)×M][行数据]。
-    列型 05/08=int32、09=float32、01=bool、0B=字符串（[enc u8][len u16][utf8]）。
+    列型 05/08=int32（5040、5041 的 08 为 int64）、09=float32、01=bool、0B=字符串（[enc u8][len u16][utf8]）。
     坏数据一律回 []，不抛。
     """
     try:
         if len(blob) < 12:
             return []
         _tid, _payload, _nrows, ncols = struct.unpack_from("<HIIB", blob, 0)
+        wide = _tid in (5040, 5041)
+        if wide and _payload != len(blob) - 6:
+            return []
         types = list(blob[11:11 + ncols])
         p = 11 + ncols
         if p + 8 > len(blob):
             return []
         _first_rowid, first_off = struct.unpack_from("<II", blob, p)
         ndir = max(0, (first_off - p) // 8)
+        if wide and (first_off > len(blob) or first_off != p + ndir * 8 or not ndir):
+            return []
 
         def read_val(t, off):
             if t == 0x0B:
@@ -200,6 +222,8 @@ def _parse_stc_blob(blob):
                         off + 3 + ln)
             if t == 0x01:
                 return bool(blob[off]), off + 1
+            if t == 0x08 and wide:
+                return struct.unpack_from("<q", blob, off)[0], off + 8
             if t in (0x05, 0x08):
                 return struct.unpack_from("<i", blob, off)[0], off + 4
             if t == 0x09:
@@ -213,15 +237,22 @@ def _parse_stc_blob(blob):
                 end = struct.unpack_from("<I", blob, p + (blk + 1) * 8 + 4)[0]
             else:
                 end = len(blob)
+            if wide and not first_off <= off < end <= len(blob):
+                return []
             o = off
             if o < 0 or o > len(blob):
                 continue
+            first = len(rows)
             while o < end:
                 vals = []
                 for t in types:
                     v, o = read_val(t, o)
                     vals.append(v)
                 rows.append(vals)
+            if wide and (o != end or not rows[first] or rows[first][0] != _rid):
+                return []
+        if wide and len(rows) != _nrows:
+            return []
         return rows
     except (IndexError, struct.error, ValueError):
         return []
@@ -266,6 +297,256 @@ def ui():
     return l1()["user_info"]
 
 
+class _AchievementReply(dict):
+    """只在进程内转交一次投递提示，不改变 JSON。"""
+
+
+class _AchievementRows(list):
+    """快速批造的数组回包。"""
+
+
+def _achievement_reply(value, committed=True):
+    if not committed:
+        return value
+    reply = _AchievementRows(value) if isinstance(value, list) else _AchievementReply(value)
+    reply.achievement_pending = True
+    return reply
+
+
+def _develop_number(req, *keys, default=None, minimum=0, maximum=2147483647):
+    """506 制造字段接受整数及等值数字串。显式零、缺参和冲突的别名分开判断。"""
+    if not isinstance(req, dict):
+        return None
+    values = set()
+    for key in keys:
+        if key in req:
+            value = req[key]
+            if type(value) not in (int, str) or not re.fullmatch(r"[0-9]{1,10}", str(value)):
+                return None
+            values.add(int(value))
+    if not values:
+        return default
+    if len(values) == 1:
+        number = values.pop()
+        if minimum <= number <= maximum:
+            return number
+    return None
+
+
+def _instance_key(value):
+    """506 实例号可以是 Int64 或十进制串。排除布尔、浮点和非正数。"""
+    if type(value) in (int, str) and re.fullmatch(r"[1-9][0-9]{0,18}", str(value)):
+        if int(value) < 2**63:
+            return str(value)
+    return None
+
+
+def _instance_keys(values, field=None):
+    if not isinstance(values, list):
+        return None
+    keys = {}
+    for value in values:
+        if field and isinstance(value, dict):
+            value = value.get(field)
+        key = _instance_key(value)
+        if not key:
+            return None
+        keys[key] = None
+    return list(keys)
+
+
+def _change_locks(req, table, *, fields=("lock", "unlock"), legacy=()):
+    """批量请求按目标置值，同一批先核完再写。只有旧单号请求才翻转。"""
+    error = _develop_reject("锁定对象或参数无效，请重新选择。")
+    if not isinstance(req, dict):
+        return error
+    changes = {}
+    if any(k in req for k in fields):
+        for field, flag in zip(fields, ("1", "0")):
+            keys = _instance_keys(req.get(field, []))
+            if keys is None or changes.keys() & set(keys):
+                return error
+            changes.update(dict.fromkeys(keys, flag))
+    elif legacy:
+        key = _instance_key(next((req[k] for k in legacy if k in req), None))
+        if key:
+            changes[key] = None
+    if not changes:
+        return error
+
+    def apply(d):
+        rows = d.get(table)
+        if isinstance(rows, list):
+            rows = {str(r.get("id")): r for r in rows if isinstance(r, dict)}
+        if not isinstance(rows, dict) or not all(isinstance(rows.get(k), dict) for k in changes):
+            raise _NoAction(error)
+        changed = False
+        for key, flag in changes.items():
+            row = rows[key]
+            if flag is None:
+                flag = "0" if str(row.get("is_locked")) == "1" else "1"
+            if row.get("is_locked") != flag:
+                row["is_locked"] = flag
+                changed = True
+        if not changed:
+            raise _NoAction([])
+        return []
+
+    return _commit_action(apply, "changeLock %s n=%d" % (table, len(changes)))
+
+
+def _worn_equip_ids(d):
+    guns = d.get("gun_with_user_info") or []
+    if isinstance(guns, dict):
+        guns = guns.values()
+    return {str(gun.get(field)) for gun in guns if isinstance(gun, dict)
+            for field in ("equip1", "equip2", "equip3", "equip4") if gun.get(field)}
+
+
+def _equip_protected(key, row, worn):
+    return (str(row.get("is_locked")) == "1" or key in worn
+            or str(row.get("gun_with_user_id") or "0") != "0"
+            or str(row.get("team_id") or "0") != "0")
+
+
+def _repair_targets(raw, id_field, quick):
+    """506 发 {单位号: 槽号}，兼容旧单号、数组。槽号不能再当成待修实例。"""
+    if isinstance(raw, dict):
+        pairs = raw.items()
+    else:
+        pairs = []
+        for item in raw if isinstance(raw, list) else [raw]:
+            if isinstance(item, dict):
+                ident = item.get(id_field, item.get("id", item.get("squad_id")))
+                slot = item.get("squad_fix_slot", item.get("fix_slot"))
+                pairs.append((ident, slot))
+            else:
+                pairs.append((item, None))
+    result = {}
+    for value, raw_slot in pairs:
+        key = _instance_key(value)
+        slot = None
+        if raw_slot is not None:
+            slot = _develop_number({"slot": raw_slot}, "slot", minimum=0 if quick else 1)
+            if slot is None:
+                return {}
+        if not key or key in result:
+            return {}
+        result[key] = slot
+    return result
+
+
+def _develop_reject(message="制造参数无效。"):
+    return {"__raw_text__": "error:202|" + message}
+
+
+class _NoAction(Exception):
+    """本次业务未发生，保留原有的空领或拒绝回执，不提交试算中的改动。"""
+
+
+def _commit_action(apply, note):
+    try:
+        return state.mutate(apply, note)
+    except _NoAction as rejected:
+        return rejected.args[0]
+
+
+def _achievement_player(d, uid=None):
+    if not isinstance(d, dict):
+        return uid
+    ui = d.get("user_info")
+    ui = ui if isinstance(ui, dict) else {}
+    progress = d.get("achievement_progress")
+    progress = progress if isinstance(progress, dict) else {}
+    return ui.get("id") or progress.get("user_id") or uid
+
+
+def _achievement_tick(d, key, n=1, *, uid=None):
+    """业务已通过校验，在同一份 L1 草稿中累计增量和达成记录，禁止在此写邮件。"""
+    from achievement_system import _advance
+    if type(n) is not int or n <= 0:
+        raise ValueError("invalid achievement count")
+    player = _achievement_player(d, uid)
+    if not player:
+        raise ValueError("missing achievement player")
+    _advance(d, player, {key: n})
+
+
+def _achievement_owner(mail, player):
+    # 兼容未存 user_id 的旧单人邮箱。显式指向其他用户的邮件不能签收或用于查重。
+    return str(mail.get("user_id") or player) == str(player)
+
+
+def _achievement_paid(mails, d):
+    """旧档只在信上有已领标记。同一玩家的重复信以任一份已领为准。"""
+    player = _achievement_player(d)
+    paid = {str(i) for i in (d.get("_achievement_meta") or {}).get("paid_ids", [])}
+    paid.update(str(m["sub_id"]) for m in mails if isinstance(m, dict) and m.get("sub_id")
+                and str(m.get("type")) == "2" and str(m.get("if_received")) == "1"
+                and _achievement_owner(m, player))
+    return player, paid
+
+
+def _record_achievement_claim(d, mail):
+    """在附件的同次提交中补齐发信和领取收据，保留未建防重表的旧进度。"""
+    import achievement_system as ach
+    rid = str(mail["sub_id"])
+    book = d.setdefault(ach.META_KEY, {})
+    credited = book.setdefault("paid_ids", [])
+    if rid in credited:
+        return False
+    rewarded = book.setdefault("rewarded_ids", ach._ids(d.get(ach.PROGRESS_KEY) or {}))
+    if rid not in rewarded:
+        rewarded.append(rid)
+    credited.append(rid)
+    book["mail_seq"] = max(_mi_int(book, "mail_seq"), _mi_int(mail, "id"))
+    return True
+
+
+def _issue_achievement_mails(d, uid):
+    """仅在 state._lock 内，对已提交的完成 ID 补发。已领取邮件可能已从邮箱删除。"""
+    import achievement_system as ach
+    meta = d.get(ach.META_KEY) or {}
+    progress = d.get(ach.PROGRESS_KEY) or {}
+    rewarded = meta.get("rewarded_ids")
+    if not isinstance(rewarded, list):
+        return False
+    known = {str(i) for i in rewarded}
+    pending = [rid for rid in dict.fromkeys(ach._ids(progress)) if rid not in known]
+    if not pending:
+        return False
+    player = str(_achievement_player(d, uid))
+    rows = {str(r[ach.C_ID]): r for r in ach._table()}
+    mails = mails_content(for_update=True)
+    present = {str(m.get("sub_id")) for m in mails
+               if str(m.get("type")) == "2" and _achievement_owner(m, player)}
+    present.update(str(i) for i in meta.get("paid_ids", []))
+    last = max([_mi_int(meta, "mail_seq")] + [_mi_int(m, "id") for m in mails])
+    now = state.now()
+    additions, issued = [], []
+    for rid in pending:
+        if rid not in rows:
+            continue  # 定义缺失不算发信，下次表可用时仍能恢复
+        if rid not in present:
+            last += 1
+            additions.append(ach._new_mail(rows[rid], player, now, last))
+        issued.append(rid)
+    if not issued:
+        return False
+    if additions:
+        mails.extend(additions)
+        try:
+            _save_mails(expected=mails)
+        finally:
+            # 写入或替换中断后绝不能用未落盘的缓存签发回执。
+            with _lock:
+                _cache.pop("mails", None)
+    rewarded.extend(issued)
+    meta["mail_seq"] = last
+    state.save(d, "achievement mail " + "+".join(issued))
+    return True
+
+
 def _career_mail_open(mail, now):
     return (str(mail.get("if_received", 0)) == "0"
             and 0 <= _career_int(mail.get("start_time", 0), -1) <= now
@@ -273,35 +554,25 @@ def _career_mail_open(mail, now):
 
 
 def _mail_time_open(mail, now=None):
-    """邮件有效期：缺失/空时间字段视为不限；存在边界时 start <= now <= end。
-
-    旧档/旧测试合成的邮件没有 start_time/end_time，必须按旧契约继续可展示、
-    可领取；只有实际写出边界时才按边界过滤（展示/单领/全领共用）。
-    """
+    """普通信起止秒均含边界，缺省或零表示不设限。专用信仍按各自的收据及周期判断。"""
     if not isinstance(mail, dict):
         return False
+    if str(mail.get("type")) in ("2", "14", "21"):
+        return True
     if now is None:
         now = state.now()
-    for key in ("start_time", "end_time"):
-        raw = mail.get(key)
-        if raw is None:
-            continue
-        if isinstance(raw, str):
-            raw = raw.strip()
-            if not raw:
-                continue
-        if isinstance(raw, bool):
-            return False
-        try:
-            bound = int(raw)
-        except (TypeError, ValueError, OverflowError):
-            return False
-        if key == "start_time":
-            if now < bound:
-                return False
-        elif now > bound:
-            return False
-    return True
+
+    def timestamp(key):
+        value = mail.get(key)
+        if value in (None, ""):
+            return 0
+        if type(value) is int or (isinstance(value, str) and value.isdecimal()):
+            parsed = _career_int(value, -1)
+            return 0 if parsed == 0 else parsed
+        return -1
+
+    start, end = timestamp("start_time"), timestamp("end_time")
+    return 0 <= start <= now and (end == 0 or now <= end)
 
 
 def _seven_uint(value, low=0, high=2147483647):
@@ -440,17 +711,27 @@ def _seven_candidate(rec, old, period, now, rows):
 def _client_mails(mails, d=None):
     """主线、七日补给和生涯都按邮件存在性判可领。已领原件只留在存档。"""
     result, seen = [], set()
+    # main 的七日照会/周期账（seven）与 PR5 的成就已领防重（paid）并列初始化。
     seven = None
+    paid = None
     now = state.now()
     for m in mails:
-        if not isinstance(m, dict):
-            continue
-        if not _mail_time_open(m, now):
+        if not isinstance(m, dict) or not _mail_time_open(m, now):
             continue
         kind = str(m.get("type"))
         if str(m.get("if_received")) == "1" and (
                 kind in ("10", "14") or str(m.get("remark")).startswith("local_main_")):
             continue
+        if kind == "2":
+            if d is None:
+                d = state.load()
+            if paid is None:
+                player, paid = _achievement_paid(mails, d)
+            rid = str(m.get("sub_id") or "")
+            if ((player and not _achievement_owner(m, player)) or str(m.get("if_received")) == "1"
+                    or (rid and (rid in paid or ("2", rid) in seen))):
+                continue
+            seen.add(("2", rid))
         if kind == "21":
             if d is None:
                 d = state.load()
@@ -513,10 +794,12 @@ _MAIL_PATH = state._runtime_path(Path(__file__).resolve().parent.parent / "conte
 _MAIL_TMP = state._runtime_path(Path(__file__).resolve().parent.parent / "content" / "player" / "mail.json.tmp")
 
 
-def _save_mails():
+def _save_mails(*, expected=None):
     """把内存中的邮件表写回 mail.json（原子替换，同 state.save 口径）。"""
-    with _lock:
+    with state.account_write(), _lock:
         rec = _cache.get("mails")
+        if expected is not None and (not rec or rec[1] is not expected):
+            raise OSError("mail cache changed before achievement delivery")
         if not rec:
             return
         _MAIL_TMP.write_text(json.dumps(rec[1], ensure_ascii=False),
@@ -612,6 +895,13 @@ def _merge_package(dst, src):
             dst[k] = (a + "," + b).strip(",") if a else b
         else:
             dst[k] = int(dst.get(k) or 0) + int(v)
+    if src.get("gem_pay"):
+        dst["gem_pay"] = int(dst.get("gem_pay") or 0) + int(src["gem_pay"])
+    for key, sep in (("sangvis", ","), ("vehicle_component", ";")):
+        value = str(src.get(key) or "").strip()
+        if value and value != "0":
+            old = str(dst.get(key) or "").strip()
+            dst[key] = old + sep + value if old and old != "0" else value
     cu = src.get("commander_uniform")
     if cu:
         dst["commander_uniform"] = list(dst.get("commander_uniform") or []) + list(cu)
@@ -620,35 +910,13 @@ def _merge_package(dst, src):
     eq = src.get("equips")
     if eq:
         dst["equips"] = list(dst.get("equips") or []) + list(eq)
-    # vehicle_component（5079 全列 col25，'1001' / '2001;2002'）：重装组件
-    # 实例不走简单数值相加，按 ';' 串接，由 _grant_package 逐 id 建行。
-    vc = src.get("vehicle_component")
-    if vc:
-        a, b = str(dst.get("vehicle_component") or ""), str(vc)
-        dst["vehicle_component"] = (a + ";" + b).strip(";") if a else b
-    # gem_pay / sangvis 不在 _PKG_KEYS 里，但 5079 全列奖包会带（如 11051/11052
-    # 的 sangvis、1423/1432 的 gem_pay）。以前只在商城 _pkg_merge_full 补合并，
-    # 任务/生涯/活动等走 _merge_package 的合并点会在响应 Quest 与后续落账里丢掉
-    # 这两列（2026-12-22 复核）。这里统一下沉：数值相加、sangvis 按逗号串接
-    # （与 skin 同口径；多值语义由 _pkg_has_multi_pool 判断）。
-    try:
-        gp = int(src.get("gem_pay") or 0)
-    except (TypeError, ValueError):
-        gp = 0
-    if gp:
-        try:
-            cur_gp = int(dst.get("gem_pay") or 0)
-        except (TypeError, ValueError):
-            cur_gp = 0
-        dst["gem_pay"] = cur_gp + gp
-    sv = src.get("sangvis")
-    sv_s = str(sv if sv is not None else "").strip()
-    if sv_s and sv_s != "0":
-        cur_sv = str(dst.get("sangvis") or "").strip()
-        if cur_sv and cur_sv != "0":
-            dst["sangvis"] = cur_sv + "," + sv_s
-        else:
-            dst["sangvis"] = sv_s
+    if src.get("guns"):
+        # 同模板可有多份，只有同一实例才合并。506 只要遇到根级单号就跳过数组。
+        guns = {g["gun_with_user_id"]: g for g in dst.get("guns", [])}
+        for g in src["guns"]:
+            guns.setdefault(g["gun_with_user_id"], g)
+        dst["guns"] = list(guns.values())
+        dst.pop("gun_with_user_id", None)
     return dst
 
 
@@ -804,49 +1072,134 @@ def _grant_inventory_item(d, item_id, count):
     return state.add_item(d, item_id, count)
 
 
-def add_commander_experience(d, amount):
-    """把指挥官经验加到官方字段 experience，并按低等级官方阈值同步 lv。
+# 506 GameData.CurrentLeveMaxExp(当前等级, true)，见 docs/M3_final.md §2.4。
+# 第 26–99 级每级为 100 * floor((0.2 * lv)²)。第 100 级起系数未核准。
+_COMMANDER_EXP_STEPS = tuple(100 * (lv if lv <= 25 else lv * lv // 25)
+                             for lv in range(1, 100))
 
-    客户端 GameData::ExpToLevel 用 experience 计算显示等级，不读
-    user_info.lv。历史实现把奖励的 user_exp 错写到 user_info.user_exp，
-    造成奖励领取后经验没涨、等级闸门（如“指挥官3级后解锁”）一直锁着。
-    高等级段改用客户端计算即可，这里不拿近似公式覆盖已高于25的 lv。
-    """
-    gain = state._int_or_zero(amount)
-    if gain <= 0:
-        return 0
+
+def _commander_int(value):
+    """UserInfo.Exp 为非负 Int32。存档、奖包兼容十进制字符串。"""
+    if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,9}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 2147483647 else None
+
+
+def _commander_exp_plan(d, amount):
+    """只计算本次增量、累计、等级及能否消费旧字段，供混领邮件在发奖前预验。"""
+    gain = _commander_int(amount)
+    if gain is None:
+        raise ValueError("invalid commander experience gain")
+    u = d.get("user_info", {})
+    level = _commander_int(u.get("lv", 1)) if isinstance(u, dict) else None
+    total = _commander_int(u.get("experience", 0)) if isinstance(u, dict) else None
+    if not level or total is None:
+        if gain:
+            raise ValueError("invalid commander level or experience")
+        return 0, None
+
+    # 旧 _grant_package 经 state.add_res 写出正十进制串。只有初级且无累计时
+    # 可排除已入账；双正、已有等级和不明旧值均留在原账，不能叠加到等级下界。
+    raw = u.get("user_exp")
+    legacy = None
+    if level == 1 and not total and isinstance(raw, str):
+        legacy = _commander_int(raw)
+    if legacy:
+        total = legacy
+    elif not total and 1 < level <= 100:
+        # 仅修正缺失或归零的累计，已有非零值不猜补，超过可核实区间不外推。
+        total = sum(_COMMANDER_EXP_STEPS[:level - 1])
+    total += gain
+    if total > 2147483647:
+        raise ValueError("commander experience overflow")
+    if not total:
+        return 0, None
+
+    # 506 UserInfo.set_Exp -> ExpToLevel 逐级扣除，余额恰为 0 也升级。
+    derived, remaining = 1, total
+    for step in _COMMANDER_EXP_STEPS:
+        if remaining < step:
+            break
+        remaining -= step
+        derived += 1
+    lv = max(level, derived)
+    if (not legacy and total == _commander_int(u.get("experience"))
+            and lv == _commander_int(u.get("lv"))):
+        return 0, None
+    return gain, (str(total), str(lv), bool(legacy))
+
+
+def _apply_commander_exp(d, plan):
+    total, level, consume = plan
     u = state.ui(d)
-    total = max(0, state._int_or_zero(u.get("experience"))) + gain
-    u["experience"] = str(total)
-    # lv<=25: 升到下一级需要 100*当前等级经验（累计）。
-    lv, used = 1, 0
-    while lv < 25 and total >= used + 100 * lv:
-        used += 100 * lv
-        lv += 1
-    if lv <= 25 and total < used + 100 * lv:
-        # 只在低等级区间内由本函数负责 lv，高等级账号保持既有服务端值。
-        try:
-            if int(u.get("lv") or 1) <= 25:
-                u["lv"] = str(lv)
-        except (TypeError, ValueError, OverflowError):
-            u["lv"] = str(lv)
+    u.update(experience=total, lv=level)
+    if consume:
+        del u["user_exp"]
+
+
+def add_commander_experience(d, amount):
+    """在本次业务的玩家副本上加经验，返回本次收益，不含旧档修正。"""
+    gain, plan = _commander_exp_plan(d, amount)
+    if gain:
+        _apply_commander_exp(d, plan)
     return gain
 
 
 def migrate_buggy_commander_experience(d):
-    """一次性修正旧版本误写的 user_info.user_exp → experience。
-
-    仅迁移服务端自己曾经写出的伪字段，不触碰任何 achievement/guide 值。
-    返回 True 表示发生了迁移（调用方负责保存）。
-    """
-    u = state.ui(d)
-    if "user_exp" not in u:
+    """修复可证实的历史缺口，返回是否改变副本。调用方与本次业务一同提交。"""
+    _, plan = _commander_exp_plan(d, 0)
+    if plan is None:
         return False
-    add_commander_experience(d, u.pop("user_exp"))
+    _apply_commander_exp(d, plan)
     return True
 
 
-def _grant_package(d, pkg, *, selected=False, include_components=True):
+def _pkg_gun_ids(pkg):
+    """包内 gun_id 列表/串 → 正整数 id 列表（保留去重前的全部项）。"""
+    raw = (pkg or {}).get("gun_id")
+    if isinstance(raw, (list, tuple)):
+        out = []
+        for x in raw:
+            if isinstance(x, bool):
+                continue
+            if isinstance(x, int):
+                if x > 0:
+                    out.append(x)
+                continue
+            s = str(x).strip()
+            if s.isdigit() and int(s) > 0:
+                out.append(int(s))
+        return out
+    return _int_csv(raw)
+
+
+def _pkg_sangvis_ids(pkg):
+    """包内 sangvis 串（'3004' / '1001,1002'）→ 正整数 id 列表。"""
+    raw = str((pkg or {}).get("sangvis") or "").replace(";", ",")
+    return [i for i in _int_csv(raw) if i > 0]
+
+
+def _pkg_vehicle_component_ids(pkg):
+    """包内 vehicle_component 串 → 正整数组件 id 列表。
+
+    全列 5079 col25 两种口径：'1001' / '2001;2002'（分号 id 列表），以及
+    单组件附加规格串 '1106-0-770082,reload,precision'（取每段 '-' 前的正
+    整数组件 id，后缀/属性名无独立语义证据，不臆测）。多值互异即选择池。
+    """
+    raw = str((pkg or {}).get("vehicle_component") or "").strip()
+    out = []
+    for tok in raw.replace(";", ",").split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        if "-" in s:
+            s = s.split("-", 1)[0].strip()
+        if s.isdigit() and int(s) > 0:
+            out.append(int(s))
+    return out
+
+
+def _grant_package(d, pkg, *, selected=False):
     """把 package 落账：四资源走 add_wallet（explore_info 钱包锚），gem/core/
     experience 落 user_info，道具/枪/家具按 id 建行，制服落 commander_uniform_info。
 
@@ -861,14 +1214,16 @@ def _grant_package(d, pkg, *, selected=False, include_components=True):
     幂等：已有同 id 行就跳过（重复兑换/重启重放都不会叠加）。
     """
     wallet = {k: int(pkg.get(k) or 0) for k in state.WALLET_KEYS}
+    # 在写入其它奖励前校验原值，避免 int(True) 或截断小数。
+    exp = pkg.get("user_exp")
+    if exp is not None and exp != "":
+        add_commander_experience(d, exp)
     if any(wallet.values()):
         state.add_wallet(d, **{k: v for k, v in wallet.items() if v})
     for k in ("gem", "core", "gem_pay", "bp_pay"):
         v = state._int_or_zero(pkg.get(k))
         if v:
             state.add_res(d, **{k: v})
-    # Package 仍回显 user_exp；官方落盘字段是 experience，低等级同时更新 lv。
-    add_commander_experience(d, pkg.get("user_exp"))
     # coins 是"币种id-数量"（5079 col16，如 "1-100,2-3,3-50"）：1/2/3 =
     # user_info.coin1/2/3（与 _grant_mail_inner 同口径），其余 id 当道具发。
     for cid, cnt in _item_chunks(pkg.get("coins")):
@@ -883,22 +1238,37 @@ def _grant_package(d, pkg, *, selected=False, include_components=True):
     for gid, cnt in _item_chunks(pkg.get("gift")):
         if gid:
             _chess_grant_gift(d, gid, cnt)
-    # gun_id 多值互异 = 人形选择池（1626 等），同样不整包全发。
+    # 实例只取本次发放结果，不能沿用模板里缓存的旧编号。
+    pkg.pop("guns", None)
+    # 多个不同的模板是选择池。只有已核验选择或已明确逐实例的奖励允许混发。
     gun_ids = _pkg_gun_ids(pkg)
-    if not selected and len(set(gun_ids)) > 1:
-        state.log_note("_grant_package: 多值 gun_id 选择池不整包发放 ids=%r"
-                       % (gun_ids,))
-        gun_ids = []
-    for gid in gun_ids:
-        if str(gid).isdigit() and int(gid) > 0:
-            # 坏容器（None/标量/dict）按 state.rows_list 归一为 list 并留痕
-            # （2026-12-22 复核：旧实现 setdefault 后直接 append，坏档 500）。
-            state.rows_list(d, "gun_with_user_info").append(
-                _new_gun_row(d, int(gid)))
-            _gun_collect_add(d, int(gid))
+    sangvis_ids = _pkg_sangvis_ids(pkg)
+    component_ids = _pkg_vehicle_component_ids(pkg)
+    if not selected:
+        if len(set(gun_ids)) > 1:
+            state.log_note("_grant_package: 跳过未选择的多值 gun_id 池")
+            gun_ids = []
+        if len(set(sangvis_ids)) > 1:
+            state.log_note("_grant_package: 跳过未选择的多值 sangvis 池")
+            sangvis_ids = []
+        if len(set(component_ids)) > 1:
+            state.log_note("_grant_package: 跳过未选择的多值 vehicle_component 池")
+            component_ids = []
+    if pkg.get("gun_id"):
+        pkg["gun_id"] = gun_ids
+    if pkg.get("sangvis"):
+        pkg["sangvis"] = ",".join(map(str, sangvis_ids))
+    if pkg.get("vehicle_component"):
+        pkg["vehicle_component"] = ";".join(map(str, component_ids))
+    guns = [_package_gun(_grant_gun(d, gid)) for gid in gun_ids]
+    if guns:
+        pkg.pop("gun_with_user_id", None)
+        pkg["guns"] = guns
     # fairy_ids（5079 col22）：活动首胜奖 31 行只有这一列（如 '26-0-100-5'），
     # 邮件行已按原始串下发；这里必须真正建 fairy_with_user_info 行，否则
     # 玩家领到的是空邮件、账本却记已发。条目格式见 _parse_fairy_reward。
+    if pkg.get("fairy_ids"):
+        state.instance_map(d, "fairy_with_user_info")
     for entry in _fairy_reward_entries(pkg.get("fairy_ids")):
         fid, passive, lv, skill_lv = _parse_fairy_reward(entry)
         if fid <= 0:
@@ -936,7 +1306,10 @@ def _grant_package(d, pkg, *, selected=False, include_components=True):
     # Equip::.ctor，VA 0x27957d0-0x279583c），equip_ids 只是邮件行口径。
     eqs = _package_equip_ids(pkg.get("equip_ids"))
     if eqs:
-        pkg["equips"] = [_new_equip_row(d, eid) for eid in eqs]
+        state.instance_map(d, "equip_with_user_info")
+        made = [_new_equip_row(d, eid) for eid in eqs if eid > 0]
+        if made:
+            pkg["equips"] = made
     for sid in _package_skin_ids(pkg.get("skin")):
         state.add_skin(d, sid)
     cu = _uniform_ids_of(pkg.get("commander_uniform"))
@@ -951,49 +1324,29 @@ def _grant_package(d, pkg, *, selected=False, include_components=True):
             rows.append({"user_id": uid, "commander_uniform_id": str(i),
                          "color_get": [], "get_color_num": "0",
                          "create_time": str(int(state.now()))})
-    # sangvis（5079 全列 col12）：奖包给的是**整包**铁血单位 id 串，逐 id 建
-    # sangvis_with_user_info 行（与新捕获同形，activity._new_sangvis_row）。
-    # 以前这里静默丢弃 → prize 640 等「只有 sangvis+道具」的奖包发了道具却
-    # 没有铁血单位。多值且互异 = 选择池（1500154 等），绝不能整包全发：
-    # 只有单值（或按 num 重复的同一 id）才落账，多值池只留日志跳过。
-    sv_ids = _pkg_sangvis_ids(pkg)
-    if not selected and len(set(sv_ids)) > 1:
-        state.log_note("_grant_package: 多值 sangvis 选择池不整包发放 ids=%r"
-                       % (sv_ids,))
-        sv_ids = []
-    if sv_ids:
-        from . import activity as _activity
+    if sangvis_ids:
+        from .activity import _new_sangvis_row
         own = state.rows_list(d, "sangvis_with_user_info")
-        made = []
-        for sid in sv_ids:
-            unit = _activity._new_sangvis_row(d, sid)
-            own.append(unit)
-            made.append(unit)
         coll = d.get("sangvis_capture_collect_info")
         if coll is None:
             coll = d["sangvis_capture_collect_info"] = []
         if isinstance(coll, list):
-            for sid in sv_ids:
+            for sid in sangvis_ids:
                 if str(sid) not in coll:
                     coll.append(str(sid))
         else:
             state.log_note("_grant_package: sangvis_capture_collect_info=%s，保留旧值"
                            % type(coll).__name__)
-        if selected:
-            pkg["sangvis_list"] = made
-    # vehicle_component（5079 全列 col25，'1001' / '2001;2002'）：每个 id 建
-    # 一个重装组件实例行（schema 同 activity._new_component_row；组件按实例
-    # 持有，重复发放就重复建行）。多值且互异 = package_choose 选择池
-    # （1800011 等 8 个 prize 行），同样不允许整包全发。
-    vc_ids = _pkg_vehicle_component_ids(pkg) if include_components else []
-    if len(set(vc_ids)) > 1:
-        state.log_note("_grant_package: 多值 vehicle_component 选择池不整包发放 "
-                       "ids=%r" % (vc_ids,))
-        vc_ids = []
-    if vc_ids:
-        from . import activity as _activity
-        for cid in vc_ids:
-            _activity._new_component_row(d, cid)
+        made = []
+        for sid in sangvis_ids:
+            unit = _new_sangvis_row(d, sid)
+            own.append(unit)
+            made.append(unit)
+        pkg["sangvis_list"] = made
+    if component_ids:
+        from .activity import _new_component_row
+        state.instance_map(d, "vehicle_component_with_user_info")
+        pkg["vehicle_component_list"] = [_new_component_row(d, cid) for cid in component_ids]
     # 前线协议 pt 单一真源 = item 10606：任何经 _grant_package 发放 10606
     # 的奖励（任务/协议/邮件/商城等）都同步兼容键 battlepass_pt_item["10606"]。
     sync_battlepass_pt_item(d)
@@ -1361,32 +1714,6 @@ def _int_csv(value):
             if (ident := _positive_package_id(x))]
 
 
-def _pkg_sangvis_ids(pkg):
-    """包内 sangvis 串（'3004' / '1001,1002'）→ 正整数 id 列表。"""
-    raw = str((pkg or {}).get("sangvis") or "").replace(";", ",")
-    return [i for i in _int_csv(raw) if i > 0]
-
-
-def _pkg_vehicle_component_ids(pkg):
-    """包内 vehicle_component 串 → 正整数组件 id 列表。
-
-    全列 5079 col25 两种口径：'1001' / '2001;2002'（分号 id 列表），以及
-    单组件附加规格串 '1106-0-770082,reload,precision'（取每段 '-' 前的正
-    整数组件 id，后缀/属性名无独立语义证据，不臆测）。多值互异即选择池。
-    """
-    raw = str((pkg or {}).get("vehicle_component") or "").strip()
-    out = []
-    for tok in raw.replace(";", ",").split(","):
-        s = tok.strip()
-        if not s:
-            continue
-        if "-" in s:
-            s = s.split("-", 1)[0].strip()
-        if s.isdigit() and int(s) > 0:
-            out.append(int(s))
-    return out
-
-
 def _prize_gun_ids(raw):
     """5079/prize_info gun_id 列 → 正整数列表。
 
@@ -1400,25 +1727,6 @@ def _prize_gun_ids(raw):
     if len(set(ids)) > 1:
         return ids
     return ids[:1]
-
-
-def _pkg_gun_ids(pkg):
-    """包内 gun_id 列表/串 → 正整数 id 列表（保留去重前的全部项）。"""
-    raw = (pkg or {}).get("gun_id")
-    if isinstance(raw, (list, tuple)):
-        out = []
-        for x in raw:
-            if isinstance(x, bool):
-                continue
-            if isinstance(x, int):
-                if x > 0:
-                    out.append(x)
-                continue
-            s = str(x).strip()
-            if s.isdigit() and int(s) > 0:
-                out.append(int(s))
-        return out
-    return _int_csv(raw)
 
 
 def _pkg_has_multi_pool(pkg):
@@ -1653,9 +1961,13 @@ def _prize_for_grant(prize_id, num=1):
             return None
     if str(row.get("gun_id") or "0") != "0" and not pkg["gun_id"]:
         return None
-    if pkg["vehicle_component"] or pkg["chip"]:
-        # 组件要按 5218 建行，另由礼盒路径解析。不能把未落账的列算作成功。
+    if pkg["chip"]:
         return None
+    if pkg.get("vehicle_component"):
+        ids = _pkg_vehicle_component_ids(pkg)
+        if not ids or len(set(ids)) != 1:
+            return None
+        pkg["vehicle_component"] = ";".join(map(str, ids * num))
     if any(not re.fullmatch(r"[1-9][0-9]*(?:-[0-9]+){0,3}", entry)
            for entry in pkg["fairy_ids"]):
         return None
@@ -1670,7 +1982,15 @@ def _prize_for_grant(prize_id, num=1):
         if (len(parts) != len(pkg[k].replace("|", ",").split(","))
                 or any(i <= 0 or n <= 0 for i, n in parts)):
             return None
-    return _scale_prize_package(pkg, num) if _package_has_grantable_content(pkg) else None
+        pkg[k] = ",".join("%d-%d" % (i, n * num) for i, n in parts)
+    for k in ("gun_id", "equip_ids", "furniture", "fairy_ids"):
+        pkg[k] *= num
+    if pkg["sangvis"]:
+        ids = _int_csv(pkg["sangvis"])
+        if not ids or len(set(ids)) > 1 or len(ids) != len(pkg["sangvis"].split(",")):
+            return None
+        pkg["sangvis"] = ",".join(map(str, ids * num))
+    return pkg if any(pkg.values()) else None
 
 
 def _career_grant(d, prizes):
@@ -1743,7 +2063,7 @@ def _career_grant(d, prizes):
     for k, field in (("equip_ids", "equip_with_user_info"), ("fairy_ids", "fairy_with_user_info")):
         if pkg[k] and not isinstance(d.get(field, {}), dict):
             raise ValueError("invalid inventory")
-    _grant_present(d, pkg)
+    _grant_present(d, pkg, selected=True)
     if guns:
         steps = {int(r["lv"]): int(r["exp"]) for r in _stc_rows("gun_exp_info")}
         for args, out, gun in zip(guns, pkg["guns"], d["gun_with_user_info"][-len(guns):], strict=True):
@@ -1772,9 +2092,14 @@ def _career_grant(d, prizes):
     return pkg
 
 
-def _grant_prize_assets(d, pkg):
-    """礼盒/生涯已解析并确定的资产交给同一落账路径；组件由礼盒构造回包时建行。"""
-    return _grant_package(d, pkg, selected=True, include_components=False)
+def _grant_prize_assets(d, pkg, *, selected=False):
+    """直接发奖的确定资产交给同一落账路径。
+
+    bp_pay 已由 _grant_package 的 add_res 计入，这里不再重复累加；
+    重装组件由 PR5 的 _grant_package 逐 id 建行并回写 vehicle_component_list。
+    """
+    _grant_package(d, pkg, selected=selected)
+    return pkg
 
 
 def _gun_collect_add(d, gun_id):
@@ -1797,6 +2122,36 @@ def _gun_collect_add(d, gun_id):
     ids.append(str(gid))
     state.ui(d)[GUN_COLLECT_KEY] = ",".join(ids)
     return True
+
+
+def _auto_lock_enabled(d):
+    """Index/gameSetting 落 JSON 串，兼容已解码的设置，缺键或坏值不推断默认值。"""
+    record = d.get("user_game_setting")
+    settings = record.get("settings") if isinstance(record, dict) else None
+    if isinstance(settings, str):
+        try:
+            settings = json.loads(settings)
+        except ValueError:
+            return False
+    return isinstance(settings, dict) and settings.get("autoLock") is True
+
+
+def _grant_gun(d, gun_id):
+    """只为奖励新行判首获。图鉴保留退役记录，旧档还要看追加前的库存。"""
+    rows = state.rows_list(d, "gun_with_user_info")
+    gun = _new_gun_row(d, gun_id)
+    if (_gun_collect_add(d, gun_id) and _auto_lock_enabled(d)
+            and not any(_mi_int(r, "gun_id") == gun_id for r in rows)):
+        gun["is_locked"] = "1"
+    rows.append(gun)
+    return gun
+
+
+def _package_gun(row):
+    """与开箱的 506 GetPackage 数值字段一致，不下发登录行的用户字段。"""
+    keys = ("gun_id", "gun_level", "gun_exp", "number", "skill1",
+            "life", "pow", "hit", "dodge", "rate")
+    return {"gun_with_user_id": int(row["id"]), **{k: int(row[k]) for k in keys}}
 
 
 def _gun_max_hp(gun):
