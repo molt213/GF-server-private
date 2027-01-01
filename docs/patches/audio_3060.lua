@@ -1253,9 +1253,7 @@ ZasM76.acb
 ZastavaM21.acb
 ZB26.acb
 ZIP22.acb
-6P62.acb
-AVG.acb
-BGM_No Why.acb
+capture0.usm
 ]=]
     -- 与 audio_seed_rows.json 的 fileName 同序，资源门逐项比对清单 sizeOriginal。
     local sizes = {
@@ -1309,10 +1307,10 @@ BGM_No Why.acb
         1536960,1198080,1198080,1003264,1005280,424256,1232032,1232032,1474976,1710880,2314208,1047712,1736576,2168128,2033568,1569760,2343904,1977408,1953120,1832992,
         1633696,1252192,1172672,1219680,744320,667136,1115424,2325856,1436672,1436800,1849344,1412160,1478560,1861184,1277248,1557344,1977184,1225376,1142848,1707264,
         1623456,903840,1493824,1413472,1602880,2373504,
-        879392,101171296,7553312
+        7749600
     }
     -- 旧标记仅检查文件头，不能证明长度匹配。
-    local tag = 'gf_audio_stale_cleanup_v022_sized989'
+    local tag = 'gf_audio_stale_cleanup_v022_sized987'
     local removed, failed
     local zeros = string.rep('\0', 65536)
     local function inspect(f, expected)
@@ -1372,7 +1370,7 @@ BGM_No Why.acb
             if not ran or not success then failed = failed + 1 end
             if ran and success and valid then ready = ready + 1 end
         end
-        assert(count == 989 and failed == 0)
+        assert(count == 987 and failed == 0)
         -- A missing entry or a removed placeholder may still arrive later.
         -- Only stamp once every entry is recognized at native comparison time.
         if not at_compare or ready ~= count then return 'retry' end
@@ -1391,7 +1389,7 @@ BGM_No Why.acb
         local ok, result = pcall(cleanup, at_compare)
         complete = ok and (result == 'done' or result == 'cached')
         pcall(print, '[gf-audio] ' .. tag .. ' stale bytes removed=' .. removed
-            .. ' pending=' .. failed .. ' status=' .. (ok and result or 'retry'))
+            .. ' failed=' .. failed .. ' status=' .. (ok and result or 'retry'))
     end
     try_cleanup()
     if not complete then

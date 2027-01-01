@@ -1,7 +1,86 @@
 # 更新日志
 
 本文件记录公共库 `molt213/GF-server` 发布物的用户可见改动。
-上次公共发布：2026-12-29（v0.2.2；2026-12-30 热修修订为 fake-ip 兼容并替换 v0.2.2 Release 资产，同 versionCode 4）。本次更新：2026-12-31（v0.2.3 / versionCode 5：MD3 UI 第二轮、外部审查 8 项修复与 PR #3 Lua 热修回灌 190331）。
+上次公共发布：2026-12-31（v0.2.3 / versionCode 5：MD3 UI 第二轮、外部审查 8 项修复与 PR #3 Lua 热修回灌 190331）。本次更新：2026-12-31（v0.2.4 / versionCode 6：合并 PR #5、资源 190333 与首充两图、收归十连 capture0 修复、快捷设置页不启动服务端可用）。
+
+---
+
+## 2026-12-31（v0.2.4：合并 PR #5、资源 190333 与首充两图、快捷设置页免启动可用）
+
+### 服务端 APK（`app-debug.apk`，版本 0.2.4 / versionCode 6）
+
+本次重点：在 v0.2.3 之后合入 PR #5（服务端玩法 / 战斗 / 经济 / 图鉴 / 活动与工具集、9 个新 handler 模块、活跃 Lua 热修与资源 190333）；补齐 6 元首充档页面两图；包含收归十连定向轰炸演出卡死修复（补回 `capture0.usm`）；修复「GF服务端」App 快捷设置页未启动服务端时没有入口 / 启动后空白的问题；修复旧版本升级设备因历史遗留账本键导致服务端启动失败的问题（升级兼容：历史遗留账本键）。完整说明见 `docs/RELEASE-NOTES-v0.2.4.md`。
+
+#### 合并 PR #5（提交 `f0fef7d`）
+
+- 合并提交 `f0fef7d9463d3f6a7bb5bfbb956f58a35f7505b6`（合并 `9822f226` 到 main，保留 main 的 v0.2.3 / `capture0.usm` 修复与本地完整 Android 宿主）。按 `git show --stat f0fef7d`，修改 78 个文件、+41,624 / -7,694 行。
+- 新增 9 个 handler 模块（`server/handlers_impl/`）：`battle_field.py`、`bingo_vote.py`、`breakout.py`、`event_routes.py`、`minigame_t2.py`、`roast_event.py`、`rogue_card.py`、`target_train.py`、`zlsr_event.py`。
+- 新增静态注册 10 条（合并后 `@handler` 声明已核对）：`Bingo/choose_num`、`Bingo/random_num`、`Bingo/tasklists`、`Bingo/user_bingo_info`、`Event/bikiniVote`、`Event/bikiniVoteResult`、`Index/setFunctionControl`、`Mission/avg`、`Mission/weakResetCampaign`、`Squad/quickFix`。
+- 主要服务端改动（以 `.tmp/pr5_body.md` 与合并 diff 为准）：战斗 / 占点 / 地图机关与结算、五章与 19 名人形（407–425）、活动与任务状态分离、前线协议 / 商城限购 / 指挥官制服 / 6 元首充离线模拟 / 制造与快造 / 扩编锁定 / 邮件装扮黑卡采购 / 融合势力战区 / 模拟作战与资料室、图鉴级别奖励与停服后新版图鉴、主页 / 好友 / 表现层修正，以及图鉴生成、隔离回归和战斗账务等工具与测试集。
+- 按 PR #5 Lua 源重建活跃 `asset_textlpatch.ab` 与清单至 `resVison=190333`：新增图鉴脚本 `3060/IllustratedBookData`（559,715 B）与 `3060/IllustratedBook506`（44,996 B）；更新 `AppstoreLog`、`PassBuyPassBoxController`、`CommonCombatSettlementController`、`CommonAudioController`、`WebCameraManager`、`collaboration/Va11/CafeGunMemoirListController`、`ConnectionController`、`GunData` 等，`PatchList` 同步挂载结算与两项图鉴脚本并移除旧 AVGPic 挂载 1 处；活跃 Lua 脚本 52 项。
+
+#### 首充 6 元档页面两图补齐
+
+- PR #5 的 6 元首充档为离线模拟充值（`Mall/gemToGiftbag` 分流 98001 至 `_offline_recharge`），无真实支付。
+- 补齐两张首充页面图（`server/data/cdn/`）：入口横幅 `recharge_20180330.png`（502×220，126,208 B，官方 CDN 现有低清版）与详情页 `934d99ca5ea269c0_draw_210630001.png`（1423×928，1,126,590 B，官方 CDN 现有版）。
+- 两图采用官方 CDN 现有版本（用户 2026-01-01 决定），与 PR #5 作者验证的 1004×440 / 1488×917 版本尺寸与比例不同；本版 MuMu 实机未找到「首充奖励」入口（见「验证范围」），首充页面 UI 适配未实机验证；`_RECHARGE_ART` / `t_recharge_art` 期望已同步并复验通过。
+- 两图随 `server.zip` 交付（与既有约 500 个 `cdn` 顶层活动图同一机制），不进 `CODE_EXTRA`（仍 24 项），不新增外置资源包；首次安装随整包解压落地，覆盖升级（`ready` 后不再整包解压）由 `Payload.ensureRechargeArt` 在 ready 分支按缺失/摘要不符从新版 APK 内 `server.zip` 原子补装两图（不碰玩家数据），服务端启动时再由 `event_control.ensure_recharge_art` 校验原件、生成带摘要前缀的新 URL 文件并迁移 `catchdata`，旧 URL 文件继续保留。
+
+#### 修复收归十连定向轰炸演出卡死（capture0.usm）
+
+- 补回 `capture0.usm` 的音频清单项（音频清单 987 行，`.dat` 15,499,434 B；对应提交 `5b1e3ea`），修复收归十连定向轰炸演出卡死；该修复在 `resVison=190332` 基线已包含，本版 190333 继续包含。
+
+#### 修复「GF服务端」App 快捷设置页未启动服务端时无入口 / 启动后空白
+
+- `MainActivity`（作为唯一例外纳入仓库，其余安卓宿主文件按惯例不入仓库）：打开「快捷设置」页即本地后台 bootstrap（按需解包、Python 初始化与 `local_ui.ensure_android_ui`），不需要先启动 `ServerService`，也不会自动启动服务端；加载失败时在页内显示可见的「快捷设置加载失败：…」并记录日志，允许再次进入重试。
+- `server/local_ui.py`：增加 UI-only backend（本地可重入写锁、daemon 工作线程与本地停写异常），不启动 HTTP 服务端也能显示并修改采购设置 / 活动控制 / 登录背景，保存直接落盘；只加载 `handlers_impl.common` / `social` 的设置函数，不提前触发战斗盘恢复等启动副作用，也不提前读取玩家存档。
+- 启动服务端后 `local_ui.install(...)` 升级为真实账号停写准入（动态读取 backend），已挂载快捷设置在启动服务端后仍可用，保存的设置对服务端生效。
+- 并发安全（`server/local_ui.py`、`server/gfserver.py`）：快捷设置预热只加载 `handlers_impl.common` / `social` 时使用的临时 `handlers_impl` 包壳改为在进程内共享锁 `handlers_import_guard` 内存在，`gfserver.py` 的 `import handlers` 取同一把锁串行化，避免「打开快捷设置后立刻点启动」时服务端 handlers 导入落入临时包壳窗口而启动失败；`tools/test_quick_settings_ui.py` 增加静态接线与并发线程串行化测试。
+- 同步新增离线测试 `tools/test_quick_settings_ui.py`。
+
+#### 升级兼容：历史遗留账本键（覆盖升级后服务端启动即失败修复）
+
+- 问题（MuMu 实机验收暴露，发布阻断）：已有设备数据覆盖安装候选版后点「启动」，服务端立即退出（App 日志「服务运行或启动失败：PyException」），logcat traceback 为 `state.AccountFormatError: data/daily_quest_state.json 账本归属与主档不一致`（`server/gfserver.py:48` → `server/state.py:125`），8080/8443 未监听。PR #5 提交 `108929a` 新增的启动校验对 `content/player/mission_reward_ledger.json` 与 `data/daily_quest_state.json` 要求顶层所有十进制键都等于主档 `user_info.id`；实机主档 uid 为 `2184747`，而 `data/daily_quest_state.json` 同时含历史遗留旧号键 `650677`（文件 mtime `2026-12-31 12:14`，早于本次验收，与快捷设置操作无关）。从旧版本升级、历史上切换过账号的设备普遍存在此类遗留键。
+- 修法：`server/state.py` 的账本归属校验改为「仅当账本存在其他 uid 十进制键且当前玩家键缺失时才拒绝」；当前玩家键存在时容忍历史遗留键。不改写玩家账本、不移动或归档键：经只读核实，每日任务与活动奖励账本只按 `str(uid)` 读写当前玩家那一项并整表写回（其他键原样保留），换档 / 槽位逻辑（`state.recover_account_swap` / `account_generation`、Android `AccountSlots` 槽位校验与事务、管理端 `/admin/api/slots/apply`、`/admin/api/save/restore`）按契约文件整文件字节搬运，不依赖「账本只含当前号键」。
+- 拒绝语义不弱化：当前玩家键缺失、账本只剩其他 uid 键（含 `"0"` 哨兵）仍抛 `AccountFormatError`；`mail.json` / `friends.json` / `battle_state.json` 等文件的 `owner_uid` / `owner_id` / `uid` / `user_id` 逐项核对不变。同一「顶层十进制键」规则只作用于上述两本 uid 分键账本，其他 `ACCOUNT_FILES` 不是该形态、不受影响。
+- 回归测试：`tools/regression_check.py` 新增 `t_account_ledger_legacy_keys`（CHECKS 标签「升级设备历史遗留账本键放行与混装拒绝」），覆盖：当前键 + 历史遗留键通过启动口径校验且当前键内容 / 文件字节不变；其他键独占、`"0"` 哨兵、owner 字段不一致逐项仍拒绝；两本账本真实读写只按当前玩家键记账并保留遗留键。既有 `t_account_mail_owners`、`t_account_battle_owners` 断言未改动。
+- 实跑（隔离副本 `.tmp/isolated/ledgerfix`）：三项账号相关用例 3 通过 / 0 失败；全量 `tools/regression_check.py -v` 507 通过 / 0 失败 / 共 507（日志 `.tmp/ledgerfix_regression.log`）。实机复验（MuMu Android 15 覆盖安装 A/B/C 通过、D 首充入口不可达）与发布机器门（全部通过）见「验证范围」。
+
+#### 资源与升级下载口径
+
+- 资源版本 `ResConfigLocal.resVison=190333`；活跃 Lua 脚本 52 项；音频清单 987 行。
+- 活跃资源摘要：`ResConfigLocal` 3,712,551 B / SHA-256 `fe27ca01991ec8cadeff46f8a0ef3eb0a3298035ee5ca3d1f1e71a6c922d4a30`；活跃 Lua 包 `b8cda06…asset_textlpatch.ab` 1,567,674 B / SHA-256 `fce353414b5a79266b2ceab61be207d62772e1115864816e1abe7cd527b6d3c7`。
+- 从旧版覆盖安装（保留已下载资源与存档）后首次进游戏，客户端会按新清单更新资源。本版 MuMu 实机（2027-01-01，更新前客户端清单 3,712,338 B）实测：更新提示「资源大小：495.89 MB」，确认后 21 秒完成；更新窗口内 `Android/New` 修改 345 个文件、合计 523,687,192 B（含大量 `character*.ab`），多于此前预估的约 9 MB 量级；`capture0.usm` 验收前已在设备上（7,749,600 B，本次未重新下载），活跃 Lua 包更新为 1,567,674 B，客户端清单更新为 3,712,551 B / `fe27ca01…`；不需要重下 11 GB 基础资源，不需要重下约 4.6 GB 音频；更新服务端不需要重新拉取资源；二次冷启无重复下载。
+- 本版不新增外置资源包；`res-v1` 不重打。
+
+#### 升级说明
+
+- 覆盖安装前请先备份存档，升级不应重置进度或清空已下载资源；覆盖安装 `app-debug.apk` 后打开「GF服务端」点一次「启动」让代码包、证书与首充两图补装生效。
+- 「快捷设置」页无需先启动服务端即可查看与修改采购设置 / 活动控制 / 登录背景；启动服务端后同样可用。
+- 首次进客户端会按新清单补下少量资源（约 9 MB 量级），补下后再次冷启不应重复下载。
+
+#### 未并入与已知限制
+
+- **AVGPicController**：PR #5 新外壳因缺少 295 行外壳未替换，保持旧版。
+- **三组音频**：PR #5 的 `6P62.acb`、`AVG.acb`、`BGM_No Why.acb` 因本地缺裸文件未加入，音频清单保持 987 行（PR #5 口径为 989 组）。
+- **启动器加固 / overlay**：PR #5 的启动器加固与 overlay 未合入，保留本地完整宿主。
+- **商城扩展表**：PR #5 的 604 货架 / 609 行商城扩展表未覆盖，保持 608 标准表；因缺外置 `mall_extension.json`，`t_chapter_limited` 等 2 项在隔离回归中按既有机制条件不注册（回归为 506 项而非 508 项）；PR #5 的 `tests/run_isolated_regression.py` 官方验收器需作者构建目录与外置资源，本版未运行。
+- **旧验收器**：`tools/verify_plan2.py` 仍有已知未决项，本版不声称通过。
+- **首充两图**：采用官方 CDN 现有版本（502×220 / 1423×928），与 PR #5 作者验证版本尺寸比例不同；本版 MuMu 实机未找到「首充奖励」横幅入口（活动页缺 `SevenRecharge` / `FirstPurchase` 项；军需页 6 元首充档卡片可见但为购买按钮，按要求未点击），两图 UI 适配未验证（详见「验证范围」D 项）。
+
+#### 验证范围（2027-01-01 发布阶段记录）
+
+- **机器门**：全部通过——`compile=ok; release_source=0; build_output=0; review_contract=0; pr3_compat=0; capture0_manifest=0; quick_settings_ui=0; state=ok; savepack=ok; gasha_draw=0; resource_manifest=0; self_update=0; apk_inspect=ok`。
+- **回归与历史门**：回归门 507 通过 / 0 失败 / 共 507（exit=0）；固定历史门 `Historical failures=6`（exit=1），与既有 6 项基线持平，**不称历史门通过**（见 `docs/HISTORICAL-GATE-RULINGS.md`）。
+- **产物摘要**：版本 `0.2.4` / `versionCode 6`；`app-debug.apk` 376,423,264 B，SHA-256 `f2d6d3382a3a3038c766847d05522245bf2439aa21d8782554390aadb1719d45`（`.tmp/relfix/app-debug.apk`）；签名证书 SHA-256 `fe353c5114c660e109791bb7bac4a8091cdc65e59a0a03ec298875e9e8a86dcb`；`latest.json` / `SHA256SUMS.txt` 由发布角色在发布阶段生成并回读，应与上述版本、大小、SHA-256 对齐（本说明不预填其内容）。
+- **MuMu Android 15 覆盖安装实机（2027-01-01，adb `127.0.0.1:16384`，未清数据、未卸载，保留存档与已下载资源）**：
+  - A（未启动服务端）：进入「快捷设置」页 9 秒内显示采购设置 / 活动控制 / 登录背景三行；采购 2%→10%→2%、活动 `auto_shop` true→false→true、登录背景 默认→2016 公测开服经典→默认，均保存落盘、重开持久化并恢复原值；全程无 8080/8443 监听，无 App 崩溃 / traceback。
+  - B（启动服务端）：点「启动」6 秒内 8080/8443 监听、状态「运行中 / 已就绪」，App 日志「20:47:30 I 服务端已就绪」，无 `AccountFormatError` / `PyException`；启动后快捷设置三行仍显示并可打开对话框，logs 无 local_ui 错误。
+  - C（客户端更新与二次冷启）：弹出更新提示（495.89 MB）→ 确认后 21 秒完成并进标题页 → 进入主界面（玩家 Lv155、资源 9088/165450/374684/378553/819003 进度保留）；客户端清单 3,712,551 B / SHA-256 `fe27ca01…`（190333）、`capture0.usm` 7,749,600 B / SHA-1 `e6066dc7…`、活跃 Lua 包 1,567,674 B；服务端日志 200 static GET count=128/256 bytes=167619215/375752015，无 4xx/5xx/校验失败；二次冷启无更新提示循环，脚本化冷启 21:18:07 启动→41 秒进主界面（≤90 秒），static GET 计数保持 2、Android/New 文件数保持 8300、清单 SHA 不变，无重复下载。
+  - D（首充奖励入口）：商城各分类与活动页均未找到「首充奖励」横幅入口，活动页缺 `SevenRecharge` / `FirstPurchase` 项；军需页 6 元首充档卡片可见但为购买按钮（Lua 覆盖为确认框），按要求未点击；全量 `requests.log` 无两图请求，两图 UI 适配未验证（如实记录、不算失败）。
+  - 实机证据：`.tmp/pr5_live/evidence.md` 文首及 `r1_*.png` 截图 / 日志（均在 `.tmp/pr5_live/`）；实机证据经只读复核 approved=true，收口终验 approved=true（返修循环 40 轮上限内实际返修 2 轮）。
+- **未覆盖 / 尚未验证**：未逐项实机点验 PR #5 全部新玩法（含未单独点验收归十连定向轰炸演出流程，`capture0.usm` 已落地并核对摘要）；未做清空数据 / 全新安装实机复测；历史门 6 项固定基线失败持平、未清零；首充两图 UI 适配未实机确认（D 项入口不可达）；未运行 `tests/run_isolated_regression.py`；`tools/verify_plan2.py` 未决项未清；未并入项（`AVGPicController` 新外壳、三组音频、启动器加固 / overlay、604 货架 / 609 行扩展表）未在本版验证；实机首次更新提示 495.89 MB、实际写入 345 个文件 523,687,192 B（含大量 `character*.ab`），多于此前预估的约 9 MB 量级，`capture0.usm` 验收前已在设备上未重新下载，口径差异如实披露；`latest.json` / `SHA256SUMS.txt` 由发布角色在发布阶段生成并回读。
+- **本文档编写时只读核对（2027-01-01）**：`ls -la .tmp/relfix/app-debug.apk` → 376,423,264 B；`sha256sum .tmp/relfix/app-debug.apk` → `f2d6d338…`（与发布阶段提供的最终事实一致）；本地活跃资源 `ResConfigLocal` 3,712,551 B / `fe27ca01…`、活跃 Lua 包 1,567,674 B / `fce35341…`（`resVison=190333`、音频 987 行、活跃 Lua 脚本 52 项）。2026-12-31 初稿时 `python -X utf8 -I tools/verify_self_update.py` 曾为 22 PASS / 3 FAIL（APK 尚未重建，仍为 5/0.2.3）；重建候选 APK 后发布机器门 `self_update=0`、`resource_manifest=0`、`apk_inspect=ok` 通过；导入 `tools/gen_latest_json.py` 读取 `android-server/app/build.gradle` → `(6, '0.2.4')`。
 
 ---
 

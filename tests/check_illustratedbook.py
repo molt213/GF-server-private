@@ -1,4 +1,9 @@
-"""Lua 5.3: run each physical candidate twice alongside all 190325 hotfixes."""
+"""Lua 5.3: replay the merged 190333 baseline twice in forward/reverse order.
+
+190333 has 52 active scripts (the two illustrated-book scripts are already
+present, old 3050/AVGPicController is retained byte-exact but not mounted),
+622 TextAsset/containers, 623 objects and 987 audio rows.
+"""
 import argparse
 import ast
 import json
@@ -11,7 +16,9 @@ import UnityPy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from build_illustratedbook_candidate import active, raw, EXTRA, PATCHES, digest
+from build_illustratedbook_candidate import (active, raw, EXTRA, PATCHES, digest,
+                                             BASE_ACTIVE, BASE_CONTAINERS, BASE_OBJECTS,
+                                             BASE_AUDIO, AVG_OLD, AVG_OLD_SIZE, AVG_OLD_SHA256)
 from gen_illustratedbook_data import Mobile, read_tables
 
 SLOTS = {
@@ -76,6 +83,8 @@ def regress(replay_input, tests, vt, new):
 
 def run(build, cdn, stc_package, replay_input, tests):
     builds = list(build.glob("*asset_textlpatch.ab"))
+    if not builds and (build / "android3060").is_dir():
+        builds = list((build / "android3060").glob("*asset_textlpatch.ab"))
     if len(builds) != 1:
         raise SystemExit("父版构建目录中必须恰好有一个 *asset_textlpatch.ab：%s" % build)
     baseline = builds[0]
@@ -91,7 +100,14 @@ def run(build, cdn, stc_package, replay_input, tests):
     old = UnityPy.load(baseline.read_bytes())
     new = UnityPy.load((ROOT / "candidate/asset_textlpatch.ab").read_bytes())
     base, names = active(old), active(new)
-    assert len(base) == 51 and names == base + EXTRA
+    assert len(base) == BASE_ACTIVE and names == base
+    assert set(EXTRA) <= set(base) and AVG_OLD not in base
+    assert len(old.container) == len(new.container) == BASE_CONTAINERS
+    assert sum(o.type.name == "TextAsset" for o in old.objects) == BASE_CONTAINERS
+    assert len(old.objects) == len(new.objects) == BASE_OBJECTS
+    old_avg = raw(old, AVG_OLD)
+    assert len(old_avg) == AVG_OLD_SIZE and digest(old_avg) == AVG_OLD_SHA256
+    assert raw(new, AVG_OLD) == old_avg
     compiler = vt.runtime()
     for name in names:
         buf = raw(new, name)
@@ -100,25 +116,26 @@ def run(build, cdn, stc_package, replay_input, tests):
             assert buf == (PATCHES / (Path(name).name + ".lua")).read_bytes()
         else:
             assert buf == raw(old, name)
-    print("PASS syntax", len(names), "physical Lua, byte match")
+    for rel, name, suffix in vt.SOURCES:
+        assert raw(new, name) == vt.normalize_source((ROOT / rel).read_bytes()) + suffix, rel
+    print("PASS syntax", len(names), "physical Lua, byte match, old AVG retained")
     mobile = Mobile(build, cdn)
     inputs = fixture(mobile, stc_package)
     records = []
     for reverse in (False, True):
         _, before, old_writes = full_vm(vt, old, reverse, host, classes)
         vm, after, writes = full_vm(vt, new, reverse, host, classes)
-        assert len(before) == 177 and len(old_writes) == 11
-        assert set(after)-set(before) == ADDED, (set(after)-set(before)) ^ ADDED
-        assert {k:v for k,v in after.items() if k not in ADDED} == before and writes == old_writes
-        assert all(after[k] == EXTRA[1] for k in ADDED)
+        assert len(before) == len(after) == 187 and len(old_writes) == 11
+        assert set(after) == set(before) and ADDED <= set(after)
+        assert {k: v for k, v in after.items() if k not in ADDED} == {
+            k: v for k, v in before.items() if k not in ADDED} and writes == old_writes
+        assert all(after[k] in EXTRA for k in ADDED)
         g = vm.globals()
         print("PASS", "reverse" if reverse else "forward", len(before), "->", len(after),
               "slots; 3 known stock overlaps, 0 new; globals unchanged")
         snapshot = dict(g.hooks)
         result = vm.execute((ROOT / "tests/illustratedbook506.lua").read_bytes(),
                             vm.table_from(inputs, recursive=True), name="@illustratedbook506.lua")
-        for name in EXTRA:
-            g.installChunk(name, raw(new, name))
         g.checkHooks()
         assert not list(g.errors.values()) and g.prefs.writes == 0 and not list(g.collisions.values())
         assert set(g.called) >= ADDED, ADDED-set(g.called)
@@ -132,7 +149,7 @@ def run(build, cdn, stc_package, replay_input, tests):
     results = dict(candidate=digest((ROOT / "candidate/asset_textlpatch.ab").read_bytes()), runs=records)
     (ROOT / "logs").mkdir(exist_ok=True)
     (ROOT / "logs/lua.json").write_bytes(json.dumps(results, indent=2, ensure_ascii=False).encode())
-    print("PASS 190325 full product, both orders")
+    print("PASS 190333 full product (52 active, 622 containers, 987 audio), both orders")
 
 
 def _input_path(args, attr, env_name, label, *, default=None):

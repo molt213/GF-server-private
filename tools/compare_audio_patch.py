@@ -83,7 +83,7 @@ def snapshot(manifest, bundle):
     mapping = patch.find_container_map(env)
     assets = patch.snapshot_text_assets(env)
     target = mapping[AUDIO]
-    if len(assets) != 620 or target not in assets:
+    if len(assets) != 622 or target not in assets:
         raise ValueError('unexpected TextAsset layout')
     return dict(version=version, manifest=digest(manifest.read_bytes()),
                 bundle=digest(bundle.read_bytes()), size=size,
@@ -104,7 +104,7 @@ def compare(before, after):
             raise ValueError('unchanged: ' + field)
     a, b = before['assets'], after['assets']
     target = before['target']
-    if len(a) != 620 or a.keys() != b.keys() or target not in a or a[target][0] != b[target][0]:
+    if len(a) != 622 or a.keys() != b.keys() or target not in a or a[target][0] != b[target][0]:
         raise ValueError('TextAsset layout changed')
     if {k for k in a if a[k] != b[k]} != {target} or a[target][1] == b[target][1]:
         raise ValueError('expected only CommonAudioController content to change')

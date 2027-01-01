@@ -2,6 +2,12 @@
 
 Run from the repository root with python -I -B. Checks only specified resource
 members, never imports project modules, and neither extracts nor builds assets.
+
+历史状态：本脚本固定校验 PR #3 的 190318→190330 交付 ZIP 与原 190330
+基线（SHA-256、620 对象与旧 fileHash 均为该历史包实测值）。当前活跃合并
+基线已推进到 190333（622 TextAsset/容器、新 Lua/图鉴），本脚本不删除、
+不放宽，但不再作为 190333 活跃交付门禁；活跃基线由
+tools/verify_resource_manifest.py 与 tools/regression_check.py 覆盖。
 """
 import ast
 import hashlib

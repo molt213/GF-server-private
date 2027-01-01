@@ -121,7 +121,14 @@ def validate_account_files(files):
                     if name == "contact_tx" and isinstance(record.get("origin"), dict):
                         check_owner(record["origin"], allow_empty=idle)
         elif rel in ("content/player/mission_reward_ledger.json", "data/daily_quest_state.json"):
-            if any(key.isdecimal() and key != str(player) for key in data):
+            # 升级兼容（v0.2.4）：从旧版本升级、历史上切换过账号的设备，账本会同时
+            # 保留旧号键与当前玩家键（如 {"2184747": {...}, "650677": {...}}）。
+            # 每日/活动账本只按 str(uid) 读写自己那一项，其他键原样留在文件里，不参与
+            # 当前玩家的读取。当前玩家键存在即证明账本属于当前账号，历史遗留键不阻断
+            # 启动；只有当前玩家键缺失、账本只剩别的 uid 键（含 "0" 哨兵）时，才是
+            # 混装或换档不干净，仍然拒绝。
+            if (str(player) not in data
+                    and any(key.isdecimal() and key != str(player) for key in data)):
                 raise AccountFormatError("%s 账本归属与主档不一致" % rel)
     return player
 

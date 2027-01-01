@@ -1,17 +1,218 @@
-"""Android-only settings buttons on the GF server home screen (Procurement + Event Control)."""
+"""Android-only settings buttons on the GF server home screen (Procurement + Event Control).
+
+无 HTTP 服务端进程时也能工作：模块默认安装 UI-only backend（本地可重入写锁 +
+daemon 工作线程 + 本地 busy 异常），设置读写直接落盘到 gf_dir 下的同一份数据文件。
+gfserver.py 启动后调用 install(...) 把 backend 升级为真实账号停写准入；所有对话框
+回调每次执行时动态读取当前 backend，因此先由 UI-only 入口创建的行在服务端启动后
+自动获得真实账号写准入。
+"""
 import os
+import sys
+import threading
 import traceback
+from contextlib import contextmanager
 
 
-def error():
+_LAUNCHER_ENV = {
+    "GF_BIND_HOST": "127.0.0.1",
+    "GF_HTTP_PORT": "8080",
+    "GF_HTTPS_PORT": "8443",
+    "GF_PUBLIC_HOST": "127.0.0.1",
+    "GF_PUBLIC_ADDR": "http://127.0.0.1:8080",
+}
+
+
+class UiAccountBusy(Exception):
+    """UI-only backend 的本地停写异常（与真实 AccountDrainBusy 同义）。"""
+
+
+_ui_write_lock = threading.RLock()
+
+
+@contextmanager
+def _ui_account_write(generation=None):
+    """没有服务端进程时的可重入写锁，替代真实账号停写/换档准入。"""
+    with _ui_write_lock:
+        yield
+
+
+def _ui_start_account_worker(target, **thread_options):
+    """UI-only backend 的后台工作线程（daemon）。"""
+    name = thread_options.pop('name', 'gf-ui-worker')
+    daemon = thread_options.pop('daemon', True)
+    thread = threading.Thread(target=target, name=name, daemon=daemon,
+                              **thread_options)
+    thread.start()
+    return thread
+
+
+_backend_lock = threading.RLock()
+_backend = {
+    'account_write': _ui_account_write,
+    'start_account_worker': _ui_start_account_worker,
+    'drain_busy': UiAccountBusy,
+    'real': False,
+}
+
+
+def _backend_snapshot():
+    with _backend_lock:
+        return dict(_backend)
+
+
+def _set_backend(account_write, start_account_worker, drain_busy):
+    """把默认 UI-only backend 升级为 gfserver 提供的真实账号停写准入。"""
+    if not callable(account_write) or not callable(start_account_worker):
+        raise TypeError('invalid account_write/start_account_worker backend')
+    if not isinstance(drain_busy, type) or not issubclass(drain_busy, BaseException):
+        raise TypeError('invalid drain_busy exception type')
+    with _backend_lock:
+        _backend['account_write'] = account_write
+        _backend['start_account_worker'] = start_account_worker
+        _backend['drain_busy'] = drain_busy
+        _backend['real'] = True
+
+
+def _account_write(generation=None):
+    """动态读取当前 backend 的写准入（兼容真实 _account_write 的 generation 参数）。"""
+    fn = _backend_snapshot()['account_write']
+    return fn() if generation is None else fn(generation)
+
+
+def _start_account_worker(target, **thread_options):
+    return _backend_snapshot()['start_account_worker'](target, **thread_options)
+
+
+def _drain_types():
+    """同时捕获 UI-only 与已升级真实 backend 的停写异常，动态读取。"""
+    real = _backend_snapshot().get('drain_busy')
+    if isinstance(real, type) and issubclass(real, BaseException) and real is not UiAccountBusy:
+        return (UiAccountBusy, real)
+    return (UiAccountBusy,)
+
+
+_MODULES_LOCK = threading.Lock()
+_MODULES = {}
+_HANDLERS_IMPORT_LOCK = threading.RLock()
+
+
+@contextmanager
+def handlers_import_guard():
+    """快捷设置临时 handlers_impl 包壳与服务端 import handlers 共用的同进程锁。
+
+    _import_social_only 持锁期间把 sys.modules['handlers_impl'] 临时替换为包壳；
+    gfserver.py 的 import handlers（会执行 handlers_impl 包 __init__）也先取得
+    同一把锁，因此其它线程的 handlers 导入不会落进临时包壳窗口。
+    """
+    with _HANDLERS_IMPORT_LOCK:
+        yield
+
+
+def _import_social_only(name):
+    """只加载 handlers_impl.common / social 的纯设置函数，不执行包 __init__。
+    handlers_impl/__init__.py 会导入全部业务 handler 模块，战斗盘恢复/活动回收等
+    启动副作用不能在「还没启动服务端、只是打开快捷设置页」时提前发生。临时包壳
+    只在 handlers_import_guard 锁内存在，gfserver 的 import handlers 也取同一把锁
+    串行化；加载后删除临时包对象、保留子模块，服务端启动时复用并补齐其余模块。
+    """
+    import importlib, types
+    with handlers_import_guard():
+        existing = sys.modules.get('handlers_impl')
+        if existing is None:
+            pkg = types.ModuleType('handlers_impl')
+            pkg.__path__ = [os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         'handlers_impl')]
+            pkg.__package__ = 'handlers_impl'
+            sys.modules['handlers_impl'] = pkg
+        try:
+            importlib.import_module('handlers_impl.common')
+            return importlib.import_module(name)
+        finally:
+            if existing is None and sys.modules.get('handlers_impl') is pkg:
+                del sys.modules['handlers_impl']
+
+
+def _module(name):
+    with _MODULES_LOCK:
+        mod = _MODULES.get(name)
+    if mod is not None:
+        return mod
+    import importlib
+    existing = sys.modules.get(name)
+    if existing is not None:
+        mod = existing
+    elif (name in ('handlers_impl.common', 'handlers_impl.social')
+          and 'handlers_impl' not in sys.modules):
+        mod = _import_social_only(name)
+    else:
+        mod = importlib.import_module(name)
+    with _MODULES_LOCK:
+        _MODULES[name] = mod
+    return mod
+
+
+class _LazyModule(object):
+    """按需导入设置模块，单个模块失败只影响对应快捷设置行。"""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, attr):
+        return getattr(_module(self._name), attr)
+
+
+def _prepare_environment(gf_dir):
+    """与 launcher.py 一致的 cwd/sys.path/GF_* 默认值；不启动服务端。"""
+    path = os.path.abspath(str(gf_dir))
+    if not os.path.isdir(path):
+        raise OSError('快捷设置目录不存在：%s' % path)
+    os.chdir(path)
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    for key, value in _LAUNCHER_ENV.items():
+        os.environ.setdefault(key, value)
+    os.environ.setdefault('GF_CERT', os.path.join(path, 'certs', 'server.crt'))
+    os.environ.setdefault('GF_KEY', os.path.join(path, 'certs', 'server.key'))
+    return path
+
+
+def error(text=None):
     try:
-        with open(os.path.join(os.path.dirname(__file__), 'logs', 'local_ui.log'), 'a', encoding='utf8') as f:
+        log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, 'local_ui.log'), 'a', encoding='utf8') as f:
+            if text:
+                f.write('[%s]\n' % text)
             f.write(traceback.format_exc()[-1600:] + '\n')
     except Exception:
         pass
 
 
-def install(account_write, start_account_worker, drain_busy):
+def _short_error(exc):
+    text = str(exc).strip() or exc.__class__.__name__
+    return text if len(text) <= 160 else text[:157] + '...'
+
+
+def _is_main_activity(act):
+    try:
+        return act is not None and str(act.getClass().getName()).endswith('.MainActivity')
+    except Exception:
+        return False
+
+
+_UI_LOCK = threading.RLock()
+_UI = None
+
+
+def _ui():
+    global _UI
+    with _UI_LOCK:
+        if _UI is None:
+            _UI = _build_ui()
+        return _UI
+
+
+def _build_ui():
     from java import dynamic_proxy, jclass
     from android.os import Handler, Looper
     from android.widget import TextView, EditText, FrameLayout, LinearLayout, Toast, ImageView
@@ -22,12 +223,12 @@ def install(account_write, start_account_worker, drain_busy):
     from android.content.res import ColorStateList
     from android.text import TextUtils
     from java.lang import Runnable
-    from android.view.inspector import WindowInspector
-    from handlers_impl.social import save_outfit_rate, outfit_rate_bp, current_theme
-    import procurement_themes as pt
-    import event_control as ec
-    import login_bg as lbg
     from com.chaquo.python import Python
+
+    social = _LazyModule('handlers_impl.social')
+    pt = _LazyModule('procurement_themes')
+    ec = _LazyModule('event_control')
+    lbg = _LazyModule('login_bg')
 
     app = Python.getPlatform().getApplication()
     main = Handler(Looper.getMainLooper())
@@ -63,7 +264,7 @@ def install(account_write, start_account_worker, drain_busy):
         }
 
     def proc_label():
-        return '采购设置  %g%%' % (outfit_rate_bp() / 100)
+        return '采购设置  %g%%' % (social.outfit_rate_bp() / 100)
 
     def evt_label():
         n = ec.active_override_count()
@@ -76,7 +277,8 @@ def install(account_write, start_account_worker, drain_busy):
     def row_texts(tag):
         """快捷设置页三行的标题与动态副标题。"""
         if tag == tag_proc:
-            return '采购设置', '当前概率 %g%% · 点击调整主题与概率' % (outfit_rate_bp() / 100)
+            return '采购设置', '当前概率 %g%% · 点击调整主题与概率' % (
+                social.outfit_rate_bp() / 100)
         if tag == tag_evt:
             n = ec.active_override_count()
             return '活动控制', (('已生效 %d 项覆盖 · 点击管理' % n) if n
@@ -251,7 +453,7 @@ def install(account_write, start_account_worker, drain_busy):
     def open_procurement_dialog(btn):
         ctx = btn.getContext()
         themes, suites, _ = pt.catalog()
-        selected = list(current_theme())
+        selected = list(social.current_theme())
         scroll = ScrollView(ctx)
         panel = layout(ctx)
         scroll.addView(panel)
@@ -310,7 +512,7 @@ def install(account_write, start_account_worker, drain_busy):
         edit.setSingleLine(True)
         edit.setInputType(8194)
         edit.setTextSize(21.0)
-        edit.setText('%g' % (outfit_rate_bp() / 100))
+        edit.setText('%g' % (social.outfit_rate_bp() / 100))
         edit.setSelectAllOnFocus(True)
         add(panel, edit, 48, 0)
         row = LinearLayout(ctx)
@@ -328,14 +530,15 @@ def install(account_write, start_account_worker, drain_busy):
 
         def confirm(_):
             try:
-                with account_write():
+                with _account_write():
                     try:
                         pt.make_banner(selected[0])
                     except Exception:
                         error()
                         Toast.makeText(ctx, '主题标题生成失败，将使用备用横幅', 0).show()
-                    save_outfit_rate(str(edit.getText().toString()).strip(), tuple(selected))
-            except drain_busy as exc:
+                    social.save_outfit_rate(
+                        str(edit.getText().toString()).strip(), tuple(selected))
+            except _drain_types() as exc:
                 edit.setError(str(exc))
                 return
             except ValueError:
@@ -722,7 +925,7 @@ def install(account_write, start_account_worker, drain_busy):
                 main.post(Run(finish))
 
             try:
-                start_account_worker(worker, name='gf-native-events')
+                _start_account_worker(worker, name='gf-native-events')
             except Exception as exc:
                 busy[0] = False
                 save_btn.setEnabled(True)
@@ -744,7 +947,7 @@ def install(account_write, start_account_worker, drain_busy):
 
         def pick(bid):
             try:
-                with account_write():
+                with _account_write():
                     chosen = lbg.set_selected(bid)
                 update_row(btn)
                 Toast.makeText(ctx, '已切换登录背景：%s（完全退出重开游戏生效）' % chosen['name'], 0).show()
@@ -831,80 +1034,191 @@ def install(account_write, start_account_worker, drain_busy):
         update_row(row)
         return row
 
-    def attach(act):
-        if act is None or not str(act.getClass().getName()).endswith('.MainActivity'):
-            return
-        content = act.findViewById(16908290)
-        if content is None:
-            return
-
-        # 新主界面「快捷设置」页留了容器（tag=gf-local-panel）：生成三行 MD3 设置项
-        panel = content.findViewWithTag('gf-local-panel')
-        if panel is not None:
+    def set_page_error(act, reason):
+        try:
+            content = act.findViewById(16908290)
+            if content is None:
+                return
             placeholder = content.findViewWithTag('gf-local-placeholder')
             if placeholder is not None:
-                placeholder.setVisibility(8)
-            specs = (
-                (tag_proc, 'ic_storefront_filled', open_procurement_dialog),
-                (tag_evt, 'ic_event_filled', open_event_dialog),
-                (tag_bg, 'ic_wallpaper_filled', open_login_bg_dialog),
+                placeholder.setText('快捷设置加载失败：' + reason)
+                placeholder.setVisibility(0)
+        except Exception:
+            error()
+
+    def show_row_error(panel, ctx, tag, label, reason):
+        try:
+            err_tag = tag + '.error'
+            old = panel.findViewWithTag(err_tag)
+            text = '%s加载失败：%s' % (label, reason)
+            if old is not None:
+                old.setText(text)
+                return
+            view = TextView(ctx)
+            view.setTag(err_tag)
+            view.setText(text)
+            view.setTextSize(13.0)
+            view.setTextColor(palette(ctx)['on_surface_variant'])
+            lp = LinearLayout.LayoutParams(-1, -2)
+            lp.setMargins(px(4), px(2), px(4), px(8))
+            panel.addView(view, lp)
+        except Exception:
+            error()
+
+    def clear_row_error(panel, tag):
+        try:
+            old = panel.findViewWithTag(tag + '.error')
+            if old is not None:
+                panel.removeView(old)
+        except Exception:
+            error()
+
+    def show_legacy_error(act, content, reason):
+        try:
+            text = '快捷设置加载失败：' + reason
+            old = content.findViewWithTag('gf-local-error')
+            if old is not None:
+                old.setText(text)
+                old.setVisibility(0)
+                return
+            view = TextView(act)
+            view.setTag('gf-local-error')
+            view.setText(text)
+            view.setTextSize(13.0)
+            view.setTextColor(palette(act)['on_surface_variant'])
+            lp = FrameLayout.LayoutParams(-1, -2, 48)
+            lp.leftMargin = px(12)
+            lp.rightMargin = px(12)
+            content.addView(view, lp)
+        except Exception:
+            error()
+
+    def attach(act):
+        """把快捷设置三行挂到 MainActivity；全部成功才隐藏 placeholder。
+
+        返回空字符串表示全部成功；失败时返回原因并在页面显示可见错误。
+        """
+        if act is None or not _is_main_activity(act):
+            return ''
+        try:
+            content = act.findViewById(16908290)
+            if content is None:
+                return '找不到页面内容容器'
+
+            # 新主界面「快捷设置」页留了容器（tag=gf-local-panel）：生成三行 MD3 设置项
+            panel = content.findViewWithTag('gf-local-panel')
+            if panel is not None:
+                placeholder = content.findViewWithTag('gf-local-placeholder')
+                specs = (
+                    (tag_proc, 'ic_storefront_filled', open_procurement_dialog, '采购设置'),
+                    (tag_evt, 'ic_event_filled', open_event_dialog, '活动控制'),
+                    (tag_bg, 'ic_wallpaper_filled', open_login_bg_dialog, '登录背景'),
+                )
+                failed = []
+                for tag, icon_name, click_fn, label in specs:
+                    try:
+                        existing = content.findViewWithTag(tag)
+                        if existing is not None:
+                            existing.setOnClickListener(Click(click_fn))
+                            update_row(existing)
+                        else:
+                            row = build_row(act, tag, icon_name, click_fn)
+                            lp = LinearLayout.LayoutParams(-1, -2)
+                            lp.setMargins(0, px(4), 0, px(8))
+                            panel.addView(row, lp)
+                        clear_row_error(panel, tag)
+                    except Exception as exc:
+                        error()
+                        reason = _short_error(exc)
+                        failed.append((label, reason))
+                        show_row_error(panel, act, tag, label, reason)
+                if failed:
+                    reason = '%s：%s' % (failed[0][0], failed[0][1])
+                    if len(failed) > 1:
+                        reason += '；另有 %d 项加载失败' % (len(failed) - 1)
+                    if placeholder is not None:
+                        placeholder.setText('快捷设置加载失败：' + reason)
+                        placeholder.setVisibility(0)
+                    return reason
+                if placeholder is not None:
+                    placeholder.setVisibility(8)
+                return ''
+
+            # 旧版主界面（没有快捷槽）保持原有右上/右下位置，仅统一成 MD3 配色。
+            failures = []
+            legacy_specs = (
+                (tag_proc, proc_label, open_procurement_dialog, '采购设置',
+                 43, 53, 16, None),
+                (tag_evt, evt_label, open_event_dialog, '活动控制',
+                 45, 85, None, 28),
+                (tag_bg, bg_label, open_login_bg_dialog, '登录背景',
+                 43, 85, None, 82),
             )
-            for tag, icon_name, click_fn in specs:
-                existing = content.findViewWithTag(tag)
-                if existing is not None:
-                    update_row(existing)
+            for tag, label_fn, click_fn, label, height, gravity, top_margin, bottom_margin in legacy_specs:
+                try:
+                    label_text = label_fn()
+                    existing = content.findViewWithTag(tag)
+                    if existing is not None:
+                        existing.setText(label_text)
+                        existing.setOnClickListener(Click(click_fn))
+                        continue
+                    v = TextView(act)
+                    v.setTag(tag)
+                    v.setText(label_text)
+                    style(v, False)
+                    v.setOnClickListener(Click(click_fn))
+                    v.setElevation(float(px(3)))
+                    lp = FrameLayout.LayoutParams(px(135), px(height), gravity)
+                    lp.rightMargin = px(16)
+                    if top_margin is not None:
+                        lp.topMargin = px(top_margin)
+                    if bottom_margin is not None:
+                        lp.bottomMargin = px(bottom_margin)
+                    content.addView(v, lp)
+                except Exception as exc:
+                    error()
+                    reason = _short_error(exc)
+                    failures.append((label, reason))
+            if failures:
+                reason = '%s：%s' % (failures[0][0], failures[0][1])
+                if len(failures) > 1:
+                    reason += '；另有 %d 项加载失败' % (len(failures) - 1)
+                show_legacy_error(act, content, reason)
+                return reason
+            old_error = content.findViewWithTag('gf-local-error')
+            if old_error is not None:
+                try:
+                    content.removeView(old_error)
+                except Exception:
+                    error()
+            return ''
+        except Exception as exc:
+            error()
+            reason = _short_error(exc)
+            set_page_error(act, reason)
+            return reason
+
+    def attach_to_windows():
+        """兼容 window 已存在但生命周期回调没再触发的场景（API 29+ 隐藏接口）。"""
+        try:
+            from android.view.inspector import WindowInspector
+            roots = WindowInspector.getGlobalWindowViews()
+            if roots is None:
+                return
+            for root in roots.toArray():
+                content = root.findViewById(16908290)
+                if content is None:
                     continue
-                row = build_row(act, tag, icon_name, click_fn)
-                lp = LinearLayout.LayoutParams(-1, -2)
-                lp.setMargins(0, px(4), 0, px(8))
-                panel.addView(row, lp)
-            return
-
-        # 旧版主界面（没有快捷槽）保持原有右上/右下位置，仅统一成 MD3 配色。
-        existing_proc = content.findViewWithTag(tag_proc)
-        if existing_proc is not None:
-            existing_proc.setText(proc_label())
-        else:
-            v = TextView(act)
-            v.setTag(tag_proc)
-            v.setText(proc_label())
-            style(v, False)
-            v.setOnClickListener(Click(open_procurement_dialog))
-            v.setElevation(float(px(3)))
-            lp = FrameLayout.LayoutParams(px(135), px(43), 53)
-            lp.rightMargin = px(16)
-            lp.topMargin = px(16)
-            content.addView(v, lp)
-
-        existing_evt = content.findViewWithTag(tag_evt)
-        if existing_evt is not None:
-            existing_evt.setText(evt_label())
-        else:
-            ev = TextView(act)
-            ev.setTag(tag_evt)
-            ev.setText(evt_label())
-            style(ev, False)
-            ev.setOnClickListener(Click(open_event_dialog))
-            ev.setElevation(float(px(3)))
-            lp2 = FrameLayout.LayoutParams(px(135), px(45), 85)
-            lp2.rightMargin = px(16)
-            lp2.bottomMargin = px(28)
-            content.addView(ev, lp2)
-
-        existing_bg = content.findViewWithTag(tag_bg)
-        if existing_bg is not None:
-            existing_bg.setText(bg_label())
-        else:
-            bv = TextView(act)
-            bv.setTag(tag_bg)
-            bv.setText(bg_label())
-            style(bv, False)
-            bv.setOnClickListener(Click(open_login_bg_dialog))
-            bv.setElevation(float(px(3)))
-            lp3 = FrameLayout.LayoutParams(px(135), px(43), 85)
-            lp3.rightMargin = px(16)
-            lp3.bottomMargin = px(82)
-            content.addView(bv, lp3)
+                ctx = content.getChildAt(0).getContext() if content.getChildCount() else content.getContext()
+                for _ in range(8):
+                    if _is_main_activity(ctx):
+                        attach(ctx)
+                        break
+                    if not hasattr(ctx, 'getBaseContext'):
+                        break
+                    ctx = ctx.getBaseContext()
+        except Exception:
+            error()
 
     class Resume(dynamic_proxy(jclass('android.app.Application$ActivityLifecycleCallbacks'))):
         def onActivityResumed(self, act):
@@ -920,22 +1234,122 @@ def install(account_write, start_account_worker, drain_busy):
         def onActivitySaveInstanceState(self, a, b): pass
         def onActivityDestroyed(self, a): pass
 
-    class Setup(dynamic_proxy(Runnable)):
-        def run(self):
+    def is_main_thread():
+        try:
+            looper = Looper.myLooper()
+            return looper is not None and bool(looper.equals(Looper.getMainLooper()))
+        except Exception:
+            return False
+
+    ui_state = {
+        'app': app,
+        'main': main,
+        'lifecycle_registered': False,
+        'last_activity_ref': None,
+    }
+
+    def post(task):
+        try:
+            main.post(Run(task))
+        except Exception:
+            error()
+
+    def remember_activity(act):
+        try:
+            from java.lang.ref import WeakReference
+            ui_state['last_activity_ref'] = WeakReference(act)
+        except Exception:
+            error()
+
+    def register_lifecycle():
+        """只注册一次 ActivityLifecycleCallbacks（主线程执行）。"""
+        if ui_state['lifecycle_registered']:
+            return
+        try:
+            app.registerActivityLifecycleCallbacks(Resume())
+            ui_state['lifecycle_registered'] = True
+        except Exception:
+            error()
+
+    def refresh_existing():
+        ref = ui_state.get('last_activity_ref')
+        if ref is not None:
             try:
-                app.registerActivityLifecycleCallbacks(Resume())
-                for root in WindowInspector.getGlobalWindowViews().toArray():
-                    content = root.findViewById(16908290)
-                    if content is not None:
-                        ctx = content.getChildAt(0).getContext() if content.getChildCount() else content.getContext()
-                        for _ in range(8):
-                            if str(ctx.getClass().getName()).endswith('.MainActivity'):
-                                attach(ctx)
-                                break
-                            if not hasattr(ctx, 'getBaseContext'):
-                                break
-                            ctx = ctx.getBaseContext()
+                act = ref.get()
+                if act is not None and not act.isFinishing():
+                    attach(act)
+                    return
             except Exception:
                 error()
+        attach_to_windows()
 
-    main.post(Setup())
+    def install_on_main():
+        register_lifecycle()
+        refresh_existing()
+
+    ui_state.update({
+        'attach': attach,
+        'set_page_error': set_page_error,
+        'post': post,
+        'is_main_thread': is_main_thread,
+        'remember_activity': remember_activity,
+        'register_lifecycle': register_lifecycle,
+        'refresh_existing': refresh_existing,
+        'install_on_main': install_on_main,
+    })
+    return ui_state
+
+
+def prepare_android_ui(gf_dir):
+    """Java 后台线程调用：准备 cwd/sys.path 并预热设置模块，不触碰 UI。"""
+    _prepare_environment(gf_dir)
+    for name in ('handlers_impl.social', 'procurement_themes', 'event_control', 'login_bg'):
+        try:
+            _module(name)
+        except Exception:
+            error()
+    return True
+
+
+def ensure_android_ui(gf_dir, activity):
+    """Java 主线程入口：不依赖服务端进程，直接把三行挂到传入的 MainActivity。
+
+    返回空字符串表示三行全部加载成功；否则返回失败原因（页面已显示可见错误）。
+    重复调用幂等；attempt 失败后由调用方决定是否重试。
+    """
+    _prepare_environment(gf_dir)
+    if not _is_main_activity(activity):
+        raise ValueError('快捷设置目标不是 MainActivity 页面')
+    ui = _ui()
+    outcome = {'status': ''}
+
+    def task():
+        ui['remember_activity'](activity)
+        ui['register_lifecycle']()
+        try:
+            outcome['status'] = ui['attach'](activity)
+        except Exception as exc:
+            error()
+            reason = _short_error(exc)
+            ui['set_page_error'](activity, reason)
+            outcome['status'] = reason
+
+    if ui['is_main_thread']():
+        task()
+        return outcome['status']
+    ui['post'](task)
+    return ''
+
+
+def install(account_write, start_account_worker, drain_busy):
+    """gfserver.py 开始监听后调用：升级真实账号写准入并刷新已挂载的快捷设置。
+
+    签名与调用方式保持不变（本地 UI-only 后端默认已装，可先于服务端使用）。
+    """
+    _set_backend(account_write, start_account_worker, drain_busy)
+    ui = _ui()
+    task = ui['install_on_main']
+    if ui['is_main_thread']():
+        task()
+    else:
+        ui['post'](task)

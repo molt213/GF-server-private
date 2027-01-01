@@ -2,7 +2,7 @@
 
 覆盖：
   * 种子末尾 capture0.usm 字段与官方一致，原有 986 行逐字节未变（canonical sha256 固定）；
-  * ResConfigLocal bytes=987、resVison=190332，前 986 行 canonical 摘要固定；
+  * ResConfigLocal bytes=987、resVison=190333，前 986 行 canonical 摘要固定；
   * capture0 裸文件与 .dat 自洽（size/sha1、zip 两条目真实音频且为 STORED）；
   * server/audio_index.py 987 条并与种子/清单一致；
   * Lua 清理模板与活跃 bundle 清理段含 capture0.usm、sizes 与种子同序一致、count==987。
@@ -37,7 +37,7 @@ CAP_DAT_SHA1 = "DC-48-C7-54-C9-7F-D2-80-3A-12-2A-5F-AE-B7-64-00-D9-C3-BB-FA"
 CAP_DAT_SIZE = 15499434
 SEED_PREFIX_SHA256 = "e7285e7cf04b5573e1febb2864ce68f135bca020a93bbc39d0a1fbb2de58d981"
 MANIFEST_PREFIX_SHA256 = "1ba2d61695a79bd3a8b88a936ee7e3e6dc9c5337cf2b77da11f811861035c3c2"
-RES_VISON = "190332"
+RES_VISON = "190333"
 
 
 def need(ok, message):

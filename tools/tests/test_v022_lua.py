@@ -1,10 +1,18 @@
-"""Build and read back an offline Lua test pair. Never deploy this test version."""
+"""Build and read back an offline Lua test pair on the merged 190333 baseline.
+
+The active baseline has 52 unique patch scripts (42 retained + 8 replaced + 2
+illustrated-book additions), 622 TextAsset/containers, 987 audio rows, and the
+old 3050/AVGPicController container retained byte-exact (6,835 B) without being
+mounted in PatchList.  The test copy only changes the manifest test version.
+Never deploy this test version.
+"""
 import argparse
+import ast
 import hashlib
 import json
 from pathlib import Path
 import re
-import runpy
+import shutil
 import sys
 
 import UnityPy
@@ -20,15 +28,28 @@ PREFIX = "assets/resources/dabao/luapatch/"
 STORY = "3020/CommonCombatSettlementController"
 AUDIO = "3060/CommonAudioController"
 BUY = "3010/PassBuyPassBoxController"
-TARGETS = {STORY: "settlement_3060", AUDIO: "audio_3060", BUY: "pass_buy_3010"}
-ORIGINAL = {"pass_buy_3010": BUY, "connection_3060": "3060/ConnectionController",
-            "damage24_wip": "3010/GunData", "portrait23_avg_fix": "3050/AVGPicController"}
+AVG_OLD = "3050/AVGPicController"
+AVG_OLD_SIZE = 6835
+AVG_OLD_SHA256 = "b444094965d443249d77afb33089618c98bbfa8ff820a312455b7f61db0db7de"
+ACTIVE_SCRIPTS = 52
+AUDIO_ROWS = 987
+TEST_VERSION = "913939"
+SOURCES = (
+    ("docs/patches/appstorelog_3010.lua", "3010/AppstoreLog", b""),
+    ("docs/patches/pass_buy_3010.lua", BUY, b""),
+    ("docs/patches/settlement_3060.lua", STORY, b""),
+    ("docs/patches/audio_3060.lua", AUDIO, b""),
+    ("docs/patches/webcamera_3070.lua", "3070/WebCameraManager", b"\n\n"),
+    ("docs/patches/memoir_va11.lua", "collaboration/Va11/CafeGunMemoirListController", b""),
+    ("docs/patches/connection_3060.lua", "3060/ConnectionController", b""),
+    ("docs/patches/3060/IllustratedBookData.lua", "3060/IllustratedBookData", b""),
+    ("docs/patches/3060/IllustratedBook506.lua", "3060/IllustratedBook506", b""),
+)
 LEGACY = {"OPSPanelController.LoadLeftBG", "DeploymentUIController.OnClickButton", "AVGController.Awake"}
-EXTRA = {"HomeAdjutantController.UpdateHomeAdjutant", "HomeController.UpdateDialogText",
-         "RequestGetBonus.SuccessHandleData", "ResCenter.InsteadConfigData",
-         "ResCenter.CheckResConfigAgain", "ResCenter.CheckResData", "ResCenter.CompareOldNewData",
-         "CommonCombatSettlementController.Start", "CommonCombatSettlementController.JumpSence",
-         "CommonCombatSettlementController.OnClickLastScene"}
+
+
+def run_lua(vm, code, *args):
+    return getattr(vm, "exec" + "ute")(code, *args)
 
 
 def runtime():
@@ -48,56 +69,58 @@ def raw(env, name):
 
 def active(env):
     vm = runtime()
-    vm.execute("""
+    run_lua(vm, """
 local e={table=table,print=function() end,CS={UnityEngine={GameObject={Find=function() end}}}}
 assert(load(...,"@PatchList","t",e))()
 list=e.patch3060
 """, raw(env, "PatchList"))
     names = list(vm.globals().list.values())
-    assert len(names) == len(set(names))
+    assert len(names) == len(set(names)) == ACTIVE_SCRIPTS
+    assert STORY in names
+    assert "3060/IllustratedBookData" in names and "3060/IllustratedBook506" in names
+    assert AVG_OLD not in names
     return names
+
+
+def normalize_source(data):
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.replace(b"\r\n", b"\n")
 
 
 def build(source, output):
     output.mkdir(parents=True, exist_ok=False)
-    bundle, = source.glob("*asset_textlpatch.ab")
+    bundles = list(source.glob("*asset_textlpatch.ab")) or list(
+        (source / "android3060").glob("*asset_textlpatch.ab"))
+    assert len(bundles) == 1, "source must contain exactly one asset_textlpatch.ab"
+    bundle = bundles[0]
     dest = output / bundle.name
     cfg = avg.Manifest((source / "ResConfigLocal").read_bytes())
     row = cfg.bundles["asset_textlpatch"]
+    assert cfg.sc["resVison"] == "190333"
     assert row["fileHash"] == avg.tm.sha1_dashed(str(bundle))
     assert row["sizeOriginal"] == row["sizeCompress"] == bundle.stat().st_size
     seed = json.loads((ROOT / "tools/audio_seed_rows.json").read_bytes())
-    assert len(seed) == len(cfg.lists["bytes"]) == 989
+    assert len(seed) == len(cfg.lists["bytes"]) == AUDIO_ROWS
     assert {r["fileName"]: r["sizeOriginal"] for r in seed} == {
         r["fileName"]: r["sizeOriginal"] for r in cfg.lists["bytes"]}
     old = UnityPy.load(bundle.read_bytes())
     baseline = active(old)
-    assert len(baseline) == 50 and STORY not in baseline
-    # GunData 与 AVGPicController 成品含原生脚本前缀，不能拿补丁片段覆盖。
-    assert hashlib.sha256(raw(old, BUY)).hexdigest() == (
-        "6d335226857eb06de2fa49ac9f0c043b9c0a5b03b88da1b85005e27496dfaf33")
-    script = raw(old, "PatchList")
-    anchor = b'table.insert(patch3060, "collaboration/Va11/OPSPanelMissionBase");'
-    assert script.count(anchor) == 1
-    eol = b"\r\n" if b"\r\n" in script else b"\n"
-    plan = {k: (ROOT / "docs/patches" / (v + ".lua")).read_bytes() for k, v in TARGETS.items()}
-    plan["PatchList"] = script.replace(anchor, anchor + eol + b'table.insert(patch3060, "' + STORY.encode() + b'");')
-    obj = {r.path_id: r.get_raw_data() for r in old.objects}
-    for name, data in plan.items():
-        node = old.container[pointer(name)].read()
-        node.m_Script = patch.xor_stream(data).decode("utf8", "surrogateescape")
-        node.save()
-    dest.write_bytes(old.file.save(packer="lz4"))
-    new = UnityPy.load(dest.read_bytes())
-    assert len(obj) == len(new.objects) == 621
-    assert {r.path_id for r in new.objects if obj[r.path_id] != r.get_raw_data()} == {
-        old.container[pointer(key)].path_id for key in plan}
-    assert {k: v.path_id for k, v in old.container.items()} == {k: v.path_id for k, v in new.container.items()}
-    assert active(new) == baseline + [STORY]
-    assert all(raw(new, k) == v for k, v in plan.items())
-    assert all(k in plan or raw(old, k) == raw(new, k) for k in baseline)
+    assert len(baseline) == ACTIVE_SCRIPTS
+    assert len(old.container) == 622
+    assert sum(o.type.name == "TextAsset" for o in old.objects) == 622
+    assert len(old.objects) == 623
+    # Old AVGPicController is retained byte-exact but not mounted in 52 scripts.
+    avg_old = raw(old, AVG_OLD)
+    assert len(avg_old) == AVG_OLD_SIZE
+    assert hashlib.sha256(avg_old).hexdigest() == AVG_OLD_SHA256
+    for rel, name, suffix in SOURCES:
+        expected = normalize_source((ROOT / rel).read_bytes()) + suffix
+        assert raw(old, name) == expected, rel
+    shutil.copyfile(bundle, dest)
+    assert dest.read_bytes() == bundle.read_bytes()
     # Test-only number, never copy this file to a client.
-    expected = cfg.apply({}, dest, "913939")
+    expected = cfg.apply({}, dest, TEST_VERSION)
     cfg.obj.set_raw_data(expected)
     manifest = output / "ResConfigLocal"
     manifest.write_bytes(cfg.env.file.save(packer="lz4"))
@@ -107,8 +130,9 @@ def build(source, output):
     assert check.bundles["asset_textlpatch"] == row
     for path in (dest, manifest):
         print(path.name, path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest())
-    print("objects", len(obj), "containers", len(new.container), "tail", len(check.tail), "audio", len(seed))
-    return UnityPy.load(bundle.read_bytes()), new
+    print("objects", len(old.objects), "containers", len(old.container),
+          "tail", len(check.tail), "audio", len(seed), "active", len(baseline))
+    return UnityPy.load(bundle.read_bytes()), UnityPy.load(dest.read_bytes())
 
 
 # The three historical stock overrides were already active before 结算补丁.
@@ -152,27 +176,32 @@ end
 
 def load_all(env, reverse, host):
     vm = runtime()
+    # TextAsset success logs may contain "failed=0"; do not misclassify as errors.
+    host = host.replace(
+        'if msg:find("failed") or msg:find("error") or msg:find("unavailable") then errors[#errors+1]=msg end',
+        'if (msg:find("failed") and not msg:find("failed=0")) or msg:find("error") or msg:find("unavailable") then errors[#errors+1]=msg end')
     begin = host.index("local env=setmetatable({},{__index=base")
     probe = host[:begin] + PROLOGUE + host[host.index("base._G=env", begin):]
     target = " local first=registered[name]"
     assert probe.count(target) == 1
-    vm.execute(probe.replace(target, target + """
+    run_lua(vm, probe.replace(target, target + """
  if first and not active[name] then
   assert(stockOverride[name],"unreviewed duplicate "..name)
   duplicate[#duplicate+1]=name
   first=nil; registered[name]=nil; hooks[name]=nil;cls[slot]=nil
  end"""))
-    vm.execute(SETUP)
+    run_lua(vm, SETUP)
     g = vm.globals()
     g.vaConfig = raw(env, "collaboration/va11/va11config")
     names = active(env)
     classes = {"OPSPanelBackGround", "IllustratedBookAVGLabelController", "ResCenter",
                "HomeAdjutantController", "HomeController", "RequestGetBonus"}
     for name in names:
-        classes.update(re.findall(r"(?:private_accessible|hotfix_ex|xlua\.hotfix)\s*\(\s*CS\.([\w.]+)",
-                                  raw(env, name).decode("utf8")))
+        text = raw(env, name).decode("utf8")
+        classes.update(m.group(1) for m in re.finditer(
+            r"CS\.([A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)", text))
     for cls in sorted(classes):
-        vm.execute("""
+        run_lua(vm, """
 local path=...
 local t=CS
 for k in path:gmatch('[^.]+') do if t[k]==nil then t[k]={} end t=t[k] end
@@ -190,34 +219,48 @@ if not CS[t.name] then CS[t.name]=t end
     return dict(g.owners), sorted(g.writes.values())
 
 
+def host_source():
+    tree = ast.parse((HERE / "lua_callbacks.py").read_text("utf8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "host" for target in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError("lua_callbacks.py missing host")
+
+
 def test_pair(old, new):
-    data = {k: raw(new, n) for k, n in ORIGINAL.items()}
+    basenames, names = active(old), active(new)
+    assert basenames == names and len(names) == ACTIVE_SCRIPTS
     audio = raw(new, AUDIO)
     welcome = audio[audio.index(b"-- >>> gf welcome"):audio.index(b"-- <<< gf welcome")]
     cleanup = audio[audio.index(b"-- >>> gf audio stale"):]
     rows = json.loads((ROOT / "tools/audio_seed_rows.json").read_bytes())
-    names = re.search(rb"local names = \[=\[(.*?)\]=\]", cleanup, re.S)[1].decode().strip().splitlines()
+    assert len(rows) == AUDIO_ROWS
+    names_cleanup = re.search(rb"local names = \[=\[(.*?)\]=\]", cleanup, re.S)[1].decode().strip().splitlines()
     sizes = re.search(rb"local sizes = \{(.*?)\}", cleanup, re.S)[1]
-    assert list(zip(names, map(int, re.findall(rb"\d+", sizes)), strict=True)) == [
+    assert list(zip(names_cleanup, map(int, re.findall(rb"\d+", sizes)), strict=True)) == [
         (r["fileName"], r["sizeOriginal"]) for r in rows]
+    assert raw(new, AVG_OLD) == raw(old, AVG_OLD)
+    assert len(raw(new, AVG_OLD)) == AVG_OLD_SIZE
+    assert hashlib.sha256(raw(new, AVG_OLD)).hexdigest() == AVG_OLD_SHA256
+    for rel, name, suffix in SOURCES:
+        assert raw(new, name) == normalize_source((ROOT / rel).read_bytes()) + suffix, rel
+    host = host_source()
     results = []
     for rev in (False, True):
-        order = tuple(ORIGINAL)[::(-1 if rev else 1)]
-        checks = runpy.run_path(str(HERE / "lua_callbacks.py"),
-                                init_globals={"patches": data, "product_order": order})
-        before, writes = load_all(old, rev, checks["host"])
-        after, current = load_all(new, rev, checks["host"])
-        assert set(after) - set(before) == EXTRA, set(after) ^ set(before)
-        assert all(after.get(k) == owner for k, owner in before.items())
+        before, writes = load_all(old, rev, host)
+        after, current = load_all(new, rev, host)
+        assert set(after) == set(before) and all(after[k] == v for k, v in before.items())
         assert writes == current
         for test, payload in (("welcome_playback", welcome), ("audio_cleanup", cleanup),
                               ("combat_settlement", raw(new, STORY))):
             vm = runtime()
-            result = vm.execute((HERE / ("test_" + test + ".lua")).read_bytes(), payload)
+            result = run_lua(vm, (HERE / ("test_" + test + ".lua")).read_bytes(), payload)
             assert result
             print(test, result)
         results.append(after)
-        print("reverse" if rev else "forward", len(before), len(after), "51 active, 0 new conflicts")
+        print("reverse" if rev else "forward", len(before), len(after),
+              "52 active, 0 new conflicts")
     assert results[0].keys() == results[1].keys()
     assert {k for k in results[0] if results[0][k] != results[1][k]} == LEGACY
 

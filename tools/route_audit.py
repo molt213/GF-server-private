@@ -205,17 +205,18 @@ def _literal_strings(node) -> set:
 
 
 def _inline_gateway_keys(tree: ast.AST) -> tuple:
-    """serve_gateway / _serve_gateway_action 里内联处理的端点。
+    """serve_gateway / _serve_gateway / _serve_gateway_action 里内联处理的端点。
 
     版本闸门 / 票据队列 / 主数据这三类不走 @handler，直接在网关函数里
     判断，所以注册表看不见它们。不把它们算进来会把 `Index/version`
     这类已实现端点误报成缺口。网关拆成 serve_gateway（排空入口）+
-    _serve_gateway_action（内联逻辑）后两处都要扫。
+    _serve_gateway（内联逻辑，旧名 _serve_gateway_action）后两处都要扫。
     """
     inline_keys, inline_acts = set(), set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.FunctionDef)
-                and node.name in ("serve_gateway", "_serve_gateway_action")):
+                and node.name in ("serve_gateway", "_serve_gateway",
+                                  "_serve_gateway_action")):
             continue
         for sub in ast.walk(node):
             if not isinstance(sub, ast.Compare):

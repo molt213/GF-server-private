@@ -14,8 +14,8 @@ fileInABC=2 —— 客户端只把 fileInABC==0 的行放进下载队列，曾�
      都是真实音频，旧零占位配方会被覆盖）；
   3. 回写清单（仅旧于目标的未知版本）：bytes 列表 = 987 行，fileInABC=0，
      fileHash 保持裸内容摘要，fileHashs = [新 .dat 自身摘要] + 官方值，
-     sizeCompress = 新 .dat 字节数，resVison 升到 190332。版本表内的
-     190307/190324/190325/190326/190332 只读逐项核对，不改写外置清单；
+     sizeCompress = 新 .dat 字节数，resVison 升到 190333。版本表内的
+     190307/190324/190325/190326/190332/190333 只读逐项核对，不改写外置清单；
   4. 生成 server/audio_index.py（987 条 resname -> 元数据），供设备服务端
      判断 .dat 是否过期/校验。
 
@@ -53,12 +53,13 @@ SEED_ROWS = TOOLS / "audio_seed_rows.json"
 AUDIO_INDEX = SERVER / "audio_index.py"
 PRE_BACKUP = CDN / "ResConfigLocal.pre_audio302.bak"
 
-TARGET_VISON = "190332"
+TARGET_VISON = "190333"
 EXPECTED_ROWS = {
     "190307": 986,
     "190324": 986,
     "190325": 989,
     "190326": 989,
+    "190332": 987,
     TARGET_VISON: 987,
 }
 
@@ -347,7 +348,7 @@ def emit_manifest(rows, dry_run):
 
 
 def check_baseline(seed_rows):
-    """版本表内版本只读逐项核对；未知旧版本仍走 190332 重建流程。
+    """版本表内版本只读逐项核对；未知旧版本仍走 190333 重建流程。
 
     在生成任何文件前锁定清单与种子，任何行漂移都退出而不覆盖。
     """

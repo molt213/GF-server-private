@@ -136,6 +136,19 @@ final class Payload {
             STC_PATHS[1],
             "data/cdn/stc_version.orig.json"
     };
+    // 首充 6 元档页面两图（v0.2.4 新增的顶层 CDN 资源）：只在 server.zip，
+    // 不进 CODE_EXTRA 的 24 项。首次安装随整包解压落地；覆盖升级时 ready
+    // 分支不再整包解压，由 ensureRechargeArt 从 APK 内 server.zip 按缺失或
+    // 摘要不符补装（不覆盖有效原件），随后服务端 ensure_recharge_art 会校验
+    // 原件、生成带摘要前缀的新 URL 文件并迁移 catchdata，旧 URL 继续保留。
+    private static final String[] RECHARGE_ART_PATHS = {
+            "data/cdn/recharge_20180330.png",
+            "data/cdn/934d99ca5ea269c0_draw_210630001.png"
+    };
+    private static final String[] RECHARGE_ART_SHA256 = {
+            "f7c095ccaf5142ed07d1de46cc731ef45a949a6993fceba33e24f6ab8352c39d",
+            "1d19313d1cb0e6847fa8cc0043751558ef36089bc5a1e4435b13d4031c8fe01f"
+    };
     private static final String KEEP_LOCAL_MARK = ".keep-local-resources";
     private static final String EXTERNAL_PAIR_ASSET = "external-pair-v1.txt";
     private static final String PAIR_MANIFEST = "data/cdn/ResConfigLocal";
@@ -256,6 +269,62 @@ final class Payload {
             }
         } finally {
             clearStcStage(stage.toPath());
+        }
+    }
+
+    /**
+     * 覆盖升级补装首充两图：ready 成立后 ensure() 不再整包解压 server.zip，
+     * v0.2.4 之前安装的树里没有这两张新增原图。这里只按缺失或摘要不符从
+     * APK 内 server.zip 原子补装（不碰玩家数据），再由服务端启动时
+     * event_control.ensure_recharge_art 生成新 URL 名称文件。
+     */
+    static void ensureRechargeArt(Context ctx, File dir) throws IOException {
+        List<String> wanted = new ArrayList<>();
+        Map<String, String> expected = new HashMap<>();
+        for (int i = 0; i < RECHARGE_ART_PATHS.length; i++) {
+            File file = stcPath(dir, RECHARGE_ART_PATHS[i]);
+            if (file.isFile() && RECHARGE_ART_SHA256[i].equals(sha256File(file))) {
+                continue;
+            }
+            wanted.add(RECHARGE_ART_PATHS[i]);
+            expected.put(RECHARGE_ART_PATHS[i], RECHARGE_ART_SHA256[i]);
+        }
+        if (wanted.isEmpty()) {
+            return;
+        }
+        File stage = sideFile(dir, ".recharge.tmp");
+        deleteTree(stage);
+        try {
+            try (InputStream raw = ctx.getAssets().open(ASSET);
+                 ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
+                ZipEntry entry;
+                while (!expected.isEmpty() && (entry = zip.getNextEntry()) != null) {
+                    String rel = entry.getName();
+                    String digest = expected.get(rel);
+                    if (digest == null || entry.isDirectory()) {
+                        continue;
+                    }
+                    File out = stcPath(stage, rel);
+                    Files.createDirectories(out.getParentFile().toPath());
+                    Files.copy(zip, out.toPath());
+                    if (!digest.equals(sha256File(out))) {
+                        throw new IOException("APK 的首充图条目摘要不符：" + rel);
+                    }
+                    expected.remove(rel);
+                }
+            }
+            if (!expected.isEmpty()) {
+                throw new IOException("APK 的 server.zip 缺少首充图条目：" + expected.keySet());
+            }
+            for (String rel : wanted) {
+                File src = stcPath(stage, rel);
+                File dst = stcPath(dir, rel);
+                Files.createDirectories(dst.getParentFile().toPath());
+                Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            deleteTree(stage);
         }
     }
 
@@ -414,6 +483,7 @@ final class Payload {
             // generation: a complete code installation must precede selection.
             ensureCode(ctx, dir, false);
             ensureStc(ctx, dir);
+            ensureRechargeArt(ctx, dir);
             AppLog.i("服务端文件已就位，跳过解包");
             return;
         }

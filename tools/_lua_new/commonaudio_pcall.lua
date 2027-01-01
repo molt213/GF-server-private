@@ -5322,7 +5322,7 @@ end
 -- <<< gf welcome dialog snippet end
 
 -- >>> gf audio stale cleanup begin
--- patch_active_lua.py embeds the seed names here at build time (one per line).
+-- Names and sizes follow tools/audio_seed_rows.json in order.
 do
     local names = [=[
 __GF_AUDIO_SEED_NAMES__
@@ -5378,10 +5378,11 @@ __GF_AUDIO_SEED_NAMES__
         1692512,1751104,1292800,1033312,2050592,1395584,1304960,2022112,176480,1533376,1782368,1268736,1339328,1547136,1369824,1755040,2008480,1531424,1216416,1218272,
         1536960,1198080,1198080,1003264,1005280,424256,1232032,1232032,1474976,1710880,2314208,1047712,1736576,2168128,2033568,1569760,2343904,1977408,1953120,1832992,
         1633696,1252192,1172672,1219680,744320,667136,1115424,2325856,1436672,1436800,1849344,1412160,1478560,1861184,1277248,1557344,1977184,1225376,1142848,1707264,
-        1623456,903840,1493824,1413472,1602880,2373504,7749600,
+        1623456,903840,1493824,1413472,1602880,2373504,
+        7749600
     }
     -- 旧标记仅检查文件头，不能证明长度匹配。
-    local tag = 'gf_audio_stale_cleanup_v022_sized'
+    local tag = 'gf_audio_stale_cleanup_v022_sized987'
     local removed, failed
     local zeros = string.rep('\0', 65536)
     local function inspect(f, expected)

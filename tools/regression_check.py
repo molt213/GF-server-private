@@ -15842,17 +15842,16 @@ def t_r28_audio_cleanup_lua(source=None):
 
 
 def t_v023_lua_bundle_patch():
-    """v0.2.2 第四批：活跃 Lua 热修包（b8cda…asset_textlpatch.ab）里
-    PassBuyPassBoxController（3010）含购买后即时刷新 PassOrderController /
-    读取 unlock_items 的逻辑且无 PlayerPrefs 跨存档槽权益；CommonCombat
-    SettlementController（3020）消费服务器胜利结果的 gf_story_rows，立即打开
-    新关卡（保留原 medal1/medal2）以及 JumpSence/OnClickLastScene 在
-    非 daily 时留在 MissionSelection 的逻辑；3060/CommonAudioController
-    含欢迎语音对话框（GetCharacterDialog/UpdateDialogText）；PatchList 仍
-    挂载 3010/PassBuyPassBoxController 与 3020/CommonCombatSettlementController，
-    且 patch3060 表已挂载 CommonCombatSettlement；清单 asset_textlpatch 的
-    fileHash/size 与包体实际字节一致且 resVison=190332（PR #3 客户端 Lua
-    热修已合入 3060/ConnectionController 与 3010/GunData 两个槽）。"""
+    """v0.2.2 第四批 + PR5：活跃 Lua 热修包（b8cda…asset_textlpatch.ab）里
+    PR5 整件源已按 190333 基线合入：3010/AppstoreLog、3010/PassBuyPassBoxController、
+    3020/CommonCombatSettlementController、3060/CommonAudioController（987 行音频）、
+    3070/WebCameraManager（648 B，源尾补两个换行）、
+    collaboration/Va11/CafeGunMemoirListController，以及 PR #3 的
+    3060/ConnectionController 与 3010/GunData（__AVAILABLE__ 已替换）；并新增
+    3060/IllustratedBookData 与 3060/IllustratedBook506 两个图鉴 TextAsset。
+    3050/AVGPicController 缺 295 行已审外壳，保留旧 6,835 B 容器/正文但不加入
+    patch3060（最终 52 项唯一：42 保留 + 8 替换 + 2 新增），不得伪造目标。
+    清单 asset_textlpatch 的 fileHash/size 与包体实际字节一致且 resVison=190333。"""
     import hashlib
     import importlib.util
     try:
@@ -15880,9 +15879,10 @@ def t_v023_lua_bundle_patch():
     cont = {str(cp): ci.asset.m_PathID
             for cp, ci in abs_[0].read().m_Container}
     tassets = [o for o in env.objects if o.type.name == "TextAsset"]
-    eq(len(tassets), 620, "活跃 Lua 包 TextAsset 数")
-    eq(len(cont), 620, "活跃 Lua 包容器数")
+    eq(len(tassets), 622, "活跃 Lua 包 TextAsset 数")
+    eq(len(cont), 622, "活跃 Lua 包容器数")
     by_pid = {o.path_id: o for o in tassets}
+    eq(len(by_pid), 622, "活跃 Lua 包 TextAsset path_id 数")
 
     def text_of(container):
         pid = cont.get(container)
@@ -15897,89 +15897,84 @@ def t_v023_lua_bundle_patch():
             raw = raw.encode("utf-8", "surrogateescape")
         return unxor(bytes(raw)).decode("utf-8")
 
+    # patch3060 必须由 Lua 5.3 执行得到 52 项唯一清单；新增两项图鉴默认启用。
+    from lupa.lua53 import LuaRuntime
+    pl_text0 = text_of("assets/resources/dabao/luapatch/patchlist.lua.txt")
+    vm = LuaRuntime(register_eval=False, register_builtins=False)
+    active_names = list(vm.execute("""
+assert(_VERSION == 'Lua 5.3')
+local env = {table=table, print=function() end,
+             CS={UnityEngine={GameObject={Find=function() end}}}}
+assert(load(..., "@PatchList", "t", env))()
+return env.patch3060
+""", pl_text0.encode("utf-8")).values())
+    eq(len(active_names), 52, "patch3060 活跃脚本数")
+    eq(len(set(active_names)), 52, "patch3060 活跃脚本唯一数")
+    for logical in ("3060/IllustratedBookData", "3060/IllustratedBook506"):
+        eq(logical in active_names, True, "patch3060 缺图鉴 %s" % logical)
+    eq("3050/AVGPicController" in active_names, False,
+       "旧 AVGPic 未替换/未合入，不应计入 52 项活跃清单")
+    # 旧 AVGPic 容器与正文必须原样保留，不得用片段伪造 295 行外壳或新目标。
+    eq(len(text_of("assets/resources/dabao/luapatch/3050/"
+                   "avgpiccontroller.lua.txt").encode("utf-8")), 6835,
+       "旧 3050/AVGPicController 字节保持")
+    eq(hashlib.sha256(text_of("assets/resources/dabao/luapatch/3050/"
+                              "avgpiccontroller.lua.txt").encode("utf-8")).hexdigest(),
+       "b444094965d443249d77afb33089618c98bbfa8ff820a312455b7f61db0db7de",
+       "旧 3050/AVGPicController 摘要保持（未合入 PR5 外壳目标）")
+
     p = text_of("assets/resources/dabao/luapatch/3010/"
                 "passbuypassboxcontroller.lua.txt")
-    for needle in ("RequestGetBonus(-1, 99, bpId, nil)",
-                   "RequestGetBonus(bpId, 99, 3 + quote.price, nil)",
-                   "unlock_items", "unlocked_items",
-                   "xlua.private_accessible(CS.RequestResult)",
-                   "FindObjectsOfType(typeof(CS.PassOrderController))",
-                   "FindObjectsOfTypeAll(typeof(CS.PassOrderController))",
-                   "Resources.FindObjectsOfTypeAll(typeof(CS.PassOrderController))",
-                   "pending.request == request", "'transport failed'", "expire_pending()",
-                   "GetComponentInParent(typeof(CS.PassOrderController))",
-                   "RefreshGetAllBtnStatus(true)", "RefreshListUI()",
-                   # fix-6（2026-12-26）：CreateConnection 回调参数是请求对象，
-                   # 真实响应由 SuccessHandleData(WWW) 包装捕获 www.text 解码。
-                   "read_status(root)", "failed[bpId] = true",
-                   "status ~= 1", "root:Contains('bonus')", "items.IsArray",
-                   "buy failed status=0", "apply_failed_marker",
-                   "if ok_i and ok_b and ok_l then", "partial=", "failed=",
-                   "pcall(refresh_pass_order, self, bpId)", "refresh exception bp=",
-                   "refresh incomplete bp=", "return refreshed == #controllers",
-                   "购买失败，请重试", "buy failed marker",
-                   "PASS_ITEM_BP_ID", "tonumber(bpId) == PASS_ITEM_BP_ID",
-                   # 复核（2026-12-23）：FindObjectsOfTypeAll 结果按
-                   # gameObject.scene.name 过滤非场景 prefab 资产。
-                   "local function collect_controllers(res, scene_only)",
-                   "o.gameObject.scene.name", "collect_controllers(res_all, true)",
-                   "hotfix_ex(CS.PassBuyPassBoxController, 'Start', myStart)",
-                   "hotfix_ex(CS.PassOrderUserData, 'UnlockLevel', myUnlockLevel)",
-                   # fix-6（2026-12-26）：响应只从 SuccessHandleData(WWW) 捕获
-                   # 的 www.text 解码（ConnectionController.DecodeAndMapJson），
-                   # read_status/remember_unlock_items 只认真实响应根
-                   # （response_root：RequestResult.jsonData 或 JsonData），
-                   # 不把 RequestGetBonus 请求对象当响应/不伪造 data.jsonData。
-                   "local pending_buys = {}",
-                   "local function response_root(data)",
-                   "local function decode_response_text(text)",
-                   "CS.ConnectionController.DecodeAndMapJson(text, false)",
-                   "local function capture_success_response(self, www)",
-                   "www.text",
-                   "response captured bp=",
-                   "response decode failed:",
-                   "root = response_root(data)",
-                   "xlua.hotfix(CS.RequestGetBonus, 'SuccessHandleData', success_wrapper)",
-                   "return self:SuccessHandleData(www)",
-                   "buy callback bp=",
-                   "pending.handled = true",
-                   "take_pending(pending)"):
+    for needle in ("local PRICE = 30", 'LABEL = "钻石 " .. PRICE',
+                   "local function protect(label, fn, ...)",
+                   "local function rowFor(user, id)",
+                   "local function unlocked(row)",
+                   "local function myUnlockLevel(self, bpId)",
+                   "PassOrderUnLockTypeAdvanced",
+                   "local function setPrice(self)",
+                   "self:RefreshPriceLabel()",
+                   "page:RefreshListUI()",
+                   "page:RefreshGetAllBtnStatus(true)",
+                   "local pending = setmetatable({}, {__mode = 'k'})",
+                   "xlua.hotfix(cls, 'SuccessHandleData', nil)",
+                   "return request:SuccessHandleData(www)",
+                   "CS.RequestGetBonus(bpId, 99, 1, nil)",
+                   "xlua.get_generic_method(CS.ConnectionController, "
+                   "'CreateConnection')(CS.RequestGetBonus)",
+                   "ack:GetValue('battlepass_id').Int ~= bpId",
+                   "notify('retry', '购买请求异常，请刷新后重试')",
+                   "util.hotfix_ex(CS.PassBuyPassBoxController, 'Start', myStart)",
+                   "util.hotfix_ex(CS.PassOrderUserData, 'UnlockLevel', myUnlockLevel)",
+                   "util.hotfix_ex(CS.PassBuyPassBoxController, 'InitData', myInitData)",
+                   "util.hotfix_ex(CS.PassBuyPassBoxController, "
+                   "'RefreshPriceLabel', myRefreshPriceLabel)",
+                   "xlua.hotfix(CS.PassBuyPassBoxController, 'Update', function() end)",
+                   "xlua.hotfix(CS.RequestGetBonus, 'SuccessHandleData', onSuccess)"):
         if needle not in p:
             raise AssertionError("PassBuy 热修文本缺少 %r" % needle)
     for banned in ("CS.UnityEngine.PlayerPrefs",
                    "Object:FindObjectOfType"):
         if banned in p:
             raise AssertionError("PassBuy 热修文本不应包含 %r" % banned)
-    # fix-6 结构断言：可执行代码（去注释/字符串）里不得出现旧回退
-    # `root = data`（把请求对象当 JsonData），且 read_status /
-    # remember_unlock_items 必须经 response_root 取响应根。
     p_code = re.sub(r"--\[\[.*?\]\]", "", p, flags=re.S)
     p_code = re.sub(r"--[^\n]*", "", p_code)
-    if "root = data" in p_code:
-        raise AssertionError(
-            "PassBuy 热修可执行代码仍含 root = data（请求对象当响应）")
-    for fn_name in ("read_status", "remember_unlock_items"):
-        fi = p_code.find("local function %s(" % fn_name)
-        if fi < 0:
-            raise AssertionError("PassBuy 热修缺少 %s 函数" % fn_name)
-        fj = p_code.find("\nend", fi)
-        fbody = p_code[fi:fj] if fj > fi else p_code[fi:]
-        if "response_root(data)" not in fbody:
-            raise AssertionError(
-                "PassBuy 热修 %s 必须通过 response_root(data) 取真实响应根"
-                % fn_name)
-    # 普通请求直传；匹配的购买仍需先捕获 WWW 再调原生，抛错前恢复挂钩。
-    direct_i = p_code.find("if pending == nil then return self:SuccessHandleData(www) end")
-    cap_i = p_code.find("pcall(capture_success_response, self, www)")
-    nat_i = p_code.find("local native = table.pack(pcall(function() return self:SuccessHandleData(www) end))")
-    hook_i = p_code.find("xlua.hotfix(CS.RequestGetBonus, 'SuccessHandleData', success_wrapper)")
-    throw_i = p_code.find("if not ret[1] then error(ret[2], 0) end")
-    if not (0 <= direct_i < cap_i < nat_i < hook_i < throw_i):
-        raise AssertionError("PassBuy 须直传无匹配请求、对匹配请求先捕获，并在抛错前恢复挂钩")
+    # 结构断言：请求入 pending 必须在 CreateConnection 前；成功回调先卸载再恢复挂钩。
+    reg_i = p_code.find("pending[request] = confirm")
+    create_i = p_code.find("create(request, function(response)")
+    if not (0 <= reg_i < create_i):
+        raise AssertionError("PassBuy 购买请求须先登记 pending 再发 CreateConnection")
+    off_i = p_code.find("xlua.hotfix(cls, 'SuccessHandleData', nil)")
+    confirm_i = p_code.find("local confirm = pending[key]", off_i)
+    on_i = p_code.find("xlua.hotfix(cls, 'SuccessHandleData', onSuccess)", confirm_i)
+    if not (0 <= off_i < confirm_i < on_i):
+        raise AssertionError("PassBuy SuccessHandleData 须在确认前卸载、完成后恢复挂钩")
+    if "RequestGetBonus(-1, 99" in p_code or "PASS_ITEM_BP_ID" in p_code:
+        raise AssertionError("PassBuy 不应保留已弃用的 -1/99 报价或旧 PASS_ITEM_BP_ID")
 
     c = text_of("assets/resources/dabao/luapatch/3020/"
                 "commoncombatsettlementcontroller.lua.txt")
-    for needle in ("listMissionInfo", "m.open = true", "mission.medal1 = true",
+    for needle in ("listMission:GetDataById",
+                   "mission.medal1 = true",
                    "mission.medal2 = CS.GameData.missionResult.medal4",
                    "hotfix_ex(CS.CommonCombatSettlementController,'Start',Start)",
                    "JumpSence", "OnClickLastScene", "MissionSelection",
@@ -15997,7 +15992,8 @@ def t_v023_lua_bundle_patch():
                    "local ok_info, info = pcall(function()",
                    "local ok_get, m = pcall(function()",
                    "current mission missing; skip medal1",
-                   "current mission missing; skip medal2"):
+                   "current mission missing; skip medal2",
+                   "last_scene_state", "resume_close", "close_steps"):
         if needle not in c:
             raise AssertionError("CommonCombatSettlement 热修文本缺少 %r" % needle)
     if not (0 <= c.find("CS.GameData.queuePerformance")
@@ -16027,11 +16023,16 @@ def t_v023_lua_bundle_patch():
         if guard2 < 0 or "end" in st_body[
                 guard2 + len("if mission ~= nil then"):m2_i]:
             raise AssertionError("Start 的 mission.medal2 不在 mission 判空块内")
-    for needle in ("xlua.hotfix(CS.GameData, 'AnalysisMissionResult'", "gf_story_rows",
-                   "is_main_mission_info(info) or is_daily_info(info)", "m.clocked = false",
-                   "pcall(apply_story_unlocks, data, info)"):
-        if needle not in c:
-            raise AssertionError("章节即时解锁缺权威结果保护 %r" % needle)
+    # 结果解析（AnalysisMissionResult / gf_story_rows）由 ConnectionController 唯一
+    # 负责；结算补丁不得重复挂同一回调，避免双写章节解锁。注释说明提及允许，
+    # 断言针对去掉 Lua 行注释后的可执行代码。
+    settlement_code = re.sub(r"--[^\n]*", "", c)
+    for forbidden_analysis in ("AnalysisMissionResult", "gf_story_rows",
+                               "apply_story_unlocks"):
+        if forbidden_analysis in settlement_code:
+            raise AssertionError(
+                "CommonCombatSettlement 不应重复接管 %s（Connection 唯一负责）"
+                % forbidden_analysis)
 
     au = text_of("assets/resources/dabao/luapatch/3060/"
                  "commonaudiocontroller.lua.txt")
@@ -16074,20 +16075,44 @@ def t_v023_lua_bundle_patch():
     for needle in ('"3010/PassBuyPassBoxController"',
                    '"3020/CommonCombatSettlementController"',
                    'table.insert(patch3060, '
-                   '"3020/CommonCombatSettlementController");'):
+                   '"3020/CommonCombatSettlementController");',
+                   'table.insert(patch3060, "3060/IllustratedBookData");',
+                   'table.insert(patch3060, "3060/IllustratedBook506");'):
         if needle not in pl:
             raise AssertionError("PatchList.lua 缺少条目 %s" % needle)
+    if 'table.insert(patch3060, "3050/AVGPicController");' in pl:
+        raise AssertionError("PatchList.lua 仍挂载旧 AVGPic，与 52 项清单不符")
 
-    # tools 源文件与包内明文一致（不含 BOM 归一 CRLF）
-    for rel, want in (
-            ("tools/_lua_new/passbuypassbox.lua", p),
-            ("tools/_cdn_lua/CommonCombatSettlementController.lua.lua", c)):
+    # 源文件与活跃包明文一致（BOM/CRLF 归一；WebCamera 源尾按 PR5 规则补两个换行）
+    source_checks = (
+        ("docs/patches/appstorelog_3010.lua",
+         "3010/appstorelog.lua.txt", b""),
+        ("docs/patches/pass_buy_3010.lua",
+         "3010/passbuypassboxcontroller.lua.txt", b""),
+        ("docs/patches/settlement_3060.lua",
+         "3020/commoncombatsettlementcontroller.lua.txt", b""),
+        ("docs/patches/audio_3060.lua",
+         "3060/commonaudiocontroller.lua.txt", b""),
+        ("docs/patches/webcamera_3070.lua",
+         "3070/webcameramanager.lua.txt", b"\n\n"),
+        ("docs/patches/memoir_va11.lua",
+         "collaboration/va11/cafegunmemoirlistcontroller.lua.txt", b""),
+        ("docs/patches/connection_3060.lua",
+         "3060/connectioncontroller.lua.txt", b""),
+        ("docs/patches/3060/IllustratedBookData.lua",
+         "3060/illustratedbookdata.lua.txt", b""),
+        ("docs/patches/3060/IllustratedBook506.lua",
+         "3060/illustratedbook506.lua.txt", b""),
+    )
+    for rel, container, suffix in source_checks:
         with open(os.path.join(ROOT, rel), "rb") as fh:
             src = fh.read()
         if src.startswith(b"\xef\xbb\xbf"):
             src = src[3:]
         src = src.replace(b"\r\n", b"\n")
-        eq(src.decode("utf-8"), want, "%s 与活跃包明文不一致" % rel)
+        want_bytes = text_of(
+            "assets/resources/dabao/luapatch/" + container).encode("utf-8")
+        eq(src + suffix, want_bytes, "%s 与活跃包明文不一致" % rel)
 
     # 复核（2026-12-22）：防 Lua 热修调用的 C# API 名拼错漂移。meta_mem2.bin
     # 是仓库既有 metadata 符号表（.gitignore 忽略、本地存在时启用）：校验三份
@@ -16159,7 +16184,10 @@ def t_v023_lua_bundle_patch():
     eq(hashlib.sha256(_tail).hexdigest(),
        '9cec71c0d36fc04eb9306e76acfb9d907a6901f1ce60a11bacd5b2e5c98aa38e',
        'ResData 尾部不得随 Lua 条目更新而变化')
-    eq(str(sc.get("resVison")), "190332", "清单 resVison")
+    eq(str(sc.get("resVison")), "190333", "清单 resVison")
+    eq(len(lists["Base"]), 3175, "清单 Base 条目数")
+    eq(len(lists["Add"]), 3146, "清单 Add 条目数")
+    eq(len(lists["bytes"]), 987, "清单 bytes 音频行数")
     hits = [(lst, it) for lst in ("Base", "Add") for it in lists[lst]
             if str(it.get("assetBundleName") or "") == "asset_textlpatch"]
     eq(len(hits), 1, "清单 asset_textlpatch 条目数")
@@ -16170,15 +16198,33 @@ def t_v023_lua_bundle_patch():
     eq(it.get("fileHash"), fh, "asset_textlpatch.fileHash 与包体 SHA-1")
     eq(it.get("fileHashs"), [fh], "asset_textlpatch.fileHashs")
     size = os.path.getsize(bundle)
+    eq(size, 1567674, "活跃 Lua 热修包大小")
     eq(int(it.get("sizeOriginal") or -1), size,
        "asset_textlpatch.sizeOriginal 与包体大小")
     eq(int(it.get("sizeCompress") or -1), size,
        "asset_textlpatch.sizeCompress 与包体大小")
     eq(int(it.get("crc") or 0), 0, "asset_textlpatch.crc")
+    eq(len(it.get("assetAllRes") or []), 622,
+       "asset_textlpatch.assetAllRes 行数")
+    all_res = {r["pathKey"]: r for g in ("passivity", "Base", "Add", "JP", "CN")
+               for b in lists[g] for r in b["assetAllRes"]}
+    eq(len(all_res), 99224, "清单资源路径总数")
+    for path_key, res_name, code in (
+            ("Assets/Resources/DaBao/LuaPatch/3060/"
+             "IllustratedBookData.lua.txt", "IllustratedBookData.lua.txt", 592184),
+            ("Assets/Resources/DaBao/LuaPatch/3060/"
+             "IllustratedBook506.lua.txt", "IllustratedBook506.lua.txt", 592185)):
+        eq(path_key in all_res, True, "清单缺图鉴 pathKey %s" % path_key)
+        row = all_res[path_key]
+        eq(row["resName"], res_name, "图鉴 resName")
+        eq(row["abName"], "asset_textlpatch", "图鉴 abName")
+        eq(row["hashCode"], code, "图鉴 hashCode")
+        eq(row["hasCodes"], [], "图鉴 hasCodes")
+        eq(row["packing"], False, "图鉴 packing")
     with open(bundle, "rb") as fh:
         got_sha256 = hashlib.sha256(fh.read()).hexdigest()
     eq(got_sha256,
-       "fb6954679f6ff8bf6d9a3c8ebc3fc6684af64f30a77498ca28ff928deeb25f05",
+       "fce353414b5a79266b2ceab61be207d62772e1115864816e1abe7cd527b6d3c7",
        "活跃 Lua 热修包 sha256（被意外改动？）")
     # 2026-12-24 复核：PatchList.lua 插入行行尾必须与相邻 table.insert 区
     # 一致（LF），不得混用 CRLF 行尾。
@@ -16192,6 +16238,15 @@ def t_v023_lua_bundle_patch():
         raise AssertionError(
             "PatchList.lua 新增挂载行应按相邻 table.insert 区 LF 行尾：%r"
             % (ln472[-8:],))
+    for logical in ("3060/IllustratedBookData", "3060/IllustratedBook506"):
+        ln_add = next((ln for ln in pl_raw_lines if ln.startswith(
+            'table.insert(patch3060, "%s")' % logical)), None)
+        if ln_add is None:
+            raise AssertionError("PatchList.lua 缺图鉴挂载行 %s" % logical)
+        if not ln_add.endswith("\n") or ln_add.endswith("\r\n"):
+            raise AssertionError(
+                "PatchList.lua 图鉴挂载行应按相邻 table.insert 区 LF 行尾：%r"
+                % (ln_add[-8:],))
 
     # fix-6 设备日志/清单断言：Lua 级行为用例（success 捕获解码→status=1/
     # bought/unlock_items；status=0→failed 标记可重试；未捕获请求对象→
@@ -20552,6 +20607,144 @@ def t_account_battle_owners():
             eq(validate(dict(idle, mission_id=5)), "42")
 
 
+def t_account_ledger_legacy_keys():
+    """升级设备历史遗留账本键：当前玩家键在时放行，混装/换档不干净仍拒绝。
+
+    复现：旧版切换过账号的设备，data/daily_quest_state.json 同时保留旧号键与
+    当前玩家键（{"2184747": {...}, "650677": {...}}）。PR #5 启动校验曾把任意
+    异主键一律判为混装，导致覆盖升级后服务端起不来（state.validate_account_files
+    在 gfserver.py:48 启动即调用）。修复后语义：
+      ① 当前玩家键存在 + 历史遗留 uid 键 → 校验通过，当前键内容与文件字节不变，
+         且每日/活动账本的真实读写只按当前 uid 记账、保留遗留键；
+      ② 当前玩家键缺失、账本只剩其他 uid 键（含 "0" 哨兵）→ 仍拒绝；
+      ③ owner 字段与主档不一致 → 仍拒绝（t_account_mail_owners 的既有断言不动）。
+    """
+    import tempfile
+    from unittest import TestCase
+    import state
+    from handlers_impl import battle_settle, quest
+
+    case = TestCase()
+    ledgers = ("content/player/mission_reward_ledger.json",
+               "data/daily_quest_state.json")
+
+    def sample(uid, stamp):
+        if uid == "mission":
+            return {"11883": 1, "stamp": stamp}
+        return {"day": 1700000000 + stamp, "list": [1, 2], "counts": [0, 1],
+                "refreshed": []}
+
+    def validate(l1_id, rel, data):
+        raw = data if isinstance(data, bytes) else json.dumps(
+            data, ensure_ascii=False).encode("utf-8")
+        files = {"content/player/l1.json": json.dumps(
+            {"user_info": {"id": l1_id}}).encode("utf-8"), rel: raw}
+        uid = state.validate_account_files(files)
+        eq(files[rel], raw, "%s 校验不得改写账本字节" % rel)
+        return str(uid)
+
+    with tempfile.TemporaryDirectory(prefix="gf_ledger_", dir=Path(ROOT) / ".tmp") as folder:
+        root = Path(folder)
+
+        # ① 隔离副本里走真实启动口径：account_files 读盘 → validate_account_files
+        startup = {"content/player/l1.json": json.dumps(
+            {"user_info": {"id": "2184747", "name": "升级档"}}).encode("utf-8")}
+        raw_by_rel = {}
+        for rel in ledgers:
+            current = sample("mission" if rel.endswith(
+                "mission_reward_ledger.json") else "daily", 0)
+            legacy = sample("mission" if rel.endswith(
+                "mission_reward_ledger.json") else "daily", -500)
+            raw = json.dumps({"2184747": current, "650677": legacy},
+                             ensure_ascii=False, sort_keys=True).encode("utf-8")
+            raw_by_rel[rel] = (raw, current, legacy)
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            startup[rel] = raw
+        (root / "content/player/l1.json").write_bytes(
+            startup["content/player/l1.json"])
+        files = state.account_files(root)
+        eq(set(files), set(startup), "account_files 应读回主档与两本账本")
+        eq(state.validate_account_files(files), "2184747",
+           "当前玩家键 + 历史遗留 uid 键必须通过启动校验")
+        for rel, (raw, current, legacy) in raw_by_rel.items():
+            eq(files[rel], raw, "%s 启动校验后字节不变" % rel)
+            eq((root / rel).read_bytes(), raw, "%s 盘上文件不得被校验改写" % rel)
+            saved = json.loads(files[rel].decode("utf-8"))
+            eq(saved["2184747"], current, "%s 当前玩家键内容不变" % rel)
+            eq(saved["650677"], legacy, "%s 历史遗留键原样保留" % rel)
+            # 主档 uid 是整数时同样放行
+            eq(validate(2184747, rel, raw), "2184747", "%s 整数主档 uid" % rel)
+        # 多个历史遗留键 + 非数字元数据键并存：当前键在即放行
+        daily_rel = "data/daily_quest_state.json"
+        eq(validate("2184747", daily_rel, {
+            "2184747": sample("daily", 0), "650677": sample("daily", -500),
+            "123456": sample("daily", -900), "version": 1}), "2184747")
+
+        # ② 当前玩家键缺失的混装/换档不干净场景逐项仍拒绝
+        for rel in ledgers:
+            for invalid in ({"999999": {}}, {"999999": {"1": 1}},
+                            {"0": {}}, {"0": {"day": 1}},
+                            {"650677": sample("daily", -500)},
+                            {"650677": sample("daily", -500),
+                             "999999": sample("daily", -900)}):
+                with case.assertRaises(state.AccountFormatError,
+                                       msg="%s %r" % (rel, sorted(invalid))):
+                    validate("2184747", rel, invalid)
+                with case.assertRaises(state.AccountFormatError,
+                                       msg="%s 整数主档 %r" % (rel, sorted(invalid))):
+                    validate(2184747, rel, invalid)
+            # ③ 当前键在但 owner 字段不一致仍拒绝（两本账本同口径）
+            for key in ("uid", "user_id", "owner_uid", "owner_id"):
+                with case.assertRaises(state.AccountFormatError,
+                                       msg="%s %s" % (rel, key)):
+                    validate("2184747", rel, {
+                        "2184747": {}, "650677": {}, key: "650677"})
+            with case.assertRaises(state.AccountFormatError,
+                                   msg="%s 空账本 + 空哨兵 owner" % rel):
+                validate("2184747", rel, {"owner_uid": "0"})
+
+        # ④ 真实读写路径：当前玩家只读写自己的键，历史遗留键不被覆盖
+        daily_file = root / "daily_quest_state.json"
+        ledger_file = root / "mission_reward_ledger.json"
+        fixed_now = 1798800000
+        today = int(quest._bj_day_start(fixed_now))
+        legacy_daily = {"day": 1600000000, "list": [3], "counts": [2],
+                        "refreshed": [{"from": 3, "to": 4, "noFresh": False}]}
+        legacy_ledger = {"11883": 1}
+        daily_file.write_text(json.dumps({
+            "650677": legacy_daily,
+            "2184747": {"day": today - 86400 * 30, "list": [1, 2],
+                        "counts": [0, 0], "refreshed": []},
+        }, ensure_ascii=False), encoding="utf-8")
+        ledger_file.write_text(json.dumps({
+            "650677": legacy_ledger, "2184747": {"11901": 1},
+        }, ensure_ascii=False), encoding="utf-8")
+        pool = [{"id": i, "mission_type": 1} for i in range(1, 10)]
+        with patch.object(state, "now", return_value=fixed_now), \
+                patch.object(quest, "DAILY_QUEST_STATE_FILE", str(daily_file)), \
+                patch.object(quest, "_daily_pool_rows", return_value=pool), \
+                patch.object(battle_settle, "MISSION_REWARD_LEDGER_FILE",
+                             str(ledger_file)):
+            rec = quest._daily_state_get("2184747")
+            eq(rec, quest._daily_roll("2184747", today),
+               "每日账本应为当前玩家按当天重抽，不读旧号记录")
+            after_daily = json.loads(daily_file.read_text("utf-8"))
+            eq(after_daily.get("650677"), legacy_daily,
+               "每日账本保存不得覆盖历史遗留键")
+            eq(after_daily["2184747"], rec, "当前玩家键应落盘当天记录")
+            ledger = battle_settle._mission_reward_ledger()
+            eq(ledger.get("650677"), legacy_ledger, "活动账本遗留键可读且不被改动")
+            ledger.setdefault("2184747", {})["11902"] = 1
+            battle_settle._save_mission_reward_ledger(ledger)
+            after_ledger = json.loads(ledger_file.read_text("utf-8"))
+            eq(after_ledger.get("650677"), legacy_ledger,
+               "活动账本写回不得覆盖历史遗留键")
+            eq(after_ledger.get("2184747"), {"11901": 1, "11902": 1},
+               "活动账本按当前玩家键落盘")
+
+
 def t_account_official_initial():
     """只读核对外置 OfficialInitial-sanitized.gfsave.zip，直接校验未改写的成员字节。"""
     import hashlib
@@ -21254,11 +21447,11 @@ def t_recharge_art():
 
     expected = {
         "recharge_20180330.png": (
-            "a9893ba89b1171e2_recharge_20180330.png", 1004, 440,
-            "a9893ba89b1171e23d45b3d400ac5413", "b3a0884153614eb4edad01071e725dc8b1ce94c8e5226dc4309aded644a834ff"),
+            "b25db0adebc1d445_recharge_20180330.png", 502, 220,
+            "b25db0adebc1d445bcd5dbace5f95741", "f7c095ccaf5142ed07d1de46cc731ef45a949a6993fceba33e24f6ab8352c39d"),
         "934d99ca5ea269c0_draw_210630001.png": (
-            "ee5d0abb45498277_draw_210630001.png", 1488, 917,
-            "ee5d0abb454982779aba906396120dce", "aa489a1f693cd127da2ce745a9a5749d43e7ec04526d979447790c8874e29640"),
+            "934d99ca5ea269c0_draw_210630001.png", 1423, 928,
+            "934d99ca5ea269c0d8608548c04c7ec7", "1d19313d1cb0e6847fa8cc0043751558ef36089bc5a1e4435b13d4031c8fe01f"),
     }
 
     def get(path):
@@ -21322,8 +21515,9 @@ def t_recharge_art():
                 eq(pairs, [expected_pair])
                 for old, name in zip(expected, pairs[0].split(","), strict=True):
                     args = expected[old][1:]
+                    # 第二张旧名自带前缀且等于自身 md5 前 16 位，对旧 URL 判定为 match。
                     eq(check_png("/activity/" + old, *args),
-                       "unprefixed" if old == "recharge_20180330.png" else "mismatch")
+                       "unprefixed" if old == "recharge_20180330.png" else "match")
                     eq(check_png("/moltxxxxxx/activity/" + name + "?r=675", *args), "match", name)
                 # .orig 仍是旧表，重置活动不能让两个 URL 回退。
                 ev.save_state({"bingo": "on"}, now=1798329600)
@@ -28441,6 +28635,7 @@ CHECKS = [
     ("外置存储无硬链接时保存槽与冲突保护", t_admin_slot_no_hardlinks),
     ("广播邮件哨兵与任务账本归属", t_account_mail_owners),
     ("空闲战场、活动战场与嵌套记录归属", t_account_battle_owners),
+    ("升级设备历史遗留账本键放行与混装拒绝", t_account_ledger_legacy_keys),
     ("领取全部带 equip_id/build_slot", t_finish_all_equip_carries_slot_fields),
     ("领取全部发两个元素", t_finish_all_equip_sends_two_elements),
     ("build_heavy 是布尔", t_build_heavy_is_boolean),
@@ -31464,14 +31659,16 @@ CHECKS.extend([
 
 
 def t_pr3_lua_hotfix_active_bundle():
-    """PR #3 客户端 Lua 热修已真正合入活跃 asset_textlpatch（resVison=190332）：
-    3060/ConnectionController 槽换为 docs/patches/connection_3060.lua（24,171 B，
-    含白天敌方合围补色 gf_enemy_surround / RequestStartTurnHandle / [gf-surround]、
-    送礼 gf_gift_after、人形同步 gf_gun_add_list / gf_guide_roster、教学、
-    回归 PV、副官问候与战斗返回教学 BGM 等 hook）；3010/GunData 槽含仓库大破
-    预览 hooks（SwichPicLive2D / OnClickPic / LoadPic / OnClickReturn 等）且
-    __AVAILABLE__ 已替换为活跃 available 表；其余 618 个 TextAsset、PatchList
-    挂载与 620 容器映射保持。只读、不写盘、不依赖 .tmp 临时文件。"""
+    """PR #3 客户端 Lua 热修已真正合入 190333 活跃 asset_textlpatch：
+    3060/ConnectionController 槽与 docs/patches/connection_3060.lua 同源
+    （41,761 B，含白天敌方合围补色 gf_enemy_surround / RequestStartTurnHandle /
+    [gf-surround]、送礼 gf_gift_after、人形同步 gf_gun_add_list /
+    gf_guide_roster、教学、回归 PV、副官问候与战斗返回教学 BGM 等 hook）；
+    3010/GunData 槽含仓库大破预览 hooks（SwichPicLive2D / OnClickPic / LoadPic /
+    OnClickReturn 等）且 __AVAILABLE__ 已替换为活跃 available 表；190333 同时
+    并入 8 项替换与两项图鉴新增，共 622 个 TextAsset/容器，PatchList 由
+    Lua 5.3 执行得到 52 项唯一挂载（旧 3050/AVGPicController 容器与正文
+    6,835 B 原样保留但不挂载，未替换）。只读、不写盘、不依赖 .tmp 临时文件。"""
     import importlib.util
     try:
         import UnityPy
@@ -31493,8 +31690,9 @@ def t_pr3_lua_hotfix_active_bundle():
     cont = {str(cp): ci.asset.m_PathID
             for cp, ci in abs_[0].read().m_Container}
     tassets = [o for o in env.objects if o.type.name == "TextAsset"]
-    eq(len(tassets), 620, "活跃 Lua 包 TextAsset 数")
-    eq(len(cont), 620, "活跃 Lua 包容器数")
+    eq(len(tassets), 622, "活跃 Lua 包 TextAsset 数")
+    eq(len(cont), 622, "活跃 Lua 包容器数")
+    eq(len({o.path_id for o in tassets}), 622, "活跃 Lua 包 TextAsset 唯一数")
     by_pid = {o.path_id: o for o in tassets}
 
     def text_of(container):
@@ -31512,27 +31710,25 @@ def t_pr3_lua_hotfix_active_bundle():
 
     conn = text_of("assets/resources/dabao/luapatch/3060/"
                    "connectioncontroller.lua.txt")
-    # PR5 将 docs/patches/connection_3060.lua 更新为后续资源重建的目标源
-    # （41,761 B）；当前活跃包仍是既定发布顺序下的 190332 基线（main PR3
-    # 24,171 B）。重建活跃包前先按基线大小/摘要逐字节钉住现有内容，同时
-    # 钉死 PR5 目标源的大小/摘要，资源重建阶段再改回与目标源同源一致，
-    # 不能以放宽比较凑绿。
     from hashlib import sha256
     conn_bytes = conn.replace("\r\n", "\n").encode("utf-8")
-    eq(len(conn_bytes), 24171, "活跃 190332 3060/ConnectionController 基线大小")
-    eq(sha256(conn_bytes).hexdigest(),
-       "69e20525a807f28fe95e910c0dbfa4ab95573dc0d9e4db62606a9db40f55bece",
-       "活跃 190332 3060/ConnectionController 基线摘要")
     with open(os.path.join(ROOT, "docs", "patches",
                            "connection_3060.lua"), "rb") as fh:
         target = fh.read()
     if target.startswith(b"\xef\xbb\xbf"):
         target = target[3:]
     target = target.replace(b"\r\n", b"\n")
-    eq(len(target), 41761, "PR5 3060/ConnectionController 目标源大小")
+    eq(len(target), 41761, "docs/patches/connection_3060.lua 源大小")
     eq(sha256(target).hexdigest(),
        "9f2597007095e94e3e5c4183a5919501c90fbf2cee4dd438aeb750047f4f669b",
-       "PR5 3060/ConnectionController 目标源摘要")
+       "docs/patches/connection_3060.lua 源摘要")
+    # 190333 活跃槽必须与 docs 源逐字节同源（不再钉 190332 过渡期旧 24,171 B）。
+    eq(len(conn_bytes), 41761, "活跃 190333 3060/ConnectionController 字节数")
+    eq(sha256(conn_bytes).hexdigest(),
+       "9f2597007095e94e3e5c4183a5919501c90fbf2cee4dd438aeb750047f4f669b",
+       "活跃 190333 3060/ConnectionController 摘要")
+    eq(conn_bytes, target,
+       "活跃 3060/ConnectionController 必须与 docs/patches/connection_3060.lua 同源")
     for needle in ("gf_enemy_surround", "[gf-surround]",
                    "RequestStartTurnHandle", "InitAdjutant",
                    "StartPlayPV", "RequestStartAutoMission",
@@ -31561,14 +31757,58 @@ def t_pr3_lua_hotfix_active_bundle():
         if needle not in gd:
             raise AssertionError("3010/GunData 缺少仓库预览标记 %r" % needle)
 
+    # 190333 新增两项图鉴与旧 AVGPic 保留/不挂载约束。
+    for logical, size, digest in (
+            ("3060/IllustratedBookData", 559715,
+             "18b9e5d74e41ff3949258f329c2c5a31e5476586a68ac3096019bc135adde8da"),
+            ("3060/IllustratedBook506", 44996,
+             "b23d7967eff6d3849a102bcf236367fce8ad285a1e11d710f652ec4f82d812d8")):
+        src_path = os.path.join(ROOT, "docs", "patches", "3060",
+                                logical.split("/", 1)[1] + ".lua")
+        with open(src_path, "rb") as fh:
+            src = fh.read()
+        if src.startswith(b"\xef\xbb\xbf"):
+            src = src[3:]
+        src = src.replace(b"\r\n", b"\n")
+        body = text_of("assets/resources/dabao/luapatch/%s.lua.txt"
+                       % logical.lower()).replace("\r\n", "\n").encode("utf-8")
+        eq(len(body), size, "%s 活跃大小" % logical)
+        eq(sha256(body).hexdigest(), digest, "%s 活跃摘要" % logical)
+        eq(body, src, "%s 活跃槽与 docs 源同源" % logical)
+    avg_old = text_of("assets/resources/dabao/luapatch/3050/"
+                      "avgpiccontroller.lua.txt").replace("\r\n", "\n").encode("utf-8")
+    eq(len(avg_old), 6835, "旧 3050/AVGPicController 字节保持")
+    eq(sha256(avg_old).hexdigest(),
+       "b444094965d443249d77afb33089618c98bbfa8ff820a312455b7f61db0db7de",
+       "旧 3050/AVGPicController 摘要保持")
+
     pl = text_of("assets/resources/dabao/luapatch/patchlist.lua.txt")
     for needle in ('"3060/ConnectionController"', '"3010/GunData"',
                    '"3010/PassBuyPassBoxController"',
-                   '"3020/CommonCombatSettlementController"'):
+                   '"3020/CommonCombatSettlementController"',
+                   'table.insert(patch3060, "3060/IllustratedBookData");',
+                   'table.insert(patch3060, "3060/IllustratedBook506");'):
         if needle not in pl:
             raise AssertionError("PatchList.lua 缺少挂载条目 %s" % needle)
+    if 'table.insert(patch3060, "3050/AVGPicController");' in pl:
+        raise AssertionError("PatchList.lua 仍挂载旧 AVGPic，与 52 项清单不符")
+    from lupa.lua53 import LuaRuntime
+    vm = LuaRuntime(register_eval=False, register_builtins=False)
+    active_names = list(vm.execute("""
+assert(_VERSION == 'Lua 5.3')
+local env = {table=table, print=function() end,
+             CS={UnityEngine={GameObject={Find=function() end}}}}
+assert(load(..., "@PatchList", "t", env))()
+return env.patch3060
+""", pl.encode("utf-8")).values())
+    eq(len(active_names), 52, "PatchList 52 项活跃脚本数")
+    eq(len(set(active_names)), 52, "PatchList 52 项唯一")
+    for logical in ("3060/IllustratedBookData", "3060/IllustratedBook506"):
+        eq(logical in active_names, True, "PatchList 缺挂载 %s" % logical)
+    eq("3050/AVGPicController" in active_names, False,
+       "旧 AVGPic 不参与 52 项活跃清单")
 
-    # 清单 resVison=190332 与活跃包字节一致；hashString/resname 未变。
+    # 清单 resVison=190333 与活跃包字节一致；hashString/resname 未变。
     spec = importlib.util.spec_from_file_location(
         "_gf_trim_manifest_pr3",
         os.path.join(ROOT, "tools", "trim_manifest.py"))
@@ -31591,7 +31831,7 @@ def t_pr3_lua_hotfix_active_bundle():
         raise AssertionError("ResConfigLocal 里没有 ResData")
     _head, sc, lists, _enc, tail_offset = tm.parse(res_raw)
     eq(len(res_raw) - tail_offset, 17624, "ResData 尾部长度")
-    eq(str(sc.get("resVison")), "190332", "清单 resVison")
+    eq(str(sc.get("resVison")), "190333", "清单 resVison")
     hits = [(lst, it) for lst in ("Base", "Add") for it in lists[lst]
             if str(it.get("assetBundleName") or "") == "asset_textlpatch"]
     eq(len(hits), 1, "清单 asset_textlpatch 条目数")
@@ -31603,8 +31843,13 @@ def t_pr3_lua_hotfix_active_bundle():
        "asset_textlpatch.resname")
     with open(bundle, "rb") as fh:
         blob = fh.read()
-    eq(len(blob), 1317583, "活跃 Lua 热修包大小")
+    eq(len(blob), 1567674, "活跃 Lua 热修包大小")
+    eq(sha256(blob).hexdigest(),
+       "fce353414b5a79266b2ceab61be207d62772e1115864816e1abe7cd527b6d3c7",
+       "活跃 190333 Lua 热修包 SHA-256")
     fh1 = tm.sha1_dashed(bundle)
+    eq(fh1, "E8-65-92-9D-51-4C-68-B4-43-97-67-FF-7D-E4-E6-75-8D-88-67-39",
+       "活跃 190333 asset_textlpatch 协议 fileHash")
     eq(it.get("fileHash"), fh1, "asset_textlpatch.fileHash 与包体 SHA-1")
     eq(it.get("fileHashs"), [fh1], "asset_textlpatch.fileHashs")
     eq(int(it.get("sizeOriginal") or -1), len(blob),
@@ -31774,6 +32019,10 @@ def main(argv):
     enter_copy(root)
     import handlers
 
+    # 回归会改写隔离副本的 l1.json；全跑完后恢复原字节，避免后续门禁
+    # （如 savepack 自测）读到测试残留的合成档。
+    l1_path = Path(ROOT) / "server" / "content" / "player" / "l1.json"
+    l1_saved = l1_path.read_bytes() if l1_path.is_file() else None
     verbose = "-v" in argv or "--verbose" in argv
     selected = CHECKS
     if "--case" in argv:
@@ -31783,10 +32032,17 @@ def main(argv):
             print("未知或缺失的 --case 名称", file=sys.stderr)
             return 2
         selected = [(name, known[name]) for name in names]
-    for name, fn in selected:
-        check(name, fn)
-        if verbose and not FAILED:
-            print("  ok   %s" % name)
+    try:
+        for name, fn in selected:
+            check(name, fn)
+            if verbose and not FAILED:
+                print("  ok   %s" % name)
+    finally:
+        if l1_saved is not None and (
+                not l1_path.is_file() or l1_path.read_bytes() != l1_saved):
+            l1_tmp = l1_path.with_name(l1_path.name + ".regression_restore")
+            l1_tmp.write_bytes(l1_saved)
+            os.replace(l1_tmp, l1_path)
     if verbose:
         print()
     print("=" * 58)

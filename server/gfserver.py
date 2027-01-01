@@ -47,7 +47,11 @@ if _ACCOUNT_GENERATION:
     # Android 先完成冷换盘；在处理器启动副作用之前再验证整组归属。
     state.validate_account_files(state.account_files(os.path.dirname(os.path.abspath(__file__))))
 
-import handlers  # 业务接口注册表（server/handlers.py）
+import local_ui
+# 与快捷设置 _import_social_only 的临时 handlers_impl 包壳共用同进程锁：
+# 先加载 common/social 时替换 sys.modules['handlers_impl'] 的窗口不得与这里重叠。
+with local_ui.handlers_import_guard():
+    import handlers  # 业务接口注册表（server/handlers.py）
 import event_control
 import mall_admin_store as mall_store  # /admin 商城管理的落盘层（固定路径）
 
@@ -534,7 +538,17 @@ _ADMIN_UPLOAD_MAX = 64 * 1024 * 1024
 _ADMIN_BACKUP_UPLOADS = state._runtime_path(os.path.join(BASE, "data", "backup_uploads"))
 _ADMIN_SAVE_BACKUP_ROOT = state._runtime_path(os.path.join(BASE, "backup"))
 _ADMIN_STAMP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}$")
-_ADMIN_SAVE_FILES = state.ACCOUNT_FILES
+_ADMIN_SAVE_FILES = (
+    "content/player/l1.json",
+    "content/player/mail.json",
+    "content/player/mission_reward_ledger.json",
+    "data/battle_state.json",
+    "data/career_claim_ledger.json",
+    "data/daily_quest_state.json",
+    "data/quest_claim_ledger.json",
+    "data/friend_state.json",
+    "data/friends.json",
+)
 _ADMIN_RESERVED_NAMES = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
     + ["COM%d" % i for i in range(1, 10)]

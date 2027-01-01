@@ -4,7 +4,7 @@ local source = assert(io.read('*a'))
 local root = '/fixture'
 local legacy_marker = root .. '/gf_audio_stale_cleanup_v022_resready.done'
 local header_marker = root .. '/gf_audio_stale_cleanup_v022_allready.done'
-local marker = root .. '/gf_audio_stale_cleanup_v022_sized.done'
+local marker = root .. '/gf_audio_stale_cleanup_v022_sized987.done'
 local dir = root .. '/Android/New/'
 local names = assert(source:match('local names = %[%=%[(.-)%]=%]'))
 -- 虚拟文件只保存头部；用 seek 模拟清单长度，不分配整套音频。

@@ -6,7 +6,7 @@
 
 退出码 0 = 全部 PASS；非 0 = 存在 FAIL。每项检查打印一行 PASS/FAIL。
 覆盖：
-  * 清单 190332（版本表支持 190307/190324/190325/190326 只读核对）：回环 resUrl /
+  * 清单 190333（版本表支持 190307/190324/190325/190326/190332 只读核对）：回环 resUrl /
     空 resHttpsUrl / 条目数 / 8 个受审资源包字段与 resname；
   * 按版本核对 986/987/989 条音频 bytes 行（fileInABC=0、fileHash/fileHashs[0]/sizeCompress/
     sizeOriginal 与确定性 .dat + 裸音频文件严格自洽），audio_index 一致；
@@ -92,7 +92,7 @@ from test_copy_runtime import enter_copy, require_copy_module  # noqa: E402
 from test_isolation import linked, plain_path, require_isolated_root  # noqa: E402
 from make_test_isolation import snapshot  # noqa: E402
 
-EXPECTED_VISON = "190332"
+EXPECTED_VISON = "190333"
 EXPECTED_URL = "http://127.0.0.1:8080/moltxxxxxx/android3060/"
 EXPECTED_HTTPS_URL = ""
 EXPECTED_BASE_LEN = 3175
@@ -102,6 +102,7 @@ EXPECTED_AUDIO_ROWS = {
     "190324": 986,
     "190325": 989,
     "190326": 989,
+    "190332": 987,
     EXPECTED_VISON: 987,
 }
 
@@ -132,8 +133,8 @@ EXPECTED_ENTRIES = {
     },
     "asset_textlpatch": {
         "hashString": "b8cda06cd1530368cc826d447442e1f7cd67f4f6",
-        "fileHash": "F8-12-42-30-1A-E8-5C-57-7A-75-FC-E6-CA-4D-F5-06-02-36-E5-39",
-        "sizeCompress": 1317583,
+        "fileHash": "E8-65-92-9D-51-4C-68-B4-43-97-67-FF-7D-E4-E6-75-8D-88-67-39",
+        "sizeCompress": 1567674,
         "resname": "b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch",
     },
     "asset_texttable": {
@@ -197,6 +198,17 @@ CODE_EXTRA_EXPECTED = (
 OFFICIAL_DOMAIN = b"gf-cn.cdn.sunborngame.com"
 BANNED_STRINGS = ["2184747", "水木艚泥"]
 BANNED_BYTES = [s.encode("utf-8") for s in BANNED_STRINGS]
+
+# v0.2.4 首充 6 元档页面两图原件：server.zip 必须收录。
+# 首次安装随整包解压；覆盖升级（ready 后不再整包解压）由
+# Payload.ensureRechargeArt 从 APK 内 server.zip 补装，再由
+# event_control.ensure_recharge_art 生成带摘要前缀的新 URL 文件。
+RECHARGE_ART_EXPECTED = {
+    "data/cdn/recharge_20180330.png":
+        "f7c095ccaf5142ed07d1de46cc731ef45a949a6993fceba33e24f6ab8352c39d",
+    "data/cdn/934d99ca5ea269c0_draw_210630001.png":
+        "1d19313d1cb0e6847fa8cc0043751558ef36089bc5a1e4435b13d4031c8fe01f",
+}
 
 # 2026-12-16：server.zip 只允许随包下发由客户端信任 CA（molt_ca.pem）签发的
 # 本地 leaf（certs/server.crt / certs/server.key，CA:FALSE + SAN 127.0.0.1）。
@@ -366,15 +378,23 @@ def check_active_lua_pair_publication():
     old = pack.read_candidate_pair(pack.ACTIVE_BUNDLE, pack.SHELL, pack.BACKUP_DIR)
     pack.install_pr3_lua_targets()
     expected_targets = {
+        'assets/resources/dabao/luapatch/3010/appstorelog.lua.txt',
         'assets/resources/dabao/luapatch/3010/passbuypassboxcontroller.lua.txt',
         'assets/resources/dabao/luapatch/3020/commoncombatsettlementcontroller.lua.txt',
         'assets/resources/dabao/luapatch/3060/commonaudiocontroller.lua.txt',
+        'assets/resources/dabao/luapatch/3070/webcameramanager.lua.txt',
+        'assets/resources/dabao/luapatch/collaboration/va11/'
+        'cafegunmemoirlistcontroller.lua.txt',
         'assets/resources/dabao/luapatch/3060/connectioncontroller.lua.txt',
         'assets/resources/dabao/luapatch/3010/gundata.lua.txt',
     }
+    expected_added = {t['container'] for t in pack.ADDED_TARGETS}
     if ({t['container'].lower() for t in pack.TARGETS} != expected_targets
             or len(pack.TARGETS) != len(expected_targets)):
-        raise AssertionError('PR #3 安装路径未覆盖全部显式 TARGETS')
+        raise AssertionError('PR #3/PR5 安装路径未覆盖全部显式 TARGETS')
+    if (len(pack.ADDED_TARGETS) != 2
+            or {t['path_id'] for t in pack.ADDED_TARGETS} != {1580001, 1580002}):
+        raise AssertionError('图鉴新增目标对象号/数量异常')
     installed_loader = pack.load_source
     _, gd_sample = installed_loader('docs/patches/damage24_wip.lua')
     if b'__AVAILABLE__' in gd_sample or b'local available=' not in gd_sample:
@@ -410,7 +430,7 @@ def check_active_lua_pair_publication():
 
         def changed_source(rel):
             path, data = installed_loader(rel)
-            if rel == pack.TARGETS[0]['source']:
+            if rel == 'docs/patches/pass_buy_3010.lua':
                 data += b'\n-- isolated publication fixture\n'
             if rel in ('docs/patches/connection_3060.lua',
                        'docs/patches/damage24_wip.lua'):
@@ -504,8 +524,10 @@ def check_active_lua_pair_publication():
             new_assets = {o.path_id: o for o in new_env.objects
                           if o.type.name == 'TextAsset'}
             if not (expected_targets | {'assets/resources/dabao/luapatch/patchlist.lua.txt'}
-                    <= set(new_cont)):
-                raise AssertionError('6 个发布目标容器未全部存在')
+                    | expected_added <= set(new_cont)):
+                raise AssertionError('发布目标容器（含两项图鉴）未全部存在')
+            if len(new_cont) != 622 or len(new_assets) != 622:
+                raise AssertionError('重建后置容器/TextAsset 数不是 622')
 
             def new_text(container):
                 obj = new_assets.get(new_cont[container])
@@ -516,14 +538,24 @@ def check_active_lua_pair_publication():
 
             if '-- pr3 publication fixture' not in new_text(
                     'assets/resources/dabao/luapatch/3060/connectioncontroller.lua.txt'):
-                raise AssertionError('6 目标发布路径未替换 ConnectionController')
+                raise AssertionError('发布路径未替换 ConnectionController')
             gd_new = new_text('assets/resources/dabao/luapatch/3010/gundata.lua.txt')
             if ('__AVAILABLE__' in gd_new
                     or '-- pr3 publication fixture' not in gd_new):
-                raise AssertionError('6 目标发布路径未替换 GunData 或占位符残留')
+                raise AssertionError('发布路径未替换 GunData 或占位符残留')
             if '-- isolated publication fixture' not in new_text(
                     'assets/resources/dabao/luapatch/3010/passbuypassboxcontroller.lua.txt'):
                 raise AssertionError('既有 TARGETS 发布路径被破坏')
+            for spec in pack.ADDED_TARGETS:
+                added_text = new_text(spec['container'])
+                if pack.sha256_hex(added_text.encode('utf-8')) != spec['sha256']:
+                    raise AssertionError('图鉴发布内容与固定摘要不符: %s' % spec['container'])
+            pl_new = new_text('assets/resources/dabao/luapatch/patchlist.lua.txt')
+            for spec in pack.ADDED_TARGETS:
+                if ('table.insert(patch3060, "%s");' % spec['logical']) not in pl_new:
+                    raise AssertionError('PatchList 未挂载图鉴 %s' % spec['logical'])
+            if pack.PATCHLIST_AVGPIC_NEEDLE in pl_new:
+                raise AssertionError('PatchList 仍保留旧 AVGPic 挂载行')
             # A subsequent update cannot change either ZIP's captured resources.
             bundle.write_bytes(old[0])
             manifest.write_bytes(old[1])
@@ -537,7 +569,8 @@ def check_active_lua_pair_publication():
                         if z.read(key) != captured[key]:
                             raise AssertionError('候选 ZIP 没有使用同一代捕获字节')
     return ('替换失败自动回滚；回滚再中断时阻断生成并可恢复；'
-            '6 目标（含 PR #3 安装路径）旧对、新对均能读回；两个 ZIP 使用同一代')
+            '8 个替换目标（含 PR #3 安装路径）+ 2 项新增图鉴旧对、新对均能读回；'
+            '两个 ZIP 使用同一代')
 
 
 def check_audio_cleanup_bundle(*, section_output=None):
@@ -554,12 +587,12 @@ def check_audio_cleanup_bundle(*, section_output=None):
     env = patch.UnityPy.load(str(bundle))
     pid = patch.find_container_map(env)['assets/resources/dabao/luapatch/3060/commonaudiocontroller.lua.txt']
     assets = [o for o in env.objects if o.type.name == 'TextAsset']
-    if len(assets) != 620:
+    if len(assets) != 622:
         raise AssertionError('TextAsset 数量异常')
     asset = next(o for o in assets if o.path_id == pid).read()
     text = patch.plain_from_raw(bytes(patch.read_text_raw(asset))).decode('utf-8')
     _, cleanup = text.split('-- >>> gf audio stale cleanup begin')
-    for token in ('gf_audio_stale_cleanup_v022_sized', '@UTF', 'CRID', 'io.open(',
+    for token in ('gf_audio_stale_cleanup_v022_sized987', '@UTF', 'CRID', 'io.open(',
                   "if pos == 0 and (block == '@UTF' or block == 'CRID') then\n"
                   '                if size ~= expected then return nil end\n                return false\n            end',
                   "pcall(scan, dir .. name .. '.bytes', sizes[count])", 'pcall(inspect, f, expected)',
@@ -596,10 +629,31 @@ def check_audio_cleanup_bundle(*, section_output=None):
     table = re.search(r'(?m)^patch3060\s*=\s*\{([^}]*)\}', mounted)
     if not table or not re.search(r'(?m)^\s*"3060/CommonAudioController"\s*,', table[1]):
         raise AssertionError('patch3060 未挂载 CommonAudioController')
+    from lupa.lua53 import LuaRuntime
+    vm = LuaRuntime(register_eval=False, register_builtins=False)
+    names = vm.execute("""
+assert(_VERSION == 'Lua 5.3')
+local env = {table=table, print=function() end,
+             CS={UnityEngine={GameObject={Find=function() end}}}}
+assert(load(..., "@PatchList", "t", env))()
+return env.patch3060
+""", mounted.encode('utf-8'))
+    active = list(names.values())
+    if len(active) != 52 or len(set(active)) != 52:
+        raise AssertionError('patch3060 活跃脚本应为 52 项唯一，实际 %d/%d'
+                             % (len(active), len(set(active))))
+    for logical in ('3060/IllustratedBookData', '3060/IllustratedBook506'):
+        if logical not in active:
+            raise AssertionError('patch3060 未挂载 %s' % logical)
+        cpath = 'assets/resources/dabao/luapatch/' + logical.lower() + '.lua.txt'
+        if cpath not in patch.find_container_map(env):
+            raise AssertionError('活跃包缺少图鉴容器 %s' % cpath)
+    if '3050/AVGPicController' in active:
+        raise AssertionError('旧 AVGPic 不应计入 52 项活跃清单')
     # 可将已校验片段单独输出给 tools/test_audio_cleanup.lua 的 stdin。
     if section_output is not None:
         section_output.write(cleanup.split('-- <<< gf audio stale cleanup end')[0])
-    return '620 TextAssets, 987 unique names, mounted cleanup matches source'
+    return '622 TextAssets, 987 unique names, 52 unique active scripts, mounted cleanup matches source'
 
 
 def check_audio_cleanup_model():
@@ -1099,10 +1153,12 @@ def check_gfserver_audio_dat_path():
     if ("files, aliases = _ANDROID_SNAPSHOT[:2]" not in helper
             or "files.get(aliases.get(resname))" not in helper):
         raise AssertionError("_serve_audio_dat 未对裸文件做去重别名回退")
-    # 流式输出：不得把整份 .dat f.read() 后整块写出。
+    # 流式输出：不得把整份 .dat f.read() 后整块写出。PR5 gfserver 使用已打开
+    # 的句柄 + 预期大小调用支持 Range 的 _serve_local_file。
     if "def _serve_local_file" not in src:
         raise AssertionError("缺少流式下发 _serve_local_file")
-    if "self._serve_local_file(full, size," not in body:
+    if ("self._serve_local_file(stream, label, android_resume=True, expected_size=size)"
+            not in body):
         raise AssertionError("serve_android_file 热更包未走支持 Range 的流式下发")
     if "data = f.read()" in helper:
         raise AssertionError("_serve_audio_dat 仍整份读取 .dat")
@@ -1831,6 +1887,23 @@ def check_server_zip_resconfig():
     return "sha256=%s..." % local_sha[:16]
 
 
+def check_server_zip_recharge_art():
+    missing, bad = [], []
+    with _open_asset_zip("assets/server.zip") as z:
+        names = set(z.namelist())
+        for rel, digest in sorted(RECHARGE_ART_EXPECTED.items()):
+            if rel not in names:
+                missing.append(rel)
+                continue
+            got = hashlib.sha256(z.read(rel)).hexdigest()
+            if got != digest:
+                bad.append((rel, got))
+    if missing or bad:
+        raise AssertionError(
+            "server.zip 首充两图缺失=%r 摘要不符=%r" % (missing, bad))
+    return "server.zip 含首充两图原件（sha256 与 _RECHARGE_ART 一致，新装/覆盖升级可用）"
+
+
 def check_server_zip_no_android3060():
     with _open_asset_zip("assets/server.zip") as z:
         bad = [n for n in z.namelist() if "android3060" in n.split("/")]
@@ -2384,8 +2457,18 @@ def check_payload_self_heal_contract():
     unzip_body = java_method_body(code, "unzip")
     if "getCanonicalPath()" not in unzip_body or "越界" not in unzip_body:
         raise AssertionError("Payload.unzip 丢失 zip-slip 越界防护")
+    # 首充两图升级补装：ready 分支必须调用，且按摘要从 server.zip 原子补装。
+    ensure_body = java_method_body(code, "ensure")
+    if "ensureRechargeArt(" not in ensure_body:
+        raise AssertionError("Payload.ensure ready 分支未调用 ensureRechargeArt")
+    recharge_body = java_method_body(code, "ensureRechargeArt")
+    for token in ("RECHARGE_ART_PATHS", "RECHARGE_ART_SHA256",
+                  "getAssets().open(ASSET)", "ZipInputStream", "sha256File(",
+                  "ATOMIC_MOVE", "REPLACE_EXISTING", "deleteTree("):
+        if token not in recharge_body:
+            raise AssertionError("ensureRechargeArt 缺少关键行为：%s" % token)
     return ("索引+sha256 校验、按需解包原子修复、索引失败全量兜底、"
-            "sha 相同不提前 return、旧名残留删除均在代码路径中")
+            "sha 相同不提前 return、旧名残留删除、ready 升级首充两图补装均在代码路径中")
 
 
 def check_admin_activity_repairs_after_fetch():
@@ -3303,6 +3386,7 @@ CHECKS = [
     ("APK 含 audio_dat/audio_index 模块", check_apk_audio_code_present),
     ("source assets 与 APK 内嵌资产同源", check_source_assets_same_as_apk),
     ("APK server.zip ResConfigLocal 与本地一致", check_server_zip_resconfig),
+    ("APK server.zip 含首充两图原件", check_server_zip_recharge_art),
     ("APK server.zip 无 android3060 条目", check_server_zip_no_android3060),
     ("APK server.zip 无私密/玩家残留", check_server_zip_no_private_files),
     ("APK server.zip certs 与 launcher 证书契约", check_server_zip_certs_and_launcher),

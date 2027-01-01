@@ -1,4 +1,4 @@
-"""把 v0.2.2 的 Lua 热修脚本写入**活跃**的 asset_textlpatch 包并同步清单。
+"""把合并后的 190333 Lua 热修脚本写入**活跃** asset_textlpatch 包并同步清单。
 
 背景：
   * 客户端实际下载的 Lua 热修包是
@@ -7,37 +7,37 @@
     是 legacy，patch_cdn_lua.py 仍指向它——不要拿它当活跃包。
   * 包里 TextAsset 的 m_Script 明文用 32 字节循环密钥 XOR 加密；UnityPy 读出
     的 str 必须 encode('utf-8','surrogateescape') 再 XOR 才能无损还原中文/高字节。
-  * 620 个 TextAsset 全部保留，只替换容器路径精确匹配的目标脚本。TARGETS 固定
-    三项（3010 PassBuyPassBoxController、3020 CommonCombatSettlementController、
-    3060 CommonAudioController 追加欢迎语音对话框段）；main() 另外注入 PR #3
-    两项 Lua 热修目标（3060 ConnectionController 整文件替换
-    docs/patches/connection_3060.lua；3010 GunData 用 docs/patches/damage24_wip.lua，
-    其唯一 __AVAILABLE__ 占位符在读取源文件时替换为活跃包 3010/gundata.lua.txt
-    第二行 local available= 的右侧表达式），另自动生成 PatchList.lua 挂载目标
-    共 6 个；不改容器条目，只在 PatchList.lua 的 table.insert 区（沿用原文件
-    行尾）补挂 patch3060 的 CommonCombatSettlement。TARGETS、patch_bundle、
-    PR #3 辅助函数与 main() 等发布路径均由
-    tools/verify_test_isolation.py 的 PUBLICATION_REVIEW 固定 AST 摘要覆盖。
+  * 190333 基线为 622 个 TextAsset/容器：旧 3050/AVGPicController 容器与正文
+    原样保留（6,835 B）但不再被 PatchList 挂载；新增两项图鉴 pathID
+    1580001/1580002 及容器/预载；PatchList 由 Lua 5.3 执行后 52 项唯一。
+    TARGETS 固定整件替换 6 项（AppstoreLog、PassBuyPassBoxController、
+    CommonCombatSettlementController、CommonAudioController、WebCameraManager、
+    CafeGunMemoirListController），PR #3 另注入 ConnectionController 与 GunData
+    （docs/patches/damage24_wip.lua 的 __AVAILABLE__ 替换为活跃包原 available
+    表），ADDED_TARGETS 追加两项图鉴；共 8 替换 + 2 新增，其余 42 项逐字节保持。
+    ResConfigLocal 的 assetAllRes 追加两行并更新 asset_textlpatch 的
+    fileHash/fileHashs/sizeOriginal/sizeCompress/crc，resVison 递增 1。
+    TARGETS、ADDED_TARGETS、patch_bundle、PR #3 辅助函数与 main() 等发布路径
+    均由 tools/verify_test_isolation.py 的 PUBLICATION_REVIEW 固定 AST 摘要覆盖。
 
 用法：
   python -X utf8 tools/patch_active_lua.py --dry
   python -X utf8 tools/patch_active_lua.py
-  python -X utf8 tools/patch_active_lua.py \\
-      --target "assets/resources/dabao/luapatch/3010/passbuypassboxcontroller.lua.txt|PassBuyPassBoxController.lua|tools/_lua_new/passbuypassbox.lua"
 
 落盘内容：
   1) 活跃 bundle（先备份到 server/data/cdn/_bak_android/<bundle>.pre_v022_luapatch.bak，
      只在备份不存在时创建）；
-  2) server/data/cdn/ResConfigLocal（仅更新 asset_textlpatch 条目的
-     fileHash/fileHashs/crc/sizeOriginal/sizeCompress，resVison 递增 1；
-     用 trim_manifest.parse/serialize，serialize 长度必须与基底 tail_off
-     完全相等，否则中止；备份 ResConfigLocal.pre_v022_luapatch.bak）；
+  2) server/data/cdn/ResConfigLocal（更新 asset_textlpatch 条目与两项图鉴
+     assetAllRes 行，resVison 递增 1；用 trim_manifest.parse/serialize，
+     serialize 长度必须等于基底 tail_off + 新增行增长且尾部不变，否则中止；
+     备份 ResConfigLocal.pre_v022_luapatch.bak）；
   3) 序列化自检后用 _bak_android 中的事务标记和滚动回滚对保护两次替换；
      成对读回验证通过才解除标记。进程中断后用 --recover-pair 恢复上一完整代；
      make_assets.py 拒绝读取有待恢复事务或摘要不符的候选。
 """
 import argparse
 from contextlib import contextmanager
+import copy
 import hashlib
 import json
 import os
@@ -64,44 +64,107 @@ import trim_manifest as tm  # noqa: E402
 TARGETS = [
     {
         "container": "assets/resources/dabao/luapatch/3010/"
+                     "appstorelog.lua.txt",
+        "name": "AppstoreLog.lua",
+        "source": "docs/patches/appstorelog_3010.lua",
+        "markers": ('install(Panel, "LoadFirstVideo"', "LoadBackgroundVideo",
+                    "CheckScalePos", "MoveXControlTimeline",
+                    "TriggerSelectOPSMissionBase", "TriggerSelectOPSSpot",
+                    "InitBackground", "GetFilePathBGM", "BGM_No_Why",
+                    "PresentInfo", "get_dueTime", "98001", "gemToGiftbag",
+                    "spend_before", "首充展示", "spendPoint"),
+        "forbidden": (),
+    },
+    {
+        "container": "assets/resources/dabao/luapatch/3010/"
                      "passbuypassboxcontroller.lua.txt",
         "name": "PassBuyPassBoxController.lua",
-        "source": "tools/_lua_new/passbuypassbox.lua",
-        "markers": ("RefreshListUI", "RefreshGetAllBtnStatus", "unlock_items",
-                    "FindObjectsOfTypeAll", "FindObjectsOfType(typeof(CS.PassOrderController))",
-                    "RequestGetBonus(-1, 99, bpId, nil)",
-                    "RequestGetBonus(bpId, 99, 3 + quote.price, nil)",
-                    "apply_failed_marker", "PASS_ITEM_BP_ID"),
+        "source": "docs/patches/pass_buy_3010.lua",
+        "markers": ("local PRICE = 30", 'LABEL = "钻石 " .. PRICE',
+                    "unlocked(row)", "myUnlockLevel",
+                    "Resources.FindObjectsOfTypeAll", "RefreshListUI()",
+                    "RefreshGetAllBtnStatus(true)", "pending[request]",
+                    "SuccessHandleData",
+                    "CS.RequestGetBonus(bpId, 99, 1, nil)", "battlepass_id",
+                    "protect('refresh'", "myInitData",
+                    "CS.PassBuyPassBoxController, 'Update'"),
         "forbidden": ("CS.UnityEngine.PlayerPrefs", "Object:FindObjectOfType"),
     },
     {
         "container": "assets/resources/dabao/luapatch/3020/"
                      "commoncombatsettlementcontroller.lua.txt",
         "name": "CommonCombatSettlementController.lua",
-        "source": "tools/_cdn_lua/CommonCombatSettlementController.lua.lua",
-        "markers": ("listMissionInfo", "mission_unlock", "medal1",
-                    "m.open = true", "JumpSence", "OnClickLastScene",
-                    "MissionSelection", "gf_mission_select_stay",
-                    "is_main_mission_info", "queuePerformance",
-                    "queued_performance"),
+        "source": "docs/patches/settlement_3060.lua",
+        "markers": ("listMission:GetDataById", "medal1", "medal2",
+                    "JumpSence", "OnClickLastScene", "MissionSelection",
+                    "gf_mission_select_stay", "is_main_mission_info",
+                    "queuePerformance", "queued_performance", "mission_unlock",
+                    "current mission missing; skip medal1",
+                    "current mission missing; skip medal2", "resume_close"),
         "forbidden": (),
     },
     {
-        # 活跃 3060 槽的 CommonAudioController 是精简版（不是 legacy 260KB 全量），
-        # 只追加欢迎语音对话框和音频缓存迁移段，名单在打包时静态展开。
+        # PR5 整文件版本（987 行音频，含欢迎语音与通用清理），不再追加片段。
         "container": "assets/resources/dabao/luapatch/3060/"
                      "commonaudiocontroller.lua.txt",
         "name": "CommonAudioController.lua",
-        "source": "tools/_lua_new/commonaudio_pcall.lua",
-        "mode": "append_section",
-        "section_begin": "-- >>> gf welcome dialog snippet begin",
-        "section_end": "-- <<< gf audio stale cleanup end",
-        "base_markers": ("PlayCharacterVoiceHandle", "OnClickButton"),
+        "source": "docs/patches/audio_3060.lua",
         "markers": ("GetCharacterDialog", "UpdateDialogText", "HELLO",
                     "UpdateHomeAdjutant", "PlayCharacterVoiceHandle",
                     "activeInHierarchy", "capture_welcome",
-                    "InsteadConfigData", "CheckResConfigAgain", "CheckResData"),
+                    "InsteadConfigData", "CheckResConfigAgain", "CheckResData",
+                    "CompareOldNewData",
+                    "gf_audio_stale_cleanup_v022_sized987",
+                    "capture0.usm", "ModMod"),
         "forbidden": (),
+    },
+    {
+        "container": "assets/resources/dabao/luapatch/3070/"
+                     "webcameramanager.lua.txt",
+        "name": "WebCameraManager.lua",
+        "source": "docs/patches/webcamera_3070.lua",
+        "append_newlines": 2,
+        "markers": ("xlua.private_accessible(CS.WebCameraManager)",
+                    'GetField("__Hotfix0_Update"', "__Hotfix0_Update",
+                    "util.hotfix_ex(target,'Update',Update)",
+                    "util.hotfix_ex(CS.WebCameraManager,'Start',Start)"),
+        "forbidden": (),
+    },
+    {
+        "container": "assets/resources/dabao/luapatch/collaboration/va11/"
+                     "cafegunmemoirlistcontroller.lua.txt",
+        "name": "CafeGunMemoirListController.lua",
+        "source": "docs/patches/memoir_va11.lua",
+        "markers": ("InitUIElements", "GotoAVG",
+                    "GetField(\"__Hotfix0_GotoAVG\"", "__Hotfix0_GotoAVG",
+                    "CafeGunMemoirListController"),
+        "forbidden": (),
+    },
+]
+
+# PR5 新增的两个图鉴 TextAsset：固定对象号、preload 与容器条目。
+ADDED_TARGETS = [
+    {
+        "container": "assets/resources/dabao/luapatch/3060/"
+                     "illustratedbookdata.lua.txt",
+        "name": "IllustratedBookData.lua",
+        "logical": "3060/IllustratedBookData",
+        "source": "docs/patches/3060/IllustratedBookData.lua",
+        "path_id": 1580001,
+        "size": 559715,
+        "sha256": "18b9e5d74e41ff3949258f329c2c5a31e5476586a68ac3096019bc135adde8da",
+        "markers": ("util.GF0158Data = {",),
+    },
+    {
+        "container": "assets/resources/dabao/luapatch/3060/"
+                     "illustratedbook506.lua.txt",
+        "name": "IllustratedBook506.lua",
+        "logical": "3060/IllustratedBook506",
+        "source": "docs/patches/3060/IllustratedBook506.lua",
+        "path_id": 1580002,
+        "size": 44996,
+        "sha256": "b23d7967eff6d3849a102bcf236367fce8ad285a1e11d710f652ec4f82d812d8",
+        "markers": ("CS.IllustratedBookController",),
     },
 ]
 
@@ -316,13 +379,17 @@ def find_manifest_entry(lists):
     return hits[0]
 
 
-def ensure_patchlist_mount(by_pid, cont):
-    """确保 3060 客户端实际加载的 patch3060 列表挂上 CommonCombatSettlement。
+PATCHLIST_AVGPIC_NEEDLE = ('table.insert(patch3060, '
+                           '"3050/AVGPicController");')
 
-    patch3020 里原本就有 "3020/CommonCombatSettlementController"，但 3.06
-    客户端只按 patch3060 表加载脚本；不挂到 patch3060 的话结算即时解锁/
-    JumpSence 留在关卡选择都不会在实机生效。保留全部既有文本与条目，只在
-    table.insert 区追加一行（幂等）。
+
+def ensure_patchlist_mount(by_pid, cont):
+    """确保 3060 客户端实际加载的 patch3060 列表挂载结算与两份图鉴脚本。
+
+    旧活跃包曾用 table.insert 挂 3050/AVGPicController（旧 181 行外壳版）；
+    本次该槽保留旧 TextAsset 不替换，但最终 patch3060 采用本阶段核准的
+    52 项唯一清单，因此移除该旧挂载行（容器与正文原样保留）。保留全部既有
+    文本与条目，只在 table.insert 区追加结算与两项图鉴（幂等）。
     """
     pid = cont.get(PATCHLIST_PATH)
     if pid is None or pid not in by_pid:
@@ -330,71 +397,208 @@ def ensure_patchlist_mount(by_pid, cont):
     d = by_pid[pid].read()
     old_plain = plain_from_raw(bytes(read_text_raw(d)))
     text = old_plain.decode("utf-8")
-    if PATCHLIST_3060_NEEDLE in text:
-        new_text = text
-    else:
-        # 保持插入行与相邻行同一行尾（原文件虽以 CRLF 为主，但 table.insert
-        # Va11 区块本身是 LF）：不把插入行写成与相邻行不同的行尾（复核 2026-12-24）。
-        lines = text.splitlines(keepends=True)
 
-        def _eol_of(ln):
-            if ln.endswith("\r\n"):
-                return "\r\n"
-            if ln.endswith("\n"):
-                return "\n"
-            if ln.endswith("\r"):
-                return "\r"
+    def _eol_of(ln):
+        if ln.endswith("\r\n"):
+            return "\r\n"
+        if ln.endswith("\n"):
             return "\n"
+        if ln.endswith("\r"):
+            return "\r"
+        return "\n"
 
-        in_3060 = False
-        has_3060_entry = False
-        for ln in lines:
-            s = ln.strip()
-            if s.startswith("patch3060="):
-                in_3060 = True
-                continue
-            if in_3060 and s.startswith("patch3070="):
-                in_3060 = False
-            if in_3060 and '"3020/CommonCombatSettlementController"' in s:
-                has_3060_entry = True
+    lines = text.splitlines(keepends=True)
+    kept_lines = []
+    removed_avgpic = 0
+    for ln in lines:
+        if ln.strip() == PATCHLIST_AVGPIC_NEEDLE:
+            removed_avgpic += 1
+            continue
+        kept_lines.append(ln)
+    lines = kept_lines
+    text = "".join(lines)
+
+    if PATCHLIST_3060_NEEDLE not in text:
+        inserted = False
+        base_needle = PATCHLIST_3060_NEEDLE.rstrip("\r\n")
+        for i, ln in enumerate(lines):
+            if ('table.insert(patch3060, '
+                    '"collaboration/Va11/OPSPanelMissionBase")') in ln:
+                lines.insert(i + 1, base_needle + _eol_of(ln))
+                inserted = True
                 break
-        if has_3060_entry:
-            new_text = text
-        else:
-            inserted = False
-            base_needle = PATCHLIST_3060_NEEDLE.rstrip("\r\n")
+        if not inserted:
             for i, ln in enumerate(lines):
-                if ('table.insert(patch3060, '
-                        '"collaboration/Va11/OPSPanelMissionBase")') in ln:
-                    lines.insert(i + 1, base_needle + _eol_of(ln))
+                if 'print("load Va11")' in ln:
+                    lines.insert(i, base_needle + _eol_of(ln))
                     inserted = True
                     break
-            if not inserted:
-                for i, ln in enumerate(lines):
-                    if 'print("load Va11")' in ln:
-                        lines.insert(i, base_needle + _eol_of(ln))
-                        inserted = True
-                        break
-            if not inserted:
-                eol = _eol_of(lines[-1]) if lines else "\n"
-                if lines and not lines[-1].endswith(("\n", "\r")):
-                    lines[-1] += eol
-                lines.append(base_needle + eol)
-            new_text = "".join(lines)
-    for needed in ('"3010/PassBuyPassBoxController"',
-                   '"3020/CommonCombatSettlementController"'):
-        if needed not in new_text:
+        if not inserted:
+            eol = _eol_of(lines[-1]) if lines else "\n"
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                lines[-1] += eol
+            lines.append(base_needle + eol)
+        text = "".join(lines)
+
+    missing_added = []
+    for spec in ADDED_TARGETS:
+        line = 'table.insert(patch3060, "%s");' % spec["logical"]
+        if line not in text and line not in missing_added:
+            missing_added.append(line)
+    if missing_added:
+        lines = text.splitlines(keepends=True)
+        anchor_idx = None
+        for i, ln in enumerate(lines):
+            if ln.strip() == PATCHLIST_3060_NEEDLE.rstrip("\r\n"):
+                anchor_idx = i
+                break
+        if anchor_idx is None:
+            raise SystemExit("PatchList.lua 缺少结算锚点行，无法插入图鉴")
+        eol = _eol_of(lines[anchor_idx])
+        for offset, line in enumerate(missing_added):
+            lines.insert(anchor_idx + 1 + offset, line + eol)
+        text = "".join(lines)
+
+    required = ['"3010/PassBuyPassBoxController"',
+                '"3020/CommonCombatSettlementController"']
+    required.extend('"%s"' % spec["logical"] for spec in ADDED_TARGETS)
+    for needed in required:
+        if needed not in text:
             raise SystemExit("PatchList.lua 缺少必需条目 %s" % needed)
+    if PATCHLIST_AVGPIC_NEEDLE in text:
+        raise SystemExit("PatchList.lua 仍保留旧 AVGPic 挂载行")
     return {
         "container": PATCHLIST_PATH,
         "name": "PatchList.lua",
         "source": "(generated patch3060 mount)",
         "src_path": "(generated)",
         "path_id": pid,
-        "new_plain": new_text.encode("utf-8"),
+        "new_plain": text.encode("utf-8"),
         "markers": (),
         "forbidden": (),
+        "removed_avgpic": removed_avgpic,
     }
+
+
+def load_added_targets():
+    """读取两份图鉴 TextAsset 源，并核对固定字节数与 SHA-256。"""
+    out = []
+    for spec in ADDED_TARGETS:
+        p, data = load_source(spec["source"])
+        if len(data) != spec["size"] or sha256_hex(data) != spec["sha256"]:
+            raise SystemExit(
+                "图鉴源 %s 字节/摘要不符: %d B sha256=%s"
+                % (spec["source"], len(data), sha256_hex(data)))
+        for mk in spec.get("markers", ()):
+            if mk.encode("utf-8") not in data:
+                raise SystemExit("图鉴源 %s 缺少标记 %r" % (spec["source"], mk))
+        out.append((spec, p, data))
+    return out
+
+
+def install_added_text_assets(env, cont, added_sources, patchlist_pid):
+    """为两份图鉴新增（或在重跑时更新）TextAsset + preload/容器条目。"""
+    ab_obj = None
+    for o in env.objects:
+        if o.type.name == "AssetBundle":
+            ab_obj = o
+            break
+    if ab_obj is None:
+        raise SystemExit("bundle 里没有 AssetBundle 对象")
+    ab = ab_obj.read()
+    pl_node = ab_obj.assets_file.objects[patchlist_pid]
+    pointer_cls = type(ab.m_PreloadTable[0])
+    entry_cls = type(ab.m_Container[0][1])
+    results = []
+    for spec, src_path, plain in added_sources:
+        container = spec["container"]
+        old_pid = cont.get(container)
+        added_new = old_pid is None
+        old_plain = None
+        if added_new:
+            pid = spec["path_id"]
+            if pid in ab_obj.assets_file.objects or pid in set(cont.values()):
+                raise SystemExit("新增图鉴 path_id 冲突: %d" % pid)
+            clone = copy.copy(pl_node)
+            clone.path_id = pid
+            ab_obj.assets_file.objects[pid] = clone
+            asset = clone.read()
+            asset.m_Name = spec["name"]
+            asset.m_Script = raw_from_plain(plain)
+            asset.save()
+            pointer = pointer_cls(m_FileID=0, m_PathID=pid,
+                                  assetsfile=ab_obj.assets_file)
+            entry = entry_cls(asset=pointer,
+                              preloadIndex=len(ab.m_PreloadTable),
+                              preloadSize=1)
+            ab.m_PreloadTable.append(pointer)
+            ab.m_Container.append((container, entry))
+        else:
+            pid = old_pid
+            node = ab_obj.assets_file.objects.get(pid)
+            if node is None or node.type.name != "TextAsset":
+                raise SystemExit("图鉴容器 path_id 不是 TextAsset: %d" % pid)
+            asset = node.read()
+            if asset.m_Name != spec["name"]:
+                raise SystemExit("图鉴容器 %s m_Name=%r 与预期 %r 不符"
+                                 % (container, asset.m_Name, spec["name"]))
+            old_plain = plain_from_raw(bytes(read_text_raw(asset)))
+            if old_plain != plain:
+                asset.m_Script = raw_from_plain(plain)
+                asset.save()
+        results.append({
+            "container": container,
+            "name": spec["name"],
+            "logical": spec["logical"],
+            "source": str(src_path),
+            "path_id": pid,
+            "old_size": len(old_plain) if old_plain is not None else None,
+            "new_size": len(plain),
+            "old_sha256": sha256_hex(old_plain) if old_plain is not None else None,
+            "new_sha256": sha256_hex(plain),
+            "changed": True if added_new else old_plain != plain,
+            "added_new": added_new,
+            "new_plain": plain,
+        })
+    ab.m_Container.sort(key=lambda pair: str(pair[0]))
+    ab.save()
+    return results
+
+
+def add_manifest_rows(lists, hit):
+    """给 asset_textlpatch.assetAllRes 追加图鉴行，字段结构与现有行一致。"""
+    all_rows = [r for g in ("passivity", "Base", "Add", "JP", "CN")
+                for b in lists[g] for r in b["assetAllRes"]]
+    existing_paths = {r["pathKey"] for r in all_rows}
+    used_codes = {r["hashCode"] for r in all_rows}
+    max_code = max(used_codes) if used_codes else 0
+    own_paths = {r["pathKey"] for r in hit["assetAllRes"]}
+    added = []
+    for spec in ADDED_TARGETS:
+        path_key = ("Assets/Resources/DaBao/LuaPatch/"
+                    + spec["logical"] + ".lua.txt")
+        if path_key in own_paths:
+            continue
+        if path_key in existing_paths:
+            raise SystemExit("图鉴 pathKey 已被其他条目占用: %s" % path_key)
+        max_code += 1
+        if max_code in used_codes:
+            raise SystemExit("图鉴 hashCode 冲突: %d" % max_code)
+        row = {
+            "pathKey": path_key,
+            "resName": spec["logical"].split("/")[-1] + ".lua.txt",
+            "abName": ENTRY_NAME,
+            "prefabName": "",
+            "hashCode": max_code,
+            "packing": False,
+            "hasCodes": [],
+        }
+        hit["assetAllRes"].append(row)
+        own_paths.add(path_key)
+        existing_paths.add(path_key)
+        used_codes.add(max_code)
+        added.append(row)
+    return added
 
 
 def parse_targets(args):
@@ -536,7 +740,7 @@ def install_pr3_lua_targets():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", action="append",
-                    help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置三项 TARGETS+PR #3 两项+自动生成 PatchList 目标")
+                    help="自定义目标 CONTAINER|NAME|SRCFILE（可重复）；缺省用内置 PR5/PR3 TARGETS+自动生成 PatchList 目标+两项图鉴新增")
     action = ap.add_mutually_exclusive_group()
     action.add_argument("--recover-pair", action="store_true", help="恢复中断事务的上一完整代")
     action.add_argument("--dry", action="store_true", help="预览而不写入")
@@ -563,6 +767,8 @@ def patch_bundle(a):
     for t in targets:
         t["container"] = t["container"].lower()
         t["src_path"], src_data = load_source(t["source"])
+        if t.get("append_newlines"):
+            src_data = src_data + b"\n" * int(t["append_newlines"])
         if t.get("mode") == "append_section":
             text = src_data.decode("utf-8")
             begin = t["section_begin"]
@@ -594,6 +800,11 @@ def patch_bundle(a):
             if mk.encode("utf-8") not in t["new_plain"]:
                 raise SystemExit("源文件 %s 缺少预期标记 %r" % (t["source"], mk))
 
+    added_sources = [] if a.target else load_added_targets()
+    for spec, src_path, plain in added_sources:
+        log("新增图鉴源 %s (%d B, sha256=%s)"
+            % (spec["logical"], len(plain), sha256_hex(plain)))
+
     size_before = len(before[0])
     sha256_before = sha256_hex(before[0])
     log("活跃 Lua bundle %s (%d B, sha256=%s)"
@@ -611,7 +822,8 @@ def patch_bundle(a):
     # patch3060 是 3060 客户端实际加载的列表：确保挂了 CommonCombatSettlement。
     patchlist_target = ensure_patchlist_mount(by_pid, cont)
     targets.append(patchlist_target)
-    log("PatchList 目标已生成（patch3060 挂载 3020/CommonCombatSettlementController）")
+    log("PatchList 目标已生成（patch3060 挂载结算与两项图鉴，移除旧 AVGPic 挂载 %d 处）"
+        % patchlist_target.get("removed_avgpic", 0))
 
     patched = []
     seen_pids = set()
@@ -690,6 +902,17 @@ def patch_bundle(a):
                 o.save_typetree(tt)
         patched.append(entry)
 
+    installed = install_added_text_assets(
+        env, cont, added_sources, cont[PATCHLIST_PATH]) if added_sources else []
+    for item in installed:
+        log("  %-32s pid=%d 新增=%s 新 %d B sha256=%s"
+            % (item["name"], item["path_id"], item["added_new"],
+               item["new_size"], item["new_sha256"]))
+    installed_plain = {item["path_id"]: item["new_plain"] for item in installed}
+    cont_expected = dict(cont)
+    for item in installed:
+        cont_expected[item["container"]] = item["path_id"]
+
     if a.dry:
         log("[dry] 不落盘：仅校验并预览")
         return
@@ -712,25 +935,39 @@ def patch_bundle(a):
     old_file_hash = hit['fileHash']
     old_size_manifest = hit['sizeOriginal']
     old_vison = sc['resVison']
+    added_rows = add_manifest_rows(lists, hit)
     hit.update(fileHash=new_sha1, fileHashs=[new_sha1], crc=0,
                sizeOriginal=new_size, sizeCompress=new_size)
     sc['resVison'] = str(int(old_vison) + 1)
     model = tm.serialize(head, sc, lists, enc)
-    if len(model) != tail_off:
-        raise SystemExit('serialize 长度不等于基底 tail_off，拒绝写盘')
+    growth_writer = tm.W()
+    for row in added_rows:
+        tm.write_resdata_item(growth_writer, row)
+    if len(growth_writer.b) % 4 != 0:
+        raise SystemExit('新增 assetAllRes 行未按 4 字节对齐')
+    if len(model) != tail_off + len(growth_writer.b):
+        raise SystemExit('serialize 长度不等于基底 tail_off + 新增行，拒绝写盘')
     new_mraw = model + mraw[tail_off:]
     mtarget.set_raw_data(new_mraw)
     new_manifest_data = menv.file.save(packer='lz4')
     # 自检序列化后的实际字节，失败时不触碰现有候选。
     if find_resdata(UnityPy.load(new_manifest_data)).get_raw_data() != new_mraw:
         raise SystemExit('自检失败：清单序列化读回（含尾部）不符')
+    _, chk_sc, chk_lists, _, chk_tail = tm.parse(new_mraw)
+    chk_hit = find_manifest_entry(chk_lists)[1]
+    if (chk_sc['resVison'] != sc['resVison']
+            or chk_hit['assetAllRes'] != hit['assetAllRes']
+            or len(new_mraw) - chk_tail != len(mraw) - tail_off
+            or new_mraw[chk_tail:] != mraw[tail_off:]):
+        raise SystemExit('自检失败：清单 assetAllRes/resVison/尾部读回不符')
     check_env = UnityPy.load(new_data)
     cont2 = find_container_map(check_env)
     by_pid2 = {o.path_id: o for o in check_env.objects if o.type.name == "TextAsset"}
     snap_after = snapshot_text_assets(check_env)
-    if cont2 != cont:
+    if cont2 != cont_expected:
         raise SystemExit('自检失败：容器映射变化')
-    if len(snap_after) != len(snap_before):
+    new_count = sum(1 for item in installed if item["added_new"])
+    if len(snap_after) != len(snap_before) + new_count:
         raise SystemExit("自检失败：TextAsset 数量变化 %d -> %d"
                          % (len(snap_before), len(snap_after)))
     changed_pids = set()
@@ -741,9 +978,28 @@ def patch_bundle(a):
         if after != old_asset:
             changed_pids.add(pid)
     expected_changed = {e["path_id"] for e in patched if e["changed"]}
+    expected_changed.update(item["path_id"] for item in installed
+                            if item["changed"])
     if changed_pids != expected_changed:
         raise SystemExit("自检失败：实际变更 path_id %s 与预期 %s 不符"
                          % (sorted(changed_pids), sorted(expected_changed)))
+    for item in installed:
+        pid = item["path_id"]
+        o = by_pid2.get(pid)
+        if o is None:
+            raise SystemExit("自检失败：新增图鉴 path_id=%d 不存在" % pid)
+        d = o.read()
+        if d.m_Name != item["name"]:
+            raise SystemExit("自检失败：新增图鉴 m_Name=%r 与预期 %r 不符"
+                             % (d.m_Name, item["name"]))
+        plain = plain_from_raw(bytes(read_text_raw(d)))
+        if plain != item["new_plain"]:
+            raise SystemExit("自检失败：%s 解密文本与源不一致" % item["container"])
+        if cont2.get(item["container"]) != pid:
+            raise SystemExit("自检失败：新增图鉴容器 %s 映射不一致"
+                             % item["container"])
+        log("自检新增 %-28s OK (%d B, sha256=%s)"
+            % (item["name"], len(plain), sha256_hex(plain)))
     for t, e in zip(targets, patched):
         o = by_pid2.get(e["path_id"])
         if o is None:
@@ -757,19 +1013,26 @@ def patch_bundle(a):
         log("自检 %-32s OK (%d B, sha256=%s)"
             % (e["name"], len(plain), sha256_hex(plain)))
 
-    # PatchList 仍包含必要条目，且 3060 列表已挂载 CommonCombatSettlement
+    # PatchList 仍包含必要条目、两项图鉴挂载，且旧 AVGPic 挂载已移除
     pl_pid = cont2.get("assets/resources/dabao/luapatch/patchlist.lua.txt")
     if pl_pid is not None:
         pl_text = plain_from_raw(bytes(read_text_raw(by_pid2[pl_pid].read()))).decode(
             "utf-8", "replace")
-        for needed in ('"3010/PassBuyPassBoxController"',
-                       '"3020/CommonCombatSettlementController"'):
+        needs = ['"3010/PassBuyPassBoxController"',
+                 '"3020/CommonCombatSettlementController"']
+        needs.extend('"%s"' % spec["logical"] for spec in ADDED_TARGETS)
+        for needed in needs:
             if needed not in pl_text:
                 raise SystemExit("自检失败：PatchList.lua 缺少条目 %s" % needed)
+        for spec in ADDED_TARGETS:
+            needle = 'table.insert(patch3060, "%s");' % spec["logical"]
+            if pl_text.count(needle) != 1:
+                raise SystemExit("自检失败：PatchList 图鉴挂载数异常 %s" % needle)
         if PATCHLIST_3060_NEEDLE not in pl_text:
             raise SystemExit("自检失败：PatchList patch3060 未挂载 CommonCombatSettlement")
-        log("自检 PatchList.lua 条目 3010/PassBuyPassBoxController 与 "
-            "3020/CommonCombatSettlementController 仍在（patch3060 已挂载）")
+        if PATCHLIST_AVGPIC_NEEDLE in pl_text:
+            raise SystemExit("自检失败：PatchList 仍含旧 AVGPic 挂载行")
+        log("自检 PatchList.lua 已挂载结算与两项图鉴，旧 AVGPic 挂载移除")
 
     # Retain the existing first-run backups as well as the rolling recovery pair.
     for backup, data in zip((BACKUP_DIR / (ACTIVE_BUNDLE.name + '.pre_v022_luapatch.bak'),
@@ -781,7 +1044,12 @@ def patch_bundle(a):
                                                   before, (new_data, new_manifest_data))
     real_fh = sha1_dashed_bytes(actual_bundle)
     actual_raw = find_resdata(UnityPy.load(actual_manifest)).get_raw_data()
-    _, actual_sc, _, _, _ = tm.parse(actual_raw)
+    _, actual_sc, actual_lists, _, actual_tail_off = tm.parse(actual_raw)
+    actual_hit = find_manifest_entry(actual_lists)[1]
+    if actual_hit['assetAllRes'] != hit['assetAllRes']:
+        raise SystemExit('提交后读回 assetAllRes 与预期不符')
+    if len(actual_raw) - actual_tail_off != len(mraw) - tail_off:
+        raise SystemExit('提交后读回尾部长度变化')
     log('成对提交自检 OK：fileHash=%s size=%d resVison=%s'
         % (real_fh, len(actual_bundle), actual_sc['resVison']))
     manifest_written = {
@@ -794,8 +1062,11 @@ def patch_bundle(a):
         'old_resVison': old_vison,
         'new_resVison': actual_sc['resVison'],
         'old_tail_len': len(mraw) - tail_off,
+        'new_tail_len': len(actual_raw) - actual_tail_off,
         'new_raw_len': len(actual_raw),
         'new_sha256': sha256_hex(actual_manifest),
+        'new_rows': added_rows,
+        'model_delta': len(model) - tail_off,
     }
     out = {
         "bundle": ACTIVE_BUNDLE.name,
@@ -805,6 +1076,8 @@ def patch_bundle(a):
         "sha256_after": sha256_hex(actual_bundle),
         "fileHash_after": real_fh,
         "patched": patched,
+        "added": [{k: v for k, v in item.items() if k != "new_plain"}
+                  for item in installed],
         "manifest": manifest_written,
     }
     print(json.dumps(out, ensure_ascii=False, indent=1))

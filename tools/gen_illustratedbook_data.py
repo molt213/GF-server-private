@@ -91,7 +91,7 @@ class Mobile:
     def __init__(self, build, cdn):
         self.build, self.cdn = build, cdn
         _, _, _, sc, groups, _, _ = manifest((build / "ResConfigLocal").read_bytes())
-        check(str(sc["resVison"]) == "190325", "wrong mobile version")
+        check(str(sc["resVison"]) == "190333", "wrong mobile version")
         self.rows = {r["assetBundleName"]: r for group in ("Base", "Add") for r in groups[group]}
         self.audio = groups["bytes"]
         self.files = defaultdict(list)

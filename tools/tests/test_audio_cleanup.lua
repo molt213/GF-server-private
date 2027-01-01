@@ -4,7 +4,7 @@ local source = ...
 local root = '/fixture'
 local legacy_marker = root .. '/gf_audio_stale_cleanup_v022_resready.done'
 local header_marker = root .. '/gf_audio_stale_cleanup_v022_allready.done'
-local marker = root .. '/gf_audio_stale_cleanup_v022_sized989.done'
+local marker = root .. '/gf_audio_stale_cleanup_v022_sized987.done'
 local dir = root .. '/Android/New/'
 local names = assert(source:match('local names = %[%=%[(.-)%]=%]'))
 -- 虚拟文件只保存头部；用 seek 模拟清单长度，不分配整套音频。
@@ -14,9 +14,8 @@ for name in names:gmatch('[^\r\n]+') do
     lengths[dir .. name .. '.bytes'] = assert(tonumber(sizes()))
     index = index + 1
 end
-assert(lengths[dir .. '6P62.acb.bytes'] == 879392 and lengths[dir .. 'AVG.acb.bytes'] == 101171296)
-assert(lengths[dir .. 'BGM_No Why.acb.bytes'] == 7553312)
-assert(index == 989 and not sizes() and lengths[dir .. 'Battle.acb.bytes'] == 45391712)
+assert(lengths[dir .. 'capture0.usm.bytes'] == 7749600 and lengths[dir .. 'ZIP22.acb.bytes'] == 2373504)
+assert(index == 987 and not sizes() and lengths[dir .. 'Battle.acb.bytes'] == 45391712)
 local function arrive_ready(files)
     local count = 0
     for name in names:gmatch('[^\r\n]+') do
@@ -24,7 +23,7 @@ local function arrive_ready(files)
         if files[path] == nil then files[path] = '@UTFdata' end
         count = count + 1
     end
-    assert(count == 989)
+    assert(count == 987)
 end
 local stale, empty = dir .. 'Battle.acb.bytes', dir .. 'P90.acb.bytes'
 local valid = dir .. 'Agent_buhuo.usm.bytes'
@@ -163,7 +162,7 @@ local function run(files, fault, expected, scans, missing_dir, late_directory, l
         late_files = nil
     end
     if fault == 'truncated' then
-        assert(count == 989 and not files[marker])
+        assert(count == 987 and not files[marker])
         hooks.CompareOldNewData(resa)
         assert(native_compares == 1 and writes == 0 and not files[marker .. '.tmp'])
     elseif not fault and not missing_dir and not late_files and expected == 'done' then
@@ -203,13 +202,13 @@ local function run(files, fault, expected, scans, missing_dir, late_directory, l
         assert(hooks.CheckResConfigAgain, 'late directory: scans=' .. count .. ' no second-check hook')
         if late_directory == 'config' then
             hooks.InsteadConfigData(resa)
-            assert(result == 'retry' and count == 989 and not files[stale] and not files[marker])
+            assert(result == 'retry' and count == 987 and not files[stale] and not files[marker])
         else
             missing_dir = false
         end
         local callbacks = 0
         hooks.CheckResConfigAgain(resa, function() callbacks = callbacks + 1 end)
-        assert(native_checked == 1 and callbacks == 1 and count == scans - 989)
+        assert(native_checked == 1 and callbacks == 1 and count == scans - 987)
         assert(result == 'retry' and not files[marker])
         arrive_ready(files)
         late_directory = nil
@@ -230,11 +229,11 @@ for _, fault in ipairs({'marker_read', 'marker_throw', 'marker_close', 'marker_o
     local early = fault:match('^marker')
     if early or fault == 'eof' then files[marker] = '' end
     if fault == 'unknown' then files[stale] = files[stale] .. 'x' end
-    run(files, fault, fault == 'eof' and 'done' or 'retry', early and 0 or 1978)
+    run(files, fault, fault == 'eof' and 'done' or 'retry', early and 0 or 1974)
     if fault == 'remove' or fault == 'unknown' then assert(files[stale] and not files[empty]) end
     if fault == 'unknown' then files[stale] = '@UTFdata' end
     if fault ~= 'eof' then
-        run(files, nil, 'done', 1978)
+        run(files, nil, 'done', 1974)
     end
     assert(files[empty] == '@UTFdata' and files[stale] == '@UTFdata')
     files[empty] = ''
@@ -245,27 +244,27 @@ for _, magic in ipairs({'@UTF', 'CRID'}) do
     for _, offset in ipairs({4, 65540}) do
         local data = string.rep('\0', offset) .. magic
         local files = {[stale] = data, [valid] = 'CRIDdata', [unknown] = ''}
-        run(files, nil, 'retry', 989)
+        run(files, nil, 'retry', 987)
         assert(files[stale] == data and not files[marker] and not files[marker .. '.tmp'])
         files[stale] = magic .. 'data'
-        run(files, nil, 'done', 1978)
+        run(files, nil, 'done', 1974)
         assert(files[stale] == magic .. 'data')
     end
 end
 for _, data in ipairs({'@UTF', 'CRID', '@UTFshort', 'CRIDlong', 'unknown'}) do
     local files = {[stale] = data, [valid] = 'CRIDdata', [unknown] = '', [header_marker] = 'done'}
     arrive_ready(files)
-    run(files, 'truncated', 'retry', 1978)
+    run(files, 'truncated', 'retry', 1974)
     assert(files[stale] == data and not files[marker])
     files[stale] = '@UTFdata'
-    run(files, nil, 'done', 1978)
+    run(files, nil, 'done', 1974)
     run(files, nil, 'cached', 0)
 end
 print('AUDIO_LENGTH_OK truncated, wrong size, legacy marker, repaired and cached')
 local partial = {[valid] = 'CRIDdata', [unknown] = '', [legacy_marker] = 'done'}
 run(partial, nil, 'retry', nil, false, nil, 'partial')
 partial[stale] = string.rep('\0', 32)
-run(partial, nil, 'retry', 989)
+run(partial, nil, 'retry', 987)
 assert(not partial[stale], 'cold mount did not remove another late placeholder')
 print('AUDIO_PARTIAL_OK same mount and cold mount remove late placeholders')
 run({[unknown] = ''}, nil, 'retry', nil, false, nil, 'native-error')
@@ -275,22 +274,22 @@ local files = {[valid] = 'CRIDdata', [unknown] = '', [old_marker] = 'done'}
 run(files, nil, 'retry', 0, true)
 assert(not files[marker] and not files[marker .. '.tmp'])
 files[stale] = string.rep('\0', 32)
-run(files, nil, 'done', 1978)
+run(files, nil, 'done', 1974)
 assert(files[stale] == '@UTFdata') -- startup deletion is verified before simulated download
 run(files, nil, 'cached', 0)
 for _, stage in ipairs({'config', 'second-check'}) do
     local late = {[valid] = 'CRIDdata', [unknown] = '', [stale] = string.rep('\0', 32)}
-    run(late, nil, 'done', stage == 'config' and 3956 or 2967, true, stage)
+    run(late, nil, 'done', stage == 'config' and 3948 or 2961, true, stage)
     run(late, nil, 'cached', 0)
 end
 print('AUDIO_LATE_DIRECTORY_OK config and pre-second-check, single load')
 local early = {[unknown] = ''}
-run(early, nil, 'done', 4945, false, nil, true)
+run(early, nil, 'done', 4935, false, nil, true)
 assert(early[stale] == '@UTFdata')
 early[empty] = ''
 run(early, nil, 'cached', 0)
 assert(early[empty] == '', 'cold chunk did not reuse the completed marker')
 local unproven = {[unknown] = '', [root .. '/gf_audio_stale_cleanup_v022_dirready.done'] = 'done'}
-run(unproven, nil, 'done', 2967, false, nil, 'empty-compare')
+run(unproven, nil, 'done', 2961, false, nil, 'empty-compare')
 print('AUDIO_LATE_FILES_OK same-load compare and cold-cache reuse')
 return '19 Lua cases: retry, publish, cached, misplaced magic OK', 'AUDIO_R29_OK partial cache and native failure'

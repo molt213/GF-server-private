@@ -16,8 +16,9 @@ ROOT = Path(__file__).absolute().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from test_copy_runtime import child_command, run_child
 from test_isolation import IsolationError, MARKER, copy_source, linked, local_regular, plain_path, require_isolated_root
-from test_copy_inputs import (CDN_DIR, CDN_INPUTS, EVIDENCE_HANDOFF, FETCH_COPY, FETCH_SOURCE,
-                              GATE_INPUTS, HANDOFF, PATCH_ACTIVE_LUA_COPY, PATCH_ACTIVE_LUA_SOURCE,
+from test_copy_inputs import (ANDROID_CDN_DIR, CDN_DIR, CDN_INPUTS, EVIDENCE_HANDOFF,
+                              FETCH_COPY, FETCH_SOURCE, GATE_INPUTS, HANDOFF,
+                              PATCH_ACTIVE_LUA_COPY, PATCH_ACTIVE_LUA_SOURCE,
                               PEER_LUA_COPY, PEER_LUA_SOURCE)
 from test_copy_inventory import TOOLS_PY, tool_exclusion
 
@@ -96,12 +97,18 @@ SCAN_ALLOW = {
     ('tools/verify_historical_contracts.py', 59,
      r"old_root = r'(?i:[A-Z]:\\claude\\gf" + r"\\gfserver)(?=\\(?:server|tools)\b)'"):
         '只读匹配已校验的历史 Git 对象文本；不是路径访问，不指向生产数据',
-    ('server/gfserver.py', 62, 'CERT_DIR = os.environ.' + 'get("GF_CERT_DIR") or os.path.join(BASE, "certs")'):
+    ('server/gfserver.py', 68, 'CERT_DIR = os.environ.' + 'get("GF_CERT_DIR") or os.path.join(BASE, "certs")'):
         '副本入口清除覆盖；仅读 TLS 证书目录配置，不指向生产状态',
-    ('server/gfserver.py', 4479, 'crt = os.environ.' + 'get("GF_CERT") or os.path.join(CERT_DIR, "server.crt")'):
+    ('server/gfserver.py', 4562, 'crt = os.environ.' + 'get("GF_CERT") or os.path.join(CERT_DIR, "server.crt")'):
         'TLS 启动函数仅取证书输入；副本烟测不调用，不指向生产状态',
-    ('server/gfserver.py', 4480, 'key = os.environ.' + 'get("GF_KEY") or os.path.join(CERT_DIR, "server.key")'):
+    ('server/gfserver.py', 4563, 'key = os.environ.' + 'get("GF_KEY") or os.path.join(CERT_DIR, "server.key")'):
         'TLS 启动函数仅取密钥输入；副本烟测不调用，不指向生产状态',
+    ('server/local_ui.py', 174,
+     "os.environ." + "setdefault('GF_CERT', os.path.join(path, 'certs', 'server.crt'))"):
+        '快捷设置子进程启动前仅设 TLS 证书默认路径，不覆盖已设环境变量，不指向生产状态',
+    ('server/local_ui.py', 175,
+     "os.environ." + "setdefault('GF_KEY', os.path.join(path, 'certs', 'server.key'))"):
+        '快捷设置子进程启动前仅设 TLS 私钥默认路径，不覆盖已设环境变量，不指向生产状态',
     ('server/handlers_impl/social.py', 1960, 'FRIEND_STATE_FILE = (os.environ.' + 'get("GF_FRIEND_STATE_FILE")'):
         '该行只读环境；每个接入入口在导入前清除此覆盖，实际状态路径只能使用副本默认值',
 }
@@ -206,9 +213,15 @@ def marker_check():
             local_regular(ROOT, path)
             with path.open('rb') as fh:
                 need(hashlib.file_digest(fh, 'sha256').hexdigest() == digest, f'{field}: SHA256 differs for {rel}')
-    for directory, inventory in ((CDN_DIR, CDN_INPUTS), ('.tmp', GATE_INPUTS)):
-        need({p.relative_to(ROOT).as_posix() for p in (ROOT / directory).iterdir()} == set(inventory),
-             f'{directory} must contain exactly its authorized files in a fresh copy')
+    cdn_android = {rel for rel in CDN_INPUTS if Path(rel).parent.as_posix() == ANDROID_CDN_DIR}
+    cdn_top = {rel for rel in CDN_INPUTS if Path(rel).parent.as_posix() == CDN_DIR}
+    need(cdn_android | cdn_top == set(CDN_INPUTS), 'CDN_INPUTS outside the two authorized directories')
+    need({p.relative_to(ROOT).as_posix() for p in (ROOT / ANDROID_CDN_DIR).iterdir()} == cdn_android,
+         f'{ANDROID_CDN_DIR} must contain exactly its authorized files in a fresh copy')
+    need(cdn_top <= {p.relative_to(ROOT).as_posix() for p in (ROOT / CDN_DIR).iterdir()},
+         f'{CDN_DIR} is missing required authorized inputs')
+    need({p.relative_to(ROOT).as_posix() for p in (ROOT / '.tmp').iterdir()} == set(GATE_INPUTS),
+         '.tmp must contain exactly its authorized files in a fresh copy')
     need(not os.path.lexists(ROOT / PEER_LUA_SOURCE), 'collaborator Lua CLI installed at unsafe depth')
     local_regular(ROOT, ROOT / PEER_LUA_COPY)
     need(not os.path.lexists(ROOT / FETCH_SOURCE), 'host resource downloader CLI was copied')
@@ -228,7 +241,8 @@ def marker_check():
     for path in (ROOT / 'tools').rglob('*'):
         if path.is_file():
             need(not tool_exclusion(path.relative_to(ROOT)), f'unreviewed executable in copy: {path.name}')
-    return f'{files} regular files / {size} bytes, no links; 4 CDN and 2 gate input hashes verified'
+    return (f'{files} regular files / {size} bytes, no links; '
+            f'{len(CDN_INPUTS)} CDN and {len(GATE_INPUTS)} gate input hashes verified')
 
 
 def raise_error(exc):
@@ -610,7 +624,7 @@ HOST_REVIEW = {
     '_open_asset_zip': 'b3fee79ddf00d57e52c227941d59bc7ac4811a95fb4a491e629f4138c82c5575',
     # The initial CDN read is read-only and validates the current pair. Publisher
     # paths, synthetic seed inputs and all packer outputs stay in one .tmp fixture.
-    'check_active_lua_pair_publication': 'edde1b5881e096b590aed1df4b002790154a06aec4366a495b82ed4a642d75ff',
+    'check_active_lua_pair_publication': 'a06b06287352b911111796ee90fb82e4db5490e6bde3d4256ca7203625466d43',
     # Path normalization uses str.replace, not a filesystem replacement.
     '_release_path_parts': '692315b06adc1721ff1ef399f13031b7cebd78db0c4ffb75c565998efb2867f2',
     # Audio model only writes fixtures under TemporaryDirectory(dir=ROOT / '.tmp').
@@ -642,20 +656,22 @@ PUBLICATION_COPY_SOURCES = {
 # Pin only import-time code and the definitions reached by the publication check.
 PUBLICATION_REVIEW = {
     PATCH_ACTIVE_LUA_SOURCE: {
-        'module initialization': 'b5711a612ca30bad3800f17f53b36c9314623c7491b404c25ed4387af0b2a632',
+        'module initialization': '9529dcc57c4d3e00516e339aced61d67e913c657204b5fe2a1ab044f2a05fff5',
         'read_candidate_pair': 'fc8e520d8ab0fd76640fd3e50f2e5aac5d5fd3fc83e459c47cc43557093bdaa6',
         'verify_pair find_resdata find_manifest_entry sha1_dashed_bytes':
             'ee714d563f5f2119f6ecd974f2754f905872828563716c6bbf322d0ba8c6aed5',
         'atomic_publish pair_writer': '36ba64984b06e5b2766060d4fdf2a60f4fd95a62a4c3bde139d8200497f86d10',
         'publish_pair recover_pair finish_pair pair_sha256 sha256_hex':
             '909f7753dddbfb2475e9104665b463fa3b51dfea37a79fa41f3b74addafdac0d',
-        'patch_bundle': '9cb6968233446d450ccf0a742a917cdc9dc026e31932617541d342908f4148e9',
+        'patch_bundle': 'a7a34ea3a465175596fb1a8d4048e92e4f839bb1dc50d5bc79b7e1baee1fd046',
         'load_source parse_targets find_container_map snapshot_text_assets ensure_patchlist_mount '
         'read_text_raw plain_from_raw raw_from_plain xor_stream log':
-            'f345896ae803e60c1e89c5dd6bbb28b71bd41122b8daaa384be61af22d071006',
+            'f1d437e62bab33e6cf7abe47b4e22ddce51333bf1e32ca0e16a58ace2ebc57f3',
+        'load_added_targets install_added_text_assets add_manifest_rows':
+            'e93289515c3d5d035816937485f27f1bac674675e182a565982ce83798df6e48',
         'pr3_lua_targets substitute_available install_pr3_lua_targets':
             '5a04abc93b8f4f1991475ce8905a7bfc0fb0c73e00df728bdfcff202e1282838',
-        'main': '02ac4c8bda37a85fcdbbdb9e5469379020d8c1b8705ac9885048e811c958c02a',
+        'main': '39160d9eab9450b111f9b6caf882bc9c1726a186bee242b64c15d34db2a836c8',
     },
     MAKE_ASSETS_SOURCE: {
         'module initialization': 'f8eb2e2289003a28c3a9d73e4745c4c340554d9b23be06c22bd4cf79878a94b4',
@@ -841,16 +857,17 @@ def host_resource_boundary(sources, trees):
         ('音频 .dat 去重别名回退', 'lambda: _isolated_audio_check(check_audio_dat_dedup_alias_fallback)'),
         ('音频 .dat 索引缺失 404 不喂旧字节', 'lambda: _isolated_audio_check(check_audio_dat_missing_index_404)'),
     )
-    need(len(labels) == len(set(labels)) == 78 and selected == {label for label, _ in handlers}
+    need(len(labels) == len(set(labels)) == 79 and selected == {label for label, _ in handlers}
          and tuple(row for row in registry if row[0] in selected) == handlers
-         and sum(label not in selected for label in labels) == 75, 'resource registry partition changed')
+         and sum(label not in selected for label in labels) == 76, 'resource registry partition changed')
     publication = ('活跃 Lua 包/清单候选事务恢复与阻断', 'check_active_lua_pair_publication')
     need(registry[1] == publication and sum(cb == publication[1] for _, cb in registry) == 1
          and publication[0] not in selected, 'active Lua publication registration changed')
-    # Fixed ordered HEAD baseline, with only the manifest label updated to 190327.
+    # Fixed ordered HEAD baseline, with the manifest label updated to 190327 and
+    # the v0.2.4 server.zip 首充两图原件 check added.
     baseline = json.dumps(registry[:1] + registry[2:], ensure_ascii=False, separators=(',', ':'))
     need(hashlib.sha256(baseline.encode('utf-8')).hexdigest() ==
-         '1abaf1efa5ff64c37627ed9fa8da7a78c90327db2ec07f6bb7689371a845b506',
+         '2f640fc106c34204caba44efb32f623cb36d494d1724da9a555622cb08785cb2',
          'original resource registry changed')
     for name, digest in HOST_REVIEW.items():
         fn = functions[name]
@@ -901,7 +918,7 @@ def host_resource_boundary(sources, trees):
                 write_mode = False
             need(not (leaf in changes or leaf in {'exec_module', 'run_path', 'import_module', '__import__', 'exec', 'eval', 'fdopen'}
                       or leaf == 'open' and write_mode or name == 'os.open'), f'unreviewed host file/loader call: {rel}:{n.lineno} {name}')
-    return f'{rel}:{functions["_run_host_checks"].lineno}: 75 artifact checks / 3 copy-only; reviewed temp writers and loader paths'
+    return f'{rel}:{functions["_run_host_checks"].lineno}: 76 artifact checks / 3 copy-only; reviewed temp writers and loader paths'
 
 
 def resource_registry_controls(sources, trees):
@@ -1025,7 +1042,7 @@ def child_probe():
 
 def peer_lua_probe():
     cp = run_child('peer-lua', capture_output=True, text=True, encoding='utf-8', timeout=90)
-    summary = 'PASS Lua 5.3, 19 + 2 named callbacks invoked, 0 collisions, 0 unexpected errors'
+    summary = 'PASS Lua 5.3, 21 + 6 named callbacks invoked, 0 collisions, 0 unexpected errors'
     need(cp.returncode == 0 and cp.stdout.splitlines().count(summary) == 1,
          f'collaborator Lua rc={cp.returncode}: {cp.stderr[-550:]} / {cp.stdout[-300:]}')
     return summary

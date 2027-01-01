@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import threading
@@ -768,12 +769,23 @@ def _patch_5187(st, blob5187, start_s, end_s):
     return encode_stc(tid, types, rows)
 
 
-# 506 按文件名查本地缓存。两个新名带 PNG 原件内容摘要的前 16 位。
+# 506 按文件名查本地缓存。两个新名带 PNG 原件内容摘要（md5）的前 16 位。
+# 2026-01-01 用户决定采用官方 CDN 现有版本（gf-cn.cdn.sunborngame.com/activity/）：
+#   recharge_20180330.png 126208 B 502x220
+#     md5 b25db0adebc1d445bcd5dbace5f95741 sha256 f7c095ccaf5142ed07d1de46cc731ef45a949a6993fceba33e24f6ab8352c39d
+#   934d99ca5ea269c0_draw_210630001.png 1126590 B 1423x928
+#     md5 934d99ca5ea269c0d8608548c04c7ec7 sha256 1d19313d1cb0e6847fa8cc0043751558ef36089bc5a1e4435b13d4031c8fe01f
+# 第二张的 CDN 文件名自带前缀恰等于自身 md5 前 16 位，故旧名 == 新名（只校验不复制）。
+# PR5 作者原版本（拿不到的 190326 增量包 OVERLAY326）：recharge_20180330.png 1004x440
+#   md5 a9893ba89b1171e23d45b3d400ac5413 sha256 b3a0884153614eb4edad01071e725dc8b1ce94c8e5226dc4309aded644a834ff
+#   新名 a9893ba89b1171e2_recharge_20180330.png；934d99ca5ea269c0_draw_210630001.png 1488x917
+#   md5 ee5d0abb454982779aba906396120dce sha256 aa489a1f693cd127da2ce745a9a5749d43e7ec04526d979447790c8874e29640
+#   新名 ee5d0abb45498277_draw_210630001.png。官方 CDN 现有版本尺寸不同，2026-01-01 用户决定采用。
 _RECHARGE_ART = (
-    ("recharge_20180330.png", "a9893ba89b1171e2_recharge_20180330.png",
-     "b3a0884153614eb4edad01071e725dc8b1ce94c8e5226dc4309aded644a834ff"),
-    ("934d99ca5ea269c0_draw_210630001.png", "ee5d0abb45498277_draw_210630001.png",
-     "aa489a1f693cd127da2ce745a9a5749d43e7ec04526d979447790c8874e29640"),
+    ("recharge_20180330.png", "b25db0adebc1d445_recharge_20180330.png",
+     "f7c095ccaf5142ed07d1de46cc731ef45a949a6993fceba33e24f6ab8352c39d"),
+    ("934d99ca5ea269c0_draw_210630001.png", "934d99ca5ea269c0_draw_210630001.png",
+     "1d19313d1cb0e6847fa8cc0043751558ef36089bc5a1e4435b13d4031c8fe01f"),
 )
 _RECHARGE_OLD = ",".join(old for old, _, _ in _RECHARGE_ART)
 _RECHARGE_NEW = ",".join(new for _, new, _ in _RECHARGE_ART)
@@ -797,7 +809,9 @@ def _prepare_recharge_images():
         target = _cdn_file(new)
         raw = None
         source = None
-        for candidate in (target, legacy):
+        # 旧名 == 新名时只校验存在与摘要，不复制也不 replace，避免自我重写。
+        candidates = (target,) if legacy == target else (target, legacy)
+        for candidate in candidates:
             if os.path.isfile(candidate):
                 blob = Path(candidate).read_bytes()
                 if hashlib.sha256(blob).hexdigest() == digest:
@@ -805,6 +819,8 @@ def _prepare_recharge_images():
                     break
         if raw is None:
             raise OSError("missing or invalid recharge image: " + new)
+        if legacy == target:
+            continue
         if source == legacy:
             pending.append((target, raw))
         elif not os.path.exists(legacy):

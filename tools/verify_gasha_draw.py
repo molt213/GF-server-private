@@ -93,7 +93,8 @@ def load_handlers(root=None, data=None):
         shutil.copyfile(src, server / "handlers_impl" / src.name)
     for name in ("gasha_skin_ok.json", "stc/skin.json", "stc/furniture.json",
                  "stc/furniture_classes.json", "stc/5087.json", "stc/5005.json",
-                 "stc/game_config_info.json", "cdn/stc_package.zip"):
+                 "stc/game_config_info.json", "cdn/stc_package.zip",
+                 "cdn/stc_version.json"):
         shutil.copyfile(data / name, server / "data" / name)
     SKIN_OK_FILE = server / "data/gasha_skin_ok.json"
     check(not any(name in sys.modules for name in ("handlers", "handlers_impl", "state", "achievement_system")),
