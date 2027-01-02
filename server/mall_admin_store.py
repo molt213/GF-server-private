@@ -1,4 +1,4 @@
-"""商城管理页的数据层（只给 gfserver.py 的 /admin 路由使用）。
+"""商城目录、常规报价与管理页存储。
 
 安全约束：
   · 不接收任何来自请求的文件名/路径；所有落盘目标都由本文件的 _BASE
@@ -12,6 +12,7 @@ import re
 import shutil
 import threading
 import time
+from fractions import Fraction
 from pathlib import Path
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
@@ -33,12 +34,7 @@ def extension():
     path = Path(_BASE, "data", "stc", "mall_extension.json")
     if not path.is_file():
         return {}
-    data = json.loads(path.read_bytes())
-    groups = {}
-    for old, mid in data["aliases"].items():
-        groups.setdefault(mid, [mid]).append(old)
-    data["groups"] = groups
-    return data
+    return json.loads(path.read_bytes())
 
 
 def policy(row):
@@ -57,16 +53,39 @@ def fixed_reason(row):
 def limit_row(row, override=None):
     item = dict(row)
     item.pop("_origin", None)
-    reason = fixed_reason(item)
-    if reason:
-        override = 1
-    if override is not None:
+    # 兼容旧管理页的回显与同型包优先级。保留原表字段，不把手填值写成购买门槛。
+    if override is not None and not fixed_reason(item):
         if type(override) is not int or not 1 <= override <= 999:
             raise ValueError("限购次数应为 1 至 999 的整数")
-        item.update(quota=str(2000 + override), daily_quota="0", special_daily_quota="0")
-        if not reason:
-            item["_mall_limit"] = override
+        item["_mall_limit"] = override
     return item
+
+
+def deal_folds(deals, preferred=()):
+    """返回隐藏主号 → 同组保留主号。仅在本次选择内比较，不自动上架未选项。"""
+    groups = {}
+    for row, amounts in deals:
+        if amounts and int(row.get("gemprice") or 0) > 0:
+            groups.setdefault(frozenset(amounts), []).append((row, amounts))
+    folded = {}
+    for keys, group in groups.items():
+        if len(group) < 2:
+            continue
+        # 每个奖励维度的最大单包量记 1 单位，避免把几千资源直接与一张契约相加。
+        maxima = {k: max(a[k] for _, a in group) for k in keys}
+
+        def rank(pair):
+            row, amounts = pair
+            mid = str(row["id"])
+            value = sum(Fraction(amounts[k], maxima[k]) for k in keys)
+            return (mid in preferred, row.get("_mall_limit") is not None,
+                    value / int(row["gemprice"]), value, -int(mid))
+
+        winner = str(max(group, key=rank)[0]["id"])
+        for row, _ in group:
+            if str(row["id"]) != winner:
+                folded[str(row["id"])] = winner
+    return folded
 
 
 def active_rows(rows):

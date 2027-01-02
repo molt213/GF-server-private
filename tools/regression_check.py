@@ -7254,7 +7254,7 @@ def t_mall_no_test_offer():
                         stc=lambda name: goods, max_cost_list=lambda: [],
                         _bp_pt_view=lambda data: {}), \
             patch.multiple(event_control, active_shop_rows=lambda: [],
-                           active_shop_row_by_id=lambda mid: None), \
+                           active_shop_row_by_id=lambda mid, st=None: None), \
             patch.object(shop.state, "mutate", side_effect=AssertionError("测试商品触发写盘")):
         rows = handlers.mall_static_tables("42", {})["mall_list"]
         eq([r["id"] for r in rows.values()], ["24"])
@@ -12588,6 +12588,8 @@ def t_v023_mall_package_special_columns():
         "fairy_with_user_info": {}, "battlepass_pt_item": {},
         "quest_progress": {}, "dorm_score_info": {},
     }
+    # 扩展货架的 230 受妖精功能锁保护。先满足 60 铜章，仍按原价核对全部资产。
+    d["mission_with_user_info"] = [dict(mission_id=str(i), medal1=1) for i in range(1, 61)]
     with _TempL1(d) as t:
         def buy(mid):
             r = handlers.mall_gem_to_giftbag(
@@ -18368,6 +18370,8 @@ def t_v023_giftbox_pools_and_exchange_scale():
         "sangvis_exchange_with_user": {},
         "quest_progress": {}, "battlepass_pt_item": {},
     }
+    # 扩展货架按 506 功能表检查协议同归前置关卡，兑换仍走原有配额与计价。
+    dex["mission_with_user_info"] = [dict(mission_id="70")]
     now = shop._gasha_ts("2026-12-01 12:00:00")
     with _TempL1(dex) as t, patch.object(state, "now", return_value=now):
         resp = handlers.sangvis_exchange_mall(
@@ -19015,7 +19019,8 @@ def t_v022_mall_pure_rejection_and_net_reward():
             _assert_mall_equipment_projection(row, persisted_equip[str(row['id'])])
         # 合法普通赠品仍走通用发奖；重置为只反映安装时旧档的镜像。
         card_fixture = fixture('100')
-        with _TempL1(card_fixture) as card:
+        # 模拟商城的 10 钻月卡与上一例真实货架的 1 钻报价属于不同会话。
+        with _TempL1(card_fixture) as card, patch.dict(common._cache, {}, clear=True):
             response = handlers.mall_gem_to_giftbag('42', {'mall_id': 98009})
             eq(response, {'status': 1, 'prize': [common._package()]})
             want = copy.deepcopy(card_fixture)
@@ -21365,8 +21370,109 @@ def t_guide_progress():
         eq(json.loads(state.load()["guide_info"]["guide"]), {"course": [1] * 221})
 
 
+def t_mall_offer_gateway():
+    """同一档先用活动币买 SCAR，再重登用常规价复购。两次登录核对实际实例。"""
+    import event_control
+    from handlers_impl import common, shop
+    selected = {"11344", "11346", "117", "308"}
+    rows = [r for r in common.stc("mall_info_full") if r["id"] in selected]
+    eq(len(rows), 4)
+    events = event_control.validate_state({"auto_shop": False, "shops": {"100183": "on"}})
+    seed = dict(user_info=dict(id="42", gem="201", level="150"),
+                item_with_user_info=[dict(item_id="100183", number="2")],
+                _mall_purchases={"12182": {"count": 1}, "11346": {"total": 1}})
+    with (_login_case(seed) as state, patch.object(shop, "_shelf", return_value=rows),
+          patch.object(event_control, "load_state", return_value=events) as config):
+        def offers():
+            goods = _gateway_request(state, "Mall/staticTables", {})["mall_list"]
+            eq(list(goods), list(map(str, range(len(goods)))))
+            result = {r["id"]: r for r in goods.values()}
+            eq(len(result), len(goods))
+            eq(all(type(r["rest_num"]) is int and r["rest_num"] == -1 for r in result.values()), True)
+            return result
+
+        def buy(mid, num=1, route="Mall/gemToGiftbag"):
+            return _gateway_request(state, route, dict(mall_id=mid, num=num))
+
+        def relog(gems, guns):
+            common._cache.clear()
+            login = _gateway_login(state, strict=True)
+            eq("_mall_purchases" in login, False)
+            saved = state.load()
+            eq(saved["_mall_purchases"], seed["_mall_purchases"])
+            for data in (login, saved):
+                eq(int(data["user_info"]["gem"]), gems)
+                eq(common._item_num(data, 100183), 0)
+                eq([int(r["gun_id"]) for r in data["gun_with_user_info"]], guns)
+                eq(len({r["id"] for r in data["gun_with_user_info"]}), len(guns))
+
+        shown = offers()
+        eq("117" in shown, False)
+        eq(shown["308"]["classification_id"], "3002")
+        with _no_factory_writes(state):
+            eq(buy(117), {"status": 0})
+        for mid, pid, gid in ((11344, "1949", 377), (11346, "1951", 378)):
+            token, gem = shown[str(mid)], shown[str(800000 + mid)]
+            eq([token[k] for k in ("classification_id", "pay_type", "itemprice", "prize_id")],
+               ["1001", "1", "100183-1", pid])
+            eq([gem[k] for k in ("classification_id", "pay_type", "gemprice", "prize_id")],
+               ["3001", "0", "1", pid])
+            eq(gem["giftbag_name"], token["giftbag_name"])
+            eq(buy(mid)["prize"][0]["gun_id"], [gid])
+        relog(201, [377, 378])
+        eq(offers(), shown)
+        with _no_factory_writes(state):
+            eq(buy(11344), {"status": 0})
+        for mid, gid in ((811344, 377), (811346, 378)):
+            eq(buy(mid, route="Mall/gemToItem")["prize"][0]["gun_id"], [gid])
+        eq(len(buy(308, 2)["prize"]), 2)
+        relog(1, [377, 378, 377, 378])
+        offers()
+        config.return_value = event_control.validate_state({"auto_shop": False})
+        with _no_factory_writes(state):
+            eq(buy(811344), {"status": 0})
+            eq(buy(11344), {"status": 0})
+        eq(offers()["11344"]["pay_type"], "0")
+        eq(buy(11344)["status"], 1)
+        eq(state.load()["user_info"]["gem"], "0")
+
+
+def t_mall_batch_packages():
+    """礼包每份单独回显，数量越界、余额差一钻或第二份缺奖时不提交部分订单。"""
+    import event_control
+    from handlers_impl import common, shop
+    good = next(row for row in common.stc("mall_info_full") if row["id"] == "117")
+    with (patch.object(shop, "_shelf", return_value=[dict(good, daily_quota="0", quota="0")]),
+          patch.object(event_control, "active_shop_row_by_id", return_value=None)):
+        for route in ("Mall/gemToGiftbag", "Mall/gemToItem"):
+            for n in (1, 2, 10):
+                with _isolated_player(dict(user_info=dict(id="42", gem=str(198 * n)))) as state:
+                    out = _gateway_request(state, route, dict(mall_id=117, num=n))
+                    eq((out["status"], len(out["prize"])), (1, n))
+                    for pkg in out["prize"]:
+                        eq([pkg[k] for k in ("mp", "ammo", "mre", "part")], [600, 600, 100, 400])
+                        eq(sorted(pkg["item_ids"].split(",")), ["1-1", "3-1"])
+                    saved = state.load()
+                    eq(saved["user_info"]["gem"], "0")
+                    eq([common._item_num(saved, i) for i in (1, 3)], [n, n])
+            for gem, n in ((395, 2), (3000, 11), (3000, False)):
+                with _isolated_player(dict(user_info=dict(id="42", gem=str(gem)))) as state, _no_factory_writes(state):
+                    eq(_gateway_request(state, route, dict(mall_id=117, num=n)), {"status": 0})
+            original = shop._grant_good
+
+            def broken(d, row, num, **kwargs):
+                if kwargs.get("order_size") and common._item_num(d, 1):
+                    return [{"prize_missing": "0"}]
+                return original(d, row, num, **kwargs)
+
+            with (_isolated_player(dict(user_info=dict(id="42", gem="396"))) as state,
+                  patch.object(shop, "_grant_good", side_effect=broken) as grant, _no_factory_writes(state)):
+                eq(_gateway_request(state, route, dict(mall_id=117, num=2)), {"status": 0})
+                eq(grant.call_count, 3)
+
+
 def t_mall_editor():
-    """手填总限不会覆盖唯一解锁项，协议同归解锁前后必须用同一货号判断。"""
+    """旧管理页仍能保存偏好，不能改写源表配额或绕过协议同归解锁。"""
     import mall_admin_store as store
     from handlers_impl import shop
     rules = {"253": {"once": [["skin", 206]]}, "1101001": {"features": ["sangvis"]}}
@@ -21374,20 +21480,69 @@ def t_mall_editor():
     with (patch.object(store, "extension", return_value={"rules": rules}),
           patch.object(shop, "stc", return_value=cfg)):
         fixed = store.limit_row({"id": "253", "type": "8", "daily_quota": "5"}, 99)
-        eq((fixed["quota"], fixed["daily_quota"]), ("2001", "0"))
-        eq(shop._mall_quota({"skin_with_user_info": {"206": {}}}, fixed, 10)[0], 0)
+        eq(fixed, {"id": "253", "type": "8", "daily_quota": "5"})
         row = store.limit_row({"id": "1101001", "type": "8"}, 3)
         eq(shop._mall_open(row, shop._mall_access({})), False)
         d = {"mission_with_user_info": [{"mission_id": "70"}],
              "_mall_purchases": {"1101001": {"period": 0, "count": 2}}}
         eq(shop._mall_open(row, shop._mall_access(d)), True)
-        eq(shop._mall_quota(d, row, 10)[0], 1)
+        eq(row, {"id": "1101001", "type": "8", "_mall_limit": 3})
         for bad in (0, -1, 1000, True, "2", 1.5):
             try:
                 store.limit_row(row, bad)
             except ValueError:
                 continue
             raise AssertionError("bad limit accepted")
+
+
+def t_mall_unlimited():
+    """用原表日 1、总 1 和旧版 99 货架，跨越已购满记录后继续逐份扣发。"""
+    import event_control
+    from handlers_impl import common, shop
+    rows = {r["id"]: r for r in common.stc("mall_info_full") if r["id"] in ("115", "134")}
+    closed = event_control.validate_state({"auto_shop": False})
+    for mid, price, iid, amount, source, legacy in (
+            ("115", 888, 4, 5, ("2001", "1"), ("2001", "99")),
+            ("134", 1480, 7, 1, ("2001", "0"), ("2099", "0"))):
+        eq((rows[mid]["quota"], rows[mid]["daily_quota"]), source)
+        for quota, daily, special in ((*source, "0"), (*legacy, "1")):
+            good = dict(rows[mid], quota=quota, daily_quota=daily, special_daily_quota=special)
+            history = {mid: dict(period=0, count=99, total=99, day=1798732800, today=99)}
+            seed = dict(user_info=dict(id="42", gem=str(price * 101)), _mall_purchases=history)
+            with (_isolated_player(seed) as state, patch.object(state, "now", return_value=1798761600),
+                  patch.object(shop, "_shelf", return_value=[good, dict(good, id="901", type="9")]),
+                  patch.object(event_control, "load_state", return_value=closed)):
+                def check_shelf():
+                    offers = handlers.dispatch("Mall/staticTables", "42", {})["mall_list"]
+                    offer, = offers.values()
+                    eq([offer[k] for k in ("id", "quota", "daily_quota", "special_daily_quota", "rest_num")],
+                       [mid, quota, daily, special, -1])
+                check_shelf()
+                with _no_factory_writes(state):
+                    eq(handlers.dispatch("Mall/gemToGiftbag", "42", dict(mall_id=901)), {"status": 0})
+                for n in [10] * 10 + [1]:
+                    out = handlers.dispatch("Mall/gemToGiftbag", "42", dict(mall_id=mid, num=n))
+                    eq((out["status"], len(out["prize"])), (1, n))
+                common._cache.clear()
+                check_shelf()
+                saved = state.load()
+                eq((saved["user_info"]["gem"], common._item_num(saved, iid)), ("0", 101 * amount))
+                eq(saved["_mall_purchases"], history)
+                with _no_factory_writes(state):
+                    eq(handlers.dispatch("Mall/gemToGiftbag", "42", dict(mall_id=mid)), {"status": 0})
+
+    # 506 GetBatchGemPrice 在涨价分支从第 0 份与余量比较，-1 会使客户端一钻也不减。
+    with (_isolated_player(dict(user_info=dict(id="42", gem="120"))) as state,
+          patch.object(event_control, "load_state", return_value=closed)):
+        offers = handlers.dispatch("Mall/staticTables", "42", {})["mall_list"]
+        for mid in ("23", "30"):
+            offer, = (r for r in offers.values() if r["id"] == mid)
+            eq([offer[k] for k in ("gemprice", "price_up", "daily_quota", "rest_num")], ["20", "0", "10", -1])
+            eq(next(r["price_up"] for r in shop._shelf() if r["id"] == mid), "10000")
+            for n in (1, 2):
+                eq(_gateway_request(state, "Mall/gemToItem", dict(mall_id=mid, num=n))["status"], 1)
+        saved = state.load()
+        eq((saved["user_info"]["gem"], saved["user_info"]["bp_pay"], common._item_num(saved, 10603)), ("0", "9", 9))
 
 
 def _reward_ids(pkg):
@@ -21578,7 +21733,7 @@ def t_recharge_gateway():
         shelf = handlers.dispatch("Mall/staticTables", "42", {})["mall_list"].values()
         offer, = [r for r in shelf if str(r["id"]) == "98001"]
         eq((offer["type"], offer["classification_id"], offer["gem"], offer["rest_num"], offer["pointprice"]),
-           ("8", "2000", "60", 1, "6"))
+           ("8", "2000", "60", -1, "6"))
         res = _gateway_request(state, "Mall/gemToGiftbag", _recharge_order())
         eq((res["status"], res["first"], res["replay"], res["gem"], res["spend_point"]),
            (1, 1, 0, 60, "6"))
@@ -21588,7 +21743,7 @@ def t_recharge_gateway():
         saved = state.load()
         _check_recharge(saved, 60)
         eq(saved["user_record"]["spend_point"], "6")
-        eq(saved["_mall_purchases"]["98001"]["total"], 1)
+        eq("_mall_purchases" in saved, False)
         eq("_gf_first_recharge" in saved, True)
         # 首次五星走既有成就 29。不能把成就邮件当作首充再次发放。
         mail, = json.loads(common._MAIL_PATH.read_bytes())
@@ -21607,12 +21762,17 @@ def t_recharge_gateway():
             eq((again["status"], again["first"], again["replay"], again["gem"]), (1, 0, 1, 60))
             eq("prize" in again, False)
             eq(again["sync"]["guns"], res["prize"][0]["guns"])
-            eq(handlers.dispatch("Mall/gemToGiftbag", "42", _recharge_order(6)), {"status": 0})
         _check_recharge(state.load(), 60)
+        second = _gateway_request(state, "Mall/gemToGiftbag", _recharge_order(6))
+        eq((second["status"], second["first"], second["replay"], second["gem"], second["spend_point"]),
+           (1, 0, 0, 120, "12"))
+        eq("prize" in second, False)
+        _check_recharge(state.load(), 120)
+        eq("_mall_purchases" in state.load(), False)
 
 
 def t_recharge_replay():
-    """同余额并发只成交一次。手动放开两次的货架允许第二笔，旧单跨秒、跨重登不重发。"""
+    """同余额并发只成交一次。可超过手填次数复购，旧单跨秒、跨重登不重发。"""
     from handlers_impl import common, shop
     route = "Mall/gemToGiftbag"
     good = next(r for r in shop._shelf() if str(r["id"]) == "98001")
@@ -21639,7 +21799,13 @@ def t_recharge_replay():
             eq(buy(0), {"status": 0})
         eq(save.call_count, 2)
         _check_recharge(state.load(), 120)
-        eq(state.load()["_mall_purchases"]["98001"]["total"], 2)
+        third = buy(12)
+        eq((third["status"], third["first"], third["replay"], third["gem"], third["spend_point"]),
+           (1, 0, 0, 180, "18"))
+        eq("prize" in third, False)
+        eq(save.call_count, 3)
+        _check_recharge(state.load(), 180)
+        eq("_mall_purchases" in state.load(), False)
 
 
 def t_recharge_legacy():
@@ -21655,13 +21821,15 @@ def t_recharge_legacy():
                     offer, = (v for v in rows if str(v["id"]) == "98001")
                     eq("_mall_limit" in offer, False)
                     return offer["rest_num"]
-                eq(remaining(), 1)
+                eq(remaining(), -1)
                 old = next(r for r in shop._shelf() if str(r["id"]) == "98001")
                 with patch.object(shop, "_shelf", return_value=[dict(old, _mall_limit=1)]):
-                    eq(remaining(), 0)
-                    with _no_factory_writes(state):
-                        eq(handlers.dispatch(route, uid, _recharge_order()), {"status": 0})
-            eq(handlers.dispatch(route, uid, _recharge_order())["first"], 1)
+                    eq(remaining(), -1)
+                    eq(handlers.dispatch(route, uid, _recharge_order())["first"], 1)
+                    eq(remaining(), -1)
+                eq(state.load()["_mall_purchases"], seed["_mall_purchases"])
+            else:
+                eq(handlers.dispatch(route, uid, _recharge_order())["first"], 1)
             eq(state.load()["gun_with_user_info"][0]["user_id"], uid)
     for before in (1, 6.5, 100):
         data = _recharge_seed()
@@ -21744,7 +21912,8 @@ def t_recharge_reject():
                 eq(buy(valid), {"status": 0})
         state.mutate(lambda d: d["user_record"].update(spend_point=0))
         eq(buy(valid)["first"], 1)
-        state.mutate(lambda d: (d["user_record"].update(spend_point="0"), d.pop("_mall_purchases")))
+        eq("_mall_purchases" in state.load(), False)
+        state.mutate(lambda d: d["user_record"].update(spend_point="0"))
         with _no_factory_writes(state):
             eq(buy(valid), {"status": 0})
         _check_recharge(state.load(), 60)
@@ -21943,14 +22112,20 @@ def t_mall_gun_delta():
         def remaining():
             goods = handlers.dispatch("Mall/staticTables", "42", {})["mall_list"]
             return next(r["rest_num"] for r in goods.values() if str(r["id"]) == "340")
-        eq(remaining(), 1)
-        with _no_factory_writes(state):
-            eq(handlers.dispatch("Mall/gemToGiftbag", "42", {"mall_id": 340, "num": 2}), {"status": 0})
+        eq(remaining(), -1)
         eq(handlers.dispatch("Mall/gemToGiftbag", "42", {"mall_id": 340})["status"], 1)
-        eq(remaining(), 0)
-        with _no_factory_writes(state), patch.object(state, "now", return_value=state.now() + 86401):
+        eq(remaining(), -1)
+        # 从首单落盘的副本重载，两个入口隔日都可再买两份，实例号连续。
+        with _isolated_player(state.load()) as resumed, patch.object(state, "now", return_value=state.now() + 86401):
+            ids = []
             for method in ("gemToGiftbag", "gemToItem"):
-                eq(handlers.dispatch("Mall/" + method, "42", {"mall_id": 340}), {"status": 0})
+                batch = handlers.dispatch("Mall/" + method, "42", {"mall_id": 340, "num": 2})
+                eq((batch["status"], len(batch["prize"])), (1, 2))
+                ids.extend(_reward_ids(p) for p in batch["prize"])
+            eq(ids, [[(5000000 + i, 16)] for i in range(2, 6)])
+            eq(resumed.load()["user_info"]["gem"], "6344")
+            eq([g["gun_id"] for g in resumed.load()["gun_with_user_info"]], ["16"] * 5)
+            eq(remaining(), -1)
         eq(int(state.ui(state.load())["gem"]), 6348)
         eq(len(state.load()["gun_with_user_info"]), 1)
     with _isolated_player(dict(user_info=dict(id="42"), item_with_user_info=[
@@ -22057,8 +22232,8 @@ def t_uniform_orders():
                      (dict(mall_list=[{"id": "1211", "num": 1}]), ["1211"]),
                      (dict(mall_id=1212), ["1212"])):
         with _isolated_player(seed) as state:
-            # 核限购后两次发放跨秒，不能拿下单时刻覆盖第二件的获得时间。
-            with (patch.object(state, "now", side_effect=[now, now, now + 1]),
+            # 两次发放跨秒，不能拿第一件的获得时间覆盖第二件。
+            with (patch.object(state, "now", side_effect=[now, now + 1]),
                   patch.object(state, "save", wraps=state.save) as save):
                 reply = buy(req)
                 eq(save.call_count, 1)
@@ -22067,7 +22242,7 @@ def t_uniform_orders():
             eq(saved["user_info"]["gem"], "100" if len(ids) == 2 else "500")
             _check_uniform_prize(reply, saved["commander_uniform_info"],
                                  [(int(cid), now + i) for i, cid in enumerate(ids)])
-            eq({k: v["total"] for k, v in saved["_mall_purchases"].items()}, dict.fromkeys(ids, 1))
+            eq("_mall_purchases" in saved, False)
             with _no_factory_writes(state):
                 eq(buy(req), {"status": 0})
     pair = dict(mall_ids=["1211", "1212"])
@@ -22093,10 +22268,15 @@ def t_uniform_orders():
             eq(buy(pair), {"status": 0})
     for blocked in (dict(user_info=dict(id="42", gem="0")), dict(user_info=dict(id="42", gem="799")),
                     dict(seed, commander_uniform_info=[None]),
-                    dict(seed, commander_uniform_info=[{"commander_uniform_id": "1212"}]),
-                    dict(seed, _mall_purchases={"1212": {"total": 1}})):
+                    dict(seed, commander_uniform_info=[{"commander_uniform_id": "1212"}])):
         with _isolated_player(blocked) as state, _no_factory_writes(state):
             eq(buy(pair), {"status": 0})
+    history = {"1212": {"total": 1}}
+    with _isolated_player(dict(seed, _mall_purchases=history)) as state, patch.object(state, "now", return_value=now):
+        reply = buy(pair)
+        saved = state.load()
+        _check_uniform_prize(reply, saved["commander_uniform_info"], [(1211, now), (1212, now)])
+        eq((saved["user_info"]["gem"], saved["_mall_purchases"]), ("100", history))
 
     ready = Barrier(2, timeout=10)
 
@@ -22111,7 +22291,7 @@ def t_uniform_orders():
         eq(save.call_count, 1)
         saved = state.load()
         eq(saved["user_info"]["gem"], "100")
-        eq({k: v["total"] for k, v in saved["_mall_purchases"].items()}, {"1211": 1, "1212": 1})
+        eq("_mall_purchases" in saved, False)
         _check_uniform_prize(paid, saved["commander_uniform_info"], [(1211, now), (1212, now)])
 
 
@@ -22139,7 +22319,7 @@ def t_uniform_prize_login():
         eq(rows[0], old)
         _check_uniform_prize(reply, rows[1:], [(cid, 1798134753) for cid in (1251, 1211, 1231, 1220, 1240)])
         eq(saved["user_info"]["gem"], "2399")
-        eq({k: v["total"] for k, v in saved["_mall_purchases"].items()}, dict.fromkeys(req["mall_ids"], 1))
+        eq("_mall_purchases" in saved, False)
         common._cache.clear()
         with patch.object(state, "now", return_value=1798134753 + 86400):
             with _no_factory_writes(state):
@@ -26970,14 +27150,13 @@ def t_chapter_limited():
             offers = [r for r in shown.values() if int(r["id"]) == mid]
             eq(len(offers), 1, "默认货架人形 %s" % gid)
             offer, = offers
-            eq((int(offer["prize_id"]), int(offer["gemprice"]), offer["rest_num"]), (pid, 1, 1))
+            eq((int(offer["prize_id"]), int(offer["gemprice"]), offer["rest_num"]), (pid, 1, -1))
             req = dict(mall_id=mid, num=1)
             out = _gateway_request(state, "Mall/gemToGiftbag", req)
             eq(out["status"], 1)
             pkg, = out["prize"]
             eq(pkg["gun_id"], [gid])
             eq(_reward_ids(pkg), [(5000000 + i, gid)])
-            eq(handlers.dispatch("Mall/gemToGiftbag", "42", req), {"status": 0})
         d = index._login_public_data(state.L1_FILE.read_text("utf8"))
         eq((d["user_info"]["gem"], d["user_info"]["gun_collect"]), ("6", "407,418,424,425"))
         eq([(r["gun_id"], r["is_locked"]) for r in d["gun_with_user_info"]],
@@ -26985,6 +27164,14 @@ def t_chapter_limited():
         eq((len(ext["initial"]), len(set(ext["initial"]))), (604, 604))
         eq(common._item_num(d, 100288), 20)
         eq([(str(r["item_id"]), int(r["number"])) for r in d["gift_with_user_info"]], [("100003", 20)])
+        for i, gid in enumerate((407, 418, 424, 425), 5):
+            out = handlers.dispatch("Mall/gemToGiftbag", "42", dict(mall_id=1000000 + gid, num=1))
+            eq(_reward_ids(out["prize"][0]), [(5000000 + i, gid)])
+        d = state.load()
+        eq((d["user_info"]["gem"], d["user_info"]["gun_collect"]), ("2", "407,418,424,425"))
+        eq([r["is_locked"] for r in d["gun_with_user_info"]], ["1"] * 4 + ["0"] * 4)
+        eq(common._item_num(d, 100288), 40)
+        eq(int(d["gift_with_user_info"][0]["number"]), 40)
 
 
 def t_chapter_builds():
@@ -28583,7 +28770,10 @@ CHECKS = [
     ("空槽不足整单拒绝", t_multi_slots_all_or_none),
     ("装备批量缺槽拒单与足槽扣费回包", t_equip_batch_accounting),
     ("妖精制造零值配方与拒单", t_fairy_zero_cost_component),
-    ("商城总限、唯一解锁和协议同归功能锁", t_mall_editor),
+    ("商城手调兼容与协议同归功能锁", t_mall_editor),
+    ("商城日限、总限和旧存档连续复购", t_mall_unlimited),
+    ("商城双报价、同型折叠与两次重登", t_mall_offer_gateway),
+    ("商城礼包逐份发奖与整单回滚", t_mall_batch_packages),
     ("测试黑卡商品不展示且不可购买", t_mall_no_test_offer),
     ("批量建造拒单与快捷购买八连", t_batch_gateway),
     ("快建与单领网关拒单和完成重放零写", t_single_build_gateway_refusal),
@@ -28960,7 +29150,7 @@ if "GF_OFFICIAL_INITIAL_ZIP" in os.environ:
 
 
 if os.path.isfile(os.path.join(ROOT, "server", "data", "stc", "mall_extension.json")):
-    CHECKS.append(("默认货架 四名限定人形首次获得和限购", t_chapter_limited))
+    CHECKS.append(("默认货架 四名限定人形首次获得和复购", t_chapter_limited))
 
 
 def t_139_points_and_legacy():
