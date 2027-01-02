@@ -354,8 +354,8 @@ def _admin_pages(labels):
 def admin_mall_state():
     """GET /admin/api/state 的数据：页签 + 可展示的去重商品。
 
-    page/price 用 _gem_convert 后的**运行时口径**（活动页代币价搬去 3001
-    后用户看到的就是这个），这样页签计数与商店里实际显示一致。
+    目录只列主号。常规页签、钻价与游戏共用投影，保留原表限次提示，
+    同型精简仅影响选中项，仍可在全集里单独选择其它同型包。
     数据源是官方全集 + 自定义母表（load_catalog），已从当前表删掉的商品
     也会列出（in_current=False），管理页可以重新勾选加回。
     """
@@ -365,8 +365,10 @@ def admin_mall_state():
     current = mall_store.load_mall([])
     if not isinstance(current, list):
         current = []
-    current = mall_store.active_rows(current)
-    selected = {str(r["id"]): r for r in current}
+    selected, _ = handlers._mall_selection(mall_store.active_rows(current))
+    _, alternatives = handlers._mall_selection(rows)
+    winners = set(alternatives.values())
+    event_ids = {str(r["id"]) for r in event_control.active_shop_rows()}
     extension = mall_store.extension()
     labels = mall_store.load_labels({})
     if not isinstance(labels, dict):
@@ -382,15 +384,17 @@ def admin_mall_state():
     for row in rows:
         if not isinstance(row, dict):
             continue
-        hidden = str(row.get("type")) == "9"
-        eff = dict(row)
-        if not hidden and isinstance(ab_policy, dict):
-            eff = handlers._gem_convert(eff, ab_policy)
         rid = str(row.get("id") or "")
+        eff = (handlers._regular_offer(row, ab_policy, rid in event_ids)
+               if isinstance(ab_policy, dict) else row)
         page = str(eff.get("classification_id") or "")
         price = str(eff.get("gemprice") or "0")
         name = str(mall_labels.get(str(row.get("giftbag_name") or "")) or "")
         name = extension.get("labels", {}).get(rid, name)
+        if rid in winners:
+            name += "〔同型精简·全库最优〕"
+        elif rid in alternatives:
+            name += "〔同型精简·可单选替换〕"
         rule = mall_store.policy(row)
         chosen = selected.get(rid, {})
         reason = mall_store.fixed_reason(row)
@@ -414,7 +418,7 @@ def admin_mall_state():
     for p in pages:
         p["count"] = counts.get(p["id"], 0)
     return {"pages": pages, "items": items,
-            "current_rows": len(current), "catalog_rows": len(rows),
+            "current_rows": len(selected), "catalog_rows": len(rows),
             "full_available": isinstance(mall_store.load_full(None), list)}
 
 
@@ -440,7 +444,7 @@ def admin_mall_apply(keep, force=False, dry_run=False, limits=None):
         rows = mall_store.load_mall([])
         if not isinstance(rows, list):
             rows = []
-        selected = {str(r["id"]): r for r in mall_store.active_rows(rows)}
+        selected, _ = handlers._mall_selection(mall_store.active_rows(rows))
         if not limits.keys() <= {str(r["id"]) for r in catalog}:
             raise AdminError("商品不存在，请刷新后重试")
         new_rows = []
@@ -455,6 +459,13 @@ def admin_mall_apply(keep, force=False, dry_run=False, limits=None):
                 new_rows.append(mall_store.limit_row(row, value))
             except ValueError as exc:
                 raise AdminError("商品 %s 的%s" % (mid, exc)) from exc
+        # 单独勾选或明确调额可替换同型包。批量选择按已有手调、性价比排序。
+        preferred = {mid for mid, value in limits.items() if value is not None}
+        added = keep_ids - selected.keys()
+        if not preferred and len(added) == 1:
+            preferred = added
+        chosen, _ = handlers._mall_selection(new_rows, preferred)
+        new_rows = list(chosen.values())
         if new_rows and mall_store.extension():
             new_rows[0]["_mall_saved"] = 1
         if not new_rows and rows and not force:

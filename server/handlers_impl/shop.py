@@ -8,6 +8,7 @@ import re
 import struct
 import sys
 import time
+from collections import Counter
 from contextvars import ContextVar
 from functools import wraps
 
@@ -402,7 +403,7 @@ _MALL_POLICY_UNSET = object()  # 区分单件调用省略策略和配置文件�
 
 
 def _gem_convert(r, ab_policy=_MALL_POLICY_UNSET):
-    """把「活动」页的代币价商品改写成钻石价并搬进「礼包 → 七日礼包」。
+    """自选商品先转钻价，再由 _regular_offer 按实际奖励分页。
 
     活动页（classification 1001~1008）的商品原本 pay_type=1 + itemprice=
     "道具id-数量"（真核面具/蚀心面具/各种活动代币），玩家在本地移植拿不到这些代币。
@@ -420,8 +421,7 @@ def _gem_convert(r, ab_policy=_MALL_POLICY_UNSET):
       · 全量改钻石价 → 整个「活动」页从导航栏消失，且点进去 OnClickExchange 死循环
         （子页列表为空，客户端反复点下一个）；
       · 保留代币价再加 gemprice（both 臂）→ 子页同样全空（有 gemprice 就没有货币归属）。
-    也就是说：带钻石价的商品在「活动」页里没有任何子页可放。所以统一搬进
-    礼包→七日礼包（3001，本身就是钻石价页、顶栏无货币条），商品照常显示、照常售卖。
+    也就是说：带钻石价的商品在「活动」页里没有任何子页可放。因此先转入钻价页，再按奖励分类。
 
     诊断开关：data/_mall_keep_token 存在时不转换（A/B 对照用）；
     data/_mall_ab.json 可按 classification 分臂（见 _mall_ab_policy）。
@@ -489,6 +489,135 @@ def _shelf():
     return mall_store.active_rows(stc("mall_info"))
 
 
+def _mall_prize(row):
+    pid = str(row.get("prize_id") or "0")
+    return (_prize_all_row(pid) or {}) if pid != "0" else {}
+
+
+def _regular_page(row, prize):
+    page = str(row.get("classification_id") or "")
+    if str(row.get("type")) != "8" or page not in ("3001", "3002"):
+        return page
+    if mall_store.policy(row).get("gun") or _fi_int(prize.get("gun_id")) > 0:
+        return "3001"
+    if (_fi_int(row.get("skin")) or _fi_int(prize.get("skin")) or prize.get("sangvis")
+            or prize.get("commander_uniform") or prize.get("furniture") or prize.get("equip_ids")):
+        return "6003"
+    if page == "3002" and not mall_store.fixed_reason(row):
+        # 原生特惠中含妖精实例的组合包仍是礼包，不能当单品兑换。
+        return "3002"
+    if prize.get("fairy_ids"):
+        return "6003"
+    if row.get("gift"):
+        gifts = {i for i, _ in _item_chunks(row["gift"])}
+        skins = {g[6] for g in _stc_rows("5087") if g[0] in gifts and g[2] == 2}
+        if skins and any(s["id"] in skins and s["fit_gun"] > 0 for s in _stc_rows("skin")):
+            return "3003"
+    return "5004"
+
+
+def _deal_amounts(row, prize):
+    """合并直给和 5079，按实际入账种类区分物品、礼物、币及完整妖精模板。"""
+    amounts = Counter()
+    for src in (row, prize):
+        for key in (*state.WALLET_KEYS, "core", "gem", "gem_pay", "bp_pay", "user_exp"):
+            n = int(src.get(key) or 0)
+            if n > 0:
+                amounts[key] += n
+        for key in ("item_ids", "gift", "coins"):
+            for iid, n in _item_chunks(src.get(key)):
+                key_type = "item_ids" if key == "coins" and iid > 3 else key
+                kind = "core" if key_type == "item_ids" and iid == 10 else (key_type, iid)
+                amounts[kind] += n
+        for fairy in (src.get("fairy_ids") or "").split(","):
+            if fairy:
+                amounts[("fairy", fairy)] += 1
+    return amounts
+
+
+def _mall_selection(rows, preferred=()):
+    deals = []
+    for row in rows:
+        if str(row.get("type")) != "8" or str(row.get("classification_id")) != "3002":
+            continue
+        prize = _mall_prize(row)
+        if _regular_page(row, prize) == "3002":
+            deals.append((row, _deal_amounts(row, prize)))
+    folded = mall_store.deal_folds(deals, preferred)
+    return {str(r["id"]): r for r in rows if str(r["id"]) not in folded}, folded
+
+
+def _regular_offer(row, ab_policy, conflict=False):
+    """管理页、拉表和两条下单入口共用同一份常规投影，保留主号用于权限和发奖。"""
+    item = _gem_convert(mall_store.limit_row(row), ab_policy)
+    if str(item.get("type")) == "8" and str(item.get("classification_id")) in ("3001", "3002"):
+        prize = _mall_prize(item)
+        item["classification_id"] = _regular_page(item, prize)
+        if conflict:
+            item["gemprice"] = "1"
+    return item
+
+
+def _display_ids(conflicts, occupied):
+    """仅为真实冲突预留展示号。换表后重查两套 506 表、完整母表、扩展及当前行。"""
+    if not conflicts:
+        return {}
+    for table in (5080, 5137):
+        rows = _stc_zip_rows(table)
+        if not rows:
+            print("Mall display id check unavailable:", table)
+            return {}
+        occupied.update(str(r[0]) for r in rows)
+    for rows in (stc("mall_info_full"), stc("mall_info_custom"), mall_store.extension().get("extra", ())):
+        occupied.update(str(r["id"]) for r in rows)
+    result = {}
+    for mid in conflicts:
+        if not 0 < int(mid) < 100000:
+            continue
+        for offset in (800000, 900000):
+            display = str(offset + int(mid))
+            if display not in occupied:
+                result[mid] = display
+                break
+    return result
+
+
+def _mall_offers(wanted=None):
+    """展示号 → (带主号的报价, 是否活动)。下单时按需查询原号，不能凭偏移造货。"""
+    import event_control
+    selected, _ = _mall_selection(_shelf())
+    if wanted is None:
+        events = {str(r["id"]): r for r in event_control.active_shop_rows()}
+        regular = selected
+    else:
+        # 活动目录异常必须传给外层拒单，不能退回钻价。
+        config = event_control.load_state()
+        event = event_control.active_shop_row_by_id(wanted, config)
+        if event is not None:
+            return {wanted: (event, True)}
+        mid = wanted
+        if wanted.isdigit() and len(wanted) == 6 and wanted[0] in "89" and wanted not in selected:
+            mid = str(int(wanted) % 100000)
+            event = event_control.active_shop_row_by_id(mid, config)
+        events = {mid: event} if event is not None else {}
+        regular = {mid: selected[mid]} if mid in selected else {}
+    conflicts = regular.keys() & events.keys()
+    display = _display_ids(conflicts, selected.keys() | events.keys())
+    offers = {}
+    policy = _mall_ab_policy() if regular else {}
+    for mid, row in regular.items():
+        item = _regular_offer(row, policy, mid in conflicts)
+        if mid in conflicts:
+            if mid not in display or str(item.get("pay_type")) != "0":
+                continue
+            offers[display[mid]] = (item, False)
+        else:
+            offers[mid] = (item, False)
+    for mid, row in events.items():
+        offers[mid] = (row, True)
+    return offers
+
+
 def _mall_transaction(good, num, apply, note, *, check_order=None):
     """在同一把存档锁内校验、扣费和发货，不读写旧限购记录。拒单抛出以丢弃整个草稿。"""
     class Rejected(Exception):
@@ -526,6 +655,10 @@ def _mall_transaction(good, num, apply, note, *, check_order=None):
         return None
 
 
+def _mall_terms(row):
+    return tuple(str(row.get(key) or "0") for key in ("pay_type", "itemprice", "gemprice"))
+
+
 @handler("Mall/staticTables")
 def mall_static_tables(uid, req):
     """商城静态表。样本 schema（gfport 0135 响应，2.15MB）。
@@ -539,7 +672,7 @@ def mall_static_tables(uid, req):
     去掉 type=9 即恢复）。官方服务端同样一行 type=9 都不下发。CreateGood 一炸，
     紧随其后的 LoadNpc() 就不会执行 → 商店里格林娜整只消失、货架也只剩零星几个。
 
-    活动页代币价统一改钻石价，见 _gem_convert。
+    活动保留代币价和原号，冲突的常规报价使用独立展示号。
     """
     # 月卡每日权益：商城静态表请求时若到期即幂等结算（必须在任何只读
     # 响应构造之前；无到期不写盘）。登录链另有 settle_monthly_cards_now。
@@ -556,31 +689,17 @@ def mall_static_tables(uid, req):
             return json.load(f)
     mall_list = {}
     i = 0
-    ev_shop_rows = []
-    ev_shop_ids = set()
     try:
-        import event_control
-        ev_shop_rows = event_control.active_shop_rows()
-        ev_shop_ids = {str(r.get("id")) for r in ev_shop_rows}
-    except Exception:
-        ev_shop_rows = []
-        ev_shop_ids = set()
+        offers = _mall_offers()
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as exc:
+        print("Mall/staticTables catalog unavailable:", type(exc).__name__)
+        offers = {}
     access = _mall_access(data)
-    selected = {str(r["id"]): r for r in _shelf()}
     ev_end_ts = now + 30 * 86400
-    visible = [(r, False) for mid, r in selected.items() if mid not in ev_shop_ids]
-    visible.extend((r, True) for r in ev_shop_rows)
-    ab_policy = _MALL_POLICY_UNSET
-    for row, event in visible:
-        mid = str(row["id"])
-        if str(row.get("type")) == "9" or not _mall_open(row, access):
+    for display, (r, event) in offers.items():
+        mid = str(r["id"])
+        if str(r.get("type")) == "9" or not _mall_open(r, access):
             continue
-        if event:
-            r = dict(row)
-        else:
-            if ab_policy is _MALL_POLICY_UNSET:
-                ab_policy = _mall_ab_policy()
-            r = _gem_convert(mall_store.limit_row(row, row.get("_mall_limit")), ab_policy)
         r.pop("_mall_saved", None)
         if mid == "98001":
             # 506 MallGood.pointPrice。仅本地 6 元档用于识别配套服务端，不改 SDK 商品。
@@ -593,8 +712,14 @@ def mall_static_tables(uid, req):
         if _fi_int(r.get("price_up")) > 0 and _fi_int(r.get("daily_quota")) > 0:
             r["price_up"] = "0"
         r.pop("_mall_limit", None)
+        r["id"] = display
         mall_list[str(i)] = r
         i += 1
+    # 506 不回传报价版本。仅保留最近一次成功拉表的币种和价格，切店后旧卡不能改扣别的币。
+    if offers:
+        terms = {r["id"]: _mall_terms(r) for r in mall_list.values() if str(r.get("type")) == "8"}
+        with _lock:
+            _cache["mall_terms"] = (str(uid), terms)
     return {
         "mall_list": mall_list,
         "increase_gem_order": [],
@@ -1294,71 +1419,7 @@ def mall_gem_to_giftbag(uid, req):
         num = _positive_count(req.get("num", 1))
     except ValueError:
         return {"status": 0}
-    good = None
-    is_event_token_good = False
-    try:
-        import event_control
-        ev_good = event_control.active_shop_row_by_id(mid)
-        if ev_good is not None:
-            good = ev_good
-            is_event_token_good = True
-    except Exception as exc:
-        print("Mall/gemToGiftbag event lookup failed:", type(exc).__name__)
-        return {"status": 0}
-    if ev_good is None:
-        for row in _shelf():
-            if str(row.get("id")) == mid:
-                good = _gem_convert(dict(row))
-                break
-    if good is None:
-        return {"status": 0}
-    if not _mall_good_grantable(good):
-        logging.getLogger(__name__).debug(
-            "Mall 商品 %s 无可发内容/奖池缺行，拒绝（不扣钻）" % mid)
-        return {"status": 0}
-    num = _mall_effective_num(good, num)
-
-    ip = str(good.get("itemprice") or "").strip()
-    if is_event_token_good and str(good.get("pay_type")) == "1" and "-" in ip:
-        c_head, c_tail = ip.split("-", 1)
-        try:
-            cost_item_id = int(c_head)
-            cost_total = int(c_tail) * num
-        except ValueError:
-            return {"status": 0}
-        label = "Mall/gemToGiftbag token id=%s" % mid
-        cost = "item=%d-%d" % (cost_item_id, cost_total)
-    else:
-        cost_item_id = None
-        cost_total = int(good.get("gemprice") or 0) * num
-        label = "Mall/gemToGiftbag id=%s" % mid
-        cost = "price=%d" % cost_total
-
-    reply = {"status": 1}
-
-    def apply(d):
-        # mutate 正常返回即保存，余额不足须在锁内中止（PR5 _mall_transaction）。
-        if cost_item_id is not None:
-            if cost_total > 0:
-                if _item_num(d, cost_item_id) < cost_total:
-                    return None
-                state.add_item(d, cost_item_id, -cost_total)
-        else:
-            if int(state.ui(d).get("gem") or 0) < cost_total:
-                return None
-            if cost_total:
-                state.add_res(d, gem=-cost_total)
-
-        got = _grant_good(d, good, num, reply=reply)
-        if any("prize_missing" in entry for entry in got) or (not got and str(good.get("prize_id") or 0) == "0"):
-            return None
-        return got
-
-    got = _mall_transaction(good, num, apply, "%s num=%d %s" % (label, num, cost))
-    if got is None:
-        return {"status": 0}
-    _mall_post_commit_note("%s -> %s" % (label, json.dumps(got, ensure_ascii=False)))
-    return reply
+    return _buy_mall_good(uid, "Mall/gemToGiftbag", mid, num)
 
 
 @handler("Mall/gemToItem")
@@ -1402,76 +1463,62 @@ def mall_gem_to_item(uid, req):
             num = _positive_count(raw_num)
     except ValueError:
         return {"status": 0}
-    good = None
-    is_event_token_good = False
-    try:
-        import event_control
-        ev_good = event_control.active_shop_row_by_id(mid)
-        if ev_good is not None:
-            good = ev_good
-            is_event_token_good = True
-    except Exception as exc:
-        print("Mall/gemToItem event lookup failed:", type(exc).__name__)
-        return {"status": 0}
-    if ev_good is None:
-        for row in _shelf():
-            if str(row.get("id")) == mid:
-                good = _gem_convert(dict(row))
-                break
-    if good is None:
-        return {"status": 0}
-    if not _mall_good_grantable(good):
-        logging.getLogger(__name__).debug(
-            "Mall 商品 %s 无可发内容/奖池缺行，拒绝（不扣钻）" % mid)
-        return {"status": 0}
-    num = _mall_effective_num(good, num)
+    return _buy_mall_good(uid, "Mall/gemToItem", mid, num)
 
-    reply = {"status": 1}
-    ip = str(good.get("itemprice") or "").strip()
-    if is_event_token_good and str(good.get("pay_type")) == "1" and "-" in ip:
-        c_head, c_tail = ip.split("-", 1)
+
+def _buy_mall_good(uid, route, mid, num):
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", mid):
+        return {"status": 0}
+    # 和后台保存互斥。活动查询使用自身的锁，先解析报价再进入存档事务。
+    with mall_store.admin_lock():
         try:
-            cost_item_id = int(c_head)
-            cost_total = int(c_tail) * num
-        except ValueError:
+            offer = _mall_offers(mid).get(mid)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError, OverflowError) as exc:
+            print(route, "catalog lookup failed:", type(exc).__name__)
             return {"status": 0}
-
-        def apply_token(d):
-            if cost_total > 0 and _item_num(d, cost_item_id) < cost_total:
-                return None
-            if cost_total > 0:
-                state.add_item(d, cost_item_id, -cost_total)
-            got = _grant_good(d, good, num, reply=reply)
-            if any("prize_missing" in e for e in got):
-                return None
-            return got
-
-        got = _mall_transaction(good, num, apply_token, "Mall/gemToItem token id=%s num=%d item=%d-%d"
-                           % (mid, num, cost_item_id, cost_total))
-        if got is None:
+        if offer is None:
             return {"status": 0}
-        _mall_post_commit_note("Mall/gemToItem token id=%s -> %s"
-                               % (mid, json.dumps(got, ensure_ascii=False)))
-        return reply
+        good, event = offer
+        with _lock:
+            owner, terms = _cache.get("mall_terms", (None, {}))
+        if owner == str(uid) and mid in terms and terms[mid] != _mall_terms(good):
+            return {"status": 0}
+        if not _mall_good_grantable(good):
+            logging.getLogger(__name__).debug("%s 商品 %s 无可发内容，拒绝购买", route, mid)
+            return {"status": 0}
+        num = _mall_effective_num(good, num)
+        item_id = None
+        if event:
+            ip = str(good.get("itemprice") or "").strip()
+            if str(good.get("pay_type")) != "1" or not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", ip):
+                return {"status": 0}
+            item_id, unit = map(int, ip.split("-"))
+        else:
+            price = str(good.get("gemprice") or "0")
+            if str(good.get("pay_type") or "0") != "0" or not re.fullmatch(r"[0-9]{1,10}", price):
+                return {"status": 0}
+            unit = int(price)
+        total = unit * num
+        reply = {"status": 1}
 
-    price = int(good.get("gemprice") or 0) * num
+        def apply(d):
+            if item_id is not None:
+                if _item_num(d, item_id) < total:
+                    return None
+                state.add_item(d, item_id, -total)
+            else:
+                if int(state.ui(d).get("gem") or 0) < total:
+                    return None
+                if total:
+                    state.add_res(d, gem=-total)
+            return _grant_good(d, good, num, reply=reply)
 
-    def apply(d):
-        if int(state.ui(d).get("gem") or 0) < price:
-            return None
-        if price:
-            state.add_res(d, gem=-price)
-        got = _grant_good(d, good, num, reply=reply)
-        if any("prize_missing" in e for e in got):
-            return None
-        return got
-
-    got = _mall_transaction(good, num, apply, "Mall/gemToItem id=%s num=%d price=%d"
-                              % (mid, num, price))
+        cost = "item=%d-%d" % (item_id, total) if event else "price=%d" % total
+        label = "%s id=%s" % (route, good["id"])
+        got = _mall_transaction(good, num, apply, "%s num=%d %s" % (label, num, cost))
     if got is None:
         return {"status": 0}
-    _mall_post_commit_note("Mall/gemToItem id=%s -> %s"
-                           % (mid, json.dumps(got, ensure_ascii=False)))
+    _mall_post_commit_note("%s -> %s" % (label, json.dumps(got, ensure_ascii=False)))
     return reply
 
 

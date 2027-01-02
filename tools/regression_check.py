@@ -7254,7 +7254,7 @@ def t_mall_no_test_offer():
                         stc=lambda name: goods, max_cost_list=lambda: [],
                         _bp_pt_view=lambda data: {}), \
             patch.multiple(event_control, active_shop_rows=lambda: [],
-                           active_shop_row_by_id=lambda mid: None), \
+                           active_shop_row_by_id=lambda mid, st=None: None), \
             patch.object(shop.state, "mutate", side_effect=AssertionError("测试商品触发写盘")):
         rows = handlers.mall_static_tables("42", {})["mall_list"]
         eq([r["id"] for r in rows.values()], ["24"])
@@ -12588,6 +12588,8 @@ def t_v023_mall_package_special_columns():
         "fairy_with_user_info": {}, "battlepass_pt_item": {},
         "quest_progress": {}, "dorm_score_info": {},
     }
+    # 扩展货架的 230 受妖精功能锁保护。先满足 60 铜章，仍按原价核对全部资产。
+    d["mission_with_user_info"] = [dict(mission_id=str(i), medal1=1) for i in range(1, 61)]
     with _TempL1(d) as t:
         def buy(mid):
             r = handlers.mall_gem_to_giftbag(
@@ -18368,6 +18370,8 @@ def t_v023_giftbox_pools_and_exchange_scale():
         "sangvis_exchange_with_user": {},
         "quest_progress": {}, "battlepass_pt_item": {},
     }
+    # 扩展货架按 506 功能表检查协议同归前置关卡，兑换仍走原有配额与计价。
+    dex["mission_with_user_info"] = [dict(mission_id="70")]
     now = shop._gasha_ts("2026-12-01 12:00:00")
     with _TempL1(dex) as t, patch.object(state, "now", return_value=now):
         resp = handlers.sangvis_exchange_mall(
@@ -19015,7 +19019,8 @@ def t_v022_mall_pure_rejection_and_net_reward():
             _assert_mall_equipment_projection(row, persisted_equip[str(row['id'])])
         # 合法普通赠品仍走通用发奖；重置为只反映安装时旧档的镜像。
         card_fixture = fixture('100')
-        with _TempL1(card_fixture) as card:
+        # 模拟商城的 10 钻月卡与上一例真实货架的 1 钻报价属于不同会话。
+        with _TempL1(card_fixture) as card, patch.dict(common._cache, {}, clear=True):
             response = handlers.mall_gem_to_giftbag('42', {'mall_id': 98009})
             eq(response, {'status': 1, 'prize': [common._package()]})
             want = copy.deepcopy(card_fixture)
@@ -21363,6 +21368,73 @@ def t_guide_progress():
         eq(post("Index", {220}), {"course": [1] * 221})
         eq(save.call_count, 2)
         eq(json.loads(state.load()["guide_info"]["guide"]), {"course": [1] * 221})
+
+
+def t_mall_offer_gateway():
+    """同一档先用活动币买 SCAR，再重登用常规价复购。两次登录核对实际实例。"""
+    import event_control
+    from handlers_impl import common, shop
+    selected = {"11344", "11346", "117", "308"}
+    rows = [r for r in common.stc("mall_info_full") if r["id"] in selected]
+    eq(len(rows), 4)
+    events = event_control.validate_state({"auto_shop": False, "shops": {"100183": "on"}})
+    seed = dict(user_info=dict(id="42", gem="201", level="150"),
+                item_with_user_info=[dict(item_id="100183", number="2")],
+                _mall_purchases={"12182": {"count": 1}, "11346": {"total": 1}})
+    with (_login_case(seed) as state, patch.object(shop, "_shelf", return_value=rows),
+          patch.object(event_control, "load_state", return_value=events) as config):
+        def offers():
+            goods = _gateway_request(state, "Mall/staticTables", {})["mall_list"]
+            eq(list(goods), list(map(str, range(len(goods)))))
+            result = {r["id"]: r for r in goods.values()}
+            eq(len(result), len(goods))
+            eq(all(type(r["rest_num"]) is int and r["rest_num"] == -1 for r in result.values()), True)
+            return result
+
+        def buy(mid, num=1, route="Mall/gemToGiftbag"):
+            return _gateway_request(state, route, dict(mall_id=mid, num=num))
+
+        def relog(gems, guns):
+            common._cache.clear()
+            login = _gateway_login(state, strict=True)
+            eq("_mall_purchases" in login, False)
+            saved = state.load()
+            eq(saved["_mall_purchases"], seed["_mall_purchases"])
+            for data in (login, saved):
+                eq(int(data["user_info"]["gem"]), gems)
+                eq(common._item_num(data, 100183), 0)
+                eq([int(r["gun_id"]) for r in data["gun_with_user_info"]], guns)
+                eq(len({r["id"] for r in data["gun_with_user_info"]}), len(guns))
+
+        shown = offers()
+        eq("117" in shown, False)
+        eq(shown["308"]["classification_id"], "3002")
+        with _no_factory_writes(state):
+            eq(buy(117), {"status": 0})
+        for mid, pid, gid in ((11344, "1949", 377), (11346, "1951", 378)):
+            token, gem = shown[str(mid)], shown[str(800000 + mid)]
+            eq([token[k] for k in ("classification_id", "pay_type", "itemprice", "prize_id")],
+               ["1001", "1", "100183-1", pid])
+            eq([gem[k] for k in ("classification_id", "pay_type", "gemprice", "prize_id")],
+               ["3001", "0", "1", pid])
+            eq(gem["giftbag_name"], token["giftbag_name"])
+            eq(buy(mid)["prize"][0]["gun_id"], [gid])
+        relog(201, [377, 378])
+        eq(offers(), shown)
+        with _no_factory_writes(state):
+            eq(buy(11344), {"status": 0})
+        for mid, gid in ((811344, 377), (811346, 378)):
+            eq(buy(mid, route="Mall/gemToItem")["prize"][0]["gun_id"], [gid])
+        eq(len(buy(308, 2)["prize"]), 2)
+        relog(1, [377, 378, 377, 378])
+        offers()
+        config.return_value = event_control.validate_state({"auto_shop": False})
+        with _no_factory_writes(state):
+            eq(buy(811344), {"status": 0})
+            eq(buy(11344), {"status": 0})
+        eq(offers()["11344"]["pay_type"], "0")
+        eq(buy(11344)["status"], 1)
+        eq(state.load()["user_info"]["gem"], "0")
 
 
 def t_mall_batch_packages():
@@ -28700,6 +28772,7 @@ CHECKS = [
     ("妖精制造零值配方与拒单", t_fairy_zero_cost_component),
     ("商城手调兼容与协议同归功能锁", t_mall_editor),
     ("商城日限、总限和旧存档连续复购", t_mall_unlimited),
+    ("商城双报价、同型折叠与两次重登", t_mall_offer_gateway),
     ("商城礼包逐份发奖与整单回滚", t_mall_batch_packages),
     ("测试黑卡商品不展示且不可购买", t_mall_no_test_offer),
     ("批量建造拒单与快捷购买八连", t_batch_gateway),
