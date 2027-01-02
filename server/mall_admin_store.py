@@ -33,12 +33,7 @@ def extension():
     path = Path(_BASE, "data", "stc", "mall_extension.json")
     if not path.is_file():
         return {}
-    data = json.loads(path.read_bytes())
-    groups = {}
-    for old, mid in data["aliases"].items():
-        groups.setdefault(mid, [mid]).append(old)
-    data["groups"] = groups
-    return data
+    return json.loads(path.read_bytes())
 
 
 def policy(row):
@@ -57,15 +52,11 @@ def fixed_reason(row):
 def limit_row(row, override=None):
     item = dict(row)
     item.pop("_origin", None)
-    reason = fixed_reason(item)
-    if reason:
-        override = 1
-    if override is not None:
+    # 兼容旧管理页的回显与同型包优先级。保留原表字段，不把手填值写成购买门槛。
+    if override is not None and not fixed_reason(item):
         if type(override) is not int or not 1 <= override <= 999:
             raise ValueError("限购次数应为 1 至 999 的整数")
-        item.update(quota=str(2000 + override), daily_quota="0", special_daily_quota="0")
-        if not reason:
-            item["_mall_limit"] = override
+        item["_mall_limit"] = override
     return item
 
 

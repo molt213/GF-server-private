@@ -476,12 +476,8 @@ def _mall_access(d):
                     and medals >= _fi_int(f.get("need_copper_medal"))
                     and (pre == "0" or pre in missions)):
                 unlocked.add(f["function_name"])
-    skins = d.get("skin_with_user_info")
-    owned = {("skin", str(k)) for k in skins} if isinstance(skins, (dict, list)) else set()
-    owned.update(("item", str(x.get("item_id"))) for x in _rows_of(d, "item_with_user_info")
-                 if _fi_int(x.get("number")) > 0)
-    owned.update(("commander_uniform", str(x.get("commander_uniform_id")))
-                 for x in _rows_of(d, "commander_uniform_info"))
+    owned = {("commander_uniform", str(x.get("commander_uniform_id")))
+             for x in _rows_of(d, "commander_uniform_info")}
     return unlocked, owned
 
 
@@ -493,54 +489,8 @@ def _shelf():
     return mall_store.active_rows(stc("mall_info"))
 
 
-def _event_offer(row, selected):
-    # 活动保留自己的货币、上下架和原始编号，只共享手动限次。
-    chosen = mall_store.extension().get("aliases", {}).get(str(row["id"]), str(row["id"]))
-    return mall_store.limit_row(row, selected.get(chosen, {}).get("_mall_limit"))
-
-
-def _mall_quota(d, good, now, access=None):
-    """同一商品切换活动币和钻石时共享次数，按 506 的日限或总限显示剩余量。"""
-    mid = str(good["id"])
-    if mid in _MONTHCARD_TYPE_BY_ID:
-        return 1, 0, 0  # 每次只购一份，续费从有效期末顺延。
-    daily = int(good.get("daily_quota") or 0)
-    quota = int(good.get("quota") or 0)
-    if mall_store.fixed_reason(good):
-        _, owned = access if access is not None else _mall_access(d)
-        if any((k, str(v)) in owned for k, v in mall_store.policy(good).get("once", ())):
-            return 0, 0, 1
-        cap, period = 1, 0
-    elif daily or quota == 1:
-        cap, period = daily or 1, _bj_day_start(now)
-    elif 2000 < quota < 3000:
-        cap, period = quota - 2000, 0
-    else:
-        return -1, 0, 0
-    ext = mall_store.extension()
-    key = ext.get("aliases", {}).get(mid, mid)
-    history = d.get("_mall_purchases", {})
-    bought = 0
-    for k in ext.get("groups", {}).get(key, (mid,)):
-        record = history.get(k, {})
-        if period == 0:
-            bought += record.get("total", record.get("count", 0))
-        elif record.get("day", record.get("period")) == period:
-            bought += record.get("today", record.get("count", 0))
-    # 旧版「1 钻换 60 钻」也记在 98001。保留原账，默认一次的离线首充仍应可见。
-    if (mid == "98001" and quota == 2001 and not daily and not good.get("_mall_limit")
-            and bought and "_gf_first_recharge" not in d
-            and _zero_spend(d.get("user_record", {}))):
-        return 1, period, bought
-    return max(0, cap - bought), period, bought
-
-
-def _zero_spend(record):
-    return isinstance(record, dict) and re.fullmatch(r"0+(?:[.]0+)?", str(record.get("spend_point", 0)))
-
-
 def _mall_transaction(good, num, apply, note, *, check_order=None):
-    """在同一把存档锁内核限、扣费、发货并记次数。拒单抛出以丢弃整个草稿。"""
+    """在同一把存档锁内校验、扣费和发货，不读写旧限购记录。拒单抛出以丢弃整个草稿。"""
     class Rejected(Exception):
         pass
 
@@ -553,11 +503,9 @@ def _mall_transaction(good, num, apply, note, *, check_order=None):
             raise Rejected
         if check_order is not None:
             check_order(d)
-        now = state.now()
-        rest, period, _ = _mall_quota(d, good, now, access)
         # 506 giftbag_limit 限制单笔礼包数量，不适用于协议买级或资源补购。
         batch_limit = 10 if str(good.get("type")) == "8" else 9999
-        if not 1 <= num <= batch_limit or (rest >= 0 and num > rest):
+        if not 1 <= num <= batch_limit:
             raise Rejected
         if str(good.get("type") or "") == "66":
             ids = _uniform_ids(good.get("prize_id"))
@@ -568,14 +516,6 @@ def _mall_transaction(good, num, apply, note, *, check_order=None):
         result = apply(d)
         if not result or (isinstance(result, list) and any("prize_missing" in row for row in result)):
             raise Rejected
-        if rest >= 0 and mid not in _MONTHCARD_TYPE_BY_ID:
-            history = d.setdefault("_mall_purchases", {})
-            prev = history.get(mid, {})
-            day = _bj_day_start(now)
-            today = prev.get("today", prev.get("count", 0)) if prev.get("day", prev.get("period")) == day else 0
-            total = prev.get("total", prev.get("count", 0)) + num
-            history[mid] = {"period": period, "count": today + num if period else total,
-                            "day": day, "today": today + num, "total": total}
         return result
 
     try:
@@ -590,7 +530,7 @@ def _mall_transaction(good, num, apply, note, *, check_order=None):
 def mall_static_tables(uid, req):
     """商城静态表。样本 schema（gfport 0135 响应，2.15MB）。
 
-    mall_list 逐行来自静态表 mall_info，补到期时间与余量，不限购为 -1；
+    mall_list 逐行来自静态表 mall_info，补到期时间，余量统一为不限购的 -1；
     max_limit / monthlycard 取玩家 L1；max_cost_list 读 content/mall（见下）。
 
     **type=9 的行必须丢掉**：客户端 RequestMallListHandler 会把它们建成
@@ -636,7 +576,7 @@ def mall_static_tables(uid, req):
         if str(row.get("type")) == "9" or not _mall_open(row, access):
             continue
         if event:
-            r = _event_offer(row, selected)
+            r = dict(row)
         else:
             if ab_policy is _MALL_POLICY_UNSET:
                 ab_policy = _mall_ab_policy()
@@ -648,7 +588,10 @@ def mall_static_tables(uid, req):
         if mid in _MONTHCARD_TYPE_BY_ID:
             r["month_card_type"] = _MONTHCARD_TYPE_BY_ID[mid]
         r["end_time"] = ev_end_ts if event else -1
-        r["rest_num"] = _mall_quota(data, r, now, access)[0]
+        r["rest_num"] = -1
+        # 506 用日限减余量推算涨价次数。不限购时也应按固定钻价展示和批购。
+        if _fi_int(r.get("price_up")) > 0 and _fi_int(r.get("daily_quota")) > 0:
+            r["price_up"] = "0"
         r.pop("_mall_limit", None)
         mall_list[str(i)] = r
         i += 1
@@ -1275,7 +1218,7 @@ def _offline_recharge(uid, req):
             if not isinstance(receipt, dict) or current <= 0 or str(rec["spend_point"]) != receipt.get("after"):
                 raise _NoAction(rejected)
             if Decimal(receipt["before"]) == expected:
-                # 回包丢失后即使已售罄也能查回上一单。仅返回已有实例，不再产生奖包增量。
+                # 回包丢失后可以查回上一单。仅返回已有实例，不再产生奖包增量。
                 reply = dict(status=1, replay=1, first=0, gem=int(info["gem"]), spend_point=receipt["after"])
                 if receipt.get("fal"):
                     gun = next((r for r in d.get("gun_with_user_info", [])
@@ -1357,7 +1300,7 @@ def mall_gem_to_giftbag(uid, req):
         import event_control
         ev_good = event_control.active_shop_row_by_id(mid)
         if ev_good is not None:
-            good = _event_offer(ev_good, {str(r["id"]): r for r in _shelf()})
+            good = ev_good
             is_event_token_good = True
     except Exception as exc:
         print("Mall/gemToGiftbag event lookup failed:", type(exc).__name__)
@@ -1465,7 +1408,7 @@ def mall_gem_to_item(uid, req):
         import event_control
         ev_good = event_control.active_shop_row_by_id(mid)
         if ev_good is not None:
-            good = _event_offer(ev_good, {str(r["id"]): r for r in _shelf()})
+            good = ev_good
             is_event_token_good = True
     except Exception as exc:
         print("Mall/gemToItem event lookup failed:", type(exc).__name__)
@@ -1980,7 +1923,6 @@ def mall_buy_uniform(uid, req):
         rows = d.get("commander_uniform_info")
         if rows is not None and (not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)):
             raise _NoAction(reject)
-        now = state.now()
         uniforms = []
         total = 0
         try:
@@ -1993,7 +1935,7 @@ def mall_buy_uniform(uid, req):
                 good = shelf.get(mid)
                 if (not good or str(good.get("type")) != "66" or str(good.get("pay_type")) != "0"
                         or (int(mid) >= 1000000 and not mall_store.policy(good))
-                        or not _mall_open(good, access) or _mall_quota(d, good, now, access)[0] != 1):
+                        or not _mall_open(good, access)):
                     raise _NoAction(reject)
                 # 每件只有一个制服。不能从损坏的逗号串里挑出第一项就扣款。
                 pid = str(good.get("prize_id"))
@@ -2010,13 +1952,7 @@ def mall_buy_uniform(uid, req):
             raise _NoAction(reject)
 
         state.add_res(d, gem=-total)
-        # type 66 固定终身限购一次，前面的 _mall_quota 已核过别名组无购买记录。
-        history = d.setdefault("_mall_purchases", {})
-        packages = []
-        for mid, cid in zip(mids, uniforms):
-            item = grant_uniform(d, cid)
-            packages.append({"commander_uniform": [item]})
-            history[mid] = dict(period=0, count=1, day=_bj_day_start(now), today=1, total=1)
+        packages = [{"commander_uniform": [grant_uniform(d, cid)]} for cid in uniforms]
         return {"status": 1, "prize": packages}
 
     return _commit_action(purchase, "Mall/buyUniform ids=" + ",".join(mids))
