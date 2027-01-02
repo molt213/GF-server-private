@@ -21365,6 +21365,40 @@ def t_guide_progress():
         eq(json.loads(state.load()["guide_info"]["guide"]), {"course": [1] * 221})
 
 
+def t_mall_batch_packages():
+    """礼包每份单独回显，数量越界、余额差一钻或第二份缺奖时不提交部分订单。"""
+    import event_control
+    from handlers_impl import common, shop
+    good = next(row for row in common.stc("mall_info_full") if row["id"] == "117")
+    with (patch.object(shop, "_shelf", return_value=[dict(good, daily_quota="0", quota="0")]),
+          patch.object(event_control, "active_shop_row_by_id", return_value=None)):
+        for route in ("Mall/gemToGiftbag", "Mall/gemToItem"):
+            for n in (1, 2, 10):
+                with _isolated_player(dict(user_info=dict(id="42", gem=str(198 * n)))) as state:
+                    out = _gateway_request(state, route, dict(mall_id=117, num=n))
+                    eq((out["status"], len(out["prize"])), (1, n))
+                    for pkg in out["prize"]:
+                        eq([pkg[k] for k in ("mp", "ammo", "mre", "part")], [600, 600, 100, 400])
+                        eq(sorted(pkg["item_ids"].split(",")), ["1-1", "3-1"])
+                    saved = state.load()
+                    eq(saved["user_info"]["gem"], "0")
+                    eq([common._item_num(saved, i) for i in (1, 3)], [n, n])
+            for gem, n in ((395, 2), (3000, 11), (3000, False)):
+                with _isolated_player(dict(user_info=dict(id="42", gem=str(gem)))) as state, _no_factory_writes(state):
+                    eq(_gateway_request(state, route, dict(mall_id=117, num=n)), {"status": 0})
+            original = shop._grant_good
+
+            def broken(d, row, num, **kwargs):
+                if kwargs.get("order_size") and common._item_num(d, 1):
+                    return [{"prize_missing": "0"}]
+                return original(d, row, num, **kwargs)
+
+            with (_isolated_player(dict(user_info=dict(id="42", gem="396"))) as state,
+                  patch.object(shop, "_grant_good", side_effect=broken) as grant, _no_factory_writes(state)):
+                eq(_gateway_request(state, route, dict(mall_id=117, num=2)), {"status": 0})
+                eq(grant.call_count, 3)
+
+
 def t_mall_editor():
     """手填总限不会覆盖唯一解锁项，协议同归解锁前后必须用同一货号判断。"""
     import mall_admin_store as store
@@ -28584,6 +28618,7 @@ CHECKS = [
     ("装备批量缺槽拒单与足槽扣费回包", t_equip_batch_accounting),
     ("妖精制造零值配方与拒单", t_fairy_zero_cost_component),
     ("商城总限、唯一解锁和协议同归功能锁", t_mall_editor),
+    ("商城礼包逐份发奖与整单回滚", t_mall_batch_packages),
     ("测试黑卡商品不展示且不可购买", t_mall_no_test_offer),
     ("批量建造拒单与快捷购买八连", t_batch_gateway),
     ("快建与单领网关拒单和完成重放零写", t_single_build_gateway_refusal),

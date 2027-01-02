@@ -555,7 +555,9 @@ def _mall_transaction(good, num, apply, note, *, check_order=None):
             check_order(d)
         now = state.now()
         rest, period, _ = _mall_quota(d, good, now, access)
-        if num <= 0 or num > 9999 or (rest >= 0 and num > rest):
+        # 506 giftbag_limit 限制单笔礼包数量，不适用于协议买级或资源补购。
+        batch_limit = 10 if str(good.get("type")) == "8" else 9999
+        if not 1 <= num <= batch_limit or (rest >= 0 and num > rest):
             raise Rejected
         if str(good.get("type") or "") == "66":
             ids = _uniform_ids(good.get("prize_id"))
@@ -1104,7 +1106,7 @@ def _mall_mutate(valid, apply, label):
         return exc.result
 
 
-def _grant_good(d, good, num, *, reply=None):
+def _grant_good(d, good, num, *, reply=None, order_size=None):
     """发放商城奖包和月卡当日权益。
 
     reply 为空时保持 main 旧调用口径（返回实际落账 Package dict，供
@@ -1143,18 +1145,17 @@ def _grant_good(d, good, num, *, reply=None):
         return pkg
 
     pid = str(good.get("prize_id") or "0")
-    # 含人形时保持 506 的逐份实例关联，避免把同一实例显示在所有奖包。
-    if num > 1 and (mall_store.policy(good).get("gun") or
+    # 506 按购买份数读取 prize[i]，每份独立发放，并只关联当份新增的实例。
+    if num > 1 and (str(good.get("type")) == "8" or mall_store.policy(good).get("gun") or
                     (pid != "0" and (_prize_all_row(pid) or {}).get("gun_id") not in (0, "0", None, ""))):
         prizes = []
         for _ in range(num):
             part = {}
-            got = _grant_good(d, good, 1, reply=part)
-            if "prize" not in part:
-                return got
+            got = _grant_good(d, good, 1, reply=part, order_size=num)
+            if not got or not part.get("prize"):
+                return [{"prize_missing": pid}]
             prizes.extend(part["prize"])
-        if reply is not None:
-            reply["prize"] = prizes
+        reply["prize"] = prizes
         return [{"package": pid, "num": num}]
     gun = mall_store.policy(good).get("gun")
     policy_gun = 0
@@ -1184,7 +1185,7 @@ def _grant_good(d, good, num, *, reply=None):
     direct = {}
     for key in (*state.WALLET_KEYS, "gem", "bp_pay", "core", "gem_pay"):
         raw = str(good.get(key) or 0)
-        if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) * num > 2147483647:
+        if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) * (order_size or num) > 2147483647:
             return [{"prize_missing": pid}]
         direct[key] = int(raw) * num
     for key in ("gift", "item_ids"):
@@ -1193,7 +1194,7 @@ def _grant_good(d, good, num, *, reply=None):
             continue
         pairs = _item_chunks(raw)
         if (len(pairs) != len(raw.replace("|", ",").split(","))
-                or any(i <= 0 or n <= 0 or n * num > 2147483647 for i, n in pairs)):
+                or any(i <= 0 or n <= 0 or n * (order_size or num) > 2147483647 for i, n in pairs)):
             return [{"prize_missing": pid}]
         direct[key] = ",".join("%d-%d" % (i, n * num) for i, n in pairs)
     skin_id = _positive_package_id(good.get("skin"))
@@ -1336,7 +1337,7 @@ def mall_gem_to_giftbag(uid, req):
 
     请求 {"mall_id": N, "num": M}（2026-10-08 实机实抓）。
     status==1 时客户端按商品的 Package 本地发奖，再扣钻石或代币。
-    含人形时给出逐件的 prize 对象；不能填 [prize_id]，否则在扣款前抛错。
+    普通礼包逐份返回实际的 prize 对象，含人形时关联各自的新实例。
 
     num>1 的批量折扣（GetBatchGemPrice）未复刻：本服商品 discount=1.00，
     num=1 时与客户端算法同值。
